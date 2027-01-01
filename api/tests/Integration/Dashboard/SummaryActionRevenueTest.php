@@ -235,6 +235,37 @@ final class SummaryActionRevenueTest extends TestCase
         self::assertEqualsWithDelta(($base ?? 0.0) + 500.0, $after, 0.01, 'Aktuální měsíc CZK = 300+200 (obě přes COALESCE).');
     }
 
+    /** Zvolený dřívější rok: KPI celého roku a řada leden až prosinec; bez roku a pro budoucí rok letošek. */
+    public function testOverviewForPastYear(): void
+    {
+        $read = fn (array $query): array => json_decode((string) ($this->action)(
+            (new ServerRequestFactory())->createServerRequest('GET', '/api/dashboard/summary')
+                ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
+                ->withQueryParams(['part' => 'overview'] + $query),
+            new Response(),
+        )->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        $client = $this->client('Golden Klient Rok');
+        $this->invoice($client, '2001-12-31', '2001-12-31', 1000.0, 1210.0);
+        $this->invoice($client, '2000-12-31', '2000-12-31', 400.0, 484.0);
+
+        $past = $read(['year' => '2001']);
+        self::assertSame([2001, 2000], [$past['year'], $past['prev_year']]);
+        $czk = array_values(array_filter($past['kpi']['per_currency'], static fn (array $r): bool => $r['currency'] === 'CZK'))[0];
+        self::assertEqualsWithDelta(1000.0, $czk['this_year'], 0.01);
+        self::assertEqualsWithDelta(400.0, $czk['prev_year_ytd'], 0.01, 'Ukončený rok se porovnává s celým předchozím rokem.');
+        $months = array_values(array_filter($past['revenue_by_month'], static fn (array $r): bool => $r['currency'] === 'CZK'))[0]['months'];
+        self::assertSame(['2001-01', '2001-12'], [$months[0]['ym'], $months[11]['ym']]);
+        self::assertEqualsWithDelta(1000.0, $months[11]['total'], 0.01);
+        self::assertSame('2001-12', $past['purchase_costs_by_month'][11]['ym']);
+        self::assertContains($client, array_column($past['top_clients_ytd'], 'client_id'));
+        $byYear = array_values(array_filter($past['revenue_by_year'], static fn (array $r): bool => $r['year'] === 2001 && $r['currency'] === 'CZK'))[0];
+        self::assertEqualsWithDelta(1000.0, $byYear['total_czk'], 0.01);
+
+        foreach ([[], ['year' => (string) ((int) date('Y') + 1)], ['year' => 'x']] as $query) {
+            self::assertSame((int) date('Y'), $read($query)['year']);
+        }
+    }
+
     /** rolling12mRevenue: okno posledních 12 měsíců + předchozích 12 měsíců (dle COALESCE). */
     public function testRolling12mWindows(): void
     {
@@ -288,7 +319,7 @@ final class SummaryActionRevenueTest extends TestCase
     /** @return list<array<string,mixed>> */
     private function revByMonth(): array
     {
-        return $this->call('revenueByMonth', [$this->pdo, $this->supplierId, true]);
+        return $this->call('revenueByMonth', [$this->pdo, $this->supplierId, true, new \DateTimeImmutable('first day of this month')]);
     }
 
     /** @return list<array<string,mixed>> */

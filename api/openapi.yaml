@@ -9457,6 +9457,14 @@ paths:
           description: |
             `overview` vrátí KPI a provozní údaje pro Přehled. `cashflow` vrátí
             pouze `cashflow_forecast`. `statistics` vrátí KPI a údaje pro Grafy.
+        - in: query
+          name: year
+          schema: { type: integer, minimum: 1990 }
+          description: |
+            Jen s `part=overview`: dřívější rok, za který se vrátí `kpi`,
+            `revenue_by_month`, `purchase_costs_by_month` a `top_clients_ytd`.
+            Bez parametru, pro letošní, budoucí nebo neplatný rok platí aktuální rok.
+            Pohledávky, koncepty a úkoly jsou vždy k dnešnímu dni.
       responses:
         '200':
           description: OK
