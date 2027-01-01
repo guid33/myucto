@@ -1601,6 +1601,8 @@ final class InvoicePdfRenderer
             'rent_calendar' => 'SplatkovyKalendar',
             default        => !empty($invoice['is_consumer_sale']) ? 'DokladOZakoupeni' : 'Faktura',
         };
+        // Anglická faktura se ukládá (a stahuje i posílá e-mailem) jako Invoice-{VS}.pdf.
+        if ($type === 'Faktura' && ($invoice['language'] ?? 'cs') === 'en') $type = 'Invoice';
         return "$dir/$type-$vs.pdf";
     }
 
