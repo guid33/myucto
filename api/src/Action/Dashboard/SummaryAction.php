@@ -106,8 +106,10 @@ final class SummaryAction
         $payroll = RequestAuthorization::allows($request, 'payroll.payments', AccessLevel::READ);
         $reports = RequestAuthorization::allows($request, 'reports', AccessLevel::READ);
         $part = $request->getQueryParams()['part'] ?? null;
+        $year = $part === 'overview' ? self::pastYear($request->getQueryParams()['year'] ?? null) : null;
         $cacheKey = match ($part) {
-            'overview', 'statistics' => 'dashboard-summary:' . $part,
+            'overview' => 'dashboard-summary:overview' . ($year === null ? '' : ':' . $year),
+            'statistics' => 'dashboard-summary:statistics',
             'cashflow' => 'dashboard-summary:cashflow:' . (int) $payroll . (int) $reports,
             default => 'dashboard-summary:' . (int) $payroll . (int) $reports,
         };
@@ -117,12 +119,20 @@ final class SummaryAction
             $sid,
             $cacheKey,
             new \DateTimeImmutable('today'),
-            fn (): array => $this->summary($sid, $payroll, $reports, is_string($part) ? $part : null),
+            fn (): array => $this->summary($sid, $payroll, $reports, is_string($part) ? $part : null, $year),
         ));
     }
 
+    /** Dřívější rok zvolený v přehledu; null = letošek (i pro neplatnou nebo budoucí hodnotu). */
+    private static function pastYear(mixed $value): ?int
+    {
+        $year = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1990, 'max_range' => (int) date('Y') - 1]]);
+
+        return $year === false ? null : $year;
+    }
+
     /** @return array<string,mixed> */
-    private function summary(int $sid, bool $payroll, bool $reports, ?string $part = null): array
+    private function summary(int $sid, bool $payroll, bool $reports, ?string $part = null, ?int $pastYear = null): array
     {
         $pdo = $this->db->pdo();
         $today = new \DateTimeImmutable('today');
@@ -130,20 +140,25 @@ final class SummaryAction
             return ['cashflow_forecast' => $this->receivablesForecast($pdo, $sid, $today, $payroll, $reports)];
         }
 
-        $year = (int) $today->format('Y');
+        $year = $pastYear ?? (int) $today->format('Y');
         $prevYear = $year - 1;
+        // Měsíční řady končí aktuálním měsícem, u dřívějšího roku jeho prosincem.
+        $lastMonth = $pastYear === null
+            ? $today->modify('first day of this month')
+            : new \DateTimeImmutable(sprintf('%04d-12-01', $pastYear));
         $isVatPayer = $this->fetchIsVatPayer($pdo, $sid);
         $common = [
             'kpi'                   => $this->kpi($pdo, $year, $prevYear, $sid, $isVatPayer),
             'top_clients_12m'       => $this->topClientsRolling12m($pdo, $sid, $isVatPayer),
-            'revenue_by_month'      => $this->revenueByMonth($pdo, $sid, $isVatPayer),
+            'revenue_by_month'      => $this->revenueByMonth($pdo, $sid, $isVatPayer, $lastMonth),
+            'revenue_by_year'       => $this->revenueByYear($pdo, $sid, $isVatPayer),
             'today'                 => $today->format('Y-m-d'),
             'year'                  => $year,
             'prev_year'             => $prevYear,
             'is_vat_payer'          => $isVatPayer,
         ];
         if ($part === 'statistics') {
-            return $common + $this->statistics($pdo, $year, $prevYear, $sid, $isVatPayer);
+            return $common + $this->statistics($pdo, $year, $prevYear, $sid, $isVatPayer, $common['revenue_by_year']);
         }
 
         $purchaseExists = $pdo->prepare('SELECT EXISTS (SELECT 1 FROM purchase_invoices WHERE supplier_id = ?)');
@@ -153,7 +168,7 @@ final class SummaryAction
             'overdue'                => $this->overdue($pdo, $sid),
             'unpaid_upcoming'        => $this->unpaidUpcoming($pdo, $sid),
             'draft_invoices'         => $this->draftInvoices($pdo, $sid),
-            'purchase_costs_by_month'=> $this->purchaseCostsByMonth($pdo, $sid, $isVatPayer),
+            'purchase_costs_by_month'=> $this->purchaseCostsByMonth($pdo, $sid, $isVatPayer, $lastMonth),
             'due_buckets'            => $this->dueBuckets($pdo, $sid),
             'pending_approvals'      => $this->pendingApprovals($pdo, $sid),
             // Vyžádání chybějících dokladů od klienta (Fáze F, audit 2026-07).
@@ -163,24 +178,24 @@ final class SummaryAction
             'accounting_backfill_pending' => $this->accountingBackfillPending($pdo, $sid),
         ];
         if ($part === 'overview') {
-            return $overview;
+            return $overview + ($pastYear === null ? [] : ['top_clients_ytd' => $this->topClients($pdo, $pastYear, $sid, $isVatPayer)]);
         }
 
-        return $overview + $this->statistics($pdo, $year, $prevYear, $sid, $isVatPayer) + [
+        return $overview + $this->statistics($pdo, $year, $prevYear, $sid, $isVatPayer, $common['revenue_by_year']) + [
             'cashflow_forecast' => $this->receivablesForecast($pdo, $sid, $today, $payroll, $reports),
         ];
     }
 
-    /** @return array<string,mixed> */
-    private function statistics(\PDO $pdo, int $year, int $prevYear, int $sid, bool $isVatPayer): array
+    /**
+     * @param list<array{year: int, currency: string, total: float, total_czk: float, invoice_count: int}> $revenueByYear sdílené s forecastem (CAGR trend), žádný druhý dotaz
+     * @return array<string,mixed>
+     */
+    private function statistics(\PDO $pdo, int $year, int $prevYear, int $sid, bool $isVatPayer, array $revenueByYear): array
     {
-        // revenueByYear počítáme jednou a sdílíme s forecastem (CAGR trend) — žádný druhý dotaz.
-        $revenueByYear = $this->revenueByYear($pdo, $sid, $isVatPayer);
         return [
             'top_clients_ytd'        => $this->topClients($pdo, $year, $sid, $isVatPayer),
             'top_clients_prev_year'  => $this->topClients($pdo, $prevYear, $sid, $isVatPayer),
             'revenue_breakdown_12m'  => $this->revenueBreakdown12m($pdo, $sid, $isVatPayer),
-            'revenue_by_year'        => $revenueByYear,
             'rolling_12m'            => $this->rolling12mRevenue($pdo, $sid, $isVatPayer),
             'cashflow_ytd'           => $this->cashflowYtd($pdo, $year, $prevYear, $sid),
             'payment_days_histogram' => $this->paymentDaysHistogram($pdo, $sid),
@@ -339,14 +354,16 @@ final class SummaryAction
      * Obrat po rocích — všechny roky, ve kterých existují fakturované doklady (invoice + credit_note),
      * VAT-aware sloupec. Pro tabulkové zobrazení v Grafech.
      *
-     * @return list<array{year: int, currency: string, total: float, invoice_count: int}>
+     * @return list<array{year: int, currency: string, total: float, total_czk: float, invoice_count: int}>
      */
     private function revenueByYear(\PDO $pdo, int $sid, bool $isVatPayer): array
     {
         $rev = $this->revenueCol($isVatPayer);
+        $revCzk = CzkAmountExpr::issuedRevenue($isVatPayer);
         $sql = "SELECT YEAR(i.effective_tax_date) AS year,
                        cur.code AS currency,
                        SUM($rev) AS total,
+                       SUM($revCzk) AS total_czk,
                        COUNT(*) AS invoice_count
                   FROM invoices i
                   JOIN currencies cur ON cur.id = i.currency_id
@@ -361,6 +378,7 @@ final class SummaryAction
             'year'          => (int) $r['year'],
             'currency'      => (string) $r['currency'],
             'total'         => round((float) $r['total'], 2),
+            'total_czk'     => round((float) $r['total_czk'], 2),
             'invoice_count' => (int) $r['invoice_count'],
         ], $stmt->fetchAll(\PDO::FETCH_ASSOC) ?: []);
     }
@@ -827,7 +845,7 @@ final class SummaryAction
      * a stránka Náklady nad týmiž doklady jiná čísla všude, kde DUZP spadlo do jiného
      * měsíce než datum vystavení (typicky faktura z přelomu měsíce).
      */
-    private function purchaseCostsByMonth(\PDO $pdo, int $sid, bool $isVatPayer): array
+    private function purchaseCostsByMonth(\PDO $pdo, int $sid, bool $isVatPayer, \DateTimeImmutable $lastMonth): array
     {
         $costCol = $this->costCol($isVatPayer);
         $sql = "SELECT DATE_FORMAT(pi.effective_cost_date, '%Y-%m') AS ym,
@@ -836,17 +854,17 @@ final class SummaryAction
              LEFT JOIN currencies cur ON cur.id = pi.currency_id
                  WHERE pi.supplier_id = ?
                    AND pi.status NOT IN ('draft', 'cancelled')" . $this->advanceCostExclude() . "
-                   AND pi.effective_cost_date >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 11 MONTH), '%Y-%m-01')
+                   AND pi.effective_cost_date >= ? AND pi.effective_cost_date < ?
                  GROUP BY ym";
         $stmt = $pdo->prepare($sql);
-        $stmt->execute([$sid]);
+        $stmt->execute([$sid, $lastMonth->modify('-11 months')->format('Y-m-d'), $lastMonth->modify('+1 month')->format('Y-m-d')]);
         $byYm = [];
         foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
             $byYm[(string) $r['ym']] = round((float) $r['total'], 2);
         }
 
         $out = [];
-        $cursor = (new \DateTimeImmutable(date('Y-m-01')))->modify('-11 months');
+        $cursor = $lastMonth->modify('-11 months');
         for ($i = 0; $i < 12; $i++) {
             $ym = $cursor->format('Y-m');
             $out[] = ['ym' => $ym, 'total' => $byYm[$ym] ?? 0.0];
@@ -970,32 +988,30 @@ final class SummaryAction
      *   ...
      * ]
      */
-    private function revenueByMonth(\PDO $pdo, int $sid, bool $isVatPayer): array
+    private function revenueByMonth(\PDO $pdo, int $sid, bool $isVatPayer, \DateTimeImmutable $lastMonth): array
     {
         $rev = $this->revenueCol($isVatPayer);
-        // Okno aktuálních 12 měsíců + 12 měsíců o rok dříve = celkem 24 měsíců dat.
-        // Začátek = (dnes − 23 měsíců, 1. den měsíce).
+        // Okno 12 měsíců končící $lastMonth + 12 měsíců o rok dříve = celkem 24 měsíců dat.
         $sql = "SELECT cur.code AS currency,
                        DATE_FORMAT(i.effective_tax_date, '%Y-%m') AS ym,
                        SUM($rev) AS total
                   FROM invoices i
                   JOIN currencies cur ON cur.id = i.currency_id
                  WHERE i.supplier_id = ?
-                   AND i.effective_tax_date >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 23 MONTH), '%Y-%m-01')
+                   AND i.effective_tax_date >= ? AND i.effective_tax_date < ?
                    AND i.status IN ('issued', 'sent', 'reminded', 'paid')
                    AND i.invoice_type IN ('invoice', 'credit_note', 'tax_document')
                    AND cur.is_active = 1
                  GROUP BY cur.code, ym";
         $stmt = $pdo->prepare($sql);
-        $stmt->execute([$sid]);
+        $stmt->execute([$sid, $lastMonth->modify('-23 months')->format('Y-m-d'), $lastMonth->modify('+1 month')->format('Y-m-d')]);
         $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
 
         // Sloty: aktuální 12 měsíců (months) + 12 měsíců o rok dříve (prev_year).
         $monthsSlots = [];
         $prevSlots = [];
-        $cursor = new \DateTimeImmutable(date('Y-m-01'));
-        $cursorThis = $cursor->modify('-11 months');
-        $cursorPrev = $cursor->modify('-23 months');
+        $cursorThis = $lastMonth->modify('-11 months');
+        $cursorPrev = $lastMonth->modify('-23 months');
         for ($i = 0; $i < 12; $i++) {
             $monthsSlots[$cursorThis->format('Y-m')] = 0.0;
             $prevSlots[$cursorPrev->format('Y-m')]   = 0.0;
@@ -1393,7 +1409,7 @@ final class SummaryAction
      * odráží strukturální růst (rostoucí sazby/objem), ne sezónní výkyv krátkého YTD okna.
      * Jak rok postupuje, loňský_zbytek → 0 a všechny tři signály konvergují ke skutečnosti.
      *
-     * @param list<array{year: int, currency: string, total: float, invoice_count: int}> $revenueByYear sdílený výsledek revenueByYear() — zdroj CAGR trendu
+     * @param list<array{year: int, currency: string, total: float, total_czk: float, invoice_count: int}> $revenueByYear sdílený výsledek revenueByYear() — zdroj CAGR trendu
      * @return list<array{currency: string, ytd: float, prev_year_remainder: float, prev_year_full: float, growth_short: float, growth_trend: float, forecast: float, forecast_low: float, forecast_high: float}>
      */
     private function revenueForecast(\PDO $pdo, int $year, int $prevYear, int $sid, bool $isVatPayer, array $revenueByYear): array

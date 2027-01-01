@@ -15,11 +15,15 @@ import ChartEmptyState from './ChartEmptyState.vue'
 
 Chart.register(BarController, BarElement, CategoryScale, LinearScale, Tooltip)
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   labels: string[]   // např. "2024-03"
   values: number[]
   currency: string
-}>()
+  /** Druhý řádek tooltipu ke každému sloupci, např. počet faktur. */
+  details?: string[]
+  /** Krátké popisky (roky) vodorovně místo sklonu 45°. */
+  horizontalLabels?: boolean
+}>(), { details: () => [], horizontalLabels: false })
 
 const canvas = ref<HTMLCanvasElement | null>(null)
 let chart: Chart<'bar', number[], string> | null = null
@@ -54,6 +58,7 @@ function build() {
           backgroundColor: colors.value.tooltipBg,
           callbacks: {
             label: (ctx) => `${formatVal(ctx.parsed.y ?? 0)} ${props.currency}`,
+            afterLabel: (ctx) => props.details[ctx.dataIndex] ?? '',
           },
         },
       },
@@ -64,7 +69,7 @@ function build() {
           grid: { color: colors.value.grid },
         },
         x: {
-          ticks: { color: colors.value.tick, font: { size: 10 }, maxRotation: 45, minRotation: 45 },
+          ticks: { color: colors.value.tick, font: { size: 10 }, maxRotation: props.horizontalLabels ? 0 : 45, minRotation: props.horizontalLabels ? 0 : 45 },
           grid: { display: false },
         },
       },
@@ -82,7 +87,7 @@ function formatTick(n: number): string {
 
 onMounted(build)
 onBeforeUnmount(() => chart?.destroy())
-watch(() => [props.labels, props.values, props.currency, locale.value], build, { deep: true })
+watch(() => [props.labels, props.values, props.currency, props.details, props.horizontalLabels, locale.value], build, { deep: true })
 watch(colors, build)
 </script>
 

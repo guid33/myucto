@@ -13,6 +13,8 @@ vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }), RouterLink:
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@/composables/useFormat', () => ({ formatMoney: String, formatMoneyWhole: String, formatDate: String, formatNumber: String }))
 
+vi.mock('@/composables/useYearOptions', () => ({ useYearOptions: () => ({ value: [new Date().getFullYear(), new Date().getFullYear() - 1], __v_isRef: true }) }))
+
 import Dashboard from '../Dashboard.vue'
 
 function exampleOverview(hasPurchases: boolean) {
@@ -27,7 +29,7 @@ function exampleOverview(hasPurchases: boolean) {
 function mountDashboard() {
   return mount(Dashboard, { global: { stubs: {
     OnboardingGuide: true, ActionItemsWidget: true, TaxCalendarWidget: true, TaxNetWidget: true, TaxAdvancesWidget: true,
-    SparklineChart: true, TopClientsPieChart: true, WorkReportModal: true, DashboardLayoutToolbar: true,
+    SparklineChart: true, MonthlyRevenueChart: true, TopClientsPieChart: true, WorkReportModal: true, DashboardLayoutToolbar: true,
   } } })
 }
 
@@ -65,6 +67,41 @@ describe('dashboard onboarding', () => {
       const feeds = wrapper.findAllComponents({ name: 'ActionItemsWidget' })
       expect(feeds).toHaveLength(1)
       expect(feeds[0]!.props('messagesOnly')).toBe(messagesOnly)
+    } finally { wrapper.unmount() }
+  })
+
+  it('shows the overview in January when the company invoiced only last year', async () => {
+    overview.mockResolvedValue({
+      ...exampleOverview(false),
+      cashflow_forecast: [],
+      revenue_by_year: [{ year: new Date().getFullYear() - 1, currency: 'CZK', total: 1000, total_czk: 1000, invoice_count: 1 }],
+    })
+    const wrapper = mountDashboard()
+    try {
+      await flushPromises()
+      expect(wrapper.findComponent({ name: 'OnboardingGuide' }).exists()).toBe(false)
+      expect(wrapper.get('h1').text()).toBe('Testovací firma')
+    } finally { wrapper.unmount() }
+  })
+
+  it('loads the selected earlier year and shows revenue by year across currencies', async () => {
+    const year = new Date().getFullYear()
+    const revenue_by_year = [
+      { year: year - 1, currency: 'CZK', total: 1000, total_czk: 1000, invoice_count: 2 },
+      { year: year - 1, currency: 'EUR', total: 100, total_czk: 2500, invoice_count: 1 },
+    ]
+    overview.mockReset().mockImplementation(async (_signal, selected = year) => ({
+      ...exampleOverview(false), cashflow_forecast: [], revenue_by_year, year: selected, prev_year: selected - 1,
+    }))
+    const wrapper = mountDashboard()
+    try {
+      await flushPromises()
+      const chart = wrapper.findComponent({ name: 'MonthlyRevenueChart' })
+      expect(chart.props()).toMatchObject({ labels: [String(year - 1), String(year)], values: [3500, 0] })
+      await wrapper.get('[data-test="dashboard-year"]').setValue(String(year - 1))
+      await flushPromises()
+      expect(overview).toHaveBeenLastCalledWith(expect.anything(), year - 1)
+      expect(wrapper.text()).toContain('dashboard.year_paid')
     } finally { wrapper.unmount() }
   })
 

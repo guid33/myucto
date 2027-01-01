@@ -86,6 +86,8 @@ export interface RevenueByYear {
   year: number
   currency: string
   total: number
+  /** Totéž přepočtené na CZK kurzem dokladu, sčitatelné přes měny. */
+  total_czk: number
   invoice_count: number
 }
 
@@ -273,15 +275,16 @@ type DashboardOverviewDetails = Pick<DashboardSummary,
 >
 
 export type DashboardOverview = DashboardOverviewDetails & Pick<DashboardSummary,
-  'kpi' | 'top_clients_12m' | 'revenue_by_month' | 'today' | 'year' | 'prev_year' | 'is_vat_payer'
-> & Partial<Pick<DashboardSummary, 'cashflow_forecast'>>
+  'kpi' | 'top_clients_12m' | 'revenue_by_month' | 'revenue_by_year' | 'today' | 'year' | 'prev_year' | 'is_vat_payer'
+> & Partial<Pick<DashboardSummary, 'cashflow_forecast' | 'top_clients_ytd'>>
 
 export type DashboardStatistics = Omit<DashboardSummary, keyof DashboardOverviewDetails | 'cashflow_forecast'>
 
 export const dashboardApi = {
   summary: () => api.get<DashboardSummary>('/dashboard/summary').then(r => r.data),
-  overview: (signal: AbortSignal) => api.get<DashboardOverview>('/dashboard/summary', {
-    params: { part: 'overview' }, signal,
+  /** @param year dřívější rok; bez něj letošek */
+  overview: (signal: AbortSignal, year?: number) => api.get<DashboardOverview>('/dashboard/summary', {
+    params: { part: 'overview', year }, signal,
   }).then(r => r.data),
   cashflow: (signal: AbortSignal) => api.get<Pick<DashboardSummary, 'cashflow_forecast'>>('/dashboard/summary', {
     params: { part: 'cashflow' }, signal,
