@@ -13,6 +13,7 @@ use MyInvoice\Middleware\TenantDomainMiddleware;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Security\EffectiveRole;
 use MyInvoice\Service\Tenant\TenantDomainContext;
+use MyInvoice\Tests\Support\InnoDbRowLockCountTrait;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
 use PHPUnit\Framework\TestCase;
@@ -25,6 +26,7 @@ use Slim\Psr7\Factory\ServerRequestFactory;
  */
 final class NonprofitDppoProfileHttpTest extends TestCase
 {
+    use InnoDbRowLockCountTrait;
     use IsolatedSupplierTrait;
 
     private \DI\Container $container;
@@ -118,12 +120,5 @@ final class NonprofitDppoProfileHttpTest extends TestCase
             ->withHeader('X-CSRF-Token', 'synthetic-dppo-http-csrf');
         $response = $this->app->handle($request);
         return [$response->getStatusCode(), json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR)];
-    }
-
-    private function rowsLocked(): int
-    {
-        $value = $this->pdo->query('SELECT trx_rows_locked FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id=CONNECTION_ID()')
-            ->fetchColumn();
-        return $value === false ? 0 : (int) $value;
     }
 }

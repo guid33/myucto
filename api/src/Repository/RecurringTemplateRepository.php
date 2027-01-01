@@ -6,9 +6,11 @@ namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Invoice\InvoiceItemKind;
+use MyInvoice\Service\Invoice\InvoiceTexts;
 use MyInvoice\Service\Invoice\PeriodicityCalculator;
 use MyInvoice\Service\Invoice\TimeBilling;
 use MyInvoice\Service\Oss\OssTemplateItemPolicy;
+use MyInvoice\Service\Vat\VatStatusService;
 use PDO;
 
 /**
@@ -64,6 +66,43 @@ final class RecurringTemplateRepository
         $row = $this->cast($row);
         $row['items'] = $this->itemsFor($id);
         return $row;
+    }
+
+    /**
+     * Šablony, které firma založila ještě jako neplátce DPH, k datu plnění příští faktury už
+     * plátcem je, a položka přitom dál nese nulovou sazbu „osvobozeno". Generátor by takovou
+     * fakturu vystavil bez daně. Nulu potvrzenou členěním DPH položky (osvobozené plnění),
+     * přenesenou daňovou povinnost a řádky OSS nehlásí.
+     *
+     * @param list<int>|null $templateIds jen vybrané šablony, null = všechny šablony firmy
+     * @return list<int>
+     */
+    public function vatReviewIds(int $supplierId, ?array $templateIds = null): array
+    {
+        if ($templateIds === []) {
+            return [];
+        }
+        $taxDate = "IF(t.tax_date_mode = 'previous_month_last_day' AND t.invoice_type <> 'proforma',
+                       LAST_DAY(t.next_run_date - INTERVAL 1 MONTH), t.next_run_date)";
+        $payerAt = static fn (string $date): string => VatStatusService::payerAtExpr('t.supplier_id', $date, 's.is_vat_payer');
+        $itemFilter = ($this->supportsItemKind() ? " AND i.item_kind <> '" . InvoiceItemKind::TEXT . "'" : '')
+            . ($this->supportsOssItemColumns() ? ' AND COALESCE(i.oss_applicable, 0) = 0' : '');
+        $idFilter = $templateIds === null ? '' : ' AND t.id IN (' . implode(',', array_fill(0, count($templateIds), '?')) . ')';
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT t.id
+               FROM recurring_invoice_templates t
+               JOIN supplier s ON s.id = t.supplier_id
+              WHERE t.supplier_id = ? AND t.status <> 'expired' AND t.reverse_charge = 0{$idFilter}
+                AND EXISTS (SELECT 1 FROM recurring_invoice_template_items i
+                              JOIN vat_rates vr ON vr.id = i.vat_rate_id
+                             WHERE i.template_id = t.id AND vr.rate_percent = 0 AND vr.is_reverse_charge = 0
+                               AND COALESCE(i.vat_classification_code, '') = ''{$itemFilter})
+                AND {$payerAt($taxDate)} = 1
+                AND {$payerAt('DATE(t.created_at)')} = 0
+              ORDER BY t.id"
+        );
+        $stmt->execute([$supplierId, ...($templateIds ?? [])]);
+        return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
     }
 
     public function itemsFor(int $templateId): array
@@ -177,6 +216,7 @@ final class RecurringTemplateRepository
             $where[] = 't.client_id = ?';
             $params[] = (int) $filters['client_id'];
         }
+        EntityTagRepository::filter(TagTarget::RecurringTemplate, 't.id', $filters['tag_ids'] ?? '', $where, $params);
         $this->applySearch($filters, $where, $params);
 
         // Status counts — bez status filtru, ale se zbylými filtry (supplier + client).
@@ -350,6 +390,7 @@ final class RecurringTemplateRepository
         if (!empty($filters['supplier_id'])) { $where[] = 't.supplier_id = ?'; $params[] = (int) $filters['supplier_id']; }
         if (!empty($filters['client_id']))   { $where[] = 't.client_id = ?';   $params[] = (int) $filters['client_id']; }
         if (!empty($filters['status']))      { $where[] = 't.status = ?';      $params[] = (string) $filters['status']; }
+        EntityTagRepository::filter(TagTarget::RecurringTemplate, 't.id', $filters['tag_ids'] ?? '', $where, $params);
         $this->applySearch($filters, $where, $params);
         $stmt = $this->db->pdo()->prepare(
             'SELECT DISTINCT cur.code
@@ -599,7 +640,18 @@ final class RecurringTemplateRepository
             (string) ($data['status'] ?? 'active'),
             $userId,
         ]);
-        return (int) $pdo->lastInsertId();
+        $id = (int) $pdo->lastInsertId();
+        if (array_key_exists('invoice_description', $data) && $this->supportsInvoiceDescription()) {
+            $pdo->prepare('UPDATE recurring_invoice_templates SET invoice_description = ? WHERE id = ?')
+                ->execute([InvoiceTexts::description($data['invoice_description']), $id]);
+        }
+        return $id;
+    }
+
+    /** Popis faktury ve šabloně (migrace 2479, #522); guard pro instalace pozadu s migrací. */
+    private function supportsInvoiceDescription(): bool
+    {
+        return $this->db->hasColumn('recurring_invoice_templates', 'invoice_description');
     }
 
     public function createWithItems(array $data, int $userId, array $items): int
@@ -609,6 +661,9 @@ final class RecurringTemplateRepository
         try {
             $id = $this->create($data, $userId);
             $this->replaceItems($id, $items);
+            if (isset($data['tags'])) {
+                (new EntityTagRepository($this->db))->replace(TagTarget::RecurringTemplate, (int) $data['supplier_id'], $id, $data['tags']);
+            }
             $pdo->commit();
             return $id;
         } catch (\Throwable $e) {
@@ -650,6 +705,8 @@ final class RecurringTemplateRepository
 
         // Platební VS (#249) se přepisuje jen když je klíč v payloadu.
         $hasPaymentVs = array_key_exists('payment_variable_symbol', $data);
+        // Popis faktury (#522) stejně: klient API, který pole nezná, ho nesmaže.
+        $hasDescription = array_key_exists('invoice_description', $data) && $this->supportsInvoiceDescription();
         $sql = 'UPDATE recurring_invoice_templates SET
                 client_id = ?, project_id = ?, branding_profile_id = ?, name = ?,
                 frequency = ?, day_of_month = ?, end_of_month = ?,
@@ -662,6 +719,7 @@ final class RecurringTemplateRepository
                 note_above_items = ?, note_below_items = ?,
                 increment_month_in_descriptions = ?, auto_issue = ?, auto_send_email = ?'
             . ($hasPaymentVs ? ', payment_variable_symbol = ?' : '')
+            . ($hasDescription ? ', invoice_description = ?' : '')
             . ' WHERE id = ?';
         $this->db->pdo()->prepare($sql)->execute([
             (int) $data['client_id'],
@@ -696,6 +754,7 @@ final class RecurringTemplateRepository
             !empty($data['auto_issue']) ? 1 : 0,
             !empty($data['auto_send_email']) ? 1 : 0,
             ...($hasPaymentVs ? [InvoiceRepository::normalizePaymentVariableSymbol($data['payment_variable_symbol'])] : []),
+            ...($hasDescription ? [InvoiceTexts::description($data['invoice_description'])] : []),
             $id,
         ]);
     }
@@ -714,6 +773,9 @@ final class RecurringTemplateRepository
             $this->update($id, $data);
             if ($items !== null) {
                 $this->replaceItems($id, $items);
+            }
+            if (isset($data['tags'])) {
+                (new EntityTagRepository($this->db))->replace(TagTarget::RecurringTemplate, (int) $data['supplier_id'], $id, $data['tags']);
             }
             $pdo->commit();
         } catch (\Throwable $e) {

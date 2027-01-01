@@ -16,7 +16,11 @@ use MyInvoice\Service\Bank\GpcParser;
 use MyInvoice\Service\Bank\StatementReconciliationException;
 use MyInvoice\Service\Bank\StatementImporter;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
+use Symfony\Component\Clock\MockClock;
+use Symfony\Component\Clock\NativeClock;
 
 #[AllowMockObjectsWithoutExpectations]
 final class BankConnectionServiceTest extends TestCase
@@ -46,6 +50,55 @@ final class BankConnectionServiceTest extends TestCase
         self::assertSame(1, $importer->calls);
         self::assertSame([$parsed, '{"synthetic":"bbf"}', 'advice.json', 77, 11, 1, 'bank_api', ['synthetic-confirmation']], $importer->structuredCall);
         self::assertSame(4, $result['import_result']['transactions']);
+    }
+
+    /** Upozornění konektoru (ČSOB v jiném formátu) se uloží k úspěšnému načtení; prázdná dávka není dodání dat. */
+    public function testEmptyBatchStoresConnectorNoticeWithoutMarkingDataReceived(): void
+    {
+        $notice = ['code' => 'csob_format_unsupported', 'detail' => 'VYPIS MT940'];
+        $connector = $this->createMockForIntersectionOfInterfaces([
+            \MyInvoice\Service\Bank\Connector\MultiFileBankConnector::class,
+            \MyInvoice\Service\Bank\Connector\BankSyncNoticeProvider::class,
+        ]);
+        $connector->method('provider')->willReturn('csob');
+        $connector->method('downloadStatement')->willReturn('synthetic-envelope');
+        $connector->method('parseStatement')->willReturn(['header' => ['account_number' => '1000000005'], 'transactions' => []]);
+        $connector->method('statementFormat')->willReturn('gpc');
+        $connector->method('statementFiles')->willReturn([]);
+        $connector->expects(self::once())->method('syncNotice')->with('synthetic-envelope')->willReturn($notice);
+        $importer = new RecordingStatementImporter(static fn (): array => self::fail('Prázdná dávka nic neimportuje.'));
+        $h = $this->harness($connector, $importer, array_replace($this->connection(), [
+            'provider' => 'csob', 'bank_code' => '0300', 'verified_bank_code' => '0300',
+        ]));
+        $h['connections']->expects(self::once())->method('recordSyncSuccess')
+            ->with(1, 101, self::anything(), $notice, false);
+
+        $result = $h['service']->sync(1, 11);
+
+        self::assertSame($notice, $result['notice']);
+        self::assertNull($result['imported_statement_id']);
+    }
+
+    public function testDeliveredBatchMarksDataReceivedAndClearsNotice(): void
+    {
+        $connector = $this->createMockForIntersectionOfInterfaces([
+            \MyInvoice\Service\Bank\Connector\MultiFileBankConnector::class,
+            \MyInvoice\Service\Bank\Connector\BankSyncNoticeProvider::class,
+        ]);
+        $connector->method('provider')->willReturn('csob');
+        $connector->method('downloadStatement')->willReturn('synthetic-envelope');
+        $connector->method('parseStatement')->willReturn(['header' => ['account_number' => '1000000005'], 'transactions' => []]);
+        $connector->method('statementFormat')->willReturn('gpc');
+        $connector->method('statementFiles')->willReturn([['content' => 'synthetic-gpc', 'filename' => 'statement.gpc']]);
+        $connector->method('syncNotice')->willReturn(null);
+        $importer = new RecordingStatementImporter(static fn (): array => self::importResult());
+        $h = $this->harness($connector, $importer, array_replace($this->connection(), [
+            'provider' => 'csob', 'bank_code' => '0300', 'verified_bank_code' => '0300',
+        ]));
+        $h['connections']->expects(self::once())->method('recordSyncSuccess')
+            ->with(1, 101, self::anything(), null, true);
+
+        $h['service']->sync(1, 11);
     }
 
     /** Originál výpisu z vícesouborového konektoru (KB Basic) se eviduje jako gpc, ne jako data z API. */
@@ -218,6 +271,49 @@ final class BankConnectionServiceTest extends TestCase
         self::assertSame(801, $result['imported_statement_id']);
     }
 
+    #[DataProvider('automaticBankDayProvider')]
+    public function testAutomaticSyncUsesOnlyTheDateAvailableAtTheBank(string $provider, string $at, string $end): void
+    {
+        $connector = new SyncConnector(static function (string $from, string $to) use ($end): string {
+            self::assertSame($end, $to);
+            return 'SYNTHETIC-GPC';
+        });
+        $connection = array_replace($this->connection(), ['provider' => $provider]);
+        $importer = new RecordingStatementImporter(static fn (): array => self::importResult());
+        $h = $this->harness($connector, $importer, $connection, clock: new MockClock($at));
+        $h['connections']->expects(self::once())->method('recordSyncSuccess')->with(1, 101, $end);
+
+        self::assertSame($end, $h['service']->sync(1, 11)['period']['to']);
+    }
+
+    public static function automaticBankDayProvider(): array
+    {
+        return [
+            'zimní čas před půlnocí UTC' => ['csas', '2026-12-05 00:30:00 Europe/Prague', '2026-12-04'],
+            'letní čas před půlnocí UTC' => ['csas', '2026-07-05 01:45:00 Europe/Prague', '2026-07-04'],
+            'po půlnoci UTC' => ['csas', '2026-12-05 01:00:00 Europe/Prague', '2026-12-05'],
+            'Fio zachová český den' => ['fio', '2026-12-05 00:30:00 Europe/Prague', '2026-12-05'],
+        ];
+    }
+
+    public function testExplicitCsasPeriodCannotAdvancePastBanksAvailableDay(): void
+    {
+        $connector = new SyncConnector();
+        $connection = array_replace($this->connection(), ['provider' => 'csas']);
+        $clock = new MockClock('2026-12-05 00:30:00 Europe/Prague');
+        $importer = new RecordingStatementImporter(static fn (): array => self::importResult());
+        $h = $this->harness($connector, $importer, $connection, clock: $clock);
+        $h['connections']->expects(self::never())->method('recordSyncSuccess');
+
+        try {
+            $h['service']->sync(1, 11, '2026-12-04', '2026-12-05');
+            self::fail('Ruční požadavek musí zachovat zadané období.');
+        } catch (BankConnectorOperationException $e) {
+            self::assertSame('period_invalid', $e->errorCode);
+        }
+        self::assertSame(0, $connector->downloadCalls);
+    }
+
     public function testConnectorErrorRecordsSafeCodeAndDoesNotImportOrAdvanceCursor(): void
     {
         $connector = new SyncConnector(static function (): string {
@@ -319,6 +415,45 @@ final class BankConnectionServiceTest extends TestCase
         self::assertSame(0, $summary['errors']);
     }
 
+    public function testCronRetainsBankHttpStatusWithoutLoggingTheResponse(): void
+    {
+        $connector = new SyncConnector(static function (): string {
+            throw new BankConnectorException(BankConnectorException::REMOTE_HTTP_ERROR, 'Obsah odpovědi banky.', remoteHttpStatus: 400);
+        });
+        $h = $this->harness($connector, new RecordingStatementImporter(static fn (): array => self::importResult()), $this->connection());
+        $h['connections']->method('enabledWithCredentials')->willReturn([$this->connection()]);
+
+        $report = $h['service']->syncAll();
+        self::assertSame(1, $report['errors']);
+        self::assertSame([['connection_id' => 101, 'provider' => 'fio', 'error_code' => 'remote_http_error', 'remote_http_status' => 400]], $report['details']);
+    }
+
+    /**
+     * Kvóta ČS platí pro celou aplikaci u banky: po 429 cron v tomtéž běhu další účty
+     * ČS nevolá (jen by čerpaly vyčerpanou kvótu), banky s kvótou na účet volá dál.
+     */
+    public function testProviderWideQuotaStopsFurtherCallsOfThatBankInTheRun(): void
+    {
+        $calls = 0;
+        $connector = new SyncConnector(static function () use (&$calls): string {
+            if (++$calls === 1) throw new BankConnectorException(BankConnectorException::RATE_LIMITED, 'safe');
+            return 'SYNTHETIC-GPC';
+        });
+        $importer = new RecordingStatementImporter(static fn (): array => self::importResult());
+        $h = $this->harness($connector, $importer, $this->connection());
+        $h['connections']->method('enabledWithCredentials')->willReturn([
+            array_replace($this->connection(), ['id' => 201, 'provider' => 'csas']),
+            array_replace($this->connection(), ['id' => 202, 'provider' => 'csas']),
+            array_replace($this->connection(), ['id' => 203, 'provider' => 'fio']),
+        ]);
+
+        $summary = $h['service']->syncAll();
+
+        self::assertSame(2, $connector->downloadCalls, 'Druhý účet ČS se po 429 nevolá, Fio ano.');
+        self::assertSame(['rate_limited', 'provider_quota_exhausted'], array_column($summary['details'], 'skipped'));
+        self::assertSame([2, 1, 0], [$summary['skipped'], $summary['succeeded'], $summary['errors']]);
+    }
+
     public function testAmbiguousStatementDuplicateRequiresManualReconciliation(): void
     {
         $connector = new SyncConnector();
@@ -382,6 +517,60 @@ final class BankConnectionServiceTest extends TestCase
         self::assertSame(1, $importer->calls);
     }
 
+    /**
+     * Připojení založené po převodu z jiného programu nemá watermark. Prvních 14 dní
+     * by sáhlo do převzatého výpisu a pohyby by se s převzatými shodovaly jen datem
+     * a částkou, což cron neumí potvrdit a opakovaně padal.
+     */
+    public function testInitialAutomaticSyncStartsAfterTakenOverStatement(): void
+    {
+        $today = new \DateTimeImmutable('today');
+        $takenOver = $today->modify('-6 days')->format('Y-m-d');
+        $expectedFrom = $today->modify('-5 days')->format('Y-m-d');
+        $connector = new SyncConnector(static function (string $from, string $to) use ($expectedFrom, $today): string {
+            self::assertSame($expectedFrom, $from);
+            self::assertSame($today->format('Y-m-d'), $to);
+            return 'SYNTHETIC-GPC';
+        });
+        $importer = new RecordingStatementImporter(static fn (): array => self::importResult());
+        $h = $this->harness($connector, $importer, $this->connection());
+        $h['connections']->expects(self::once())->method('takenOverThrough')
+            ->with(1, 'CZK', '1000000005', '2010', $today->modify('-13 days')->format('Y-m-d'))
+            ->willReturn($takenOver);
+        $h['connections']->expects(self::once())->method('recordSyncSuccess')->with(1, 101, $today->format('Y-m-d'));
+
+        $result = $h['service']->sync(1, 11);
+
+        self::assertSame(['from' => $expectedFrom, 'to' => $today->format('Y-m-d')], $result['period']);
+    }
+
+    public function testAutomaticOverlapDoesNotReachIntoTakenOverStatement(): void
+    {
+        $today = new \DateTimeImmutable('today');
+        $connector = new SyncConnector(static function (string $from) use ($today): string {
+            self::assertSame($today->modify('-1 day')->format('Y-m-d'), $from);
+            return 'SYNTHETIC-GPC';
+        });
+        $h = $this->harness($connector, new RecordingStatementImporter(static fn (): array => self::importResult()),
+            $this->connection($today->modify('-1 day')->format('Y-m-d')));
+        $h['connections']->method('takenOverThrough')->willReturn($today->modify('-2 days')->format('Y-m-d'));
+
+        $h['service']->sync(1, 11);
+        self::assertSame(1, $connector->downloadCalls);
+    }
+
+    public function testManualSyncFromDayAfterTakeoverSetsInitialCursor(): void
+    {
+        $today = new \DateTimeImmutable('today');
+        $from = $today->modify('-5 days')->format('Y-m-d');
+        $connector = new SyncConnector(static fn (): string => 'SYNTHETIC-GPC');
+        $h = $this->harness($connector, new RecordingStatementImporter(static fn (): array => self::importResult()), $this->connection());
+        $h['connections']->method('takenOverThrough')->willReturn($today->modify('-6 days')->format('Y-m-d'));
+        $h['connections']->expects(self::once())->method('recordSyncSuccess')->with(1, 101, $today->format('Y-m-d'));
+
+        $h['service']->sync(1, 11, $from, $today->format('Y-m-d'), 7);
+    }
+
     public function testManualPeriodLongerThan31InclusiveDaysIsRejectedBeforeDownload(): void
     {
         $today = new \DateTimeImmutable('today');
@@ -431,6 +620,7 @@ final class BankConnectionServiceTest extends TestCase
         RecordingStatementImporter $importer,
         array $connection,
         string $statementAccount = '1000000005',
+        ?ClockInterface $clock = null,
     ): array {
         $connections = $this->createMock(BankConnectionRepository::class);
         $connections->method('findWithCredentialByCurrency')->willReturn($connection);
@@ -463,6 +653,7 @@ final class BankConnectionServiceTest extends TestCase
                 $secrets,
                 $parser,
                 $importer,
+                $clock ?? new NativeClock(),
             ),
         ];
     }

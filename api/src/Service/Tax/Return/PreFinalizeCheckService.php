@@ -6,43 +6,55 @@ namespace MyInvoice\Service\Tax\Return;
 
 use MyInvoice\Service\Accounting\AccountingPeriodStatus;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\AccountingModeRepository;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Service\Accounting\Closing\ClosingSourceId;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Accounting\Reports\FinancialStatementService;
 use MyInvoice\Repository\TaxConstantsRepository;
+use MyInvoice\Service\Tax\DpfoCalculator;
+use MyInvoice\Service\Tax\Nonprofit\NonprofitDppoCorrectionCheck;
 use MyInvoice\Service\Tax\TaxFamilyIdentifierService;
+use MyInvoice\Service\Tax\TaxOfficeCatalog;
 
 /**
  * Předfinalizační kontrolní checklist přiznání k dani z příjmů („závěrková kontrola
  * účetní", Fáze E audit 2026-07, návrh E10). Vzor {@see \MyInvoice\Service\Accounting\Closing\ClosingService::buildChecks}
- * (D8 Měsíční kontrola) — každá kontrola má klíč, závažnost (info|warning),
+ * (D8 Měsíční kontrola) — každá kontrola má klíč, závažnost (info|warning|blocker),
  * příznak ok a proklikatelný `value`. Kalkulátor slepě věří deníku; tyto kontroly
  * odhalí nezaúčtované odpisy, dary mimo účet 543, rozjetý VH, neuzavřené období,
  * nedaňové účty s obratem a nepodaná DPH přiznání DŘÍV, než se přiznání zmrazí.
  *
  * Kontroly (dle povahy poplatníka — účtující vs. daňová evidence):
  *   1. period_status         — účetní období roku je uzavřené (closed/approved)
- *   2. depreciation_551       — obrat 551 = Σ účetních odpisů (depreciation_entries)
+ *   2. depreciation_551       — obrat 551 = účetní odpisy karet majetku v knihách (BookedAccountingDepreciation)
+ *   2a. draft_assets_551      — karty v konceptu nemají odpisy na 551 (DPPO, blokuje finalizaci)
+ *   2b. accounting_decree_xml — jiná vyhláška než 500, XML s výkazy by se nevydalo (DPPO, blokuje finalizaci)
+ *   2c. nonprofit_notes     — příloha účetní závěrky 504 není úplná ani nahraná, XML by se nevydalo (blokuje finalizaci)
  *   3. donations_543          — obrat 543 = zadané dary §20/8 (PO)
  *   4. vh_vs_statement        — VH z přiznání = VH z výsledovky (jiná cesta výpočtu)
  *   5. non_deductible_accounts — výčet nedaňových účtů s nenulovým obratem (drill-down)
- *   6. vat_returns_filed      — DPH přiznání za všechna období roku podána (tax_submissions)
+ *   6. vat_returns_filed      — DPH přiznání za všechna období DPH zdaňovacího období podána (tax_submissions)
  *
  * Čistě read-only; žádná perzistence — snapshot ukládá {@see TaxReturnService::finalize}.
  */
 final class PreFinalizeCheckService
 {
-    private const EPS = 0.5; // tolerance shody v Kč (haléřové rozdíly zaokrouhlení)
+    public const EPS = 0.5; // tolerance shody v Kč (haléřové rozdíly zaokrouhlení)
+
+    /** Závažnost kontroly, která při nesplnění blokuje finalizaci. */
+    public const BLOCKING = 'blocker';
 
     public function __construct(
         private readonly Connection $db,
         private readonly AccountingPeriodRepository $periods,
         private readonly FinancialStatementService $statements,
         private readonly TaxConstantsRepository $constants,
-        // P-1 — jednotná brána na nepodporované případy pro OBĚ přiznání. Dřív
+        // P-1 — jednotná kontrola nepodporovaných případů pro OBĚ přiznání. Dřív
         // existovala jen u DPFO, a to jen jako ruční volný text `unsupported_cases`
         // v roční uzávěrce daňové evidence; u DPPO nebyla vůbec.
         private readonly UnsupportedCaseDetector $unsupportedCases,
+        private readonly NonprofitDppoCorrectionCheck $costCorrections,
     ) {}
 
     /**
@@ -55,33 +67,137 @@ final class PreFinalizeCheckService
         $podklady = $computation['podklady'];
         $isDoubleEntry = $type === 'po' || ($podklady['accounting_mode'] ?? '') === 'double_entry';
         $period = $this->periods->findByYear($supplierId, $year);
-        $startsOn = $period !== null ? (string) $period['starts_on'] : sprintf('%04d-01-01', $year);
-        $endsOn = $period !== null ? (string) $period['ends_on'] : sprintf('%04d-12-31', $year);
+        $startsOn = $period !== null ? (string) $period['starts_on'] : sprintf('%04d-01-01', FiscalPeriodKey::year($year));
+        $endsOn = $period !== null ? (string) $period['ends_on'] : sprintf('%04d-12-31', FiscalPeriodKey::year($year));
         if ($type === 'po') {
             $podklady['accounting_decree'] = (new AccountingDecreeService($this->db))->forDate($supplierId, $startsOn);
         }
 
         $checks = [];
-        $checks[] = $this->checkPeriodStatus($period, $isDoubleEntry);
-        $checks[] = $this->checkDepreciation551($supplierId, $year, $startsOn, $endsOn, $isDoubleEntry);
+        $checks[] = $this->checkPeriodStatus($period, $isDoubleEntry,
+            $period === null && $type === 'po' && (new AccountingModeRepository($this->db))->forYear($supplierId, $year) === 'double_entry');
+        // Bez účetního období jako dřív v kalendářním roce (hranice výše).
+        $booked = $isDoubleEntry
+            ? (new BookedAccountingDepreciation($this->db))->forPeriod($supplierId, $year, $startsOn, $endsOn)
+            : null;
+        $checks[] = $this->checkDepreciation551($supplierId, $startsOn, $endsOn, $isDoubleEntry, $booked);
+        $checks[] = $this->checkDraftAssets551($type, $booked, ($podklady['accounting_decree'] ?? null) === '504');
         $checks[] = $this->checkDonations543($supplierId, $type, $inputs, $startsOn, $endsOn, $year);
         $checks[] = $this->checkVhVsStatement($supplierId, $type, $period, $podklady, $isDoubleEntry);
+        $checks[] = $this->checkBalanceSheet($supplierId, $period, $podklady, $isDoubleEntry);
+        if ($type === 'po' && !in_array($podklady['accounting_decree'], [TaxpayerTypeCodebook::SUPPORTED_DECREE, '504'], true)
+            && $period !== null && $this->statementsAttachable($supplierId, (int) $period['id'])) {
+            $checks[] = ['key' => 'accounting_decree_xml', 'severity' => self::BLOCKING, 'ok' => false,
+                'value' => ['decree' => $podklady['accounting_decree']]];
+        }
+        $notes = $podklady['nonprofit_calculation']['entity_proof']['notes'] ?? null;
+        if (is_array($notes)) {
+            $missing = empty($inputs['statement_pdf']) ? count((array) ($notes['missing'] ?? [])) : 0;
+            $checks[] = ['key' => 'nonprofit_notes', 'severity' => self::BLOCKING, 'ok' => $missing === 0,
+                'value' => ['missing' => $missing, 'period_id' => $period === null ? null : (int) $period['id']]];
+        }
+        $checks[] = $this->checkClosingEntriesMisclassified($supplierId, $period, $isDoubleEntry);
         $checks[] = $this->checkNonDeductibleAccounts($supplierId, $startsOn, $endsOn, $isDoubleEntry);
-        $checks[] = $this->checkVatReturnsFiled($supplierId, $year);
+        $stockTax = $isDoubleEntry && $this->db->hasTable('stock_tax_assessments')
+            && \MyInvoice\Service\Stock\StockAccountingTaxSettings::hasAccess($this->db->pdo(), $supplierId);
+        if ($stockTax) {
+            $stockCosts = new NonDeductibleCostsService($this->db);
+            $pending = $stockCosts->pendingStockAssessments($supplierId, $startsOn, $endsOn);
+            if ($pending > 0 || \MyInvoice\Service\Stock\StockAccountingTaxSettings::enabledForDate($this->db->pdo(), $supplierId, $startsOn)) {
+                $checks[] = ['key' => 'stock_tax_pending', 'severity' => 'warning', 'ok' => $pending === 0, 'value' => $pending];
+            }
+            $gifts = $stockCosts->stockGiftThresholdChanges($supplierId, $startsOn, $endsOn);
+            if ($gifts > 0) {
+                $checks[] = ['key' => 'stock_tax_gift_prior_period', 'severity' => 'warning', 'ok' => false, 'value' => $gifts];
+            }
+            $gifts = $stockCosts->stockGiftThresholdChanges($supplierId, $startsOn, $endsOn, false);
+            if ($gifts > 0) {
+                $checks[] = ['key' => 'stock_tax_gift_revaluation', 'severity' => 'warning', 'ok' => false, 'value' => $gifts];
+            }
+            $recoveries = $stockCosts->stockRecoveryPriorPeriodConflicts($supplierId, $startsOn, $endsOn);
+            if ($recoveries > 0) {
+                $checks[] = ['key' => 'stock_tax_recovery_prior_period', 'severity' => 'warning', 'ok' => false, 'value' => $recoveries];
+            }
+        }
+        if ($stockTax && $this->db->hasTable('stock_dated_cost_breakdown')) {
+            $stmt = $this->db->pdo()->prepare("SELECT COUNT(DISTINCT b.target_document_id)
+                FROM stock_dated_cost_breakdown b
+                JOIN stock_documents d ON d.supplier_id=b.supplier_id AND d.id=b.target_document_id
+                JOIN stock_dated_cost_adjustments j ON j.supplier_id=b.supplier_id AND j.id=b.adjustment_id
+                JOIN journal_entries e ON e.supplier_id=j.supplier_id AND e.id=j.journal_entry_id
+                WHERE b.supplier_id=? AND b.kind='expense' AND b.entry_date BETWEEN ? AND ? AND d.doc_date<?
+                    AND d.status='posted' AND e.posted_at IS NOT NULL AND e.reversed_by IS NULL
+                    AND (d.origin='inventory' OR d.accounting_purpose IN ('shortage','damage','disposal','donation','normal_loss'))");
+            $stmt->execute([$supplierId, $startsOn, $endsOn, $startsOn]);
+            $pending = (int) $stmt->fetchColumn();
+            $checks[] = ['key' => 'stock_tax_cost_prior_period', 'severity' => 'warning', 'ok' => $pending === 0, 'value' => $pending];
+            $stmt = $this->db->pdo()->prepare("SELECT COUNT(*)
+                FROM stock_dated_cost_adjustments j
+                JOIN journal_entries e ON e.supplier_id=j.supplier_id AND e.id=j.journal_entry_id
+                WHERE j.supplier_id=? AND j.entry_date BETWEEN ? AND ? AND e.posted_at IS NOT NULL AND e.reversed_by IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM stock_dated_cost_breakdown b WHERE b.supplier_id=j.supplier_id AND b.adjustment_id=j.id)
+                    AND EXISTS (
+                        SELECT 1 FROM journal_entry_lines l JOIN chart_of_accounts a ON a.supplier_id=l.supplier_id AND a.id=l.account_id
+                        WHERE l.supplier_id=e.supplier_id AND l.entry_id=e.id AND a.account_type='expense'
+                    )");
+            $stmt->execute([$supplierId, $startsOn, $endsOn]);
+            $unallocated = (int) $stmt->fetchColumn();
+            $checks[] = ['key' => 'stock_tax_cost_unallocated', 'severity' => 'warning', 'ok' => $unallocated === 0, 'value' => $unallocated];
+        }
+        $checks[] = $this->checkVatReturnsFiled($supplierId, $startsOn, $endsOn);
         $checks[] = $this->checkExpenseModeTransition((array) ($computation['warnings'] ?? []));
+        $checks[] = $this->checkLossAllocation($podklady);
+        if (($podklady['invalid_inputs'] ?? []) !== []) {
+            $checks[] = $this->checkInvalidInputs((array) $podklady['invalid_inputs']);
+        }
+        if ($type === 'po' && isset($podklady['nonprofit']['assessment']['id'])) {
+            array_push($checks, ...$this->costCorrections->checks($supplierId, $podklady['nonprofit']));
+        }
+        if ($type === 'po') {
+            $checks[] = $this->checkDeductionDeadline($supplierId, $startsOn, (array) ($computation['result']['deductions'] ?? []));
+            $checks[] = $this->checkLegalForm($podklady);
+            $checks[] = $this->checkCorporateSigner($supplierId);
+        }
         array_push($checks, ...$this->unsupportedCaseChecks(
             $supplierId, $type, $podklady, (array) ($computation['result'] ?? []), $inputs
         ));
         if ($type === 'fo') {
             array_push($checks, ...$this->dpfoChecks($podklady, (array) ($computation['result'] ?? []), $year));
         }
+        // Kód FÚ (`c_ufo_cil`) nese DPPDP9 i DPFDP7 a EPO neplatný kód odmítne u obou,
+        // včetně DPPO neziskové organizace (504), která jde stejným přiznáním.
+        $checks[] = $this->checkTaxOffice($supplierId);
 
+        return self::outcome($checks);
+    }
+
+    /**
+     * Kontroly, které se ukládají s finálním přiznáním: bez upozornění na opravy nákladů, ta jsou jen podklad k rozhodnutí
+     * před finalizací.
+     *
+     * @param array{checks:list<array<string,mixed>>} $result výsledek {@see run()}
+     * @return array{checks:list<array<string,mixed>>,summary:array{ok:int,warning:int,blocker:int,na:int},can_finalize:bool}
+     */
+    public static function stored(array $result): array
+    {
+        return self::outcome(array_values(array_filter($result['checks'], static fn (array $check): bool =>
+            !in_array($check['key'], [NonprofitDppoCorrectionCheck::BLOCKED, NonprofitDppoCorrectionCheck::REVIEW], true))));
+    }
+
+    /**
+     * @param list<array<string,mixed>> $checks
+     * @return array{checks:list<array<string,mixed>>,summary:array{ok:int,warning:int,blocker:int,na:int},can_finalize:bool}
+     */
+    private static function outcome(array $checks): array
+    {
         $summary = ['ok' => 0, 'warning' => 0, 'blocker' => 0, 'na' => 0];
         foreach ($checks as $c) {
             if (($c['severity'] ?? 'info') === 'info' && ($c['na'] ?? false)) {
                 $summary['na']++;
             } elseif ($c['ok']) {
                 $summary['ok']++;
+            } elseif (($c['severity'] ?? '') === self::BLOCKING) {
+                $summary['blocker']++;
             } else {
                 $summary['warning']++;
             }
@@ -90,7 +206,8 @@ final class PreFinalizeCheckService
         return [
             'checks' => $checks,
             'summary' => $summary,
-            'can_finalize' => true,
+            // Nesplněná kontrola se závažností blocker finalizaci blokuje ({@see TaxReturnService::finalize}).
+            'can_finalize' => $summary['blocker'] === 0,
         ];
     }
 
@@ -130,31 +247,62 @@ final class PreFinalizeCheckService
     private function dpfoChecks(array $podklady, array $result, int $year): array
     {
         $checks = [];
+        // Nálezy podkladů se slučují podle druhu: jeden řádek kontroly s počtem, prvními
+        // hláškami a zdroji pohybů (odkaz do peněžního deníku). Dřív vznikl řádek za každý
+        // nezařazený pohyb — stovky stejných položek se shodným klíčem. Nedokončená
+        // uzávěrka má vlastní kontrolu níže, proto se tu nezdvojuje.
+        $grouped = [];
         foreach ((array) ($podklady['blocking_issues'] ?? []) as $issue) {
             if (!is_array($issue)) {
                 continue;
             }
-            $checks[] = [
-                'key' => (string) ($issue['key'] ?? 'dpfo_source'),
-                'severity' => 'warning',
-                'ok' => false,
-                'overrideable' => false,
-                'value' => ['message' => (string) ($issue['message'] ?? 'Neúplný podklad DPFO.')],
-            ];
+            $key = (string) ($issue['key'] ?? '') ?: 'dpfo_source';
+            if ($key === 'tax_evidence_closing') {
+                continue;
+            }
+            $grouped[$key] ??= ['message' => '', 'count' => 0, 'messages' => [], 'sources' => []];
+            $message = (string) ($issue['message'] ?? 'Neúplný podklad DPFO.');
+            $grouped[$key]['count']++;
+            if ($grouped[$key]['message'] === '') {
+                $grouped[$key]['message'] = $message;
+            }
+            if (count($grouped[$key]['messages']) < 5 && !in_array($message, $grouped[$key]['messages'], true)) {
+                $grouped[$key]['messages'][] = $message;
+            }
+            $sourceId = (int) ($issue['source_id'] ?? 0);
+            if ($sourceId > 0 && count($grouped[$key]['sources']) < 20) {
+                $grouped[$key]['sources'][] = [
+                    'source_type' => (string) ($issue['source_type'] ?? ''),
+                    'source_id' => $sourceId,
+                    'date' => (string) ($issue['date'] ?? ''),
+                ];
+            }
+        }
+        foreach ($grouped as $key => $value) {
+            $checks[] = ['key' => $key, 'severity' => 'warning', 'ok' => false, 'overrideable' => false, 'value' => $value];
+        }
+
+        // Způsob uplatnění výdajů bez uloženého profilu roku — výpočet použil výchozí paušál.
+        if (($podklady['accounting_mode'] ?? '') !== 'double_entry') {
+            $checks[] = ['key' => 'dpfo_expense_mode', 'severity' => 'warning',
+                'ok' => ($podklady['profile_saved'] ?? true) !== false, 'overrideable' => false,
+                'value' => ['expense_mode' => $podklady['expense_mode'] ?? null, 'expense_rate' => $podklady['expense_rate'] ?? null]];
         }
 
         $profile = (array) ($podklady['profile'] ?? []);
         $children = (array) ($profile['children'] ?? []);
         $legacyChildren = (int) ($profile['children_count'] ?? 0);
         $childrenOk = $legacyChildren === 0 || $children !== [];
+        // Dítě bez uplatněných měsíců je v tabulce č. 2 jen kvůli slevě na manžela/ku
+        // (pokyny k tab. č. 2) — prohlášení o druhém rodiči se u něj nevyžaduje.
         foreach ($children as $child) {
+            $claimsCredit = is_array($child) && (array) ($child['months'] ?? []) !== [];
             if (!is_array($child)
                 || trim((string) ($child['first_name'] ?? '')) === ''
                 || trim((string) ($child['last_name'] ?? '')) === ''
                 || (!TaxFamilyIdentifierService::hasBirthNumber($child) && empty($child['birth_date']))
                 || empty($child['shared_household_proved'])
-                || empty($child['other_parent_not_claimed_proved'])
-                || (array) ($child['months'] ?? []) === []) {
+                || ($claimsCredit && empty($child['other_parent_not_claimed_proved']))) {
                 $childrenOk = false;
                 break;
             }
@@ -208,9 +356,17 @@ final class PreFinalizeCheckService
         }
         $checks[] = ['key' => 'dpfo_activities', 'severity' => 'warning', 'ok' => $activitiesOk,
             'overrideable' => false, 'value' => ['count' => count($activities)]];
+        // § 7 odst. 7 ZDP — výdaje u všech činností stejně (blokuje: EPO má kritickou kontrolu).
+        $modeConflict = DpfoCalculator::section7ExpenseModeConflict(
+            array_values($activities),
+            ($podklady['accounting_mode'] ?? '') === 'double_entry' || !array_key_exists('use_actual_expenses', $profile)
+                ? null : !empty($profile['use_actual_expenses']),
+        );
+        $checks[] = ['key' => 'dpfo_expense_mode_mixed', 'severity' => self::BLOCKING, 'ok' => $modeConflict === null,
+            'overrideable' => false, 'value' => $modeConflict === null ? null : ['message' => $modeConflict]];
 
         $closing = is_array($podklady['closing'] ?? null) ? $podklady['closing'] : null;
-        $closingOk = ($podklady['accounting_mode'] ?? '') !== 'tax_evidence'
+        $closingOk = !DpfoTaxEvidenceRule::declaresTaxEvidence((string) ($podklady['accounting_mode'] ?? ''), (string) ($podklady['expense_mode'] ?? ''))
             || ($closing !== null && ($closing['status'] ?? '') === 'final' && (array) ($closing['unsupported_cases'] ?? []) === []);
         $checks[] = ['key' => 'tax_evidence_closing', 'severity' => 'warning', 'ok' => $closingOk,
             'overrideable' => false, 'value' => $closing];
@@ -238,11 +394,84 @@ final class PreFinalizeCheckService
         return $checks;
     }
 
-    /** @param array<string,mixed>|null $period */
-    private function checkPeriodStatus(?array $period, bool $isDoubleEntry): array
+    /**
+     * Uzávěrka původního systému převzatá jako ruční zápis (převod výsledkových účtů na
+     * 710/702 se zdrojem `manual`): VH pro DPPO i výsledovka vylučují jen zápisy
+     * `closing`, takže by VH vyšel 0 a obě cesty by se shodly. Zápis, který převádí
+     * výsledkové účty, finalizaci blokuje; nápravu nabízí přeznačení na převzatou
+     * uzávěrku ({@see \MyInvoice\Service\Accounting\Closing\MisclassifiedClosingEntries}).
+     *
+     * @param array<string,mixed>|null $period
+     */
+    private function checkClosingEntriesMisclassified(int $supplierId, ?array $period, bool $isDoubleEntry): array
+    {
+        $key = \MyInvoice\Service\Accounting\Closing\MisclassifiedClosingEntries::CHECK_KEY;
+        if (!$isDoubleEntry || $period === null) {
+            return ['key' => $key, 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => null];
+        }
+        $check = (new \MyInvoice\Service\Accounting\Closing\MisclassifiedClosingEntries($this->db))->check($supplierId, $period);
+        return [
+            'key' => $key,
+            'severity' => $check['blocking'] ? self::BLOCKING : 'warning',
+            'ok' => $check['ok'],
+            'overrideable' => false,
+            'value' => $check['value'],
+        ];
+    }
+
+    /**
+     * Kód FÚ a územního pracoviště z Nastavení firmy proti číselníku EPO. Ukládání je
+     * hlídá, starší nebo převzatá data ale mohou nést kód mzdových podání nebo pracoviště
+     * jiného úřadu — EPO takové podání odmítne nebo vytkne.
+     */
+    private function checkTaxOffice(int $supplierId): array
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT financial_office_code, workplace_code FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
+        $office = trim((string) ($row['financial_office_code'] ?? ''));
+        $workplace = trim((string) ($row['workplace_code'] ?? ''));
+        $problem = TaxOfficeCatalog::epoFilingProblem($office, $workplace);
+        return ['key' => 'tax_office_code', 'severity' => 'warning', 'ok' => $problem === null, 'overrideable' => false,
+            'value' => ['office' => $office, 'workplace' => $workplace, 'problem' => $problem]];
+    }
+
+    /**
+     * Oprávněná osoba právnické osoby (jméno, příjmení, vztah k PO), která podání podepisuje.
+     * Bez ní zkušební EPO 8. 12. 2026 přiznání odmítlo; pravidlo sdílí sestavení XML
+     * ({@see \MyInvoice\Service\Report\EpoSupplierBlockBuilder::corporateSignerMissing()}).
+     * Zastoupení se čte k dnešku jako u pracovního náhledu XML.
+     */
+    private function checkCorporateSigner(int $supplierId): array
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT opr_jmeno, opr_prijmeni, opr_postaveni FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        $supplier = $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
+        $representation = TaxRepresentationService::statusAt($this->db->pdo(), $supplierId, date('Y-m-d'));
+        $missing = \MyInvoice\Service\Report\EpoSupplierBlockBuilder::corporateSignerMissing($supplier, $representation);
+
+        return ['key' => 'corporate_signer', 'severity' => 'warning', 'ok' => !$missing, 'overrideable' => false, 'value' => null];
+    }
+
+    /**
+     * Účetní období roku přiznání. DPPO bez účetního období (500 i 504) blokuje finalizaci bez možnosti
+     * výjimky: přiznání by neslo nuly, které nejsou podložené daty (podklady DPPO hledají období stejně
+     * podle roku, {@see DppoReturnDataProvider::gather()}). Jiný tvar období (první zkrácený rok, přechodné
+     * období hospodářského roku) má vlastní účetní období svého roku a blokaci nespouští. Cesty z nálezu:
+     * založit účetní období, nebo přiznání podané jinde převzít (FiledDppoImporter). DPFO s podvojným
+     * účetnictvím dostane jen upozornění, daňová evidence období nevede. Stejnou podmínku vynucuje
+     * finalizace ({@see TaxReturnService::finalize()} volá tuto kontrolu a odmítne každý blokující nález).
+     *
+     * @param array<string,mixed>|null $period
+     * @param bool $corporateDoubleEntry DPPO firmy, která v roce přiznání vede podvojné účetnictví
+     */
+    private function checkPeriodStatus(?array $period, bool $isDoubleEntry, bool $corporateDoubleEntry): array
     {
         if ($period === null) {
-            // Účtující jednotka bez období = chyba podkladů; daňová evidence období nemá.
+            if ($corporateDoubleEntry) {
+                return ['key' => 'period_status', 'severity' => self::BLOCKING, 'ok' => false, 'overrideable' => false,
+                    'value' => ['status' => 'missing', 'filed_import' => true]];
+            }
             return $isDoubleEntry
                 ? ['key' => 'period_status', 'severity' => 'warning', 'ok' => false, 'value' => ['status' => 'missing']]
                 : ['key' => 'period_status', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => ['status' => 'na']];
@@ -256,19 +485,56 @@ final class PreFinalizeCheckService
         ];
     }
 
-    private function checkDepreciation551(int $supplierId, int $year, string $startsOn, string $endsOn, bool $isDoubleEntry): array
+    /**
+     * Obrat 551 proti účetním odpisům karet majetku, se kterými počítá rozdíl odpisů v přiznání
+     * ({@see BookedAccountingDepreciation}). Upozorní i na kartu, jejíž rok je celý v převzatém
+     * deníku a modul majetku ho zaúčtoval znovu (`duplicates`).
+     *
+     * @param array<string,mixed>|null $booked
+     */
+    private function checkDepreciation551(int $supplierId, string $startsOn, string $endsOn, bool $isDoubleEntry, ?array $booked): array
     {
-        if (!$isDoubleEntry) {
+        if (!$isDoubleEntry || $booked === null) {
             return ['key' => 'depreciation_551', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => null];
         }
         $turnover = $this->accountTurnover($supplierId, '551', $startsOn, $endsOn);
-        $entries = $this->depreciationAccounting($supplierId, $year);
+        $entries = (float) $booked['total'];
         $diff = round($turnover - $entries, 2);
         return [
             'key' => 'depreciation_551',
             'severity' => 'warning',
-            'ok' => abs($diff) < self::EPS,
-            'value' => ['account' => '551', 'turnover' => $turnover, 'accounting_entries' => $entries, 'diff' => $diff],
+            'ok' => abs($diff) < self::EPS && $booked['duplicates'] === [],
+            'value' => [
+                'account' => '551', 'turnover' => $turnover, 'accounting_entries' => $entries, 'diff' => $diff,
+                'duplicates' => $booked['duplicates'],
+            ],
+        ];
+    }
+
+    /**
+     * Karty majetku v konceptu s účetními odpisy na 551 v deníku roku: náklad snižuje základ
+     * daně, ale přiznání k němu nemá daňový odpis z karty (rozdíl odpisů je u konceptu
+     * neutrální). Blokuje finalizaci DPPO, jen když jde o kladný odpis v zápisech převzatých
+     * z jiného programu: tam je vazba podle inventárního čísla spolehlivá (převod tak číslo
+     * dokladu zapisuje). Ruční zápis, který jen náhodou nese stejné číslo jako karta (krátká
+     * čísla „1", „15"), záporný zůstatek (storno) i nezisková organizace dostanou varování.
+     *
+     * @param array<string,mixed>|null $booked
+     */
+    private function checkDraftAssets551(string $type, ?array $booked, bool $nonprofit): array
+    {
+        if ($type !== 'po' || $booked === null) {
+            return ['key' => 'draft_assets_551', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => null];
+        }
+        $drafts = $booked['drafts'];
+        $amount = round((float) $drafts['amount'], 2);
+        $takenOver = round((float) ($drafts['taken_over'] ?? 0.0), 2);
+        $blocking = !$nonprofit && $takenOver >= 0.005;
+        return [
+            'key' => 'draft_assets_551',
+            'severity' => $blocking ? self::BLOCKING : 'warning',
+            'ok' => abs($amount) < 0.005 && abs($takenOver) < 0.005,
+            'value' => ['assets' => (int) $drafts['assets'], 'amount' => $amount, 'taken_over' => $takenOver],
         ];
     }
 
@@ -279,7 +545,7 @@ final class PreFinalizeCheckService
             return ['key' => 'donations_543', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => null];
         }
         $turnover = $this->accountTurnover($supplierId, '543', $startsOn, $endsOn);
-        $donations = $this->donationsInput($inputs, (float) ($this->constants->forYear($year)['donation_min_po'] ?? 2000));
+        $donations = $this->donationsInput($inputs, (float) ($this->constants->forYear(TaxPeriodShape::constantsYear(['starts_on' => $startsOn, 'ends_on' => $endsOn], $year))['donation_min_po'] ?? 2000));
         $diff = round($turnover - $donations, 2);
         return [
             'key' => 'donations_543',
@@ -309,8 +575,11 @@ final class PreFinalizeCheckService
             $profitAfterTax = round((float) ($stmt['checks']['profit_current'] ?? 0), 2);
             $tax59x = $this->accountTurnover($supplierId, '59', (string) $period['starts_on'], (string) $period['ends_on']);
             $statementVh = round($profitAfterTax + $tax59x, 2);
-        } catch (\Throwable) {
-            return ['key' => 'vh_vs_statement', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => null];
+        } catch (\Throwable $e) {
+            // Neúčtující a ne-PO poplatník odpadl výš; tady výsledovka selhala doopravdy.
+            // Kontrola, která nic neověřila, nesmí svítit zeleně.
+            error_log(sprintf('Kontrola vh_vs_statement (supplier %d) selhala: %s: %s', $supplierId, $e::class, $e->getMessage()));
+            return ['key' => 'vh_vs_statement', 'severity' => 'warning', 'ok' => false, 'value' => ['reason' => 'check_failed']];
         }
         $diff = round($returnVh - $statementVh, 2);
         return [
@@ -319,6 +588,55 @@ final class PreFinalizeCheckService
             'ok' => abs($diff) < self::EPS,
             'value' => ['return_vh' => $returnVh, 'statement_vh' => $statementVh, 'diff' => $diff],
         ];
+    }
+
+    private function checkBalanceSheet(int $supplierId, ?array $period, array $podklady, bool $isDoubleEntry): array
+    {
+        if (!$isDoubleEntry || $period === null || ($podklady['accounting_decree'] ?? null) === '504') {
+            return ['key' => 'balance_sheet_balanced', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => null];
+        }
+        try {
+            $sheet = $this->statements->balanceSheet($supplierId, (int) $period['id'], null, 'auto');
+            $assets = round((float) $sheet['checks']['assets_net'], 2);
+            $liabilities = round((float) $sheet['checks']['liabilities_total'], 2);
+            $diff = round($assets - $liabilities, 2);
+            $priorYear = null;
+            $prevPeriod = abs($diff) < self::EPS ? null : $sheet['prev_period'];
+            $priorProfit = 0.0;
+            while ($prevPeriod !== null && $priorYear === null) {
+                $prior = $this->statements->balanceSheet($supplierId, (int) $prevPeriod['id'], null, 'auto');
+                $priorProfit += (float) ($prior['checks']['profit_current'] ?? 0.0);
+                if (abs($diff - $priorProfit) < self::EPS) {
+                    $priorYear = (int) $prevPeriod['fiscal_year'];
+                }
+                $prevPeriod = $prior['prev_period'] ?? null;
+            }
+        } catch (\Throwable $e) {
+            error_log(sprintf('Kontrola balance_sheet_balanced (supplier %d) selhala: %s: %s', $supplierId, $e::class, $e->getMessage()));
+            return ['key' => 'balance_sheet_balanced', 'severity' => 'warning', 'ok' => false, 'value' => ['reason' => 'check_failed']];
+        }
+        return [
+            'key' => 'balance_sheet_balanced',
+            'severity' => 'warning',
+            'ok' => abs($diff) < self::EPS,
+            'value' => [
+                'period_id' => (int) $period['id'], 'as_of' => (string) $sheet['as_of'],
+                'assets' => $assets, 'liabilities' => $liabilities, 'diff' => $diff, 'prior_year' => $priorYear,
+            ],
+        ];
+    }
+
+    /** Vyhlášku závěrky (`uv_vyhl`) nese jen XML s výkazy; bez nich se přiznání vydá u každé vyhlášky ({@see TaxReturnService} buildDppoAppendix). */
+    private function statementsAttachable(int $supplierId, int $periodId): bool
+    {
+        try {
+            $this->statements->balanceSheet($supplierId, $periodId, null, 'auto');
+            $this->statements->incomeStatement($supplierId, $periodId, null, 'full');
+        } catch (\Throwable) {
+            return false;
+        }
+
+        return true;
     }
 
     private function checkNonDeductibleAccounts(int $supplierId, string $startsOn, string $endsOn, bool $isDoubleEntry): array
@@ -365,78 +683,174 @@ final class PreFinalizeCheckService
         ];
     }
 
-    private function checkVatReturnsFiled(int $supplierId, int $year): array
+    /**
+     * Přiznání k DPH za všechna období DPH ve zdaňovacím období přiznání. Hospodářský rok
+     * (např. 1. 9. 2025 až 31. 8. 2026) zasahuje do dvou kalendářních let, proto se období
+     * DPH berou z rozsahu `$startsOn`..`$endsOn`, ne z kalendářního roku. Za podané se počítá
+     * jen prokazatelně odevzdané přiznání (`submitted`/`accepted`), stejně jako
+     * {@see \MyInvoice\Service\Vat\FiledVatPeriodLookup}; vygenerované XML podáním není.
+     * Přiznání podaná mimo MyÚčto se zapisují v archivu podání
+     * ({@see \MyInvoice\Service\Report\ExternalVatFilingService}), nález na to odkazuje přes `remedy`.
+     */
+    private function checkVatReturnsFiled(int $supplierId, string $startsOn, string $endsOn): array
     {
-        // Plátcovství KDYKOLI BĚHEM finalizovaného roku, ne živý flag ani jen 31. 12. —
+        // Plátcovství KDYKOLI BĚHEM finalizovaného období, ne živý flag ani jen poslední den —
         // firma odregistrovaná v průběhu roku musí mít přiznání za období do zrušení
         // registrace a check nesmí celý rok tiše přeskočit (nález review VH follow-up).
-        $payerDuringYear = \MyInvoice\Service\Vat\VatStatusService::payerDuring(
-            $this->db->pdo(), $supplierId, sprintf('%04d-01-01', $year), sprintf('%04d-12-31', $year)
-        );
-        [, $vatPeriod] = $this->vatSettings($supplierId, sprintf('%04d-12-31', $year));
+        $pdo = $this->db->pdo();
+        $payerDuringYear = \MyInvoice\Service\Vat\VatStatusService::payerDuring($pdo, $supplierId, $startsOn, $endsOn);
+        [, $vatPeriod] = $this->vatSettings($supplierId, $endsOn);
         if (!$payerDuringYear || $vatPeriod === null) {
             return ['key' => 'vat_returns_filed', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => ['status' => 'not_payer']];
         }
-
-        $stmt = $this->db->pdo()->prepare(
-            "SELECT period_month, period_quarter
-               FROM tax_submissions
-              WHERE supplier_id = ? AND form_code = 'dphdp3' AND period_year = ?"
-        );
-        $stmt->execute([$supplierId, $year]);
-        $submittedMonths = [];
-        $submittedQuarters = [];
-        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
-            if ($r['period_month'] !== null) {
-                $submittedMonths[(int) $r['period_month']] = true;
-            }
-            if ($r['period_quarter'] !== null) {
-                $submittedQuarters[(int) $r['period_quarter']] = true;
-            }
-        }
+        $periodicity = $vatPeriod === 'monthly' ? 'monthly' : 'quarterly';
 
         // Očekávaná období jen ta, ve kterých firma byla plátcem aspoň jeden den —
         // registrace v průběhu roku nesmí vyžadovat přiznání za měsíce před ní.
-        $pdo = $this->db->pdo();
-        if ($vatPeriod === 'monthly') {
-            $expected = [];
-            foreach (range(1, 12) as $m) {
-                $start = sprintf('%04d-%02d-01', $year, $m);
-                $end = (new \DateTimeImmutable($start))->modify('last day of this month')->format('Y-m-d');
-                if (\MyInvoice\Service\Vat\VatStatusService::payerDuring($pdo, $supplierId, $start, $end)) {
-                    $expected[] = $m;
-                }
+        $expected = [];
+        foreach (\MyInvoice\Service\Report\ExternalVatFilingService::periods($periodicity, substr($startsOn, 0, 7), substr($endsOn, 0, 7)) as $p) {
+            if (\MyInvoice\Service\Vat\VatStatusService::payerDuring($pdo, $supplierId, max($p['from'], $startsOn), min($p['to'], $endsOn))) {
+                $expected[self::vatPeriodKey($p['year'], $p['month'], $p['quarter'])] = $p;
             }
-            $submitted = array_keys($submittedMonths);
-        } else {
-            $expected = [];
-            foreach (range(1, 4) as $q) {
-                $start = sprintf('%04d-%02d-01', $year, $q * 3 - 2);
-                $end = (new \DateTimeImmutable(sprintf('%04d-%02d-01', $year, $q * 3)))
-                    ->modify('last day of this month')->format('Y-m-d');
-                if (\MyInvoice\Service\Vat\VatStatusService::payerDuring($pdo, $supplierId, $start, $end)) {
-                    $expected[] = $q;
-                }
-            }
-            $submitted = array_keys($submittedQuarters);
         }
-        $missing = array_values(array_diff($expected, $submitted));
+
+        $years = array_values(array_unique(array_map(static fn (array $p): int => $p['year'], $expected)));
+        $submittedKeys = [];
+        if ($years !== []) {
+            $stmt = $pdo->prepare(
+                "SELECT DISTINCT period_year, period_month, period_quarter
+                   FROM tax_submissions
+                  WHERE supplier_id = ? AND form_code = 'dphdp3' AND status IN ('submitted', 'accepted')
+                    AND period_year IN (" . implode(',', array_fill(0, count($years), '?')) . ')'
+            );
+            $stmt->execute([$supplierId, ...$years]);
+            foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+                $submittedKeys[self::vatPeriodKey(
+                    (int) $r['period_year'],
+                    $r['period_month'] !== null ? (int) $r['period_month'] : null,
+                    $r['period_quarter'] !== null ? (int) $r['period_quarter'] : null,
+                )] = true;
+            }
+        }
+        $submitted = array_values(array_intersect(array_keys($expected), array_keys($submittedKeys)));
+        $missing = array_values(array_diff(array_keys($expected), $submitted));
         sort($submitted);
+        sort($missing);
+        $value = [
+            'frequency' => $vatPeriod,
+            'expected' => count($expected),
+            'submitted' => $submitted,
+            'missing' => $missing,
+        ];
+        if ($missing !== []) {
+            // Náprava: zapsat podání mimo MyÚčto za rozsah chybějících období (UI otevře
+            // archiv podání s předvyplněným formulářem), nebo přiznání podat z MyÚčta.
+            $value['remedy'] = [
+                'action' => 'record_external_vat_filing',
+                'periodicity' => $periodicity,
+                'from' => substr($expected[$missing[0]]['from'], 0, 7),
+                'to' => substr($expected[$missing[count($missing) - 1]]['from'], 0, 7),
+            ];
+        }
 
         return [
             'key' => 'vat_returns_filed',
             'severity' => 'warning',
             'ok' => $missing === [],
-            'value' => [
-                'frequency' => $vatPeriod,
-                'expected' => count($expected),
-                'submitted' => $submitted,
-                'missing' => $missing,
-            ],
+            'value' => $value,
         ];
     }
 
+    /** Klíč období DPH „RRRR-MM" (měsíc) nebo „RRRR-Qn" (čtvrtletí), řadí se chronologicky. */
+    private static function vatPeriodKey(int $year, ?int $month, ?int $quarter): string
+    {
+        return $month !== null ? sprintf('%04d-%02d', $year, $month) : sprintf('%04d-Q%d', $year, (int) $quarter);
+    }
+
     /** @param list<string> $warnings */
+    /**
+     * Odečet daňové ztráty (ř. 230 DPPO, § 34) musí jít přiřadit k evidovaným ztrátám tak,
+     * jak to při finalizaci udělá {@see TaxLossService::allocationPlan()}. Problém zjistí výpočet
+     * přiznání stejnou funkcí ({@see TaxReturnService::compute()}); tady z něj je blokující
+     * nález s cestou do evidence ztrát, aby `can_finalize` neslibovalo finalizaci, která skončí 409.
+     *
+     * @param array<string,mixed> $podklady
+     * @return array<string,mixed>
+     */
+    private function checkLossAllocation(array $podklady): array
+    {
+        $problem = $podklady['loss_allocation_error'] ?? null;
+        if (!is_array($problem)) {
+            return ['key' => 'loss_allocation', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => null];
+        }
+        return [
+            'key' => 'loss_allocation',
+            'severity' => self::BLOCKING,
+            'ok' => false,
+            'value' => ['code' => (string) ($problem['code'] ?? ''), 'message' => (string) ($problem['message'] ?? '')],
+        ];
+    }
+
+    /**
+     * Uložené vstupy 504, které zneplatnila pozdější změna jinde ({@see \MyInvoice\Service\Tax\Nonprofit\NonprofitDppoInputProblems}).
+     *
+     * @param list<array<string,mixed>> $invalid
+     * @return array<string,mixed>
+     */
+    private function checkInvalidInputs(array $invalid): array
+    {
+        $saved = \MyInvoice\I18n\ErrorCatalog::lookup('Uložená částka v Kč: ', \MyInvoice\I18n\Locale::current());
+        return [
+            'key' => 'invalid_inputs',
+            'severity' => self::BLOCKING,
+            'ok' => false,
+            'value' => ['issues' => array_map(static fn (array $i): string => self::invalidInputSource($i) . $i['message']
+                . ($i['amount'] === null || $i['limit'] !== null ? '' : ' ' . $saved . number_format((float) $i['amount'], 0, ',', ' ') . '.'), $invalid)],
+        ];
+    }
+
+    /** Zápis nebo majetek, kterého se neplatná položka týká; bez něj by dvě úpravy téhož druhu nešly rozlišit. @param array<string,mixed> $item */
+    public static function invalidInputSource(array $item): string
+    {
+        $source = (array) ($item['source'] ?? []);
+        $date = ($source['date'] ?? null) === null ? null : (new \DateTimeImmutable((string) $source['date']))->format('j. n. Y');
+        $label = implode(' · ', array_filter([$source['asset'] ?? null, $source['document'] ?? null, $date, $source['account'] ?? null]));
+        if ($label === '' && in_array($item['kind'] ?? '', ['adjustment', 'documented_line'], true)) {
+            // Zdrojový zápis už neexistuje: zbývá řádek přiznání a doložení, které uživatel zadal.
+            $value = (array) $item['value'];
+            $line = isset($value['line']) ? \MyInvoice\I18n\ErrorCatalog::lookup('Řádek přiznání: ', \MyInvoice\I18n\Locale::current()) . $value['line'] : null;
+            $label = implode(' · ', array_filter([$line, $value['evidence'] ?? null]));
+        }
+        return $label === '' ? '' : $label . ': ';
+    }
+
+    /** Nároky z tabulky F po lhůtě § 34 odst. 4 ZDP ({@see DppoDeductionAppendix::expired}). */
+    private function checkDeductionDeadline(int $supplierId, string $startsOn, array $deductions): array
+    {
+        if (empty($deductions['rnd_periods']) && empty($deductions['education_periods'])) {
+            return ['key' => 'deduction_deadline', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => null];
+        }
+        $issues = DppoDeductionAppendix::expired($deductions, $startsOn, $this->periods->listForTenant($supplierId));
+        return ['key' => 'deduction_deadline', 'severity' => self::BLOCKING, 'ok' => $issues === [], 'value' => ['issues' => $issues]];
+    }
+
+    /**
+     * Právní forma firmy (kód ARES) chybí: DPPO podle ní pozná osobní společnost (ř. 201)
+     * a obecně prospěšnou společnost (§ 34 odst. 3). Bez ní by se v.o.s. a k.s. zdanily jako
+     * kapitálová společnost. Formulář odkáže do nastavení firmy.
+     *
+     * @param array<string,mixed> $podklady
+     * @return array<string,mixed>
+     */
+    private function checkLegalForm(array $podklady): array
+    {
+        if (!array_key_exists('legal_form', $podklady)) {
+            return ['key' => 'legal_form', 'severity' => 'info', 'ok' => true, 'na' => true, 'value' => null];
+        }
+        $legalForm = $podklady['legal_form'];
+        return ['key' => 'legal_form', 'severity' => 'warning', 'ok' => is_string($legalForm) && $legalForm !== '', 'value' => ['legal_form' => $legalForm]];
+    }
+
     private function checkExpenseModeTransition(array $warnings): array
     {
         foreach ($warnings as $warning) {
@@ -476,17 +890,6 @@ final class PreFinalizeCheckService
                 AND a.account_code LIKE ?"
         );
         $stmt->execute([$supplierId, $startsOn, $endsOn, ClosingSourceId::STOCK_SLOT_BASE, $codePrefix . '%']);
-        return round((float) $stmt->fetchColumn(), 2);
-    }
-
-    private function depreciationAccounting(int $supplierId, int $fiscalYear): float
-    {
-        $stmt = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM(amount), 0)
-               FROM depreciation_entries
-              WHERE supplier_id = ? AND fiscal_year = ? AND kind = 'accounting'"
-        );
-        $stmt->execute([$supplierId, $fiscalYear]);
         return round((float) $stmt->fetchColumn(), 2);
     }
 

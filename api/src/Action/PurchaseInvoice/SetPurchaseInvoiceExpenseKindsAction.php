@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\PurchaseInvoice;
 
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Http\GuardsDocumentLock;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SessionOnlyAccountingAct;
@@ -11,12 +12,13 @@ use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
-use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Accounting\DocumentJournalSync;
 use MyInvoice\Service\Accounting\DocumentLockService;
 use MyInvoice\Service\Accounting\Expense\ExpenseKind;
 use MyInvoice\Service\Accounting\PostingException;
+use MyInvoice\Service\Stock\StockReturnMatchGuard;
+use MyInvoice\Service\Accounting\Product\ProductPostingDefaults;
 use MyInvoice\Service\Accounting\SmallAsset\SmallAssetService;
 use MyInvoice\Service\Accounting\UnbalancedEntryException;
 use MyInvoice\Service\ActivityLogger;
@@ -66,7 +68,6 @@ final class SetPurchaseInvoiceExpenseKindsAction
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
         private readonly ExtractionReviewSync $reviewSync,
-        private readonly ChartOfAccountsRepository $accounts,
         private readonly PurchaseFiledVatPeriod $filedPeriods,
     ) {}
 
@@ -118,7 +119,7 @@ final class SetPurchaseInvoiceExpenseKindsAction
         }
 
         $current = [];
-        foreach ((array) ($existing['items'] ?? []) as $item) {
+        foreach (InvoiceItemKind::amountLines((array) ($existing['items'] ?? [])) as $item) {
             $current[(int) $item['id']] = $item;
         }
         $sources = $this->db->pdo()->prepare(
@@ -159,10 +160,10 @@ final class SetPurchaseInvoiceExpenseKindsAction
                 : (($current[$itemId]['expense_classification_source'] ?? null) === null || $from === $kind ? $accountFrom : null);
             if ($explicitAccount && $account !== null) {
                 // Stejné omezení jako pravidla; výběr konkrétní analytiky až při účtování zůstává v PostingService.
-                $record = $this->accounts->findByCode($supplierId, $account);
-                if (\MyInvoice\Service\Accounting\SettlementAccounts::isSettlement((string) $account)
-                    || $record === null || !($record['is_active'] ?? false)) {
-                    return Json::error($response, 'invalid_target_account', 'Účet není aktivním nákladovým účtem firmy.', 400);
+                try {
+                    (new ProductPostingDefaults($this->db))->validateDocumentItemAccount($supplierId, $account);
+                } catch (\InvalidArgumentException $e) {
+                    return Json::error($response, 'invalid_target_account', $e->getMessage(), 400);
                 }
             }
             if ($from !== $kind || $accountFrom !== $account
@@ -189,6 +190,9 @@ final class SetPurchaseInvoiceExpenseKindsAction
         $ownTransaction = !$pdo->inTransaction();
         if ($ownTransaction) $pdo->beginTransaction();
         try {
+            if (($existing['document_kind'] ?? '') === 'credit_note') {
+                StockReturnMatchGuard::purchase($pdo, $supplierId, $id, lockInvoice: true);
+            }
             $stmt = $pdo->prepare(
                 'UPDATE purchase_invoice_items
                     SET expense_kind = ?,
@@ -212,6 +216,10 @@ final class SetPurchaseInvoiceExpenseKindsAction
             // Odrážky hlášení u řádků, které teď druh mají, zmizí (týž háček jako replaceItems).
             $this->reviewSync->afterItemsChanged($supplierId, $id);
             if ($ownTransaction) $pdo->commit();
+        } catch (PostingException $e) {
+            if (!$ownTransaction) throw $e;
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
             if ($ownTransaction && $pdo->inTransaction()) $pdo->rollBack();
             throw $e;

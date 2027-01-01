@@ -8,16 +8,16 @@ use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 
 final class JmhzControlSourceCatalog
 {
-    public const CATALOG_KEY = 'jmhz-controls-1.4.2.11-source-v4';
-    public const MANIFEST_SHA256 = '05e26c2722a72c989282ed72939faa3cedc02789239b0a798f4ecd33b4dca195';
+    public const CATALOG_KEY = 'jmhz-controls-1.4.2.12-rev20261217-source-v4';
+    public const MANIFEST_SHA256 = '3f5b9f630741d5a8c357a889be2ea08cc3848120f73d1dff985080eeaad7a680';
 
     /**
-     * Katalog kontrol 1.5.0.4 pro vykazovaná období od 01/2027
-     * ({@see JmhzSpecVersion}). Leží v balíku slovníku 1.5.0.3 a odkazuje na jeho
+     * Katalog kontrol 1.5.0.5 pro vykazovaná období od 01/2027
+     * ({@see JmhzSpecVersion}). Leží v balíku slovníku 1.5.0.4 a odkazuje na jeho
      * manifest ({@see JmhzSpecPackageCatalog::PACKAGE_KEY_2027}).
      */
-    public const CATALOG_KEY_2027 = 'jmhz-controls-1.5.0.4-source-v4';
-    public const MANIFEST_SHA256_2027 = 'f7e56868eba2cf20790f46619686077be83a45922e4ff77e9dfcad9f15ba94d3';
+    public const CATALOG_KEY_2027 = 'jmhz-controls-1.5.0.5-source-v4';
+    public const MANIFEST_SHA256_2027 = '6dbbaa1133760e459bc96494172ce3481908bf51bed2a477e741a0aa37478ad8';
 
     /** @var array<string, array{directory:string,catalog_key:string,manifest_sha256:string}> */
     private const PINS = [
@@ -27,7 +27,7 @@ final class JmhzControlSourceCatalog
             'manifest_sha256' => self::MANIFEST_SHA256,
         ],
         '2027' => [
-            'directory' => 'dictionary-1.5.0.3',
+            'directory' => 'dictionary-1.5.0.4',
             'catalog_key' => self::CATALOG_KEY_2027,
             'manifest_sha256' => self::MANIFEST_SHA256_2027,
         ],
@@ -153,7 +153,12 @@ final class JmhzControlSourceCatalog
 
     public function catalogKey(): string
     {
-        return self::PINS[$this->version->value]['catalog_key'];
+        return self::keyFor($this->version);
+    }
+
+    public static function keyFor(JmhzSpecVersion $version): string
+    {
+        return self::PINS[$version->value]['catalog_key'];
     }
 
     public function manifestSha256(): string
@@ -232,7 +237,7 @@ final class JmhzControlSourceCatalog
             $remote = JmhzControlPassability::from(self::string($row, 'remote_passability'));
             ++$remoteCounts[$remote->value];
             self::verifyRowHash($row, "kontrola {$id}");
-            // Katalog 1.4.2.11 sjednotil atributy kontroly 333 s jejím pravidlem,
+            // Katalog 1.4.2.12 sjednotil atributy kontroly 333 s jejím pravidlem,
             // takže připnutý katalog nemá žádnou zdrojovou anomálii. Marker, který
             // by se objevil bez vědomého připnutí, se odmítne.
             $anomaly = $row['source_anomaly'] ?? null;

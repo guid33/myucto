@@ -13,7 +13,16 @@ Kapitolu otevřete, když:
 
 Modul je zjednodušený měsíční kalkulátor a účetní můstek. Není plnohodnotným mzdovým systémem. V demo režimu je položka menu skrytá, protože sdílená ukázková data nemají představovat konkrétního poplatníka.
 
-Použijte jej pro jednoduchou mzdu jednoho zaměstnance nebo odměnu jednatele-společníka, pokud všechny vstupy odpovídají podporovanému standardnímu modelu. U více zaměstnanců, nemocenské, exekucí, benefitů, souběhů, dohod a dalších výjimek použijte výpočet specializovaného mzdového systému a do MyÚčta přeneste pouze schválenou rekapitulaci. Seznam toho, co modul neumí, je v [§ 64.8.7](#6487-co-modul-neumi).
+Sjednanou hodinovou sazbu s účinností a historií evidujete v plném modulu
+[Mzdy na kartě pracovního vztahu](86_Zamestnanci.md#866-krok-za-krokem-zmena-mzdy-uvazku-nebo-podminek-vztahu).
+Tato rekapitulace z hodin a sazby mzdu nepočítá. Plný modul nabízí
+[náhled hodinového výpočtu](79_Rychly_mesicni_vstup.md#79812-vypocet-hodinove-mzdy-a-dolozeni-naroku)
+z přesných schválených hodin a účinných sazeb, včetně
+[kontroly minimální mzdy a doplatku](79_Rychly_mesicni_vstup.md#79813-minimalni-mzda-a-doplatek).
+Nevyřešené podklady výpočet označí konkrétní příčinou. Schválený běh
+uchová rozpis hodinových nároků pro výplatní pásku i navazující výstupy.
+
+Použijte jej pro jednoduchou mzdu jednoho zaměstnance nebo odměnu jednatele-společníka, pokud všechny vstupy odpovídají podporovanému standardnímu modelu. Pro více zaměstnanců, absence, srážky, benefity, souběhy a dohody použijte [plný modul Mzdy](75_Uplne_mzdy.md) v rozsahu jeho podporovaných případů. Pokud mzdy počítáte v externím programu, přeneste schválenou rekapitulaci do účetního deníku ručně nebo [importem CSV](52_Ucetni_denik.md#526-krok-za-krokem-rucni-zapis-ze-sablony-a-import-z-csv). Tato jednoduchá stránka počítá z hrubé mzdy a nenahrazuje import externě vypočteného rozpadu. Seznam toho, co modul neumí, je v [§ 64.8.7](#6487-co-modul-neumi).
 
 ### 64.1.1 Kdy co udělat
 
@@ -152,14 +161,19 @@ firmě.
 Po volbě roku, měsíce a hrubé částky server načte sazby a minima přesně pro daný
 rok. Pokud roční konstanty chybí, výpočet se nesmí tiše provést sazbami jiného roku.
 
-Zjednodušeně platí:
+Od roku 2025 používá rekapitulace stejný výpočet zdravotního pojištění jako
+plné mzdy. Při hrubé mzdě 12 001 Kč za měsíc v roce 2026 vychází běžné měsíční pojistné
+1 621 Kč a pojistné z minima 3 024 Kč. Zaměstnanec tak doplatí 1 403 Kč.
+Doplatek se už samostatně nezaokrouhluje. Historická rekapitulace do roku 2024
+zachovává původní rozdělení se zaokrouhlením doplatku dolů. Uložené měsíce
+se nepřepočítávají.
 
 | Veličina | Výpočet v modulu |
 |---|---|
 | Sociální pojištění zaměstnance | hrubá mzda × roční sazba, zaokrouhleno nahoru na Kč |
-| Zdravotní pojištění zaměstnance | hrubá mzda × roční sazba, zaokrouhleno nahoru na Kč |
+| Zdravotní pojištění zaměstnance | od roku 2025 třetina běžného pojistného zaokrouhlená na celé Kč nahoru |
 | Zdravotní vyměřovací základ | vyšší z hrubé mzdy a zákonného minima daného roku |
-| Doplatek zaměstnance do minima | kladný rozdíl do minima × celková sazba ZP, zaokrouhleno dolů |
+| Doplatek zaměstnance do minima | od roku 2025 rozdíl mezi zaokrouhleným pojistným z minima a zaokrouhleným běžným pojistným, nejméně nula |
 | Zdravotní pojištění zaměstnavatele | doplněk, aby celkový odvod odpovídal sazbě z vyměřovacího základu |
 | Sociální pojištění zaměstnavatele | hrubá mzda × roční sazba, zaokrouhleno nahoru |
 | Základ pro zálohu na daň | hrubá mzda zaokrouhlená do 100 Kč na celé koruny nahoru, nad 100 Kč na celé stokoruny nahoru |
@@ -192,6 +206,11 @@ Potvrzením vznikne zápis k poslednímu dni měsíce:
 | Pojistné hrazené zaměstnavatelem | 524 | 336 |
 | Pojistné sražené zaměstnanci | 331 nebo 366 | 336 |
 | Sražená záloha na daň (po slevách) | 331 nebo 366 | 342 |
+
+Tabulka uvádí základní účty. Rekapitulace používá i firemní
+[podrobné účty pojistného](90_Nastaveni_mezd.md#9071-oddelene-ucty-zamestnancu-spolecniku-a-zamestnavatele),
+pokud jsou nastavené a výpočet obsahuje rozpis sociálního a zdravotního pojištění.
+U staršího výpočtu bez rozpisu zůstává jedna souhrnná částka.
 
 Po srážkách zůstane na účtu 331 (resp. 366) čistá mzda jako závazek. Pokud se odměna
 reálně nevyplácí - typicky u jednatele-společníka, který si ji nechává na účtu
@@ -257,8 +276,9 @@ nevytvoří zápornou daň ani samostatnou pohledávku vůči správci daně. U 
 bonus skutečně vzniká, použijte odborný mzdový výpočet a do účetnictví přenes jeho
 výsledek.
 
-Výběr zaměstnance nemění kontaci zápisu (účty zůstávají stejné), ale jeho slevy ovlivní
-částku sražené zálohy na 342 - a tím i čistou mzdu na 331/366.
+Výběr zaměstnance přebírá také **typ poplatníka**, který určuje kontaci:
+zaměstnanec používá účty 521/331, jednatel-společník 522/366. Slevy ovlivní
+částku sražené zálohy na 342 a čistou mzdu na 331/366.
 
 ### 64.8.5 Roční mzdový list
 

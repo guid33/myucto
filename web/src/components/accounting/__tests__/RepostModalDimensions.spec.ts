@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import type { JournalRepostSource } from '@/api/accounting'
 
 const m = vi.hoisted(() => ({
   plan: {} as Record<string, unknown>,
@@ -46,7 +47,7 @@ vi.mock('@/components/dimensions/DimensionFields.vue', () => ({
   default: { name: 'DimensionFields', props: ['modelValue', 'disabled', 'teleport'], emits: ['update:modelValue'], template: '<div class="fields" />' },
 }))
 vi.mock('@/components/accounting/JournalLinesEditor.vue', () => ({
-  default: { name: 'JournalLinesEditor', props: ['modelValue', 'accounts', 'listId'], setup: () => ({ valid: true }), template: '<div />' },
+  default: { name: 'JournalLinesEditor', props: ['modelValue', 'accounts', 'listId', 'accountsOnly'], setup: () => ({ valid: true }), template: '<div />' },
 }))
 
 import RepostModal from '@/components/accounting/RepostModal.vue'
@@ -60,8 +61,8 @@ function plan(strategy: 'replace' | 'reverse' | 'blocked') {
   }
 }
 
-async function mountModal() {
-  const wrapper = mount(RepostModal, { props: { open: true, source: 'purchase-invoices' as const, docId: 42 } })
+async function mountModal(source: JournalRepostSource = 'purchase-invoices') {
+  const wrapper = mount(RepostModal, { props: { open: true, source, docId: 42 } })
   await flushPromises()
   return wrapper
 }
@@ -106,6 +107,41 @@ describe('RepostModal — dimenze dokladu', () => {
     expect(wrapper.emitted('reposted')).toBeUndefined()
   })
 
+  it('náhled přes víc zápisů (opravný zápis dvojice) uvede u řádku číslo zápisu', async () => {
+    m.plan = plan('blocked')
+    const line = (id: number, entry_id: number) => ({ id, entry_id, account_code: '518', account_name: 'Služby', side: 'debit', amount: 100, dimensions: { 1: 7 } })
+    const result = { header: { 1: 7 }, items: {}, restamp: { lines: 2, needs_repost: false, locked: true }, refused: false }
+    m.previewDocument.mockResolvedValue({ ...result, lines: [line(1, 9), line(2, 14)] })
+    const wrapper = await mountModal()
+    await changeDimension(wrapper)
+    expect(wrapper.findAll('[data-test="repost-preview-entry"]').map(e => e.text())).toEqual(['#9', '#14'])
+
+    m.previewDocument.mockResolvedValue({ ...result, lines: [line(1, 9), line(3, 9)] })
+    wrapper.findComponent({ name: 'DimensionFields' }).vm.$emit('update:modelValue', { 1: 8 })
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="repost-preview-entry"]')).toHaveLength(0)
+  })
+
+  it('po chybě náhledu čekají oba způsoby uložení na úspěšné opakování', async () => {
+    m.plan = plan('replace')
+    m.previewDocument.mockRejectedValueOnce({ response: { status: 409, data: { error: { message: 'Změněná data' } } } })
+    const wrapper = await mountModal()
+    await changeDimension(wrapper)
+    const dimensions = wrapper.get('[data-test="repost-save-dimensions"]')
+    const submit = wrapper.get('[data-test="repost-submit"]')
+    expect(dimensions.attributes('disabled')).toBeDefined()
+    expect(submit.attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('Změněná data')
+    await wrapper.get('[data-test="repost-preview-retry"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+    expect(dimensions.attributes('disabled')).toBeUndefined()
+    expect(submit.attributes('disabled')).toBeUndefined()
+    expect(m.saveDocument).not.toHaveBeenCalled()
+    expect(m.repost).not.toHaveBeenCalled()
+  })
+
   it('odmítnuté rozdělení řádku zablokuje uložení a ukáže důvod', async () => {
     m.plan = plan('blocked')
     m.previewDocument.mockResolvedValue({ header: { 1: 7 }, items: {}, restamp: { lines: 0, needs_repost: true, locked: true }, refused: true, lines: [] })
@@ -129,6 +165,22 @@ describe('RepostModal — dimenze dokladu', () => {
       dimensions: { header: { 1: 7 } },
     }))
     expect(m.saveDocument).not.toHaveBeenCalled()
+  })
+
+  it('u pokladního dokladu odešle dimenze s neměnnými částkami bez změny popisu', async () => {
+    m.plan = plan('replace')
+    const wrapper = await mountModal('cash-documents')
+    expect(wrapper.findComponent({ name: 'JournalLinesEditor' }).props('accountsOnly')).toBe(true)
+    expect(wrapper.get('[data-test="repost-submit"]').attributes('disabled')).toBeDefined()
+    await changeDimension(wrapper)
+    expect(wrapper.find('[data-test="repost-save-dimensions"]').exists()).toBe(false)
+    await wrapper.get('[data-test="repost-submit"]').trigger('click')
+    await flushPromises()
+    expect(m.repost).toHaveBeenCalledWith('cash-documents', 42, expect.objectContaining({
+      dimensions: { header: { 1: 7 } },
+      lines: expect.arrayContaining([expect.objectContaining({ amount: 100 })]),
+    }))
+    expect(m.repost.mock.calls[0][2]).not.toHaveProperty('description')
   })
 
   it('beze změny dimenzí přeúčtování dimenze neposílá', async () => {

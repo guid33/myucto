@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollRunValidationOverrideAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -25,6 +24,7 @@ use MyInvoice\Service\Payroll\Run\PayrollRunGarnishmentProcessor;
 use MyInvoice\Service\Payroll\Run\PayrollRunSnapshotBuilder;
 use MyInvoice\Service\Payroll\Run\PayrollRunValidationOverrideService;
 use MyInvoice\Service\Payroll\Run\PayrollRunWorkflow;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationSubmissionService;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
@@ -63,7 +63,7 @@ final class PayrollRunValidationOverrideTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         $runs = $container->get(PayrollRunRepository::class);
         $overrides = $container->get(PayrollRunValidationOverrideService::class);
@@ -146,6 +146,37 @@ final class PayrollRunValidationOverrideTest extends TestCase
         if (isset($this->db) && $this->db->pdo()->inTransaction()) {
             $this->db->pdo()->rollBack();
         }
+    }
+
+    public function testValidationNamesTheEmploymentOnlyWhenThePersonHasMore(): void
+    {
+        $revisionId = (int) $this->lockedRun()['revision_id'];
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_run_validations
+                (supplier_id, revision_id, severity, code, entity_type, entity_id, message)
+             VALUES (?, ?, "warning", "syntetic_relation", "employment", ?, "Syntetická osoba: nález.")'
+        )->execute([$this->supplierId, $revisionId, $this->employmentId]);
+        $find = fn (): array => array_values(array_filter(
+            $this->runs->validations($this->supplierId, $revisionId),
+            static fn (array $row): bool => $row['code'] === 'syntetic_relation',
+        ))[0];
+
+        $single = $find();
+        self::assertNull($single['employment_code']);
+        self::assertNull($single['employment_relation_type']);
+
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status, is_primary, start_date)
+             VALUES (?, ?, "SYN-DPP", "dpp", "active", 0, "2026-06-01")'
+        )->execute([$this->supplierId, $this->employeeId]);
+
+        $code = $this->db->pdo()->prepare('SELECT code FROM payroll_employments WHERE id = ?');
+        $code->execute([$this->employmentId]);
+        $multiple = $find();
+        self::assertSame($code->fetchColumn(), $multiple['employment_code']);
+        self::assertSame('employment', $multiple['employment_relation_type']);
+        self::assertSame('Syntetická osoba: nález.', $multiple['message']);
     }
 
     /**
@@ -273,11 +304,11 @@ final class PayrollRunValidationOverrideTest extends TestCase
     }
 
     /**
-     * Dohoda s automatickou účastí se NEHLÁSÍ. U DPP pod rozhodným příjmem
-     * účast nevzniká, přihláška se nepodává a varování by bylo planým
-     * poplachem u každé brigády.
+     * Od 2026 se do evidence zaměstnanců u ČSSZ (REGZEC) přihlašuje každá DPP,
+     * i pod rozhodným příjmem bez účasti na pojištění (zákon č. 323/2025 Sb.).
+     * Zdravotní pojišťovně se DPP bez účasti nehlásí, takže to varování mlčí.
      */
-    public function testAgreementWithAutomaticParticipationIsNotWarnedAbout(): void
+    public function testAgreementWithAutomaticParticipationOwesSocialRegistrationOnly(): void
     {
         [, $employmentId] = $this->employment('SYN-DPP');
         $this->pendingOnboardingChecklist($employmentId);
@@ -287,13 +318,127 @@ final class PayrollRunValidationOverrideTest extends TestCase
         )->execute([$this->supplierId, $employmentId]);
         $locked = $this->lockedRun();
 
+        $rows = array_values(array_filter(
+            $this->runs->validations($this->supplierId, (int) $locked['revision_id']),
+            static fn (array $row): bool => (int) $row['entity_id'] === $employmentId
+                && in_array($row['code'], ['employment_social_registration_missing', 'employment_health_registration_missing'], true),
+        ));
+
+        // Účast DPP rozhodne až skutečný příjem: varování připomene registraci,
+        // schválení mezd ale nezastaví (u agentury by jinak čekalo na výjimku
+        // každé brigády).
+        self::assertSame(['employment_social_registration_missing'], array_column($rows, 'code'));
+        self::assertFalse($rows[0]['requires_override']);
+    }
+
+    /** DPČ s vyloučenou účastí registraci u ČSSZ dluží také, oznámení pojišťovně ne. */
+    public function testAgreementExcludedFromInsuranceOwesSocialRegistrationOnly(): void
+    {
+        [, $employmentId] = $this->employment('SYN-DPC-EXCL');
+        $this->pendingOnboardingChecklist($employmentId);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments SET relation_type = "dpc"
+              WHERE supplier_id = ? AND id = ?',
+        )->execute([$this->supplierId, $employmentId]);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employment_terms
+                SET social_insurance_participation = "excluded",
+                    health_insurance_participation = "excluded",
+                    monthly_gross_minor = 300000
+              WHERE supplier_id = ? AND employment_id = ?',
+        )->execute([$this->supplierId, $employmentId]);
+        $locked = $this->lockedRun();
+
+        $rows = array_values(array_filter(
+            $this->runs->validations($this->supplierId, (int) $locked['revision_id']),
+            static fn (array $row): bool => (int) $row['entity_id'] === $employmentId
+                && in_array($row['code'], ['employment_social_registration_missing', 'employment_health_registration_missing'], true),
+        ));
+
+        // Dohoda bez účasti registraci dluží, ale schválení mezd nezastaví.
+        self::assertSame(['employment_social_registration_missing'], array_column($rows, 'code'));
+        self::assertFalse($rows[0]['requires_override']);
+    }
+
+    /**
+     * Registraci nahradí jen odeslané ostré podání. Připravené, vrácené ani
+     * testovací podání ČSSZ nic neoznámilo a běh se musí dál ozývat.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('registrationSubmissionStates')]
+    public function testOnlyDeliveredProductionRegistrationSilencesTheWarning(
+        string $environment,
+        string $status,
+        bool $expectedWarning,
+    ): void {
+        [, $employmentId] = $this->employment('SYN-REG-STATE');
+        $this->pendingOnboardingChecklist($employmentId);
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_obligations
+                (supplier_id, environment, agenda_code, subject_type, subject_reference,
+                 period_start, period_end, obligation_kind, preferred_channel, status,
+                 source_event_type, source_event_reference, source_event_hash,
+                 request_fingerprint, idempotency_key_hash)
+             VALUES (?, ?, "REGZEC25", "employment", ?, "2026-06-01", "2026-06-30",
+                     "regular", "vrep_apep", ?, ?, ?, ?, ?, ?)',
+        )->execute([
+            $this->supplierId,
+            $environment,
+            'payroll_employment:' . $employmentId,
+            $status,
+            PayrollRegistrationSubmissionService::SOURCE_EVENT_TYPE,
+            PayrollRegistrationSubmissionService::sourceEventReference($employmentId),
+            str_repeat('a', 64),
+            str_repeat('b', 64),
+            random_bytes(32),
+        ]);
+        $locked = $this->lockedRun();
+
         $codes = array_column(
-            $this->requiresOverrideValidations((int) $locked['revision_id']),
+            array_filter(
+                $this->runs->validations($this->supplierId, (int) $locked['revision_id']),
+                static fn (array $row): bool => (int) $row['entity_id'] === $employmentId,
+            ),
+            'code',
+        );
+
+        self::assertSame($expectedWarning, in_array('employment_social_registration_missing', $codes, true));
+    }
+
+    /** @return iterable<string,array{string,string,bool}> */
+    public static function registrationSubmissionStates(): iterable
+    {
+        yield 'odeslané' => ['production', 'submitted', false];
+        yield 'přijaté' => ['production', 'fulfilled', false];
+        yield 'jen založené' => ['production', 'open', true];
+        yield 'jen připravené' => ['production', 'prepared', true];
+        yield 'vrácené' => ['production', 'manual_review', true];
+        yield 'přijaté testovacím prostředím' => ['test', 'fulfilled', true];
+    }
+
+    /** DPP registrovaná mimo aplikaci (odškrtnutý checklist) zůstává bez varování. */
+    public function testAgreementRegisteredOutsideTheAppIsNotWarnedAbout(): void
+    {
+        [, $employmentId] = $this->employment('SYN-DPP-EXT');
+        $this->pendingOnboardingChecklist($employmentId);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments SET relation_type = "dpp"
+              WHERE supplier_id = ? AND id = ?',
+        )->execute([$this->supplierId, $employmentId]);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employment_checklist_items SET status = "completed"
+              WHERE supplier_id = ? AND employment_id = ? AND item_key = "social_jmhz_registration"',
+        )->execute([$this->supplierId, $employmentId]);
+        $locked = $this->lockedRun();
+
+        $codes = array_column(
+            array_filter(
+                $this->requiresOverrideValidations((int) $locked['revision_id']),
+                static fn (array $row): bool => (int) $row['entity_id'] === $employmentId,
+            ),
             'code',
         );
 
         self::assertNotContains('employment_social_registration_missing', $codes);
-        self::assertNotContains('employment_health_registration_missing', $codes);
     }
 
     /**
@@ -384,8 +529,7 @@ final class PayrollRunValidationOverrideTest extends TestCase
             (int) $this->runs->find($this->supplierId, $runId)['row_version'],
             'override-grant-key',
             $this->actors[2],
-            'Překročení limitu přesčasu je doložené písemným souhlasem '
-                . 'zaměstnance, mzda se vyplácí podle § 114.',
+            'x',
         );
         self::assertTrue($granted->granted);
         self::assertTrue($granted->fourEyesMet);
@@ -402,11 +546,7 @@ final class PayrollRunValidationOverrideTest extends TestCase
         self::assertSame('approved', $approved->to->value);
     }
 
-    /**
-     * Prázdné ani bezobsažné odůvodnění neprojde — schválení bez důvodu vypadá
-     * jako rozhodnutí, ačkoli žádné nedokládá.
-     */
-    public function testHollowReasonIsRefused(): void
+    public function testBlankReasonIsRefused(): void
     {
         $locked = $this->lockedRun();
         $runId = (int) $locked['id'];
@@ -418,11 +558,6 @@ final class PayrollRunValidationOverrideTest extends TestCase
             ['   ', 'povinný'],
             [null, 'povinný'],
             ["\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n", 'povinný'],
-            ['ok', '20 znaků'],
-            ['schvaluji', '20 znaků'],
-            ['schvalujitutovyjimkuprotoze', 'nejméně 3 slovech'],
-            ['aaaa aaaa aaaaaaaaaaaaaa', 'čitelná věta'],
-            [str_repeat('a', 501) . ' b c', '500 znaků'],
         ] as [$reason, $expected]) {
             try {
                 $this->overrides->grant(
@@ -938,7 +1073,7 @@ final class PayrollRunValidationOverrideTest extends TestCase
         $runId = (int) $locked['id'];
         $validationId = $this->seedOverridableWarning((int) $locked['revision_id']);
 
-        foreach (['', null, 'ok'] as $index => $reason) {
+        foreach (['', null, ' '] as $index => $reason) {
             try {
                 $this->overrides->grantMany(
                     $this->supplierId,

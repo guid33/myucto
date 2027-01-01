@@ -33,6 +33,8 @@ final class CsrfMiddleware implements MiddlewareInterface
         '/api/auth/setup-crpdph-lookup',
         // setup-sample je auth + má CSRF token (po auto-loginu)
         '/api/auth/login',
+        // Bez session a bez cookies; místo CAPTCHA zámek pokusů a limity (PasswordTokenAction).
+        '/api/auth/password-token',
         '/api/auth/webauthn/login/options',
         '/api/auth/webauthn/login/verify',
         '/api/auth/domain-login/start',
@@ -95,6 +97,25 @@ final class CsrfMiddleware implements MiddlewareInterface
             return $handler->handle($request);
         }
 
+        // Návrat přihlášení od Apple: prohlížeč ho POSTuje z appleid.apple.com
+        // (response_mode=form_post), Origin je tedy cizí z principu. Akce nic
+        // nemění a jen přesměruje na GET návrat, kde se ověří state i vazba
+        // na prohlížeč (OidcAction::formCallback).
+        if ($path === '/api/auth/oidc/apple/callback' && $method === 'POST') {
+            return $handler->handle($request);
+        }
+
+        // Výměna hesla za API token z nativní aplikace: bez prohlížeče, tedy bez
+        // Origin, Refereru i cookies, a nic z toho, co kontrola originu chrání
+        // (session prohlížeče), nepoužívá. Prohlížeč Origin u POST posílá vždy,
+        // takže požadavek vyvolaný cizím webem kontrolou dál projde jen se
+        // shodným originem. Hádání hesel brzdí zámek pokusů a limity v akci.
+        if ($path === '/api/auth/password-token' && $method === 'POST'
+            && $request->getHeaderLine('Origin') === ''
+        ) {
+            return $handler->handle($request);
+        }
+
         // Origin / Referer check (i pro exempt routes)
         $domain = $request->getAttribute(TenantDomainMiddleware::ATTR_CONTEXT);
         $appUrl = $domain instanceof TenantDomainContext
@@ -136,9 +157,9 @@ final class CsrfMiddleware implements MiddlewareInterface
         $session = $request->getAttribute(AuthMiddleware::ATTR_SESSION);
         $expectedToken = is_array($session) ? (string) ($session['csrf_token'] ?? '') : '';
         $providedToken = $request->getHeaderLine('X-CSRF-Token');
-        if ($path === '/oauth/authorize' && $providedToken === '') {
+        if (in_array($path, ['/oauth/authorize', '/api/auth/mobile/authorize'], true) && $providedToken === '') {
             parse_str((string) $request->getBody(), $form);
-            $providedToken = (string) ($form['csrf_token'] ?? '');
+            $providedToken = is_string($form['csrf_token'] ?? null) ? $form['csrf_token'] : '';
         }
 
         if ($expectedToken === '' || $providedToken === '' || !hash_equals($expectedToken, $providedToken)) {

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Signing;
 
+use MyInvoice\Http\SupplierGuard;
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -13,6 +15,7 @@ use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\PermissionResolver;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Tenant\CrossSupplierCopyPolicy;
 use MyInvoice\Service\Tenant\SupplierAccessResolver;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -50,7 +53,13 @@ final class CertificateVaultSupplierSharing
         private readonly EpoSigningCredentialRepository $credentials,
         private readonly ActivityLogger $logger,
         private readonly PersonalCertificateVaultService $vault,
+        private readonly Config $config,
     ) {}
+
+    public function allowsCrossSupplierSharing(): bool
+    {
+        return CrossSupplierCopyPolicy::allows($this->config);
+    }
 
     /**
      * Nahradí starý certifikát novým ve všech firmách, kam hromadná akce dosáhne,
@@ -83,6 +92,9 @@ final class CertificateVaultSupplierSharing
         int $sourceSupplierId,
         ?string $ip = null,
     ): ?array {
+        if (!$this->allowsCrossSupplierSharing()) {
+            return [];
+        }
         if ($credentialId === $replacedCredentialId) {
             throw new \InvalidArgumentException('Certifikát nelze nahradit sám sebou.');
         }
@@ -105,7 +117,9 @@ final class CertificateVaultSupplierSharing
             $pdo->beginTransaction();
         }
         try {
-            foreach ($this->candidateSuppliers($request, $ownerUserId) as $supplier) {
+            $candidates = $this->candidateSuppliers($request, $ownerUserId);
+            $this->supplierAccess->preloadSupplierIds(array_column($candidates, 'supplier_id'));
+            foreach ($candidates as $supplier) {
                 $supplierId = $supplier['supplier_id'];
                 $permitted = $this->permittedFor($request, $supplierId);
                 if ($permitted === null) {
@@ -304,6 +318,9 @@ final class CertificateVaultSupplierSharing
         bool $onlyWithoutValidCertificate,
         ?string $ip = null,
     ): ?array {
+        if (!$this->allowsCrossSupplierSharing()) {
+            return [];
+        }
         $credential = $this->credentials->findOwned($credentialId, $ownerUserId);
         if ($credential === null) {
             return null;
@@ -317,7 +334,9 @@ final class CertificateVaultSupplierSharing
             $pdo->beginTransaction();
         }
         try {
-            foreach ($this->candidateSuppliers($request, $ownerUserId) as $membership) {
+            $candidates = $this->candidateSuppliers($request, $ownerUserId);
+            $this->supplierAccess->preloadSupplierIds(array_column($candidates, 'supplier_id'));
+            foreach ($candidates as $membership) {
                 $supplierId = $membership['supplier_id'];
                 if ($supplierId === $sourceSupplierId) {
                     continue;
@@ -402,6 +421,9 @@ final class CertificateVaultSupplierSharing
         int $supplierId,
         ?string $ip = null,
     ): ?string {
+        if (!$this->allowsCrossSupplierSharing()) {
+            return self::STATUS_SKIPPED_NO_PERMISSION;
+        }
         $credential = $this->credentials->findOwned($credentialId, $ownerUserId);
         if ($credential === null) {
             return null;
@@ -433,11 +455,32 @@ final class CertificateVaultSupplierSharing
     }
 
     /** @return list<array{supplier_id:int,name:string}> */
-    private function candidateSuppliers(Request $request, int $ownerUserId): array
+    /**
+     * @param bool $allForSuperadmin superadmin dostane všechny firmy instalace i tehdy, když je
+     *        členem jen některých (správa sdílených přístupů k datovým schránkám). Certifikáty
+     *        v trezoru zůstávají záměrně omezené na členství.
+     */
+    public function permittedSuppliers(Request $request, int $ownerUserId, AccessLevel $level, bool $allForSuperadmin = false): array
+    {
+        $candidates = $this->candidateSuppliers($request, $ownerUserId, $allForSuperadmin);
+        if (!$this->allowsCrossSupplierSharing()) {
+            $currentId = SupplierGuard::currentId($request);
+            $candidates = array_values(array_filter($candidates, static fn (array $candidate): bool => $candidate['supplier_id'] === $currentId));
+        }
+        $this->supplierAccess->preloadSupplierIds(array_column($candidates, 'supplier_id'));
+
+        return array_values(array_filter(
+            $candidates,
+            fn (array $supplier): bool => $this->permittedFor($request, $supplier['supplier_id'], $level) === true,
+        ));
+    }
+
+    /** @return list<array{supplier_id:int,name:string}> */
+    private function candidateSuppliers(Request $request, int $ownerUserId, bool $allForSuperadmin = false): array
     {
         $memberships = $this->memberships->listForUser($ownerUserId);
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
-        if ($memberships !== [] || ($user['is_superadmin'] ?? false) !== true) {
+        if (($memberships !== [] && !$allForSuperadmin) || ($user['is_superadmin'] ?? false) !== true) {
             return $memberships;
         }
 
@@ -455,8 +498,11 @@ final class CertificateVaultSupplierSharing
      * true = smí, false = je členem, ale chybí mu oprávnění, null = firma
      * v tomhle kontextu vůbec není dosažitelná (a nemá se ani jmenovat).
      */
-    public function permittedFor(Request $request, int $supplierId): ?bool
-    {
+    public function permittedFor(
+        Request $request,
+        int $supplierId,
+        AccessLevel $level = AccessLevel::WRITE,
+    ): ?bool {
         $scoped = $request
             ->withHeader(SupplierScopeMiddleware::HEADER_NAME, (string) $supplierId)
             ->withQueryParams([]);
@@ -471,6 +517,6 @@ final class CertificateVaultSupplierSharing
 
         return $role->isActive
             && !$role->isClientType()
-            && RequestAuthorization::allows($scoped, 'settings.signing', AccessLevel::WRITE);
+            && RequestAuthorization::allows($scoped, 'settings.signing', $level);
     }
 }

@@ -16,6 +16,7 @@ use MyInvoice\Service\Mcp\NodeBridge;
 use MyInvoice\Service\Tenant\TenantDomainContext;
 use MyInvoice\Service\Update\VersionService;
 use Psr\Log\LoggerInterface;
+use MyInvoice\Service\Tenant\SupplierAccessResolver;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -29,6 +30,9 @@ final class HostedMcpEndpointAction
         private readonly Connection $db,
         private readonly UserSupplierRepository $memberships,
         private readonly ?\MyInvoice\Service\Mcp\ClientMcpToolPolicy $clientTools = null,
+        private readonly ?\MyInvoice\Service\Mcp\StaffMcpToolPolicy $staffTools = null,
+        private readonly ?SupplierAccessResolver $supplierAccess = null,
+        private readonly ?\MyInvoice\Service\Mcp\McpInstanceToolFilter $instanceTools = null,
     ) {}
 
     public function handle(Request $request, Response $response): Response
@@ -77,7 +81,10 @@ final class HostedMcpEndpointAction
         $input = [
             'scope' => $scope,
             'mcpResource' => $token['mcp_resource'] ?? null,
-            'allowedTools' => $custom ? ($this->clientTools?->allowed($request) ?? []) : null,
+            // Interní role dostane v nabídce jen nástroje použitelné aspoň v jedné její firmě;
+            // přímé volání posoudí call() pro jediný nástroj.
+            'allowedTools' => !empty($token['mcp_client_surface']) ? ($this->clientTools?->allowed($request) ?? [])
+                : ($method === 'tools/list' ? $this->staffTools?->allowed($request) : null),
             'token' => substr($request->getHeaderLine('Authorization'), 7),
             'boundSupplierId' => ($token['supplier_id'] ?? null) !== null ? (int) $token['supplier_id'] : null,
             'lockedSupplierId' => $domain instanceof TenantDomainContext && $domain->locksSupplier()
@@ -127,6 +134,10 @@ final class HostedMcpEndpointAction
         if (!isset($result['tools']) || !is_array($result['tools'])) {
             throw new \InvalidArgumentException('Neplatný kurzor seznamu nástrojů.');
         }
+        if ($this->instanceTools !== null && $this->instanceTools->unavailable() !== []) {
+            $result['tools'] = array_values(array_filter($result['tools'],
+                fn (mixed $tool): bool => $this->instanceTools->allows((string) (is_array($tool) ? ($tool['name'] ?? '') : ($tool->name ?? '')))));
+        }
         return $result;
     }
 
@@ -139,10 +150,16 @@ final class HostedMcpEndpointAction
         if (!is_array($arguments)) {
             throw new \InvalidArgumentException('Neplatné argumenty nástroje.');
         }
+        // Lokální obsluha list_suppliers musí projít stejnou politikou jako nástroje volané přes Node.
+        if (($this->instanceTools !== null && !$this->instanceTools->allows($params['name']))
+            || ($input['allowedTools'] !== null ? !in_array($params['name'], $input['allowedTools'], true)
+                : $this->staffTools !== null && !$this->staffTools->allows($request, $params['name']))) {
+            return ['content' => [['type' => 'text', 'text' => 'Pro tento nástroj nemáte oprávnění.']], 'isError' => true];
+        }
         if ($params['name'] === 'list_suppliers') {
             return $this->listAccessibleSuppliers($request, $input['boundSupplierId']);
         }
-        if ($input['boundSupplierId'] === null && $params['name'] !== 'whoami') {
+        if ($input['boundSupplierId'] === null && !in_array($params['name'], ['whoami', 'license_usage'], true)) {
             $supplierId = $arguments['supplier_id'] ?? null;
             if (!is_int($supplierId) || $supplierId < 1 || !in_array(
                 $supplierId, array_column($this->accessibleSuppliers($request, null), 'id'), true,
@@ -191,7 +208,10 @@ final class HostedMcpEndpointAction
                 $companies[] = ['id' => (int) $row['supplier_id'], 'name' => (string) $row['name']];
             }
         }
-        return $companies;
+        $ids = $this->supplierAccess?->filterAllowedSupplierIds($request, array_column($companies, 'id'));
+        return $ids === null ? $companies : array_values(array_filter(
+            $companies, static fn (array $company): bool => in_array($company['id'], $ids, true),
+        ));
     }
 
     private function supplierListResult(array $companies): array

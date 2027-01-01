@@ -9,6 +9,7 @@ use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Repository\TaxReturnRepository;
 use MyInvoice\Service\Tax\Return\{TaxLossPeriodProof, TaxLossService, TaxReturnService, TaxReturnException};
 use MyInvoice\Tests\Integration\Tax\DppoFinalSnapshotAuditTest;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class TaxReturnLossAllocationTest extends TestCase
@@ -31,6 +32,24 @@ final class TaxReturnLossAllocationTest extends TestCase
     protected function tearDown(): void
     {
         (new \ReflectionMethod($this->fixture, 'tearDown'))->invoke($this->fixture);
+    }
+
+    public function testNonprofitLossAppendixLoadsOutsideFinalizationTransaction(): void
+    {
+        $db = Connection::withoutSharedTestConnection(static fn (): Connection =>
+            \MyInvoice\Bootstrap::buildContainer()->get(Connection::class));
+        $losses = new TaxLossService($db, new TaxConstantsRepository($db));
+        $period = ['starts_on' => '2026-01-01', 'ends_on' => '2026-12-31'];
+        self::assertFalse($db->pdo()->inTransaction());
+        $preview = $losses->dppoAppendixCard($this->supplierId, 2026, $period, 0, 0);
+        self::assertSame([], $preview['rows']);
+        self::assertFalse($db->pdo()->inTransaction());
+        $db->pdo()->beginTransaction();
+        try {
+            self::assertSame($preview, $losses->dppoAppendixCard($this->supplierId, 2026, $period, 0, 0));
+        } finally {
+            $db->pdo()->rollBack();
+        }
     }
 
     public function testNative500FinalizationRejectsUnallocatedLossBeforeSnapshotOrLedgerWrites(): void
@@ -149,18 +168,95 @@ final class TaxReturnLossAllocationTest extends TestCase
         self::assertSame('final', $this->finish($this->draft(0))['return']['status']);
     }
 
+    /** Nová firma: zkrácený první rok končící 31. 12. je jedno zdaňovací období, jeho ztrátu lze uplatnit. */
+    public function testLossOfShortFirstYearOfNewCompanyIsApplied(): void
+    {
+        (new \MyInvoice\Repository\AccountingPeriodRepository($this->db))->create($this->supplierId, 2048, '2048-08-20', '2048-12-31');
+        $this->losses()->registerOpeningLoss($this->supplierId, 'po', 2048, 100000);
+        self::assertSame('final', $this->finish($this->draft(80000))['return']['status']);
+        self::assertSame([80000.0], array_map(static fn (array $row): float => (float) $row['amount'], $this->applications()));
+    }
+
+    /** @return iterable<string,array{0:list<string>,1:list<string>}> první období firmy (označení 2048) a období 2049 */
+    public static function firstPeriods(): iterable
+    {
+        yield 'zkrácené před hospodářským rokem od března' => [['2048-10-05', '2049-02-28'], ['2049-03-01', '2050-02-28']];
+        yield 'začátek až v roce po označení' => [['2049-01-05', '2049-01-31'], ['2049-02-01', '2050-01-31']];
+        yield 'prodloužené do konce dalšího roku' => [['2047-11-10', '2048-12-31'], ['2049-01-01', '2049-12-31']];
+    }
+
+    /**
+     * Ztráta prvního období firmy jde odečíst v dalším zdaňovacím období, i když první období není kalendářní rok.
+     *
+     * @param list<string> $first
+     * @param list<string> $next
+     */
+    #[DataProvider('firstPeriods')]
+    public function testLossOfFirstPeriodOfAnyShapeIsApplied(array $first, array $next): void
+    {
+        (new \MyInvoice\Repository\AccountingPeriodRepository($this->db))->create($this->supplierId, 2048, ...$first);
+        $this->db->pdo()->prepare('UPDATE accounting_periods SET starts_on=?,ends_on=? WHERE supplier_id=? AND fiscal_year=2049')->execute([...$next, $this->supplierId]);
+        $this->losses()->registerOpeningLoss($this->supplierId, 'po', 2048, 100000);
+        self::assertSame('final', $this->finish($this->draft(80000))['return']['status']);
+        self::assertSame([2048 => '80000.00'], $this->amounts());
+    }
+
+    /**
+     * § 34 odst. 1 ZDP počítá zdaňovací období. Období 1. 7. - 31. 12. 2048 před návratem na kalendářní rok jím není
+     * (§ 38ma odst. 1 písm. c)): ztráta z 2043 je v roce 2049 v páté lhůtě, ztráta z 2042 po ní.
+     * V přiznání za období 2048 jde ztrátu z 2043 odečíst taky, lhůtu to nezkracuje (pokyn GFŘ D-59 k § 34 odst. 1).
+     */
+    public function testPeriodBeforeReturnToCalendarYearIsNotCountedForLosses(): void
+    {
+        $periods = new \MyInvoice\Repository\AccountingPeriodRepository($this->db);
+        $periods->create($this->supplierId, 2047, '2047-07-01', '2048-06-30');
+        $periods->create($this->supplierId, 2048, '2048-07-01', '2048-12-31');
+        foreach ([2042 => 10000, 2043 => 20000, 2048 => 30000] as $year => $amount) $this->losses()->registerOpeningLoss($this->supplierId, 'po', $year, $amount);
+
+        $card = $this->losses()->card($this->supplierId, 2049, 'po');
+        self::assertSame(50000.0, $card['available_total']);
+        self::assertSame([2042 => 2047, 2043 => 2049, 2048 => 2053], array_column($card['losses'], 'expires_year', 'origin_year'));
+        self::assertSame(20000.0, $this->losses()->card($this->supplierId, 2048, 'po')['available_total']);
+
+        $final = $this->finish($this->draft(50000));
+        self::assertSame([2043 => '20000.00', 2048 => '30000.00'], $this->amounts());
+        self::assertSame(50000, (int) $final['computed']['summary']['loss_applied']);
+        $appendix = $this->losses()->dppoLedgerAppendixCard($this->supplierId, 2049, ['starts_on' => '2049-01-01', 'ends_on' => '2049-12-31'], 50000, 0);
+        self::assertSame(['2048-07-01', '2043-01-01'], array_column($appendix['rows'], 'starts_on'));
+    }
+
+    /** Ztráta starší než zkrácené první období v aplikaci: firma už existovala, počet zdaňovacích období doložený není. */
+    public function testShortFirstPeriodDoesNotProveOlderLoss(): void
+    {
+        (new \MyInvoice\Repository\AccountingPeriodRepository($this->db))->create($this->supplierId, 2048, '2048-08-20', '2048-12-31');
+        $this->losses()->registerOpeningLoss($this->supplierId, 'po', 2047, 100000);
+        $draft = $this->draft(80000);
+        try { $this->finish($draft); self::fail('Older loss must stay blocked.'); }
+        catch (TaxReturnException $e) { self::assertSame('loss_allocation_period_unsupported', $e->errorCode); }
+        self::assertSame([], $this->applications());
+    }
+
     public function testMissingIntermediatePeriodProofCannotBecomeAStatutoryYearWindow(): void
     {
         $this->losses()->registerOpeningLoss($this->supplierId, 'po', 2046, 100000);
+        // Mezera UVNITŘ vedení účetnictví v MyÚčtu (2047 a 2049 bez 2048) dál blokuje.
+        (new \MyInvoice\Repository\AccountingPeriodRepository($this->db))->create($this->supplierId, 2047, '2047-01-01', '2047-12-31');
         $draft = $this->draft(80000);
         try { $this->finish($draft); self::fail('Missing intermediate period evidence is unsupported.'); }
         catch (TaxReturnException $e) { self::assertSame('loss_allocation_period_unsupported', $e->errorCode); }
         self::assertSame([], $this->applications());
     }
 
-    public function testFiscalReturnWithoutLossDeductionDoesNotEnterUnsupportedAllocationPath(): void
+    /** Hospodářský rok 7/2048 – 6/2049: konstanty platí z roku prvního dne. */
+    private function fiscalYearPeriod(): void
     {
         $this->db->pdo()->prepare("UPDATE accounting_periods SET starts_on='2048-07-01',ends_on='2049-06-30' WHERE supplier_id=? AND fiscal_year=2049")->execute([$this->supplierId]);
+        $this->db->pdo()->exec('INSERT INTO tax_constants (year, data) SELECT 2048, data FROM tax_constants WHERE year = 2049 ON DUPLICATE KEY UPDATE data = VALUES(data)');
+    }
+
+    public function testFiscalReturnWithoutLossDeductionDoesNotEnterUnsupportedAllocationPath(): void
+    {
+        $this->fiscalYearPeriod();
         $final = $this->finish($this->draft(0));
         self::assertSame('final', $final['return']['status']);
         self::assertSame([], $this->applications());
@@ -168,7 +264,7 @@ final class TaxReturnLossAllocationTest extends TestCase
 
     public function testNative500FiscalYearLossReplacementAndReopenKeepLegacyUnknownPeriodProof(): void
     {
-        $this->db->pdo()->prepare("UPDATE accounting_periods SET starts_on='2048-07-01',ends_on='2049-06-30' WHERE supplier_id=? AND fiscal_year=2049")->execute([$this->supplierId]);
+        $this->fiscalYearPeriod();
         (new \ReflectionMethod($this->fixture,'postEntry'))->invoke($this->fixture,'2049-06-01',[['518','debit',2000000],['321','credit',2000000]]);
         $draft=$this->returns->getReturn($this->supplierId,2049,'po',$this->userId);self::assertLessThan(0,$draft['computed']['summary']['base']);
         $this->returns->finalize($this->supplierId,2049,'po',$draft['return']['row_version'],$this->userId);
@@ -187,14 +283,17 @@ final class TaxReturnLossAllocationTest extends TestCase
         self::assertSame($before, $this->state());
     }
 
-    public function testImportedOriginWithoutHistoricalPeriodProofReturnsTypedUnsupported(): void
+    /**
+     * Ztráta z převzatého podaného přiznání za rok před vedením účetnictví v MyÚčtu: období
+     * dokládá samo podání, takže ji přiznání uplatní (dřív `loss_allocation_period_unsupported`
+     * a migrovaná firma ztrátu uplatnit nemohla).
+     */
+    public function testImportedOriginBeforeFirstPeriodIsAppliedFromFiling(): void
     {
         $source = (new TaxReturnRepository($this->db))->create($this->supplierId, 2048, 'po', ['filed_source' => ['forma' => 'B', 'period_to' => '2048-12-31', 'file_sha1' => str_repeat('a', 40)]], $this->userId);
         $this->losses()->reconcileFinalize($this->supplierId, 'po', 2048, 100000, 0, (int) $source['id']);
-        $draft = $this->draft(80000); $before = $this->state();
-        try { $this->finish($draft); self::fail('Imported year-only loss does not prove its original taxable period.'); }
-        catch (TaxReturnException $e) { self::assertSame('loss_allocation_period_unsupported', $e->errorCode); }
-        self::assertSame($before, $this->state());
+        $this->finish($this->draft(80000));
+        self::assertSame([2048 => '80000.00'], $this->amounts());
     }
 
     public function testFutureApplicationDoesNotRewriteHistoricalDppoAppendixCard(): void

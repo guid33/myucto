@@ -5,10 +5,13 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollTimeAction;
-use MyInvoice\Bootstrap;
+use MyInvoice\Action\Payroll\PayrollImportedHoursAction;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
+use MyInvoice\Repository\Payroll\PayrollTimeRepository;
+use MyInvoice\Security\AccessLevel;
+use MyInvoice\Security\EffectiveRole;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -25,6 +28,7 @@ final class PayrollTimeApiTest extends TestCase
 
     private Connection $db;
     private PayrollTimeAction $action;
+    private PayrollImportedHoursAction $conversionAction;
     private int $supplierId;
     private int $otherSupplierId;
     private int $employmentId;
@@ -32,9 +36,10 @@ final class PayrollTimeApiTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->db = $container->get(Connection::class);
         $this->action = $container->get(PayrollTimeAction::class);
+        $this->conversionAction = $container->get(PayrollImportedHoursAction::class);
         foreach ([
             'payroll_work_calendars',
             'payroll_shifts',
@@ -100,6 +105,83 @@ final class PayrollTimeApiTest extends TestCase
         if (isset($this->db)) {
             $this->db->close();
         }
+    }
+
+    public function testManualSummaryCanPersistVersionTenJmhzWithoutInventedDays(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, weekly_hours, workload_basis_points, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", 40, 10000, "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $calendar = $this->action->calendar($this->request('PUT', '/api/payroll/time/calendars/' . $this->employmentId)
+            ->withParsedBody($this->calendarPayload()), new Response(), ['employmentId' => (string) $this->employmentId]);
+        self::assertSame(201, $calendar->getStatusCode(), (string) $calendar->getBody());
+        $saved = $this->action->saveManualSummary($this->request('POST', '/api/payroll/time/months/2026-05/manual-summary')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => 0, 'reason' => 'Syntetický ruční podklad JMHZ', 'replace_source' => false,
+            'segments' => [['date_from' => '2026-05-01', 'date_to' => '2026-05-31', 'worked_duration_units' => 480000,
+                'overtime_duration_units' => null, 'worked_days' => null]],
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $overview = $this->action->month($this->request('GET', '/api/payroll/time/month')->withQueryParams([
+            'period' => '2026-05', 'employment_id' => $this->employmentId,
+        ]), new Response());
+        $preview = $this->json($overview)['items'][0]['jmhz_work_summary']['preview'];
+        self::assertSame('jmhz-work-month.v10', $preview['derivation_version']);
+        $approved = $this->action->approve($this->request('POST', '/api/payroll/time/months/2026-05/approve')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => $this->json($saved)['month']['row_version'],
+            'jmhz_work_summary' => ['unworked_hours_occurred' => false, 'work_obstacles_occurred' => false]
+                + $preview['suggestions'] + ['source_snapshot_sha256' => $preview['source_snapshot_sha256']],
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
+        $statement = $this->db->pdo()->prepare('SELECT derivation_version, worked_millihours, worked_days, overtime_millihours FROM payroll_jmhz_work_month_revisions WHERE supplier_id = ? AND employment_id = ?');
+        $statement->execute([$this->supplierId, $this->employmentId]);
+        $revision = $statement->fetch(PDO::FETCH_ASSOC);
+        self::assertSame('jmhz-work-month.v10', $revision['derivation_version']);
+        self::assertSame(160000, (int) $revision['worked_millihours']);
+        self::assertNull($revision['worked_days']);
+        self::assertNull($revision['overtime_millihours']);
+    }
+
+    /**
+     * Schválení docházky nového hodinového vztahu založí chybějící
+     * pravděpodobný výdělek za čtvrtletí ze sjednané sazby (rozhodnutí
+     * maintainera 11/2026), aby příplatek za noc nebo víkend nečekal na
+     * ruční zadání průměru.
+     */
+    public function testApprovingTimeMonthCreatesProbableEarningFromRate(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare('UPDATE payroll_employments SET start_date = "2026-04-01" WHERE supplier_id = ? AND id = ?')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $pdo->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, weekly_hours, workload_basis_points, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-04-01", "2026-04-01", 40, 10000, "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $calendar = $this->action->calendar($this->request('PUT', '/api/payroll/time/calendars/' . $this->employmentId)
+            ->withParsedBody([...$this->calendarPayload(), 'valid_from' => '2026-04-01']), new Response(), ['employmentId' => (string) $this->employmentId]);
+        self::assertSame(201, $calendar->getStatusCode(), (string) $calendar->getBody());
+        $saved = $this->action->saveManualSummary($this->request('POST', '/api/payroll/time/months/2026-05/manual-summary')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => 0, 'reason' => 'Syntetický ruční podklad', 'replace_source' => false,
+            'segments' => [['date_from' => '2026-05-01', 'date_to' => '2026-05-31', 'worked_duration_units' => 480000,
+                'overtime_duration_units' => null, 'worked_days' => null]],
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $preview = $this->json($this->action->month($this->request('GET', '/api/payroll/time/month')->withQueryParams([
+            'period' => '2026-05', 'employment_id' => $this->employmentId,
+        ]), new Response()))['items'][0]['jmhz_work_summary']['preview'];
+
+        $approved = $this->action->approve($this->request('POST', '/api/payroll/time/months/2026-05/approve')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => $this->json($saved)['month']['row_version'],
+            'jmhz_work_summary' => ['unworked_hours_occurred' => false, 'work_obstacles_occurred' => false]
+                + $preview['suggestions'] + ['source_snapshot_sha256' => $preview['source_snapshot_sha256']],
+        ]), new Response(), ['period' => '2026-05']);
+
+        self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
+        $probable = $this->json($approved)['probable_average'];
+        self::assertIsArray($probable, (string) $approved->getBody());
+        self::assertSame(20000, $probable['average_hourly_minor']);
+        $stmt = $pdo->prepare('SELECT status, source_kind, applicable_quarter FROM payroll_average_earning_snapshots WHERE supplier_id = ? AND employment_id = ?');
+        $stmt->execute([$this->supplierId, $this->employmentId]);
+        self::assertSame([['status' => 'approved', 'source_kind' => 'probable', 'applicable_quarter' => 2]], array_map(
+            static fn (array $row): array => ['status' => $row['status'], 'source_kind' => $row['source_kind'], 'applicable_quarter' => (int) $row['applicable_quarter']],
+            $stmt->fetchAll(PDO::FETCH_ASSOC),
+        ));
     }
 
     public function testCalendarShiftAndActualTimeBuildMonthlySummary(): void
@@ -194,6 +276,80 @@ final class PayrollTimeApiTest extends TestCase
             new Response(),
         ));
         self::assertSame(2, $all['total']);
+    }
+
+    public function testUnpublishShiftsIsScopedToLocalMonthAndKeepsWorkEntries(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_time_months (supplier_id, employment_id, period_start, status, approved_at)
+             VALUES (?, ?, "2026-05-01", "approved", NOW())'
+        )->execute([$this->supplierId, $this->employmentId]);
+        $insert = $pdo->prepare(
+            'INSERT INTO payroll_shifts
+                (supplier_id, employment_id, series_key, starts_at_utc, ends_at_utc, timezone_name, break_minutes, status, published_at)
+             VALUES (?, ?, ?, ?, ?, "Europe/Prague", 0, ?, IF(? = "published", NOW(), NULL))'
+        );
+        foreach ([
+            ['2026-04-30 22:30:00', '2026-05-01 05:30:00', 'published'],
+            ['2026-05-03 06:00:00', '2026-05-03 14:00:00', 'published'],
+            ['2026-05-04 06:00:00', '2026-05-04 14:00:00', 'draft'],
+            ['2026-05-31 22:00:00', '2026-06-01 06:00:00', 'published'],
+        ] as [$start, $end, $status]) {
+            $insert->execute([$this->supplierId, $this->employmentId, bin2hex(random_bytes(16)), $start, $end, $status, $status]);
+        }
+        $pdo->prepare(
+            'INSERT INTO payroll_time_entries
+                (supplier_id, employment_id, series_key, category, starts_at_utc, ends_at_utc,
+                 timezone_name, break_minutes, source_kind, source_hash, status, approved_at)
+             VALUES (?, ?, ?, "regular", "2026-05-03 06:00:00", "2026-05-03 13:00:00",
+                     "Europe/Prague", 0, "manual", ?, "approved", NOW())'
+        )->execute([$this->supplierId, $this->employmentId, bin2hex(random_bytes(16)), random_bytes(32)]);
+        $request = fn (int $rowVersion) => $this->request('POST', '/api/payroll/time/months/2026-05/unpublish-shifts')
+            ->withParsedBody(['employment_id' => $this->employmentId, 'row_version' => $rowVersion]);
+        $args = ['period' => '2026-05'];
+        $response = $this->action->unpublishShifts($request(1), new Response(), $args);
+        self::assertSame(409, $response->getStatusCode(), (string) $response->getBody());
+        self::assertStringContainsString('schválen', $this->json($response)['error']['message']);
+        $pdo->prepare('UPDATE payroll_time_months SET status = "open", approved_at = NULL WHERE supplier_id = ? AND employment_id = ?')
+            ->execute([$this->supplierId, $this->employmentId]);
+
+        $pdo->prepare(
+            'INSERT INTO payroll_runs (supplier_id, period_start, payment_date, status, current_revision_no)
+             VALUES (?, "2026-05-01", "2026-06-10", "calculated", 1)'
+        )->execute([$this->supplierId]);
+        $run = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            'INSERT INTO payroll_run_revisions
+                (supplier_id, run_id, revision_no, status, schema_version, ruleset_manifest_hash,
+                 input_snapshot_json, input_snapshot_hash, idempotency_key_hash)
+             VALUES (?, ?, 1, "calculated", "v1", ?, "{}", ?, ?)'
+        )->execute([$this->supplierId, $run, str_repeat("a", 64), str_repeat("b", 64), random_bytes(32)]);
+        $revision = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            'INSERT INTO payroll_run_employments
+                (supplier_id, revision_id, employee_id, employment_id, period_start, input_json, input_hash)
+             SELECT supplier_id, ?, employee_id, id, "2026-05-01", "{}", ? FROM payroll_employments WHERE supplier_id = ? AND id = ?'
+        )->execute([$revision, str_repeat("c", 64), $this->supplierId, $this->employmentId]);
+        $blocked = $this->action->unpublishShifts($request(1), new Response(), $args);
+        self::assertSame(409, $blocked->getStatusCode(), (string) $blocked->getBody());
+        self::assertStringContainsString('mzdový běh', $this->json($blocked)['error']['message']);
+
+        $pdo->prepare('UPDATE payroll_runs SET status = "cancelled" WHERE supplier_id = ? AND id = ?')
+            ->execute([$this->supplierId, $run]);
+        $done = $this->action->unpublishShifts($request(1), new Response(), $args);
+        self::assertSame(200, $done->getStatusCode(), (string) $done->getBody());
+        self::assertCount(2, $this->json($done)['unpublished_shift_ids']);
+        self::assertSame(2, $this->json($done)['month']['row_version']);
+        $stmt = $pdo->prepare('SELECT status FROM payroll_shifts WHERE supplier_id = ? ORDER BY starts_at_utc');
+        $stmt->execute([$this->supplierId]);
+        self::assertSame(['superseded', 'superseded', 'draft', 'published'], $stmt->fetchAll(PDO::FETCH_COLUMN));
+        $stmt = $pdo->prepare('SELECT status FROM payroll_time_entries WHERE supplier_id = ?');
+        $stmt->execute([$this->supplierId]);
+        self::assertSame('approved', $stmt->fetchColumn());
+        $replay = $this->action->unpublishShifts($request(2), new Response(), $args);
+        self::assertSame(200, $replay->getStatusCode(), (string) $replay->getBody());
+        self::assertSame([], $this->json($replay)['unpublished_shift_ids']);
     }
 
     public function testShiftLongerThanDayIsRejectedAndWrongShiftCanBeCancelled(): void
@@ -312,7 +468,7 @@ final class PayrollTimeApiTest extends TestCase
                 ->withParsedBody([
                     'employment_id' => $this->employmentId,
                     'row_version' => $approvedMonth['row_version'],
-                    'reason' => 'Oprava syntetického záznamu',
+                    'reason' => ' x ',
                 ]),
             new Response(),
             ['period' => '2026-05'],
@@ -320,6 +476,7 @@ final class PayrollTimeApiTest extends TestCase
         self::assertSame(200, $reopened->getStatusCode());
         $openMonth = $this->json($reopened)['month'];
         self::assertSame(2, $openMonth['revision_no']);
+        self::assertSame('x', $openMonth['reopen_reason']);
 
         $correction = $this->saveEntry(
             monthVersion: (int) $openMonth['row_version'],
@@ -340,6 +497,555 @@ final class PayrollTimeApiTest extends TestCase
             ['created', 'changed', 'approved', 'reopened', 'changed'],
             $events->fetchAll(PDO::FETCH_COLUMN),
         );
+    }
+
+    public function testManualSummaryReplacesAttendanceWithAuditAndKeepsVersions(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $entry = $this->saveEntry(monthVersion: 0);
+        self::assertSame(201, $entry->getStatusCode());
+        $month = $this->json($entry)['month'];
+        $payload = [
+            'employment_id' => $this->employmentId, 'row_version' => (int) $month['row_version'],
+            'reason' => 'Syntetická oprava', 'replace_source' => false,
+            'segments' => [['date_from' => '2026-05-01', 'date_to' => '2026-05-31',
+                'worked_duration_units' => 22503, 'overtime_duration_units' => null, 'worked_days' => null]],
+        ];
+        $attempt = $this->action->saveManualSummary($this->request('POST', '/api/payroll/time/months/2026-05/manual-summary')->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(422, $attempt->getStatusCode());
+        $payload['replace_source'] = true;
+        $saved = $this->action->saveManualSummary($this->request('POST', '/api/payroll/time/months/2026-05/manual-summary')->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $data = $this->json($saved);
+        self::assertSame('manual_summary', $data['month']['work_source']);
+        self::assertSame(22503, $data['manual_summary']['segments'][0]['worked_duration_units']);
+        self::assertNull($data['manual_summary']['segments'][0]['worked_days']);
+        self::assertSame(422, $this->saveEntry(monthVersion: (int) $data['month']['row_version'])->getStatusCode());
+        $overview = $this->json($this->action->month($this->request('GET', '/api/payroll/time/month')->withQueryParams([
+            'period' => '2026-05', 'employment_id' => $this->employmentId,
+        ]), new Response()))['items'][0];
+        self::assertSame('manual_summary', $overview['summary']['work_source']);
+        self::assertSame(22503, $overview['summary']['worked_duration_units']);
+        self::assertNull($overview['summary']['actual_minutes']);
+        self::assertNull($overview['summary']['difference_minutes']);
+        self::assertNull($overview['summary']['category_minutes']);
+        self::assertCount(1, $overview['entries']);
+        self::assertSame('Syntetická oprava', $overview['manual_summary']['reason']);
+        $historyQuery = ['employment_id' => $this->employmentId, 'from' => '2026-05', 'to' => '2026-05'];
+        $selectedHistory = $this->json($this->action->history($this->request('GET', '/api/payroll/time/history')->withQueryParams($historyQuery), new Response()))['items'][0];
+        self::assertSame('manual_summary', $selectedHistory['summary']['work_source']);
+        self::assertSame(22503, $selectedHistory['summary']['worked_duration_units']);
+        self::assertNull($selectedHistory['summary']['actual_minutes']);
+        self::assertSame(22503, $selectedHistory['manual_summary']['segments'][0]['worked_duration_units']);
+
+        $approval = $this->action->approve($this->request('POST', '/api/payroll/time/months/2026-05/approve')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => (int) $data['month']['row_version'],
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $approval->getStatusCode(), (string) $approval->getBody());
+        $approved = $this->json($approval)['month'];
+        self::assertSame('approved', $approved['status']);
+        self::assertSame('manual_summary', $this->json($approval)['surcharges']['skipped_reason']);
+        $status = $this->db->pdo()->prepare('SELECT status FROM payroll_time_entries WHERE supplier_id = ? AND employment_id = ?');
+        $status->execute([$this->supplierId, $this->employmentId]);
+        self::assertSame('draft', $status->fetchColumn());
+
+        $reopened = $this->action->reopen($this->request('POST', '/api/payroll/time/months/2026-05/reopen')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => (int) $approved['row_version'], 'reason' => 'Syntetická oprava hodin',
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $reopened->getStatusCode(), (string) $reopened->getBody());
+        $open = $this->json($reopened)['month'];
+        $payload['row_version'] = (int) $open['row_version'];
+        $payload['replace_source'] = false;
+        $payload['segments'][0]['worked_duration_units'] = 0;
+        $revised = $this->action->saveManualSummary($this->request('POST', '/api/payroll/time/months/2026-05/manual-summary')->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $revised->getStatusCode(), (string) $revised->getBody());
+        self::assertSame(0, $this->json($revised)['manual_summary']['segments'][0]['worked_duration_units']);
+        $zero = $this->json($this->action->month($this->request('GET', '/api/payroll/time/month')->withQueryParams([
+            'period' => '2026-05', 'employment_id' => $this->employmentId,
+        ]), new Response()))['items'][0]['summary'];
+        self::assertSame(0, $zero['worked_duration_units']);
+        self::assertSame(0, $zero['actual_minutes']);
+        self::assertSame(3, $this->countRows('payroll_time_month_manual_summaries'));
+        $revisedMonth = $this->json($revised)['month'];
+        $restore = $this->action->restoreEntries($this->request('POST', '/api/payroll/time/months/2026-05/work-source')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => (int) $revisedMonth['row_version'],
+            'reason' => 'Návrat k docházce', 'replace_source' => true, 'source' => 'entries',
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $restore->getStatusCode(), (string) $restore->getBody());
+        self::assertSame('entries', $this->json($restore)['month']['work_source']);
+        $history = $this->action->history($this->request('GET', '/api/payroll/time/history')->withQueryParams([
+            'employment_id' => $this->employmentId, 'from' => '2026-05', 'to' => '2026-05',
+        ]), new Response());
+        self::assertSame(200, $history->getStatusCode(), (string) $history->getBody());
+        $monthHistory = $this->json($history)['items'][0];
+        self::assertSame('entries', $monthHistory['summary']['work_source']);
+        self::assertSame(22500, $monthHistory['summary']['worked_duration_units']);
+        self::assertSame(450, $monthHistory['summary']['actual_minutes']);
+        self::assertNull($monthHistory['manual_summary']);
+        self::assertFalse($monthHistory['manual_summary_history_truncated']);
+        self::assertCount(3, $monthHistory['manual_summary_history']);
+        self::assertSame(22503, $monthHistory['manual_summary_history'][2]['segments'][0]['worked_duration_units']);
+        self::assertSame('Syntetická oprava', $monthHistory['manual_summary_history'][2]['reason']);
+        self::assertSame($this->userId, $monthHistory['manual_summary_history'][2]['created_by']);
+        self::assertNotNull($monthHistory['manual_summary_history'][2]['created_at']);
+    }
+
+    /**
+     * První ruční souhrn do prázdného měsíce důvod nepotřebuje: server doplní
+     * výchozí a navenek ho vrací jako `null` (obrazovka ukáže popisek).
+     * Změna uloženého souhrnu důvod chce dál. Mezera v úsecích vypíše dny.
+     */
+    public function testFirstManualSummaryNeedsNoReasonButChangeDoes(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $path = '/api/payroll/time/months/2026-05/manual-summary';
+        $segment = static fn (string $from, string $to, int $units): array => ['date_from' => $from, 'date_to' => $to,
+            'worked_duration_units' => $units, 'overtime_duration_units' => null, 'worked_days' => $units === 0 ? 0 : 1];
+        $payload = ['employment_id' => $this->employmentId, 'row_version' => 0, 'reason' => null, 'replace_source' => false,
+            'segments' => [$segment('2026-05-01', '2026-05-04', 0), $segment('2026-05-08', '2026-05-19', 0), $segment('2026-05-21', '2026-05-31', 0)]];
+
+        $gap = $this->action->saveManualSummary($this->request('POST', $path)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(422, $gap->getStatusCode());
+        self::assertStringContainsString('chybí dny 5.–7. 5., 20. 5.', (string) $this->json($gap)['error']['message']);
+
+        $payload['segments'] = [$segment('2026-05-01', '2026-05-31', 0)];
+        $saved = $this->action->saveManualSummary($this->request('POST', $path)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $body = $this->json($saved);
+        self::assertNull($body['manual_summary']['reason']);
+        $stmt = $this->db->pdo()->prepare('SELECT reason FROM payroll_time_month_manual_summaries WHERE supplier_id = ? AND employment_id = ?');
+        $stmt->execute([$this->supplierId, $this->employmentId]);
+        self::assertSame(PayrollTimeRepository::MANUAL_SUMMARY_INITIAL_REASON, $stmt->fetchColumn());
+
+        // Docházka do měsíce s ručním souhrnem neprojde a hláška řekne, kde zdroj vrátit.
+        $entry = $this->saveEntry(monthVersion: $body['month']['row_version']);
+        self::assertGreaterThanOrEqual(400, $entry->getStatusCode());
+        self::assertStringContainsString('Podklady hodin', (string) $this->json($entry)['error']['message']);
+        self::assertStringContainsString('Změnit vybraný zdroj hodin', (string) $this->json($entry)['error']['message']);
+
+        unset($payload['reason']);
+        $payload['row_version'] = $body['month']['row_version'];
+        $payload['segments'] = [$segment('2026-05-01', '2026-05-01', 1), $segment('2026-05-02', '2026-05-31', 0)];
+        $change = $this->action->saveManualSummary($this->request('POST', $path)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(422, $change->getStatusCode());
+        self::assertStringContainsString('důvod', (string) $this->json($change)['error']['message']);
+
+        $payload['reason'] = 'Oprava po kontrole';
+        $changed = $this->action->saveManualSummary($this->request('POST', $path)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $changed->getStatusCode(), (string) $changed->getBody());
+        self::assertSame('Oprava po kontrole', $this->json($changed)['manual_summary']['reason']);
+    }
+
+    public function testManualSummaryNeedsNoAttendanceAndEnforcesTenantVersionAndSession(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $payload = [
+            'employment_id' => $this->employmentId, 'row_version' => 0,
+            'reason' => 'Nulová skutečná práce', 'replace_source' => false,
+            'segments' => [['date_from' => '2026-05-01', 'date_to' => '2026-05-31',
+                'worked_duration_units' => 0, 'overtime_duration_units' => null, 'worked_days' => 0]],
+        ];
+        $path = '/api/payroll/time/months/2026-05/manual-summary';
+        $bearer = $this->action->saveManualSummary($this->request('POST', $path, authMethod: 'bearer')->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(403, $bearer->getStatusCode());
+        $wrongTenant = $this->action->saveManualSummary($this->request('POST', $path, $this->otherSupplierId)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(422, $wrongTenant->getStatusCode());
+        $saved = $this->action->saveManualSummary($this->request('POST', $path)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        self::assertSame(0, $this->json($saved)['manual_summary']['segments'][0]['worked_duration_units']);
+        self::assertSame(0, $this->json($saved)['manual_summary']['segments'][0]['worked_days']);
+        $stale = $this->action->saveManualSummary($this->request('POST', $path)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(409, $stale->getStatusCode());
+    }
+
+    public function testManualSummaryPermissionsSeparateWriteApproveAndReopen(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $role = static fn (array $permissions): EffectiveRole => new EffectiveRole(0, 'Test', 'staff', true, $permissions);
+        $payload = ['employment_id' => $this->employmentId, 'row_version' => 0, 'reason' => 'Podklad', 'replace_source' => false,
+            'segments' => [['date_from' => '2026-05-01', 'date_to' => '2026-05-31', 'worked_duration_units' => 0, 'overtime_duration_units' => null, 'worked_days' => 0]]];
+        $path = '/api/payroll/time/months/2026-05/manual-summary';
+        $denied = $this->action->saveManualSummary($this->request('POST', $path)->withAttribute('auth.effective_role', $role([]))->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(403, $denied->getStatusCode());
+        $writer = $role(['payroll.time.write' => AccessLevel::WRITE->value]);
+        $saved = $this->action->saveManualSummary($this->request('POST', $path)->withAttribute('auth.effective_role', $writer)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $month = $this->json($saved)['month'];
+        $approve = ['employment_id' => $this->employmentId, 'row_version' => (int) $month['row_version']];
+        $denied = $this->action->approve($this->request('POST', '/approve')->withAttribute('auth.effective_role', $writer)->withParsedBody($approve), new Response(), ['period' => '2026-05']);
+        self::assertSame(403, $denied->getStatusCode());
+        $approver = $role(['payroll.approve' => AccessLevel::WRITE->value]);
+        $approved = $this->action->approve($this->request('POST', '/approve')->withAttribute('auth.effective_role', $approver)->withParsedBody($approve), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
+        $reopen = ['employment_id' => $this->employmentId, 'row_version' => (int) $this->json($approved)['month']['row_version'], 'reason' => 'Oprava'];
+        $denied = $this->action->reopen($this->request('POST', '/reopen')->withAttribute('auth.effective_role', $approver)->withParsedBody($reopen), new Response(), ['period' => '2026-05']);
+        self::assertSame(403, $denied->getStatusCode());
+        $reopener = $role(['payroll.reopen' => AccessLevel::WRITE->value]);
+        $opened = $this->action->reopen($this->request('POST', '/reopen')->withAttribute('auth.effective_role', $reopener)->withParsedBody($reopen), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $opened->getStatusCode(), (string) $opened->getBody());
+    }
+
+    public function testManualSummaryHistoryCanPagePastTwentyRevisions(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $version = 0;
+        for ($i = 1; $i <= 22; ++$i) {
+            $response = $this->action->saveManualSummary($this->request('POST', '/api/payroll/time/months/2026-05/manual-summary')->withParsedBody([
+                'employment_id' => $this->employmentId, 'row_version' => $version,
+                'reason' => 'Syntetická revize ' . $i, 'replace_source' => false,
+                'segments' => [['date_from' => '2026-05-01', 'date_to' => '2026-05-31',
+                    'worked_duration_units' => $i, 'overtime_duration_units' => null, 'worked_days' => null]],
+            ]), new Response(), ['period' => '2026-05']);
+            self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+            $version = (int) $this->json($response)['month']['row_version'];
+        }
+        $query = ['employment_id' => $this->employmentId, 'from' => '2026-05', 'to' => '2026-05'];
+        $first = $this->action->history($this->request('GET', '/api/payroll/time/history')->withQueryParams($query), new Response());
+        self::assertSame(200, $first->getStatusCode());
+        $firstItem = $this->json($first)['items'][0];
+        self::assertCount(20, $firstItem['manual_summary_history']);
+        self::assertTrue($firstItem['manual_summary_history_truncated']);
+        self::assertSame(22, $firstItem['manual_summary_history'][0]['segments'][0]['worked_duration_units']);
+        $second = $this->action->history($this->request('GET', '/api/payroll/time/history')->withQueryParams($query + ['manual_summary_offset' => 20]), new Response());
+        self::assertSame(200, $second->getStatusCode());
+        $secondItem = $this->json($second)['items'][0];
+        self::assertSame(20, $secondItem['manual_summary_history_offset']);
+        self::assertCount(2, $secondItem['manual_summary_history']);
+        self::assertFalse($secondItem['manual_summary_history_truncated']);
+        self::assertSame(1, $secondItem['manual_summary_history'][1]['segments'][0]['worked_duration_units']);
+    }
+
+    public function testMonthlyEmploymentCannotUseManualSummaryOrChangeSource(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, monthly_gross_minor) VALUES (?, ?, "2026-01-01", "2026-01-01", 4200000)')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $saved = $this->action->saveManualSummary($this->request('POST', '/api/payroll/time/months/2026-05/manual-summary')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => 0, 'reason' => 'Syntetický podklad', 'replace_source' => true,
+            'segments' => [['date_from' => '2026-05-01', 'date_to' => '2026-05-31', 'worked_duration_units' => 3000, 'overtime_duration_units' => null, 'worked_days' => null]],
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(422, $saved->getStatusCode(), (string) $saved->getBody());
+        self::assertStringContainsString('hodinovým odměňováním', (string) $saved->getBody());
+        $restore = $this->action->restoreEntries($this->request('POST', '/api/payroll/time/months/2026-05/work-source')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => 0, 'reason' => 'Syntetický import', 'replace_source' => true, 'source' => 'import_summary',
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(422, $restore->getStatusCode(), (string) $restore->getBody());
+        self::assertSame(0, $this->countRows('payroll_time_months'));
+    }
+
+    /**
+     * „Počítat ze směn": měsíc z importu docházky přejde na směny jedním
+     * krokem. Dřív zápis směny odkázal na neexistující panel a změna zdroje
+     * spadla na nezrušených vstupech z importu, které musela účetní hledat jinde.
+     */
+    public function testSwitchToEntriesCancelsDraftImportInputsAndChangesSource(): void
+    {
+        $monthVersion = $this->importSummaryMonth();
+        $draftId = $this->importInput('draft', 'attendance:2026-05:' . $this->employmentId . ':hours');
+        $leaveId = $this->importInput('draft', 'leave:attendance:2026-05:' . $this->employmentId . ':leave');
+        $manualId = $this->importInput('draft', 'manual:2026-05:' . $this->employmentId);
+
+        $blocked = $this->saveEntry(monthVersion: $monthVersion);
+        self::assertSame(422, $blocked->getStatusCode());
+        self::assertStringContainsString('Počítat ze směn', (string) $this->json($blocked)['error']['message']);
+        self::assertStringNotContainsString('Odpracované hodiny', (string) $this->json($blocked)['error']['message']);
+
+        $switched = $this->action->switchToEntries($this->request('POST', '/api/payroll/time/months/2026-05/switch-to-entries')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => $monthVersion,
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $switched->getStatusCode(), (string) $switched->getBody());
+        $body = $this->json($switched);
+        self::assertSame('entries', $body['month']['work_source']);
+        self::assertEqualsCanonicalizing([$draftId, $leaveId], $body['cancelled_input_ids']);
+        self::assertSame('cancelled', $this->inputStatus($draftId));
+        self::assertSame('cancelled', $this->inputStatus($leaveId));
+        self::assertSame('draft', $this->inputStatus($manualId));
+
+        $entry = $this->saveEntry(monthVersion: (int) $body['month']['row_version']);
+        self::assertSame(201, $entry->getStatusCode(), (string) $entry->getBody());
+    }
+
+    public function testSwitchToEntriesRefusesApprovedImportInputsAndChangesNothing(): void
+    {
+        $monthVersion = $this->importSummaryMonth();
+        $draftId = $this->importInput('draft', 'attendance:2026-05:' . $this->employmentId . ':hours');
+        $approvedId = $this->importInput('approved', 'attendance:2026-05:' . $this->employmentId . ':bonus');
+
+        $refused = $this->action->switchToEntries($this->request('POST', '/api/payroll/time/months/2026-05/switch-to-entries')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => $monthVersion,
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(409, $refused->getStatusCode(), (string) $refused->getBody());
+        $error = $this->json($refused)['error'];
+        self::assertSame('import_inputs_approved', $error['code']);
+        self::assertStringContainsString('schválených nebo zamčených', (string) $error['message']);
+        self::assertSame('draft', $this->inputStatus($draftId));
+        self::assertSame('approved', $this->inputStatus($approvedId));
+        $stmt = $this->db->pdo()->prepare('SELECT work_source FROM payroll_time_months WHERE supplier_id = ? AND employment_id = ? AND period_start = "2026-05-01"');
+        $stmt->execute([$this->supplierId, $this->employmentId]);
+        self::assertSame('import_summary', $stmt->fetchColumn());
+    }
+
+    public function testReopeningKeepsTheSelectedImportedHoursAvailableForTheNewRevision(): void
+    {
+        $monthVersion = $this->importSummaryMonth();
+        $pdo = $this->db->pdo();
+        $month = $pdo->prepare("SELECT id FROM payroll_time_months WHERE supplier_id = ? AND employment_id = ? AND period_start = '2026-05-01'");
+        $month->execute([$this->supplierId, $this->employmentId]);
+        $monthId = (int) $month->fetchColumn();
+        $pdo->prepare("UPDATE payroll_time_months SET status = 'approved', approved_at = '2026-05-31 12:00:00' WHERE supplier_id = ? AND id = ?")
+            ->execute([$this->supplierId, $monthId]);
+        $pdo->prepare("INSERT INTO payroll_attendance_imports (supplier_id, period_start, source_system, content_sha256, files_json, rules_json) VALUES (?, '2026-05-01', 'fixture', ?, '[]', '{}')")
+            ->execute([$this->supplierId, random_bytes(32)]);
+        $importId = (int) $pdo->lastInsertId();
+        $values = '{"worked_hours":3000}';
+        $hash = hash('sha256', $values);
+        $pdo->prepare("INSERT INTO payroll_time_month_import_summaries
+            (supplier_id, time_month_id, time_month_revision_no, employment_id, period_start,
+             attendance_import_id, values_json, worked_days, sources_json, content_sha256)
+            VALUES (?, ?, 1, ?, '2026-05-01', ?, ?, 3, '{}', ?)")
+            ->execute([$this->supplierId, $monthId, $this->employmentId, $importId, $values, $hash]);
+
+        $response = $this->action->reopen($this->request('POST', '/api/payroll/time/months/2026-05/reopen')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => $monthVersion, 'reason' => 'Oprava hodin podle importu',
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $repository = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(PayrollTimeRepository::class);
+        $activeImport = $repository->importSummary($this->supplierId, $this->employmentId, '2026-05-01');
+        self::assertNotNull($activeImport);
+        self::assertSame(2, $activeImport['time_month_revision_no']);
+        self::assertSame($importId, $activeImport['attendance_import_id']);
+        self::assertSame(['worked_hours' => 3000], $activeImport['values']);
+        self::assertSame(3, $activeImport['worked_days']);
+        self::assertSame($hash, $activeImport['content_sha256']);
+        $month = $pdo->prepare('SELECT time_month_revision_no FROM payroll_time_month_import_summaries WHERE supplier_id = ? AND time_month_id = ? ORDER BY time_month_revision_no');
+        $month->execute([$this->supplierId, $monthId]);
+        self::assertSame([1, 2], array_map('intval', $month->fetchAll(PDO::FETCH_COLUMN)));
+    }
+
+    public function testConvertingApprovedImportedPayConfirmsTheHoursAndRollsBackOnFailure(): void
+    {
+        $inputId = $this->hourlyConversionFixture();
+        $args = ['period' => '2026-05', 'employmentId' => (string) $this->employmentId];
+        $path = '/api/payroll/time/months/2026-05/imported-hours/' . $this->employmentId . '/convert';
+        $previewResponse = ($this->conversionAction)($this->request('GET', $path), new Response(), $args);
+        self::assertSame(200, $previewResponse->getStatusCode(), (string) $previewResponse->getBody());
+        $preview = $this->json($previewResponse);
+        self::assertTrue($preview['needs_terms']);
+        self::assertTrue($preview['month_approved']);
+        self::assertSame(35000, $preview['suggested_rate_minor']);
+        self::assertSame(9000, $preview['worked_duration_units']);
+        self::assertSame(3, $preview['worked_days']);
+
+        $payload = ['token' => $preview['token'], 'confirm_ordinary_month' => true, 'hourly_rate_minor' => 35000,
+            'basis' => 'Syntetická dohoda', 'worked_duration_units' => 9000, 'worked_days' => 3];
+        $invalid = ($this->conversionAction)($this->request('POST', $path)->withParsedBody([
+            ...$payload, 'worked_days' => 32,
+        ]), new Response(), $args);
+        self::assertSame(422, $invalid->getStatusCode(), (string) $invalid->getBody());
+        self::assertSame('approved', $this->inputStatus($inputId));
+        $unchanged = $this->json(($this->conversionAction)($this->request('GET', $path), new Response(), $args));
+        self::assertSame($preview['token'], $unchanged['token']);
+
+        $stale = ($this->conversionAction)($this->request('POST', $path)->withParsedBody([
+            ...$payload, 'token' => str_repeat('0', 64),
+        ]), new Response(), $args);
+        self::assertSame(409, $stale->getStatusCode());
+        self::assertSame('approved', $this->inputStatus($inputId));
+
+        $converted = ($this->conversionAction)($this->request('POST', $path)->withParsedBody($payload), new Response(), $args);
+        self::assertSame(200, $converted->getStatusCode(), (string) $converted->getBody());
+        $result = $this->json($converted);
+        self::assertSame('approved', $result['month']['status']);
+        self::assertSame('manual_summary', $result['month']['work_source']);
+        self::assertSame(105000, $result['payable_total_minor']);
+        self::assertSame($inputId, $result['cancelled_input_id']);
+        self::assertSame('cancelled', $this->inputStatus($inputId));
+        $stmt = $this->db->pdo()->prepare('SELECT effective_from, remuneration_type FROM payroll_employment_terms WHERE supplier_id = ? AND employment_id = ? ORDER BY effective_from');
+        $stmt->execute([$this->supplierId, $this->employmentId]);
+        self::assertSame(['2026-01-01' => 'monthly', '2026-05-01' => 'hourly'], $stmt->fetchAll(PDO::FETCH_KEY_PAIR));
+        $duplicate = ($this->conversionAction)($this->request('POST', $path)->withParsedBody($payload), new Response(), $args);
+        self::assertSame(409, $duplicate->getStatusCode());
+    }
+
+    public function testConvertingImportedPayWillNotCancelAdditionalAmountsOrBypassApproval(): void
+    {
+        $inputId = $this->hourlyConversionFixture();
+        $otherId = $this->importInput('approved', 'leave:attendance:2026-05:' . $this->employmentId . ':holiday');
+        $args = ['period' => '2026-05', 'employmentId' => (string) $this->employmentId];
+        $path = '/api/payroll/time/months/2026-05/imported-hours/' . $this->employmentId . '/convert';
+        $viewer = new EffectiveRole(0, 'Test', 'staff', true, ['payroll.time.write' => AccessLevel::WRITE->value,
+            'payroll.inputs.write' => AccessLevel::WRITE->value]);
+        $denied = ($this->conversionAction)($this->request('GET', $path)->withAttribute('auth.effective_role', $viewer), new Response(), $args);
+        self::assertSame(403, $denied->getStatusCode());
+        $blocked = ($this->conversionAction)($this->request('GET', $path), new Response(), $args);
+        self::assertSame(409, $blocked->getStatusCode());
+        self::assertSame('approved', $this->inputStatus($inputId));
+        self::assertSame('approved', $this->inputStatus($otherId));
+    }
+
+    private function hourlyConversionFixture(): int
+    {
+        $this->importSummaryMonth();
+        $pdo = $this->db->pdo();
+        $pdo->prepare("INSERT INTO payroll_offices (supplier_id, code, name) VALUES (?, 'KONV', 'Syntetická účtárna')")->execute([$this->supplierId]);
+        $office = (int) $pdo->lastInsertId();
+        $pdo->prepare("UPDATE payroll_employments SET relation_type = 'dpp', actual_start_date = '2026-01-01', monthly_gross_minor = 0, office_id = ?
+            WHERE supplier_id = ? AND id = ?")->execute([$office, $this->supplierId, $this->employmentId]);
+        $pdo->prepare("UPDATE payroll_employment_terms SET remuneration_type = 'monthly', monthly_gross_minor = 0, hourly_rate_minor = NULL,
+            remuneration_basis_kind = NULL, remuneration_basis = NULL, actual_start_on = '2026-01-01',
+            probable_hourly_earning_minor = 35000, probable_earning_rationale = 'Smluvní sazba syntetického zaměstnance'
+            WHERE supplier_id = ? AND employment_id = ?")->execute([$this->supplierId, $this->employmentId]);
+        $pdo->prepare("UPDATE payroll_time_months SET status = 'approved', approved_at = '2026-05-31 12:00:00'
+            WHERE supplier_id = ? AND employment_id = ? AND period_start = '2026-05-01'")->execute([$this->supplierId, $this->employmentId]);
+        $pdo->prepare("INSERT INTO payroll_attendance_imports (supplier_id, period_start, source_system, content_sha256, files_json, rules_json)
+            VALUES (?, '2026-05-01', 'fixture', ?, '[]', '{}')")->execute([$this->supplierId, random_bytes(32)]);
+        $importId = (int) $pdo->lastInsertId();
+        $values = '{"worked_hours":3000}';
+        $pdo->prepare("INSERT INTO payroll_time_month_import_summaries
+            (supplier_id, time_month_id, time_month_revision_no, employment_id, period_start, attendance_import_id, values_json, worked_days, sources_json, content_sha256)
+            SELECT supplier_id, id, revision_no, employment_id, period_start, ?, ?, 3, '{}', ? FROM payroll_time_months
+            WHERE supplier_id = ? AND employment_id = ? AND period_start = '2026-05-01'")
+            ->execute([$importId, $values, hash('sha256', $values), $this->supplierId, $this->employmentId]);
+        $inputId = $this->importInput('approved', 'attendance:2026-05:' . $this->employmentId . ':MZDA_HODINOVA_DOCH');
+        $pdo->prepare("INSERT INTO payroll_input_imports (supplier_id, period_start, source_kind, source_name, content_hash, status)
+            VALUES (?, '2026-05-01', 'csv', 'fixture.csv', ?, 'accepted')")->execute([$this->supplierId, random_bytes(32)]);
+        $pdo->prepare("UPDATE payroll_inputs SET amount_minor = 105000, source_kind = 'import', import_id = ? WHERE supplier_id = ? AND id = ?")
+            ->execute([(int) $pdo->lastInsertId(), $this->supplierId, $inputId]);
+        $pdo->prepare("UPDATE payroll_component_definitions SET code = 'MZDA_HODINOVA_DOCH', component_kind = 'hourly_wage'
+            WHERE supplier_id = ? AND id = (SELECT component_id FROM payroll_inputs WHERE supplier_id = ? AND id = ?)")
+            ->execute([$this->supplierId, $this->supplierId, $inputId]);
+
+        return $inputId;
+    }
+
+    /**
+     * „Zapisovat směny, částky ponechat" vstupy nemění, takže stačí zápis
+     * docházky; „Počítat ze směn" je ruší a dál chce i zápis mzdových vstupů.
+     */
+    public function testKeepingImportInputsNeedsOnlyTimeWritePermission(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare('UPDATE payroll_employments SET monthly_gross_minor = NULL WHERE supplier_id = ? AND id = ?')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $pdo->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on) VALUES (?, ?, "2026-01-01", "2026-01-01")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $pdo->prepare('INSERT INTO payroll_time_months (supplier_id, employment_id, period_start, status, work_source, revision_no, row_version) VALUES (?, ?, "2026-05-01", "open", "import_summary", 1, 1)')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $inputId = $this->importInput('draft', 'attendance:2026-05:' . $this->employmentId . ':hours');
+        $writer = new EffectiveRole(0, 'Test', 'staff', true, ['payroll.time.write' => AccessLevel::WRITE->value]);
+        $path = '/api/payroll/time/months/2026-05/switch-to-entries';
+        $payload = ['employment_id' => $this->employmentId, 'row_version' => 1];
+
+        $denied = $this->action->switchToEntries($this->request('POST', $path)->withAttribute('auth.effective_role', $writer)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(403, $denied->getStatusCode());
+        $kept = $this->action->switchToEntries($this->request('POST', $path)->withAttribute('auth.effective_role', $writer)
+            ->withParsedBody($payload + ['keep_import_inputs' => true]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $kept->getStatusCode(), (string) $kept->getBody());
+        self::assertSame('entries', $this->json($kept)['month']['work_source']);
+        self::assertSame('draft', $this->inputStatus($inputId));
+    }
+
+    private function importSummaryMonth(): int
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, weekly_hours, workload_basis_points, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", 40, 10000, "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $calendar = $this->action->calendar($this->request('PUT', '/api/payroll/time/calendars/' . $this->employmentId)
+            ->withParsedBody($this->calendarPayload()), new Response(), ['employmentId' => (string) $this->employmentId]);
+        self::assertSame(201, $calendar->getStatusCode(), (string) $calendar->getBody());
+        $pdo->prepare('INSERT INTO payroll_time_months (supplier_id, employment_id, period_start, status, work_source, revision_no, row_version) VALUES (?, ?, "2026-05-01", "open", "import_summary", 1, 1)
+            ON DUPLICATE KEY UPDATE work_source = "import_summary"')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $stmt = $pdo->prepare('SELECT row_version FROM payroll_time_months WHERE supplier_id = ? AND employment_id = ? AND period_start = "2026-05-01"');
+        $stmt->execute([$this->supplierId, $this->employmentId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    private function importInput(string $status, string $externalId): int
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_component_definitions
+                (supplier_id, code, name, component_kind, value_kind, frequency_kind, tax_treatment,
+                 social_participation_treatment, social_treatment, health_participation_treatment, health_treatment,
+                 average_earning_treatment, enforcement_treatment, jmhz_treatment, statistics_treatment,
+                 accounting_debit_code, accounting_credit_code, valid_from)
+             VALUES (?, ?, "Syntetická složka importu", "base_wage", "monetary", "regular", "included",
+                     "included", "included", "included", "included", "included", "included", "included",
+                     "included", "521", "331", "2026-01-01")'
+        )->execute([$this->supplierId, 'IMP' . bin2hex(random_bytes(3))]);
+        $componentId = (int) $pdo->lastInsertId();
+        $employeeId = (int) $pdo->query('SELECT employee_id FROM payroll_employments WHERE id = ' . $this->employmentId)->fetchColumn();
+        $json = '{"code":"IMP"}';
+        $pdo->prepare(
+            'INSERT INTO payroll_inputs
+                (supplier_id, employee_id, employment_id, component_id, period_start, amount_minor, source_kind, external_id, status,
+                 component_snapshot_json, component_snapshot_hash, approved_by, approved_at)
+             VALUES (?, ?, ?, ?, "2026-05-01", 10000, "manual", ?, ?, ?, ?, ?, ?)'
+        )->execute([
+            $this->supplierId, $employeeId, $this->employmentId, $componentId, $externalId, $status,
+            $json, hash('sha256', $json, true),
+            $status === 'draft' ? null : $this->userId,
+            $status === 'draft' ? null : '2026-05-31 12:00:00',
+        ]);
+
+        return (int) $pdo->lastInsertId();
+    }
+
+    private function inputStatus(int $id): string
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT status FROM payroll_inputs WHERE supplier_id = ? AND id = ?');
+        $stmt->execute([$this->supplierId, $id]);
+
+        return (string) $stmt->fetchColumn();
+    }
+
+    public function testManualSummaryRejectsGapsAndMalformedDatesAndKeepsLongReason(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $path = '/api/payroll/time/months/2026-05/manual-summary';
+        $segment = static fn (string $from, string $to, int $units): array => ['date_from' => $from, 'date_to' => $to, 'worked_duration_units' => $units, 'overtime_duration_units' => null, 'worked_days' => null];
+        $payload = ['employment_id' => $this->employmentId, 'row_version' => 0, 'reason' => 'Syntetický podklad', 'replace_source' => false,
+            'segments' => [$segment('2026-05-01', '2026-05-15', 3000), $segment('2026-05-18', '2026-05-31', 3000)]];
+        $gap = $this->action->saveManualSummary($this->request('POST', $path)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(422, $gap->getStatusCode(), (string) $gap->getBody());
+        self::assertStringContainsString('bez mezer', (string) $gap->getBody());
+        $payload['segments'] = [$segment('2026-05-01', "2026-05-31\n", 3000)];
+        $malformed = $this->action->saveManualSummary($this->request('POST', $path)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(422, $malformed->getStatusCode(), (string) $malformed->getBody());
+        self::assertStringContainsString('celý ležet ve zvoleném měsíci', (string) $malformed->getBody());
+        $payload['segments'] = [$segment('2026-05-01', '2026-05-31', 3000)];
+        self::assertSame(0, $this->countRows('payroll_time_month_manual_summaries'));
+
+        $entry = $this->saveEntry(monthVersion: 0);
+        self::assertSame(201, $entry->getStatusCode(), (string) $entry->getBody());
+        $payload['reason'] = str_repeat('ř', 600) . 'Z';
+        $payload['replace_source'] = true;
+        $payload['row_version'] = (int) $this->json($entry)['month']['row_version'];
+        $saved = $this->action->saveManualSummary($this->request('POST', $path)->withParsedBody($payload), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $event = $this->db->pdo()->prepare('SELECT reason FROM payroll_time_month_events WHERE supplier_id = ? AND action = "changed" ORDER BY id DESC LIMIT 1');
+        $event->execute([$this->supplierId]);
+        self::assertStringEndsWith($payload['reason'], (string) $event->fetchColumn());
+    }
+
+    public function testRestoringCurrentSourceIsNoOp(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis) VALUES (?, ?, "2026-01-01", "2026-01-01", "hourly", 20000, "wage_statement", "Syntetický výměr")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $restore = $this->action->restoreEntries($this->request('POST', '/api/payroll/time/months/2026-05/work-source')->withParsedBody([
+            'employment_id' => $this->employmentId, 'row_version' => 0, 'reason' => 'Syntetický návrat', 'replace_source' => true, 'source' => 'entries',
+        ]), new Response(), ['period' => '2026-05']);
+        self::assertSame(200, $restore->getStatusCode(), (string) $restore->getBody());
+        self::assertFalse($this->json($restore)['changed']);
+        self::assertSame(0, $this->countRows('payroll_time_months'));
+        self::assertSame(0, $this->countRows('payroll_time_month_events'));
     }
 
     public function testApprovalCanFreezeExactJmhzCoreWorkSummary(): void
@@ -551,6 +1257,8 @@ final class PayrollTimeApiTest extends TestCase
             new Response(),
         ))['items'][0]['jmhz_work_summary']['preview'];
         self::assertSame('7.5', $withoutCalendar['suggestions']['agreed_fund_hours']);
+        self::assertSame('worked', $withoutCalendar['agreement_fund']['source']);
+        self::assertNull($withoutCalendar['agreement_fund']['weekly_estimate_hours']);
         self::assertSame('99', $withoutCalendar['suggestions']['weekly_work_hours']);
         self::assertSame(0, $withoutCalendar['suggestions']['evidence_days']);
         self::assertSame([], $withoutCalendar['issues']);
@@ -568,6 +1276,31 @@ final class PayrollTimeApiTest extends TestCase
             new Response(),
         ))['items'][0]['jmhz_work_summary']['preview'];
         self::assertSame('168', $withCalendar['suggestions']['agreed_fund_hours']);
+        self::assertSame('calendar', $withCalendar['agreement_fund']['source']);
+        self::assertNull($withCalendar['agreement_fund']['weekly_estimate_hours']);
+    }
+
+    public function testDpcEstimateUsesActualTermAndWeekdaysIncludingHolidays(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE payroll_employments SET relation_type = 'dpc' WHERE supplier_id = ? AND id = ?")
+            ->execute([$this->supplierId, $this->employmentId]);
+        $pdo->prepare('INSERT INTO payroll_employment_terms
+                (supplier_id, employment_id, effective_from, planned_start_on, weekly_hours, workload_basis_points)
+             VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$this->supplierId, $this->employmentId, '2026-01-01', '2026-01-01', '12.25', 5000]);
+        $preview = fn () => $this->json($this->action->month(
+            $this->request('GET', '/api/payroll/time/month')->withQueryParams(['period' => '2026-05']),
+            new Response(),
+        ))['items'][0]['jmhz_work_summary']['preview'];
+        $month = $preview();
+        self::assertSame('51.45', $month['agreement_fund']['weekly_estimate_hours']);
+        self::assertSame(21, $month['agreement_fund']['weekdays']);
+        self::assertSame('99', $month['suggestions']['weekly_work_hours']);
+        $pdo->prepare("UPDATE payroll_employment_terms SET effective_to = '2026-05-15'
+                       WHERE supplier_id = ? AND employment_id = ?")
+            ->execute([$this->supplierId, $this->employmentId]);
+        self::assertNull($preview()['agreement_fund']['weekly_estimate_hours']);
     }
 
     /**
@@ -853,7 +1586,10 @@ final class PayrollTimeApiTest extends TestCase
             new Response(),
         );
         $preview = $this->json($overview)['items'][0]['jmhz_work_summary']['preview'];
-        self::assertNull($preview['suggestions']['worked_hours']);
+        // Jedna minuta nejde v tisícinách hodiny vyjádřit přesně; návrh je
+        // zaokrouhlený na tisícinu a souhrn to zapíše do provenience.
+        self::assertSame('0.017', $preview['suggestions']['worked_hours']);
+        self::assertContains('worked_hours', $preview['rounded_suggestions']);
 
         $invalidShape = $this->action->approve(
             $this->request('POST', '/api/payroll/time/months/2026-05/approve')
@@ -1108,6 +1844,156 @@ final class PayrollTimeApiTest extends TestCase
         self::assertSame(500, $preview['accepted_rows']);
         self::assertSame(0, $preview['rejected_rows']);
         self::assertSame(0, $preview['duplicate_rows']);
+    }
+
+    public function testDailyPlanImportPreviewsDraftsAndRequestsAndReplaysByBusinessKey(): void
+    {
+        $rows = [
+            ['SYN-TIME-1', '2026-07-01', '08:00', '16:30', 30, 'směna', 'Zkušební řádek'],
+            ['SYN-TIME-1', '2026-07-01', '08:00', '16:30', 30, 'směna', 'Zkušební řádek'],
+            ['SYN-TIME-1', '2026-07-02', '', '', null, 'dovolená', ''],
+            ['SYN-TIME-1', '2026-07-03', 0.375, 0.5, 0, 'lékař', ''],
+            ['SYN-TIME-1', '2026-07-06', '', '', null, 'svátek', ''],
+            ['SYN-TIME-1', '2026-07-07', '', '', null, 'nemoc', ''],
+            ['SYN-TIME-1', '2026-07-08', '', '', null, 'nemoc', ''],
+            ['SYN-TIME-1', '2026-07-09', '', '', null, 'OČR', ''],
+            ['SYN-TIME-1', '2026-07-10', '', '', null, 'neplacené volno', ''],
+            ['UNKNOWN', '2026-07-17', '', '', null, 'dovolená', ''],
+            ['SYN-TIME-1', '2026-07-15', '08:00', '16:00', '=15+15', 'směna', ''],
+        ];
+        $payload = $this->dailyPlanPayload($rows);
+        $preview = $this->dailyPlanPreview($payload);
+        self::assertSame(8, $preview['accepted_rows']);
+        self::assertSame(2, $preview['rejected_rows']);
+        self::assertSame(1, $preview['duplicate_rows']);
+        self::assertSame(['draft', 'duplicate', 'requested', 'requested', 'holiday', 'requested', 'requested', 'requested', 'requested'], array_column($preview['rows'], 'status'));
+        self::assertStringContainsString('vzorec', $preview['errors'][1]['error_message']);
+        self::assertSame(180, $preview['rows'][3]['net_minutes']);
+        foreach (['payroll_daily_plan_import_rows', 'payroll_shifts', 'payroll_absences', 'payroll_time_months', 'payroll_time_imports'] as $table) {
+            self::assertSame(0, $this->countRows($table));
+        }
+
+        $apply = $this->action->import(
+            $this->request('POST', '/api/payroll/time/imports')->withParsedBody($payload + ['preview_token' => $preview['preview_token']]),
+            new Response(),
+        );
+        self::assertSame(201, $apply->getStatusCode(), (string) $apply->getBody());
+        $report = $this->json($apply)['import'];
+        self::assertSame(8, $report['accepted_rows']);
+        self::assertSame(2, $report['rejected_rows']);
+        self::assertSame(8, $this->countRows('payroll_daily_plan_import_rows'));
+        self::assertSame(1, $this->countRows('payroll_shifts'));
+        self::assertSame(5, $this->countRows('payroll_absences'));
+        self::assertSame(0, $this->countRows('payroll_inputs'));
+
+        $replay = $this->action->import($this->request('POST', '/api/payroll/time/imports')
+            ->withParsedBody($payload + ['preview_token' => $preview['preview_token']]), new Response());
+        self::assertSame(201, $replay->getStatusCode());
+        self::assertTrue($this->json($replay)['import']['replayed']);
+        self::assertSame($report['id'], (int) $this->json($replay)['import']['id']);
+
+        $reordered = $this->dailyPlanPreview($this->dailyPlanPayload(array_reverse($rows)));
+        self::assertSame(0, $reordered['accepted_rows']);
+        self::assertSame(9, $reordered['duplicate_rows']);
+        $changed = $this->dailyPlanPreview($this->dailyPlanPayload([
+            ['SYN-TIME-1', '2026-07-01', '08:00', '12:00', 0, 'směna', ''],
+        ]));
+        self::assertSame(1, $changed['rejected_rows']);
+        self::assertStringContainsString('odlišný řádek', $changed['errors'][0]['error_message']);
+        self::assertSame(1, $this->countRows('payroll_shifts'));
+    }
+
+    public function testDailyPlanRefusesAutomaticVacationApprovalWithoutEntitlement(): void
+    {
+        $payload = $this->dailyPlanPayload([
+            ['SYN-TIME-1', '2026-07-02', '', '', null, 'dovolená', ''],
+        ]);
+        $automatic = $this->dailyPlanPreview($payload + ['approve_absences' => true]);
+        self::assertSame(0, $automatic['accepted_rows']);
+        self::assertSame(1, $automatic['rejected_rows']);
+        self::assertStringContainsString('určete nárok', $automatic['errors'][0]['error_message']);
+        self::assertSame(0, $this->countRows('payroll_absences'));
+
+        $requests = $this->dailyPlanPreview($payload);
+        self::assertSame(1, $requests['accepted_rows']);
+        self::assertSame('requested', $requests['rows'][0]['status']);
+    }
+
+    public function testDailyPlanRequiresFreshPreviewAndRespectsExistingShiftsAndLockedMonths(): void
+    {
+        $rows = [['SYN-TIME-1', '2026-07-02', '08:00', '16:30', 30, 'směna', '']];
+        $payload = $this->dailyPlanPayload($rows);
+        $preview = $this->dailyPlanPreview($payload);
+        self::assertSame(1, $preview['accepted_rows']);
+        $changedOptions = $this->action->import($this->request('POST', '/api/payroll/time/imports')->withParsedBody(
+            $payload + ['preview_token' => $preview['preview_token'], 'publish_shifts' => true],
+        ), new Response());
+        self::assertSame(422, $changedOptions->getStatusCode());
+        self::assertSame(0, $this->countRows('payroll_shifts'));
+
+        $save = $this->action->shift($this->request('POST', '/api/payroll/time/shifts')->withParsedBody([
+            'employment_id' => $this->employmentId, 'starts_at' => '2026-07-02T08:30:00+02:00',
+            'ends_at' => '2026-07-02T12:30:00+02:00', 'timezone' => 'Europe/Prague',
+            'break_minutes' => 0, 'standby_minutes' => 0, 'remote_work' => false,
+            'publish' => false, 'row_version' => 0, 'month_row_version' => 0,
+        ]), new Response());
+        self::assertSame(201, $save->getStatusCode(), (string) $save->getBody());
+        $collision = $this->dailyPlanPreview($payload);
+        self::assertSame(1, $collision['rejected_rows']);
+        self::assertStringContainsString('už má pracovní vztah směnu', $collision['errors'][0]['error_message']);
+        $this->db->pdo()->prepare("UPDATE payroll_time_months SET status = 'approved', approved_at = NOW(), approved_by = ?
+                                  WHERE supplier_id = ? AND employment_id = ?")
+            ->execute([$this->userId, $this->supplierId, $this->employmentId]);
+        $locked = $this->dailyPlanPreview($payload);
+        self::assertSame(1, $locked['rejected_rows']);
+        self::assertStringContainsString('už schválená', $locked['errors'][0]['error_message']);
+    }
+
+    public function testDailyPlanAndTimeEntryTemplatesDownloadWithSessionPermissions(): void
+    {
+        foreach (['daily_plan' => 'xlsx', 'entries' => 'csv'] as $kind => $extension) {
+            $template = $this->action->importTemplate($this->request('GET', '/api/payroll/time/imports/template')
+                ->withQueryParams(['kind' => $kind]), new Response());
+            self::assertSame(200, $template->getStatusCode());
+            self::assertStringContainsString('.' . $extension, $template->getHeaderLine('Content-Disposition'));
+            if ($kind === 'entries') {
+                self::assertStringContainsString('employment_id;employment_code;starts_at;', (string) $template->getBody());
+            } else {
+                $parsed = (new \MyInvoice\Service\Payroll\Time\PayrollDailyPlanWorkbook())->read((string) $template->getBody());
+                self::assertSame('směna', $parsed[0]['type']);
+            }
+        }
+        $reader = new EffectiveRole(0, 'Test', 'staff', true, ['payroll' => AccessLevel::READ->value]);
+        $request = $this->request('POST', '/api/payroll/time/imports')
+            ->withAttribute('auth.effective_role', $reader)
+            ->withParsedBody($this->dailyPlanPayload([['SYN-TIME-1', '2026-07-01', '', '', '', 'dovolená', '']])
+                + ['approve_absences' => true, 'publish_shifts' => true]);
+        self::assertSame(403, $this->action->previewImport($request, new Response())->getStatusCode());
+        self::assertSame(403, $this->action->import($request, new Response())->getStatusCode());
+        $denied = $this->action->previewImport($this->request('POST', '/api/payroll/time/imports/preview', authMethod: 'bearer')
+            ->withParsedBody($this->dailyPlanPayload([['SYN-TIME-1', '2026-07-01', '08:00', '16:30', 30, 'směna', '']])), new Response());
+        self::assertSame(403, $denied->getStatusCode());
+    }
+
+    /** @param list<list<mixed>> $rows @return array<string,mixed> */
+    private function dailyPlanPayload(array $rows): array
+    {
+        return [
+            'kind' => 'daily_plan', 'period' => '2026-07', 'format' => 'xlsx', 'original_name' => 'synteticky-plan.xlsx',
+            'content' => base64_encode($this->xlsx([
+                ['Osobní číslo', 'Datum', 'Začátek', 'Konec', 'Přestávka (min)', 'Typ', 'Poznámka'],
+                ...$rows,
+            ])),
+        ];
+    }
+
+    /** @param array<string,mixed> $payload @return array<string,mixed> */
+    private function dailyPlanPreview(array $payload): array
+    {
+        $response = $this->action->previewImport($this->request('POST', '/api/payroll/time/imports/preview')
+            ->withParsedBody($payload), new Response());
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        return $this->json($response)['preview'];
     }
 
     public function testXlsxPreviewPartialImportAndReplayAreIdempotent(): void
@@ -1468,7 +2354,7 @@ final class PayrollTimeApiTest extends TestCase
         return (int) $stmt->fetchColumn();
     }
 
-    /** @param list<list<string|int>> $rows */
+    /** @param list<list<mixed>> $rows */
     private function xlsx(array $rows): string
     {
         $spreadsheet = new Spreadsheet();

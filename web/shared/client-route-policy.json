@@ -5,13 +5,15 @@
     { "name": "portal-mcp", "path_pattern": "^/portal/mcp/?$", "kind": "self_service" },
     { "name": "portal", "path_pattern": "^/portal/?$", "kind": "permission", "permission": "profile", "access": "read" },
     { "name": "portal-document-requests", "path_pattern": "^/portal/document-requests/?$", "kind": "permission", "permission": "documents.submit", "access": "read" },
-    { "name": "portal-purchase-invoice-submissions", "path_pattern": "^/portal/purchase-invoice-submissions/?$", "kind": "permission", "permission": "documents.submit", "access": "read" },
-    { "name": "portal-company-settings", "path_pattern": "^/portal/settings/?$", "kind": "permission", "permission_any": ["settings.email_profiles", "settings.email_templates", "settings.branding", "settings.payment_qr", "settings.signing_profiles"], "access": "write" },
+    { "name": "portal-purchase-invoice-submissions", "path_pattern": "^/portal/purchase-invoice-submissions/?$", "kind": "permission", "permission": "documents.submit", "access": "write" },
+    { "name": "portal-company-settings", "path_pattern": "^/portal/settings/?$", "kind": "permission", "permission_any": ["settings.email_profiles", "settings.email_templates", "settings.branding", "settings.payment_qr", "settings.invoice_defaults", "settings.signing_profiles"], "access": "write" },
 
     { "name": "admin-codebooks", "path_pattern": "^/admin/codebooks/?$", "kind": "permission", "permission": "settings.company", "access": "read" },
     { "name": "admin-approvals", "path_pattern": "^/admin/approvals/?$", "kind": "permission", "permission": "invoices.approval", "access": "read" },
     { "name": "admin-support", "path_pattern": "^/admin/support/?$", "kind": "permission", "permission": "profile", "access": "read" },
 
+    { "name": "documents-messages", "path_pattern": "^/documents/messages/?$", "kind": "permission", "permission": "documents.messages", "access": "read" },
+    { "name": "documents-collection", "path_pattern": "^/documents/collection/?$", "kind": "permission", "permission": "documents.submit", "access": "read" },
     { "name": "reports-submissions", "path_pattern": "^/reports/submissions/?$", "kind": "permission", "permission": "reports.submissions", "access": "read" },
 
     { "name": "bank-statements", "path_pattern": "^/bank/?$", "kind": "permission", "permission": "bank", "access": "read" },
@@ -55,6 +57,7 @@
     { "name": "admin-price-list-view", "path_pattern": "^/admin/price-list/[0-9]+/?$", "kind": "permission", "permission": "price_list", "access": "read" },
     { "name": "admin-price-list-new", "path_pattern": "^/admin/price-list/new/?$", "kind": "permission", "permission": "price_list", "access": "write" },
     { "name": "admin-price-list-edit", "path_pattern": "^/admin/price-list/[0-9]+/edit/?$", "kind": "permission", "permission": "price_list", "access": "write" },
+    { "name": "admin-work-report-billing-templates", "path_pattern": "^/admin/work-report-billing-templates/?$", "kind": "permission", "permission": "price_list", "access": "read" },
 
     { "name": "recurring", "path_pattern": "^/recurring/?$", "kind": "permission", "permission": "recurring", "access": "read" },
     { "name": "recurring-new", "path_pattern": "^/recurring/new/?$", "kind": "permission", "permission": "recurring.create", "access": "write" },
@@ -66,6 +69,7 @@
     { "name": "profile-shortcuts", "path_pattern": "^/profile/shortcuts/?$", "kind": "router_redirect", "permission": "profile", "access": "write", "redirect_to": "/profile/password?tab=shortcuts" },
     { "name": "profile-passkeys", "path_pattern": "^/profile/passkeys/?$", "kind": "router_redirect", "redirect_to": "/profile/password?tab=passkeys", "canonical_handoff": { "to": "/profile/password?tab=passkeys" } },
     { "name": "profile-session-lock", "path_pattern": "^/profile/session-lock/?$", "kind": "router_redirect", "redirect_to": "/profile/password?tab=session-lock" },
+    { "name": "profile-display", "path_pattern": "^/profile/display/?$", "kind": "permission", "permission": "profile", "access": "read" },
 
     { "name": "isds-gateway-callback", "path_pattern": "^/isds-gateway/callback/?$", "kind": "self_service" },
 

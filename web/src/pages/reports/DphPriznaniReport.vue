@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AiAssistantContextButton from '@/components/ai/AiAssistantContextButton.vue'
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
@@ -15,14 +16,16 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import { downloadApiFile } from '@/utils/downloadFile'
 import DateInput from '@/components/ui/DateInput.vue'
 import PendingApprovalVatNotice from '@/components/reports/PendingApprovalVatNotice.vue'
+import CounterpartyDicVatNotice from '@/components/reports/CounterpartyDicVatNotice.vue'
 import VatBookSectionActions from '@/components/reports/VatBookSectionActions.vue'
 import DphCrossCheckDocumentLink from '@/components/reports/DphCrossCheckDocumentLink.vue'
+import SubmissionDeadlineCard from '@/components/reports/SubmissionDeadlineCard.vue'
 
 const { t, locale } = useI18n()
 const router = useRouter()
 const auth = useAuthStore()
 
-const { year, month, periodOverride, effectivePeriod, settings, ready, settingsError, initialize } = useVatReportPeriod()
+const { year, month, periodOverride, effectivePeriod, settings, ready, settingsError, initialize } = useVatReportPeriod('vat', true)
 const preview = ref<DphPriznaniPreview | null>(null)
 const loadedPeriod = ref<{ year: number; month: number; period: 'monthly' | 'quarterly' } | null>(null)
 function lineBookRoute(line: string) {
@@ -35,7 +38,7 @@ const draftsPrediction = ref<DphDraftsPrediction | null>(null)
 const loading = ref(true)
 const error = ref('')
 
-const isQuarterly = computed(() => effectivePeriod.value === 'quarterly')
+const isQuarterly = computed(() => (loadedPeriod.value?.period ?? effectivePeriod.value) === 'quarterly')
 
 // Quarter 1-4 z měsíce
 const currentQuarter = computed(() => Math.ceil(month.value / 3))
@@ -56,6 +59,7 @@ async function loadAll() {
   const requestedYear = year.value
   const requestedMonth = month.value
   const requestedPeriod = effectivePeriod.value
+  const explicitPeriod = periodOverride.value || undefined
   const requestedVariant = variant.value
   const requestedDate = isAmendment.value ? dZjist.value : undefined
   const requestedReason = isAmendment.value ? reason.value : undefined
@@ -72,19 +76,29 @@ async function loadAll() {
     // Dodatečné bez data zjištění nelze spočítat — počkáme, až uživatel datum zadá.
     if (amendmentReady.value) {
       const result = await reportsApi.dphPreview(
-        requestedYear, requestedMonth, requestedPeriod,
+        requestedYear, requestedMonth, explicitPeriod,
         requestedVariant, requestedDate, requestedReason,
       )
       if (seq === loadSeq) {
+        const period = result?.summary?.period_type ?? requestedPeriod
+        if (period !== requestedPeriod) {
+          const prediction = await reportsApi.dphDraftsPrediction(requestedYear, requestedMonth, period).catch(() => null)
+          if (seq !== loadSeq) return
+          draftsPrediction.value = prediction
+        }
         preview.value = result
-        loadedPeriod.value = { year: requestedYear, month: requestedMonth, period: result?.summary?.period_type ?? requestedPeriod }
+        loadedPeriod.value = { year: requestedYear, month: requestedMonth, period }
       }
     } else {
       preview.value = null
       loadedPeriod.value = null
     }
   } catch (e) {
-    if (seq === loadSeq) error.value = apiErrorMessage(e)
+    if (seq === loadSeq) {
+      preview.value = null
+      loadedPeriod.value = null
+      error.value = apiErrorMessage(e)
+    }
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -98,32 +112,37 @@ const clearing = ref<VatClearingStatus | null>(null)
 const clearingBusy = ref(false)
 const clearingError = ref('')
 const clearingDone = ref('')
+const clearingMismatch = computed(() => clearing.value?.period_type !== loadedPeriod.value?.period)
 
 async function loadClearing() {
   clearing.value = null
   clearingError.value = ''
   if (!ready.value || !auth.canRead('accounting')) return
   try {
-    clearing.value = await vatClearingApi.status(year.value, month.value)
+    const seq = loadSeq
+    const status = await vatClearingApi.status(year.value, month.value)
+    if (seq === loadSeq) clearing.value = status
   } catch {
     // Neplátce / jednoduché účetnictví / chybějící osnova — panel se prostě neukáže.
-    clearing.value = null
   }
 }
 
 async function runClearing() {
+  if (clearingMismatch.value || !clearing.value?.writable || loading.value || clearingBusy.value) return
+  const seq = loadSeq
   clearingBusy.value = true
   clearingError.value = ''
   clearingDone.value = ''
   try {
     const r = await vatClearingApi.run(year.value, month.value)
+    if (seq !== loadSeq) return
     clearing.value = r
     clearingDone.value = r.status === 'deleted_zero'
       ? t('reports.dph.clearing.done_deleted')
       : t('reports.dph.clearing.done_posted', { period: r.period_label })
     await loadClearing()
   } catch (e) {
-    clearingError.value = apiErrorMessage(e)
+    if (seq === loadSeq) clearingError.value = apiErrorMessage(e)
   } finally {
     clearingBusy.value = false
   }
@@ -155,9 +174,13 @@ const blockingCrossCheck = computed(() => (preview.value?.cross_check ?? []).fil
 // Doklady ve schvalování má vlastní výpis s odkazy na doklad (PendingApprovalVatNotice);
 // do brány stažení (blockingCrossCheck) ale patří dál.
 const isPendingApproval = (f: DphCrossCheckFinding) => f.check.startsWith('pending_approval_')
+// DIČ protistrany v KH má také vlastní výpis (odkaz na doklad, převzetí údajů z karty).
+const isCounterpartyDic = (f: DphCrossCheckFinding) => f.check.startsWith('counterparty_dic_')
+const hasOwnNotice = (f: DphCrossCheckFinding) => isPendingApproval(f) || isCounterpartyDic(f)
 const pendingApprovalCrossCheck = computed(() => (preview.value?.cross_check ?? []).filter(isPendingApproval))
-const blockingCrossCheckShown = computed(() => blockingCrossCheck.value.filter(f => !isPendingApproval(f)))
-const infoCrossCheck = computed(() => (preview.value?.cross_check ?? []).filter(f => !f.blocking && !isPendingApproval(f)))
+const counterpartyDicCrossCheck = computed(() => (preview.value?.cross_check ?? []).filter(isCounterpartyDic))
+const blockingCrossCheckShown = computed(() => blockingCrossCheck.value.filter(f => !hasOwnNotice(f)))
+const infoCrossCheck = computed(() => (preview.value?.cross_check ?? []).filter(f => !f.blocking && !hasOwnNotice(f)))
 
 // Kontrola 343 — lidská věta ke kódu reason (01-UX P2: vždy věta, nikdy jen kód).
 // Exhaustivní Record: nová hodnota enumu bez věty = chyba vue-tsc.
@@ -182,6 +205,9 @@ const reasonSentence: Record<DphCrossCheck343Reason, (d: DphCrossCheckDocument) 
       : 'reports.dph.cross_check.reason.timing_booked_earlier'
     return t(key, { date: formatDate(d.entry_date ?? '') })
   },
+  timing_stock_vat_review: d => t('reports.dph.cross_check.reason.timing_stock_vat_review', {
+    period: formatClaimPeriod(d.claim_period ?? ''), date: formatDate(d.entry_date ?? ''),
+  }),
   value_mismatch: () => t('reports.dph.cross_check.reason.value_mismatch'),
   missing_entry: () => t('reports.dph.cross_check.reason.missing_entry'),
   extra_entry: () => t('reports.dph.cross_check.reason.extra_entry'),
@@ -205,16 +231,18 @@ function formatCrossAmount(value: number | null): string {
 }
 
 async function downloadXml() {
-  if (!ready.value || !preview.value || loading.value) return
+  if (!ready.value || !preview.value || !loadedPeriod.value || loading.value) return
   const acknowledge = blockingCrossCheck.value.length > 0
     ? confirm(blockingCrossCheckShown.value.length > 0
       ? t('reports.dph.cross_check.confirm_download_anyway')
-      : t('reports.pending_approval.confirm_download_anyway'))
+      : counterpartyDicCrossCheck.value.some(f => f.blocking)
+        ? t('reports.counterparty_dic.confirm_download_anyway')
+        : t('reports.pending_approval.confirm_download_anyway'))
     : false
   if (blockingCrossCheck.value.length > 0 && !acknowledge) return
   try {
     await downloadApiFile(reportsApi.dphDownloadUrl(
-      year.value, month.value, effectivePeriod.value, acknowledge,
+      loadedPeriod.value.year, loadedPeriod.value.month, loadedPeriod.value.period, acknowledge,
       variant.value, isAmendment.value ? dZjist.value : undefined,
       isAmendment.value ? reason.value : undefined,
     ))
@@ -241,7 +269,7 @@ function setQuarter(q: number) {
 }
 
 const linesSorted = computed(() => {
-  if (!ready.value || !preview.value || loading.value) return []
+  if (!ready.value || !preview.value || !loadedPeriod.value || loading.value) return []
   return Object.entries(preview.value.summary.lines)
     .map(([line, data]) => ({ line, ...data }))
     .sort((a, b) => parseInt(a.line, 10) - parseInt(b.line, 10) || a.line.localeCompare(b.line))
@@ -273,16 +301,7 @@ function formatMonthLabel(period: string): string {
   return new Date(Number(y), Number(m) - 1, 1).toLocaleDateString('cs-CZ', { month: 'short', year: '2-digit' })
 }
 
-// Deadline countdown
-const daysToDeadline = computed(() => {
-  if (!preview.value?.summary.submission_deadline) return null
-  const deadline = new Date(preview.value.summary.submission_deadline)
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  return Math.ceil((deadline.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
-})
-
-watch([ready, year, month, effectivePeriod, variant, dZjist, reason], () => {
+watch([ready, year, month, periodOverride, effectivePeriod, variant, dZjist, reason], () => {
   if (!ready.value) {
     ++loadSeq
     preview.value = null
@@ -327,12 +346,12 @@ onMounted(() => { void initialize() })
         <!-- Period toggle (override settings.vat_period) -->
         <div class="flex rounded-md border border-neutral-300 overflow-hidden text-sm">
           <button type="button" :disabled="!ready" @click="periodOverride = 'monthly'"
-            :class="effectivePeriod === 'monthly' ? 'bg-primary-600 text-white' : 'bg-surface text-neutral-700 hover:bg-neutral-50'"
+            :class="!isQuarterly ? 'bg-primary-600 text-white' : 'bg-surface text-neutral-700 hover:bg-neutral-50'"
             class="px-3 h-9 cursor-pointer">
             {{ t('reports.dph.monthly') }}
           </button>
           <button type="button" :disabled="!ready" @click="periodOverride = 'quarterly'"
-            :class="effectivePeriod === 'quarterly' ? 'bg-primary-600 text-white' : 'bg-surface text-neutral-700 hover:bg-neutral-50'"
+            :class="isQuarterly ? 'bg-primary-600 text-white' : 'bg-surface text-neutral-700 hover:bg-neutral-50'"
             class="px-3 h-9 cursor-pointer border-l border-neutral-300">
             {{ t('reports.dph.quarterly') }}
           </button>
@@ -349,6 +368,9 @@ onMounted(() => { void initialize() })
         <select :disabled="!ready" v-model.number="year" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
           <option v-for="y in yearOptions" :key="y" :value="y">{{ y }}</option>
         </select>
+        <AiAssistantContextButton v-if="loadedPeriod && preview && variant === 'radne'" :disabled="loading"
+          :context="{ kind: 'vat', ...loadedPeriod, intent: 'diagnose' }"
+          :origin="`/reports/dph?year=${loadedPeriod.year}&month=${loadedPeriod.month}&period=${loadedPeriod.period}&remember=0`" />
         <button v-if="auth.canRead('reports.export')" type="button" @click="downloadXml" :disabled="loading || !preview"
           :class="btnOutline('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" /></svg>
@@ -424,9 +446,12 @@ onMounted(() => { void initialize() })
         {{ t('reports.dph.post_filing.legacy_snapshot_warning') }}
       </div>
 
-      <!-- Interní doklad zúčtování DPH (migrace 1332) — 343.100/343.200 → 343.900.
-           Primární spouštěč je PODÁNÍ přiznání; tady je náhled a ruční přepočet. -->
-      <div v-if="clearing && clearing.freshness !== 'not_applicable'"
+      <!-- Náhled a ruční přepočet interního dokladu zúčtování DPH. -->
+      <p v-if="clearing && clearing.freshness !== 'not_applicable' && clearingMismatch"
+        class="rounded-md border border-warning-500/40 bg-warning-50 p-3 text-sm text-warning-700">
+        {{ t('reports.dph.clearing.different_period', { period: clearing.period_label }) }}
+      </p>
+      <div v-else-if="clearing && clearing.freshness !== 'not_applicable'"
         class="rounded-md border p-3 text-sm space-y-2"
         :class="clearing.freshness === 'ok'
           ? 'bg-neutral-50 border-neutral-200 text-neutral-700'
@@ -443,13 +468,21 @@ onMounted(() => { void initialize() })
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-xs">
-          <div>{{ t('reports.dph.clearing.output_vat') }} ({{ clearing.accounts.output }}): {{ formatMoney(clearing.output_vat, 'CZK') }}</div>
-          <div>{{ t('reports.dph.clearing.input_vat') }} ({{ clearing.accounts.input }}): {{ formatMoney(clearing.input_vat, 'CZK') }}</div>
+          <div v-for="direction in (['output', 'input'] as const)" :key="direction">
+            {{ direction === 'output' ? t('reports.dph.clearing.output_vat') : t('reports.dph.clearing.input_vat') }}:
+            {{ formatMoney(direction === 'output' ? clearing.output_vat : clearing.input_vat, 'CZK') }}
+            <dl class="mt-1">
+              <div v-for="account in clearing.accounts_detail.filter(account => account.direction === direction)" :key="account.account_code" class="flex flex-wrap gap-x-2">
+                <dt>{{ account.account_code }}</dt>
+                <dd>{{ formatMoney(account.amount, 'CZK') }}</dd>
+              </div>
+            </dl>
+          </div>
           <div class="font-semibold">{{ t('reports.dph.clearing.settlement') }} ({{ clearing.accounts.settlement }}): {{ formatMoney(clearing.settlement, 'CZK') }}</div>
         </div>
 
         <p v-if="clearing.freshness === 'stale' && clearing.posted" class="text-xs">
-          {{ t('reports.dph.clearing.stale_hint', {
+          {{ clearing.posted.settlement === clearing.settlement ? t('reports.dph.clearing.stale_accounts_hint') : t('reports.dph.clearing.stale_hint', {
             posted: formatMoney(clearing.posted.settlement, 'CZK'),
             fresh: formatMoney(clearing.settlement, 'CZK'),
           }) }}
@@ -466,6 +499,9 @@ onMounted(() => { void initialize() })
           </template>
         </p>
 
+        <p v-if="clearing.writable && clearing.writable_lock_exception" class="text-xs" data-testid="clearing-lock-exception">
+          {{ t('reports.dph.clearing.lock_exception') }}
+        </p>
         <p v-if="!clearing.writable" class="text-xs font-medium">
           {{ t('reports.dph.clearing.blocked.' + (clearing.writable_reason ?? 'period_not_open')) }}
         </p>
@@ -500,6 +536,7 @@ onMounted(() => { void initialize() })
 
       <!-- Křížová kontrola DPHDP3↔KH↔SH↔343 (C8') -->
       <PendingApprovalVatNotice :findings="pendingApprovalCrossCheck" />
+      <CounterpartyDicVatNotice :findings="counterpartyDicCrossCheck" @changed="loadAll" />
       <div v-if="blockingCrossCheckShown.length > 0" class="bg-danger-50 border border-danger-500/40 rounded-md p-3 text-sm text-danger-700 space-y-3">
         <strong>{{ t('reports.dph.cross_check.title') }}</strong>
         <div v-for="f in blockingCrossCheckShown" :key="f.check" class="border-t border-danger-500/20 pt-2 first:border-0 first:pt-0">
@@ -572,18 +609,8 @@ onMounted(() => { void initialize() })
           </div>
         </div>
         <!-- Deadline countdown -->
-        <div v-if="preview.summary.submission_deadline" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5">
-          <div class="text-xs uppercase tracking-wide text-neutral-500 font-medium mb-1">{{ t('reports.dph.deadline') }}</div>
-          <div class="text-xl font-bold font-mono"
-            :class="(daysToDeadline ?? 999) < 0 ? 'text-danger-500' : (daysToDeadline ?? 999) <= 7 ? 'text-warning-600' : 'text-neutral-900'">
-            {{ preview.summary.submission_deadline }}
-          </div>
-          <div class="text-xs mt-1"
-            :class="(daysToDeadline ?? 999) < 0 ? 'text-danger-500' : (daysToDeadline ?? 999) <= 7 ? 'text-warning-600' : 'text-neutral-500'">
-            <template v-if="daysToDeadline !== null && daysToDeadline >= 0">{{ t('reports.dph.deadline_in', { n: daysToDeadline }) }}</template>
-            <template v-else-if="daysToDeadline !== null">{{ t('reports.dph.deadline_passed', { n: Math.abs(daysToDeadline) }) }}</template>
-          </div>
-        </div>
+        <SubmissionDeadlineCard v-if="preview.summary.submission_deadline"
+          :deadline="preview.summary.submission_deadline" :filed-at="preview.summary.filed_at" />
       </div>
 
       <!-- Predikce DPH pro zvolené období (zahrnuje vystavené i koncepty) -->
@@ -635,7 +662,7 @@ onMounted(() => { void initialize() })
             <span class="flex items-center gap-1"><span class="inline-block w-3 h-3 rounded-sm bg-success-500"></span>{{ t('reports.dph.vat_input') }}</span>
           </div>
         </header>
-        <table class="w-full text-xs">
+        <div class="max-md:overflow-x-auto"><table class="w-full text-xs">
           <thead class="bg-neutral-50 text-neutral-500 uppercase tracking-wide">
             <tr>
               <th class="text-left px-5 py-2 w-20">{{ t('reports.dph.line') }}</th>
@@ -663,7 +690,7 @@ onMounted(() => { void initialize() })
               </td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
 
       <!-- DPH na výstupu -->
@@ -673,7 +700,7 @@ onMounted(() => { void initialize() })
         </header>
         <EmptyState v-if="outputLines.length === 0" dense accent="neutral" icon="doc"
           :title="t('reports.dph.no_output_lines')" />
-        <table v-else class="w-full text-sm">
+        <div v-else class="max-md:overflow-x-auto"><table class="w-full text-sm">
           <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
             <tr>
               <th class="text-left px-5 py-2 w-16">{{ t('reports.dph.line') }}</th>
@@ -694,7 +721,7 @@ onMounted(() => { void initialize() })
               </td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
 
       <!-- DPH na vstupu -->
@@ -704,7 +731,7 @@ onMounted(() => { void initialize() })
         </header>
         <EmptyState v-if="inputLines.length === 0" dense accent="neutral" icon="doc"
           :title="t('reports.dph.no_input_lines')" />
-        <table v-else class="w-full text-sm">
+        <div v-else class="max-md:overflow-x-auto"><table class="w-full text-sm">
           <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
             <tr>
               <th class="text-left px-5 py-2 w-16">{{ t('reports.dph.line') }}</th>
@@ -725,7 +752,7 @@ onMounted(() => { void initialize() })
               </td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
 
       <!-- Tip -->

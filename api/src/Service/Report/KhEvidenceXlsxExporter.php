@@ -42,7 +42,7 @@ final class KhEvidenceXlsxExporter
         $meta = [
             'Firma'     => $firm,
             'Období'    => (string) ($period['label'] ?? '') . ' (' . self::czDate($period['start'] ?? '') . ' - ' . self::czDate($period['end'] ?? '') . ')',
-            'Filtr'     => KhEvidenceService::filterLabel((string) ($report['section'] ?? 'all')),
+            'Filtr'     => KhEvidenceService::filterLabel((string) ($report['section'] ?? 'all'), $report['dimension'] ?? null),
             'Zdroj'     => KhEvidenceService::sourceLabel($report),
             'Sestaveno' => self::czDateTime((string) ($report['generated_at'] ?? '')),
         ];
@@ -82,7 +82,10 @@ final class KhEvidenceXlsxExporter
                     $sheet->setCellValueExplicit([1, $r], self::STATUS_LABELS[$row['status'] ?? ''] ?? (string) ($row['status'] ?? ''), DataType::TYPE_STRING);
                 }
                 $doc = !empty($row['is_aggregate']) ? 'Souhrnná věta' : (string) $row['doc_number'];
-                $sheet->setCellValueExplicit([1 + $offset, $r], $doc . (!empty($row['is_correction']) ? ' (oprava)' : ''), DataType::TYPE_STRING);
+                if (!empty($row['is_correction'])) {
+                    $doc .= isset($row['kh_bad_debt']) ? ' (oprava ' . $row['kh_bad_debt'] . ')' : ' (oprava)';
+                }
+                $sheet->setCellValueExplicit([1 + $offset, $r], $doc, DataType::TYPE_STRING);
                 if ($comparison && is_array($row['current'] ?? null)) {
                     $this->currentMoney($sheet, $firstMoney + 6, $r, $row['current']);
                 }

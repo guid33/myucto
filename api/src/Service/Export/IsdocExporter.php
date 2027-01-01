@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Invoice\InvoiceItemKind;
+use MyInvoice\Service\Invoice\InvoiceRetention;
 use Rikudou\Iban\Iban\CzechIbanAdapter;
 
 /**
@@ -114,7 +115,7 @@ final class IsdocExporter
 
         $invoices = [];
         foreach ($invoiceIds as $id) {
-            $inv = $this->repo->find((int) $id);
+            $inv = $this->repo->find((int) $id, includeImportedCzk: true);
             if ($inv !== null) $invoices[] = $inv;
         }
 
@@ -249,10 +250,17 @@ final class IsdocExporter
                 }
             }
         }
+        // Pozastávka nemá v ISDOC vlastní element: částky nese rozdělení plateb níž
+        // (PaymentMeans), slovní podmínku tato poznámka.
+        $retentionNote = $this->retentionNote($invoice);
+        if ($retentionNote !== null) {
+            $textNotes[] = $retentionNote;
+        }
         if ($textNotes !== []) {
             $this->el($dom, $root, 'Note', implode("\n", $textNotes));
         }
         $lineItems = InvoiceItemKind::amountLines($allItems);
+        $hasImportedCzk = $isForeign && isset($invoice['import_total_with_vat_czk']);
         $this->el($dom, $root, 'LocalCurrencyCode', $localCurrency);
         if ($isForeign) {
             // Schema používá <ForeignCurrencyCode> (ne <CurrencyCode>) pro měnu faktury,
@@ -360,9 +368,9 @@ final class IsdocExporter
             // proto jednotkové ceny dopočítáme z řádkových totálů (netto z base, s DPH z tot).
             $qtyItem = $qtyValue;
             $pricesInclVat = !empty($invoice['prices_include_vat']);
-            $preciseTimeRate = TimeBillingExport::usesPreciseHourlyRate($item);
+            $preciseUnitPrice = TimeBillingExport::usesPreciseUnitPrice($item);
             $unitPrice = ($pricesInclVat && $qtyItem != 0.0)
-                ? round($base / $qtyItem, $preciseTimeRate ? 6 : 2)
+                ? round($base / $qtyItem, $preciseUnitPrice ? 6 : 2)
                 : (float) $item['unit_price_without_vat'];
             // Jednotkovou cenu s DPH odvozujeme z řádkového total_with_vat (ne dopočtem
             // nominální sazbou). Řádkový total už zohledňuje reverse charge i osvobození
@@ -370,13 +378,18 @@ final class IsdocExporter
             // Dopočet unitPrice*(1+sazba/100) by u RC dal falešné brutto (sazba 21 %, ale
             // daň se nepřenáší → 0) a řádek by si protiřečil.
             $unitPriceInclVat = $qtyItem != 0.0
-                ? round($tot / $qtyItem, $preciseTimeRate ? 6 : 2)
+                ? round($tot / $qtyItem, $preciseUnitPrice ? 6 : 2)
                 : $unitPrice;
-            $this->elAmountCurr($dom, $line, 'LineExtensionAmount', $base, true);
-            $this->elAmountCurr($dom, $line, 'LineExtensionAmountTaxInclusive', $tot, true);
-            $this->elAmount($dom, $line, 'LineExtensionTaxAmount', $vat);
-            $this->elUnitPrice($dom, $line, 'UnitPrice', $unitPrice, $item);
-            $this->elUnitPrice($dom, $line, 'UnitPriceTaxInclusive', $unitPriceInclVat, $item);
+            $baseCzk = $isForeign && isset($item['import_tax_base_czk']) ? (float) $item['import_tax_base_czk'] : null;
+            $vatCzk = $isForeign && isset($item['import_tax_vat_czk']) ? (float) $item['import_tax_vat_czk'] : null;
+            $totalCzk = $baseCzk !== null && $vatCzk !== null ? $baseCzk + $vatCzk : null;
+            $this->elAmountCurr($dom, $line, 'LineExtensionAmount', $base, true, $baseCzk);
+            $this->elAmountCurr($dom, $line, 'LineExtensionAmountTaxInclusive', $tot, true, $totalCzk);
+            $this->elAmount($dom, $line, 'LineExtensionTaxAmount', $vat, $vatCzk);
+            $this->elUnitPrice($dom, $line, 'UnitPrice', $unitPrice, $item,
+                $baseCzk !== null && $qtyItem != 0.0 ? $baseCzk / $qtyItem : null);
+            $this->elUnitPrice($dom, $line, 'UnitPriceTaxInclusive', $unitPriceInclVat, $item,
+                $totalCzk !== null && $qtyItem != 0.0 ? $totalCzk / $qtyItem : null);
 
             // Na úrovni řádky je správný název <ClassifiedTaxCategory>
             // (na úrovni TaxSubTotal se používá <TaxCategory> — pozor na rozdíl).
@@ -402,25 +415,29 @@ final class IsdocExporter
         // VAT breakdown
         $taxTotal = $dom->createElementNS(self::NS, 'TaxTotal');
         $vatBreakdown = $invoice['vat_breakdown'] ?? [];
+        $czkBreakdown = $hasImportedCzk ? ($invoice['czk_recap']['breakdown'] ?? []) : [];
         $totalVat = 0.0;
-        foreach ($vatBreakdown as $row) {
+        foreach ($vatBreakdown as $idx => $row) {
             $rate = (float) $row['rate'];
             $base = (float) $row['base'];
             $vat  = (float) $row['vat'];
             $totalVat += $vat;
+            $baseCzk = $czkBreakdown[$idx]['base_czk'] ?? null;
+            $vatCzk = $czkBreakdown[$idx]['vat_czk'] ?? null;
+            $totalCzk = $czkBreakdown[$idx]['with_vat_czk'] ?? null;
 
             // TaxSubTotal řadí <…Curr> PŘED base sourozence (viz XSD sekvence).
             $sub = $dom->createElementNS(self::NS, 'TaxSubTotal');
-            $this->elAmountCurr($dom, $sub, 'TaxableAmount', $base, true);
-            $this->elAmountCurr($dom, $sub, 'TaxAmount', $vat, true);
-            $this->elAmountCurr($dom, $sub, 'TaxInclusiveAmount', $base + $vat, true);
+            $this->elAmountCurr($dom, $sub, 'TaxableAmount', $base, true, $baseCzk);
+            $this->elAmountCurr($dom, $sub, 'TaxAmount', $vat, true, $vatCzk);
+            $this->elAmountCurr($dom, $sub, 'TaxInclusiveAmount', $base + $vat, true, $totalCzk);
             // Required by ISDOC schema (zálohové odpočty — pro běžnou fakturu = 0)
             $this->elAmountCurr($dom, $sub, 'AlreadyClaimedTaxableAmount', 0.0, true);
             $this->elAmountCurr($dom, $sub, 'AlreadyClaimedTaxAmount', 0.0, true);
             $this->elAmountCurr($dom, $sub, 'AlreadyClaimedTaxInclusiveAmount', 0.0, true);
-            $this->elAmountCurr($dom, $sub, 'DifferenceTaxableAmount', $base, true);
-            $this->elAmountCurr($dom, $sub, 'DifferenceTaxAmount', $vat, true);
-            $this->elAmountCurr($dom, $sub, 'DifferenceTaxInclusiveAmount', $base + $vat, true);
+            $this->elAmountCurr($dom, $sub, 'DifferenceTaxableAmount', $base, true, $baseCzk);
+            $this->elAmountCurr($dom, $sub, 'DifferenceTaxAmount', $vat, true, $vatCzk);
+            $this->elAmountCurr($dom, $sub, 'DifferenceTaxInclusiveAmount', $base + $vat, true, $totalCzk);
 
             // V TaxSubTotal se používá <TaxCategory> (ne <ClassifiedTaxCategory>!) —
             // sekvence: Percent + TaxScheme? + VATApplicable? + LocalReverseChargeFlag?
@@ -436,7 +453,8 @@ final class IsdocExporter
             $taxTotal->appendChild($sub);
         }
         // TaxTotal: TaxAmountCurr PŘED TaxAmount (viz XSD sekvence).
-        $this->elAmountCurr($dom, $taxTotal, 'TaxAmount', $totalVat, true);
+        $invoiceVatCzk = $hasImportedCzk ? (float) $invoice['import_total_vat_czk'] : null;
+        $this->elAmountCurr($dom, $taxTotal, 'TaxAmount', $totalVat, true, $invoiceVatCzk);
         $root->appendChild($taxTotal);
 
         // Monetary total
@@ -447,12 +465,17 @@ final class IsdocExporter
         $payable = (float) ($invoice['amount_to_pay'] ?? $tot);
         $rounding = (float) ($totals['rounding'] ?? 0);
         $taxInclusive = ($invoice['_direction'] ?? 'sale') === 'purchase' ? $tot : round($tot - $rounding, 2);
+        $invoiceBaseCzk = $hasImportedCzk ? (float) $invoice['import_total_without_vat_czk'] : null;
+        $taxInclusiveCzk = $hasImportedCzk ? $invoiceBaseCzk + $invoiceVatCzk : null;
+        $roundingCzk = $hasImportedCzk ? (float) $invoice['import_total_with_vat_czk'] - $taxInclusiveCzk : null;
+        $advanceCzk = $hasImportedCzk ? (float) $invoice['import_advance_paid_czk'] : null;
+        $payableCzk = $hasImportedCzk ? (float) $invoice['import_amount_to_pay_czk'] : null;
 
         // LegalMonetaryTotal řadí <…Curr> AŽ ZA base sourozence (opačně než
         // InvoiceLine / TaxTotal — viz XSD sekvence).
         $mon = $dom->createElementNS(self::NS, 'LegalMonetaryTotal');
-        $this->elAmountCurr($dom, $mon, 'TaxExclusiveAmount', $base, false);
-        $this->elAmountCurr($dom, $mon, 'TaxInclusiveAmount', $taxInclusive, false);
+        $this->elAmountCurr($dom, $mon, 'TaxExclusiveAmount', $base, false, $invoiceBaseCzk);
+        $this->elAmountCurr($dom, $mon, 'TaxInclusiveAmount', $taxInclusive, false, $taxInclusiveCzk);
         // Záloha je NEDAŇOVÁ proforma — DPH se přiznává až na tomto konečném dokladu,
         // takže `AlreadyClaimed*` (= již daňově zúčtováno z daňových záloh) jsou 0 a
         // `Difference*` = plná hodnota dokladu. Odečtení uhrazené zálohy se komunikuje
@@ -461,65 +484,101 @@ final class IsdocExporter
         // ale částka s DPH = celá záloha → nesmyslná implikovaná DPH).
         $this->elAmountCurr($dom, $mon, 'AlreadyClaimedTaxExclusiveAmount', 0.0, false);
         $this->elAmountCurr($dom, $mon, 'AlreadyClaimedTaxInclusiveAmount', 0.0, false);
-        $this->elAmountCurr($dom, $mon, 'DifferenceTaxExclusiveAmount', $base, false);
-        $this->elAmountCurr($dom, $mon, 'DifferenceTaxInclusiveAmount', $taxInclusive, false);
-        $this->elAmountCurr($dom, $mon, 'PayableRoundingAmount', $rounding, false);
-        $this->elAmountCurr($dom, $mon, 'PaidDepositsAmount', $advance, false);
-        $this->elAmountCurr($dom, $mon, 'PayableAmount', $payable, false);
+        $this->elAmountCurr($dom, $mon, 'DifferenceTaxExclusiveAmount', $base, false, $invoiceBaseCzk);
+        $this->elAmountCurr($dom, $mon, 'DifferenceTaxInclusiveAmount', $taxInclusive, false, $taxInclusiveCzk);
+        $this->elAmountCurr($dom, $mon, 'PayableRoundingAmount', $rounding, false, $roundingCzk);
+        $this->elAmountCurr($dom, $mon, 'PaidDepositsAmount', $advance, false, $advanceCzk);
+        $this->elAmountCurr($dom, $mon, 'PayableAmount', $payable, false, $payableCzk);
         $root->appendChild($mon);
 
         // Payment means (bank transfer) — Details má xs:choice mezi Cash a Money transfer
         // větví; my generujeme Money transfer: PaymentDueDate, BankAccount group inline
         // (ID, BankCode, Name, IBAN, BIC — všech 5 elementů REQUIRED v schema, posíláme
         // prázdné jako fallback), pak volitelně VariableSymbol/ConstantSymbol/SpecificSymbol.
-        $bank = $this->resolveBank($invoice);
+        $onlineCard = ($invoice['payment_method'] ?? null) === 'card_online' && ($invoice['_direction'] ?? 'sale') !== 'purchase';
+        $bank = $onlineCard ? null : $this->resolveBank($invoice);
         $explicitPaymentVariableSymbol = VariableSymbolNormalizer::forPayment((string) ($invoice['payment_variable_symbol'] ?? ''));
         $paymentVariableSymbol = $explicitPaymentVariableSymbol !== ''
             ? $explicitPaymentVariableSymbol
             : trim((string) ($invoice['varsymbol'] ?? ''));
-        if ($bank !== null && ($payable > 0 || $explicitPaymentVariableSymbol !== '')) {
+        if (($onlineCard || $bank !== null) && ($payable > 0 || $explicitPaymentVariableSymbol !== '')) {
             $pm = $dom->createElementNS(self::NS, 'PaymentMeans');
-            $payment = $dom->createElementNS(self::NS, 'Payment');
-            // PaidAmount nemá v ISDOC Curr variantu → lokální měna (CZK).
-            $this->elAmount($dom, $payment, 'PaidAmount', $payable);
-            $this->el($dom, $payment, 'PaymentMeansCode', $currencyCode === 'CZK' ? '42' : '31');
+            // Pozastávka: část k úhradě nyní se splatností dokladu a pozastávka jako druhá
+            // platba se svou splatností. Pozastávka bez data splatnosti („do dokončení díla")
+            // platbou není (PaymentDueDate je v XSD povinné), zůstane jen v <Note>.
+            // PayableAmount výš je dál celkový dluh dokladu.
+            $tranches = [[$payable, $payableCzk, (string) $invoice['due_date']]];
+            $retention = InvoiceRetention::has($invoice) ? InvoiceRetention::amount($invoice) : 0.0;
+            if ($retention > 0.005 && $retention < $payable - 0.005) {
+                $retentionCzk = $payableCzk !== null && $payable != 0.0 ? round($payableCzk * $retention / $payable, 2) : null;
+                $tranches = [[round($payable - $retention, 2), $payableCzk !== null ? round($payableCzk - (float) $retentionCzk, 2) : null, (string) $invoice['due_date']]];
+                $retentionDue = (string) ($invoice['retention_due_date'] ?? '');
+                if ($retentionDue !== '') {
+                    $tranches[] = [$retention, $retentionCzk, $retentionDue];
+                }
+            }
+            foreach ($tranches as [$trancheAmount, $trancheCzk, $trancheDue]) {
+                $payment = $dom->createElementNS(self::NS, 'Payment');
+                $pm->appendChild($payment);
+                // PaidAmount nemá v ISDOC Curr variantu → lokální měna (CZK).
+                $this->elAmount($dom, $payment, 'PaidAmount', $trancheAmount, $trancheCzk);
+                if ($onlineCard) {
+                    $this->el($dom, $payment, 'PaymentMeansCode', '48');
+                    continue;
+                }
+                $this->el($dom, $payment, 'PaymentMeansCode', $currencyCode === 'CZK' ? '42' : '31');
 
-            $details = $dom->createElementNS(self::NS, 'Details');
-            $this->el($dom, $details, 'PaymentDueDate', (string) $invoice['due_date']);
-            // BankAccount group — INLINE elementy (žádný <BankAccount> wrapper!).
-            // Všech 5 elementů (ID, BankCode, Name, IBAN, BIC) je v schema povinných.
-            // Pro CZK účty (account_number + bank_code) dopočítáme IBAN přes
-            // CzechIbanAdapter a BIC dotáhneme z hardcoded mapy nejčastějších CZ bank.
-            // Když uživatel má IBAN/BIC explicitně vyplněný v `currencies`, má přednost.
-            $accountNumber = (string) ($bank['account_number'] ?? '');
-            $bankCode = (string) ($bank['bank_code'] ?? '');
-            $iban = trim((string) ($bank['iban'] ?? ''));
-            $bic  = trim((string) ($bank['bic'] ?? ''));
-            if ($iban === '' && $accountNumber !== '' && $bankCode !== '') {
-                $iban = $this->computeCzechIban($accountNumber, $bankCode);
-            }
-            if ($bic === '' && $bankCode !== '') {
-                $bic = self::CZ_BANK_BIC[$bankCode] ?? '';
-            }
-            $this->el($dom, $details, 'ID', $accountNumber);
-            $this->el($dom, $details, 'BankCode', $bankCode);
-            $this->el($dom, $details, 'Name', (string) ($bank['bank_name'] ?? ''));
-            $this->el($dom, $details, 'IBAN', $iban);
-            $this->el($dom, $details, 'BIC', $bic);
-            if ($paymentVariableSymbol !== '') {
-                $this->el($dom, $details, 'VariableSymbol', $paymentVariableSymbol);
-            }
-            $constantSymbol = trim((string) ($invoice['payment_constant_symbol'] ?? '0308'));
-            if ($constantSymbol !== '') {
-                $this->el($dom, $details, 'ConstantSymbol', $constantSymbol);
-            }
+                $details = $dom->createElementNS(self::NS, 'Details');
+                $this->el($dom, $details, 'PaymentDueDate', $trancheDue);
+                // BankAccount group — INLINE elementy (žádný <BankAccount> wrapper!).
+                // Všech 5 elementů (ID, BankCode, Name, IBAN, BIC) je v schema povinných.
+                // Pro CZK účty (account_number + bank_code) dopočítáme IBAN přes
+                // CzechIbanAdapter a BIC dotáhneme z hardcoded mapy nejčastějších CZ bank.
+                // Když uživatel má IBAN/BIC explicitně vyplněný v `currencies`, má přednost.
+                $accountNumber = (string) ($bank['account_number'] ?? '');
+                $bankCode = (string) ($bank['bank_code'] ?? '');
+                $iban = trim((string) ($bank['iban'] ?? ''));
+                $bic  = trim((string) ($bank['bic'] ?? ''));
+                $czechBankCode = \MyInvoice\Service\Bank\AccountNumberNormalizer::canonicalBankCode($bankCode) !== null;
+                if ($iban === '' && $accountNumber !== '' && $bankCode !== '' && $czechBankCode) {
+                    $iban = $this->computeCzechIban($accountNumber, $bankCode);
+                }
+                if ($bic === '' && $bankCode !== '') {
+                    $bic = self::CZ_BANK_BIC[$bankCode] ?? '';
+                }
+                $this->el($dom, $details, 'ID', $accountNumber);
+                $this->el($dom, $details, 'BankCode', $bankCode);
+                $this->el($dom, $details, 'Name', (string) ($bank['bank_name'] ?? ''));
+                $this->el($dom, $details, 'IBAN', $iban);
+                $this->el($dom, $details, 'BIC', $bic);
+                if ($paymentVariableSymbol !== '') {
+                    $this->el($dom, $details, 'VariableSymbol', $paymentVariableSymbol);
+                }
+                $constantSymbol = trim((string) ($invoice['payment_constant_symbol'] ?? '0308'));
+                if ($constantSymbol !== '') {
+                    $this->el($dom, $details, 'ConstantSymbol', $constantSymbol);
+                }
 
-            $payment->appendChild($details);
-            $pm->appendChild($payment);
+                $payment->appendChild($details);
+            }
             $root->appendChild($pm);
         }
 
         return (string) $dom->saveXML();
+    }
+
+    private function retentionNote(array $invoice): ?string
+    {
+        if (!InvoiceRetention::has($invoice)) {
+            return null;
+        }
+        $en = strtolower((string) ($invoice['language'] ?? 'cs')) === 'en';
+        $amount = number_format(InvoiceRetention::amount($invoice), 2, '.', '');
+        $due = (string) ($invoice['retention_due_date'] ?? '');
+        if ($en) {
+            return 'Retention ' . $amount . ($due !== '' ? ', due ' . $due : ', payable on completion of the work');
+        }
+        return 'Pozastávka ' . $amount . ($due !== '' ? ', splatná ' . $due : ', splatná po dokončení díla');
     }
 
     private function buildParty(\DOMDocument $dom, array $party): \DOMElement
@@ -614,16 +673,16 @@ final class IsdocExporter
      * (v měně faktury) převedeme kurzem: CZK = $value × kurz. Pro CZK fakturu je
      * kurz 1, výstup tedy beze změny.
      */
-    private function elAmount(\DOMDocument $dom, \DOMElement $parent, string $name, float $value): void
+    private function elAmount(\DOMDocument $dom, \DOMElement $parent, string $name, float $value, ?float $local = null): void
     {
-        $this->el($dom, $parent, $name, $this->fmt($value * $this->exportRate));
+        $this->el($dom, $parent, $name, $this->fmt($local ?? $value * $this->exportRate));
     }
 
     /** @param array<string,mixed> $item */
-    private function elUnitPrice(\DOMDocument $dom, \DOMElement $parent, string $name, float $value, array $item): void
+    private function elUnitPrice(\DOMDocument $dom, \DOMElement $parent, string $name, float $value, array $item, ?float $local = null): void
     {
-        $localValue = $value * $this->exportRate;
-        $formatted = TimeBillingExport::usesPreciseHourlyRate($item)
+        $localValue = $local ?? $value * $this->exportRate;
+        $formatted = TimeBillingExport::usesPreciseUnitPrice($item)
             ? TimeBillingExport::formatRate($localValue)
             : $this->fmt($localValue);
         $this->el($dom, $parent, $name, $formatted);
@@ -637,12 +696,12 @@ final class IsdocExporter
      * $currFirst řídí pořadí v sekvenci: ISDOC řadí <…Curr> PŘED base v InvoiceLine
      * a TaxTotal/TaxSubTotal, ale ZA base v LegalMonetaryTotal.
      */
-    private function elAmountCurr(\DOMDocument $dom, \DOMElement $parent, string $name, float $value, bool $currFirst): void
+    private function elAmountCurr(\DOMDocument $dom, \DOMElement $parent, string $name, float $value, bool $currFirst, ?float $local = null): void
     {
         if ($this->exportForeign && $currFirst) {
             $this->el($dom, $parent, $name . 'Curr', $this->fmt($value));
         }
-        $this->el($dom, $parent, $name, $this->fmt($value * $this->exportRate));
+        $this->elAmount($dom, $parent, $name, $value, $local);
         if ($this->exportForeign && !$currFirst) {
             $this->el($dom, $parent, $name . 'Curr', $this->fmt($value));
         }

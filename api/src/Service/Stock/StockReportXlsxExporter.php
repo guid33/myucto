@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Stock;
 use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 use PhpOffice\PhpSpreadsheet\Style\Fill;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
@@ -31,6 +32,7 @@ final class StockReportXlsxExporter
         $sheet->setTitle('Stav zásob');
         $sheet->setCellValue('A1', 'Stav zásob k ' . (new \DateTimeImmutable())->format('d.m.Y'));
         $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+        $this->valuationCaption($sheet, $data);
 
         // Sloupce podle výběru v sestavě; bez výběru původních osm (StockStatusColumns).
         $layout = StockStatusColumns::layout($data);
@@ -70,6 +72,50 @@ final class StockReportXlsxExporter
     }
 
     /**
+     * Podklad pro objednání u dodavatele: jeho kód a množství patří na začátek.
+     *
+     * @param list<array<string,mixed>> $items výstup ReplenishmentService::all()
+     * @return array{bytes:string, filename:string, mime:string}
+     */
+    public function replenishment(array $items): array
+    {
+        $today = new \DateTimeImmutable();
+        $ss = new Spreadsheet();
+        $sheet = $ss->getActiveSheet();
+        $sheet->setTitle('Doplnění zásob');
+        $sheet->setCellValue('A1', 'Doplnění zásob k ' . $today->format('d.m.Y'));
+        $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+
+        $headers = ['SKU', 'Kód dodavatele', 'Název', 'Objednat', 'MJ', 'Skladem', 'Rezervováno', 'Na cestě', 'Minimum', 'Dodavatel', 'Nákupní cena', 'Měna'];
+        $numeric = [4, 6, 7, 8, 9, 11];
+        $this->headerRow($sheet, 3, $headers);
+
+        $r = 4;
+        foreach ($items as $row) {
+            $vendor = $row['preferred_vendor'];
+            $values = [
+                $row['sku'], $vendor['vendor_sku'] ?? null, $row['name'], $row['suggested_qty'], $row['unit'],
+                $row['on_hand'], $row['reserved'], $row['in_transit'], $row['min_qty'],
+                $vendor['vendor_name'] ?? null, $vendor['purchase_price'] ?? null, $vendor['currency_code'] ?? null,
+            ];
+            foreach ($values as $i => $value) {
+                if ($value === null) {
+                    continue;
+                }
+                if (in_array($i + 1, $numeric, true)) {
+                    $sheet->setCellValue([$i + 1, $r], (float) $value);
+                } else {
+                    $sheet->setCellValueExplicit([$i + 1, $r], (string) $value, DataType::TYPE_STRING);
+                }
+            }
+            $r++;
+        }
+        $this->finishTable($sheet, 3, $r - 1, count($headers), 6, 9);
+
+        return $this->out($ss, 'doplneni-zasob-' . $today->format('Y-m-d') . '.xlsx');
+    }
+
+    /**
      * @param array<string,mixed> $data výstup StockReportService::valuation()
      * @return array{bytes:string, filename:string, mime:string}
      */
@@ -81,6 +127,8 @@ final class StockReportXlsxExporter
         $sheet->setTitle('Ocenění zásob');
         $sheet->setCellValue('A1', 'Ocenění zásob k ' . $this->czDate($date));
         $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+        $category = is_array($data['category'] ?? null) ? 'Kategorie: ' . $data['category']['name'] . ' (včetně podkategorií)' : null;
+        $this->valuationCaption($sheet, $data, $category);
 
         $headers = ['Sklad', 'SKU', 'Název', 'MJ', 'Množství', 'Hodnota'];
         $cols = count($headers);
@@ -106,11 +154,48 @@ final class StockReportXlsxExporter
         $this->finishTable($sheet, $head, $r, $cols, 5);
 
         if (is_array($data['category_groups'] ?? null)) {
-            $this->valuationCategorySheet($ss, $data['category_groups'], $date);
+            $this->valuationCategorySheet($ss, $data['category_groups'], $date, $data);
             $ss->setActiveSheetIndex(0);
         }
 
         return $this->out($ss, 'oceneni-zasob-' . $date . '.xlsx');
+    }
+
+    /**
+     * @param array<string,mixed> $data výstup StockValueTrendService::result()
+     * @return array{bytes:string, filename:string, mime:string}
+     */
+    public function valueTrend(array $data): array
+    {
+        $dates = $data['dates'];
+        $ss = new Spreadsheet();
+        $sheet = $ss->getActiveSheet();
+        $sheet->setTitle('Vývoj hodnoty zásob');
+        $parentName = $data['parent']['name'] ?? null;
+        $sheet->setCellValue('A1', 'Vývoj hodnoty zásob' . ($parentName !== null ? ': ' . $parentName : ''));
+        $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+        $this->valuationCaption($sheet, $data);
+        $cols = count($dates) + 1;
+        $head = 3;
+        $this->headerRow($sheet, $head, ['Kategorie', ...array_map(fn (string $d): string => $this->czDate($d), $dates)]);
+        $r = $head + 1;
+        foreach ($data['groups'] as $group) {
+            $sheet->setCellValueExplicit([1, $r], self::valuationGroupLabel($group, $data['parent'] ?? null), DataType::TYPE_STRING);
+            foreach ($dates as $i => $d) {
+                $sheet->setCellValue([$i + 2, $r], (float) $group['values'][$d]);
+            }
+            $r++;
+        }
+        $sheet->setCellValue([1, $r], 'CELKEM');
+        foreach ($dates as $i => $d) {
+            $sheet->setCellValue([$i + 2, $r], (float) $data['totals'][$d]['value_total']);
+        }
+        $this->boldRow($sheet, $r, $cols);
+        $this->finishTable($sheet, $head, $r, $cols, 2);
+        $sheet->getStyle([2, $head + 1, $cols, $r])->getNumberFormat()->setFormatCode('#,##0.00');
+        $sheet->setCellValue([1, $r + 2], self::VALUATION_GROUPS_NOTE);
+
+        return $this->out($ss, 'vyvoj-hodnoty-zasob-' . $dates[0] . '-' . end($dates) . '.xlsx');
     }
 
     /**
@@ -159,7 +244,7 @@ final class StockReportXlsxExporter
      *
      * @param array<string,mixed> $grouping
      */
-    private function valuationCategorySheet(Spreadsheet $ss, array $grouping, string $date): void
+    private function valuationCategorySheet(Spreadsheet $ss, array $grouping, string $date, array $data): void
     {
         $sheet = $ss->createSheet();
         $sheet->setTitle('Podle kategorií');
@@ -167,6 +252,7 @@ final class StockReportXlsxExporter
         $sheet->setCellValue('A1', 'Ocenění zásob k ' . $this->czDate($date) . ' podle kategorií'
             . (is_array($parent) ? ': ' . $parent['name'] : ''));
         $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+        $this->valuationCaption($sheet, $data);
 
         $head = 3;
         $this->headerRow($sheet, $head, ['Kategorie', 'Položek', 'Hodnota']);
@@ -183,6 +269,14 @@ final class StockReportXlsxExporter
         $this->boldRow($sheet, $r, 3);
         $this->finishTable($sheet, $head, $r, 3, 2);
         $sheet->setCellValue([1, $r + 2], self::VALUATION_GROUPS_NOTE);
+    }
+
+    private function valuationCaption(Worksheet $sheet, array $data, ?string $category = null): void
+    {
+        $parts = array_filter([$category, StockValuationMethod::exportLabel($data['valuation_method'] ?? null)]);
+        if ($parts !== []) {
+            $sheet->setCellValue('A2', implode(' · ', $parts));
+        }
     }
 
     /** Poznámka k seskupení ocenění (stejný text v PDF). */
@@ -214,7 +308,13 @@ final class StockReportXlsxExporter
     public function sales(array $data): array
     {
         $f = $data['filters'] ?? [];
-        $period = $this->czDate((string) ($f['date_from'] ?? '')) . ' – ' . $this->czDate((string) ($f['date_to'] ?? ''));
+        $dates = array_filter([$f['date_from'] ?? null, $f['date_to'] ?? null]);
+        $period = implode(' – ', array_map($this->czDate(...), $dates));
+        if (isset($f['invoice_id'])) {
+            $period = trim('· doklad #' . $f['invoice_id'] . ' ' . $period);
+        }
+        $fifo = $data['fifo_summary'] ?? null;
+        $fifoHeaders = ['Čistá tržba v Kč', 'Náklad FIFO v Kč', 'Hrubý zisk FIFO v Kč', 'Hrubá marže FIFO v %', 'Pokrytí FIFO'];
         $ss = new Spreadsheet();
         $sheet = $ss->getActiveSheet();
         $sheet->setTitle('Řádky');
@@ -222,6 +322,26 @@ final class StockReportXlsxExporter
         $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
 
         $headers = ['DUZP', 'Doklad', 'Typ', 'Odběratel', 'SKU', 'Název', 'Sériová čísla / šarže', 'Množství', 'MJ', 'Cena/MJ', 'Celkem bez DPH', 'Měna'];
+        $firstFifoCol = count($headers) + 1;
+        if ($fifo !== null) {
+            $headers = [...$headers, ...$fifoHeaders];
+        }
+        // Připojovat až za dosavadní sloupce, aby se neposunuly odkazy ve výkazech.
+        $extra = [];
+        if (array_filter(array_column($data['items'], 'card_vin'), static fn ($v) => $v !== null)) {
+            $extra['card_vin'] = 'VIN (parametr karty)';
+        }
+        if (array_diff(array_column($data['items'], 'currency'), ['CZK']) !== []) {
+            $extra['unit_czk'] = 'Cena/MJ bez DPH v Kč';
+            $extra['total_czk'] = 'Celkem bez DPH v Kč';
+        }
+        if (!empty($data['include_costs'])) {
+            $extra['stock_unit'] = 'MJ skladu';
+            $extra['receipt_price'] = 'Nákup/MJ z příjemky v Kč';
+            $extra['issue_price'] = 'Skladová cena/MJ při výdeji v Kč';
+        }
+        $firstExtra = count($headers) + 1;
+        $headers = [...$headers, ...array_values($extra)];
         $cols = count($headers);
         $head = 3;
         $this->headerRow($sheet, $head, $headers);
@@ -230,7 +350,11 @@ final class StockReportXlsxExporter
         foreach ($data['items'] ?? [] as $row) {
             $sheet->setCellValue([1, $r], $this->czDate((string) $row['tax_date']));
             $sheet->setCellValueExplicit([2, $r], (string) ($row['invoice_number'] ?? ''), DataType::TYPE_STRING);
-            $sheet->setCellValueExplicit([3, $r], $row['invoice_type'] === 'credit_note' ? 'Dobropis' : 'Faktura', DataType::TYPE_STRING);
+            $type = $row['invoice_type'] === 'credit_note' ? 'Dobropis' : 'Faktura';
+            if (!empty($row['matched_by_code'])) {
+                $type .= ' (převzatá, spárováno podle kódu)';
+            }
+            $sheet->setCellValueExplicit([3, $r], $type, DataType::TYPE_STRING);
             $sheet->setCellValueExplicit([4, $r], (string) $row['client_name'], DataType::TYPE_STRING);
             $sheet->setCellValueExplicit([5, $r], (string) $row['sku'], DataType::TYPE_STRING);
             $sheet->setCellValueExplicit([6, $r], (string) $row['name'], DataType::TYPE_STRING);
@@ -240,6 +364,26 @@ final class StockReportXlsxExporter
             $sheet->setCellValue([10, $r], (float) $row['unit_price']);
             $sheet->setCellValue([11, $r], (float) $row['total_without_vat']);
             $sheet->setCellValueExplicit([12, $r], (string) $row['currency'], DataType::TYPE_STRING);
+            if ($fifo !== null) {
+                $margin = $row['fifo'];
+                $coverage = match ($margin['status']) {
+                    'complete' => 'Úplné',
+                    'partial' => 'Částečné',
+                    default => 'Nedostupné',
+                };
+                $this->salesFifoCells($sheet, $r, $firstFifoCol, $margin, $coverage);
+            }
+            $col = $firstExtra;
+            foreach ($extra as $key => $_label) {
+                if (isset($row[$key])) {
+                    if ($key === 'card_vin' || $key === 'stock_unit') {
+                        $sheet->setCellValueExplicit([$col, $r], (string) $row[$key], DataType::TYPE_STRING);
+                    } else {
+                        $sheet->setCellValue([$col, $r], (float) $row[$key]);
+                    }
+                }
+                $col++;
+            }
             $r++;
         }
         $t = $data['totals'] ?? [];
@@ -253,7 +397,27 @@ final class StockReportXlsxExporter
             $this->boldRow($sheet, $r, $cols);
             $r++;
         }
-        $this->finishTable($sheet, $head, $r - 1, $cols, 8);
+        if (isset($extra['total_czk'], $t['total_czk'])) {
+            $sheet->setCellValue([1, $r], 'CELKEM v Kč kurzem dokladů');
+            $sheet->setCellValue([$firstExtra + (int) array_search('total_czk', array_keys($extra), true), $r], (float) $t['total_czk']);
+            $this->boldRow($sheet, $r, $cols);
+            $r++;
+        }
+        if ($fifo !== null) {
+            $sheet->setCellValue([1, $r], 'FIFO · pouze úplné řádky');
+            $this->salesFifoCells($sheet, $r, $firstFifoCol, $fifo, $this->salesFifoCoverage($fifo));
+            $this->boldRow($sheet, $r, $cols);
+            $r++;
+        }
+        // Bez FIFO končí zarovnání doprava sloupcem Měna, s FIFO před textovým Pokrytím.
+        $this->finishTable($sheet, $head, $r - 1, $cols, 8, $fifo === null ? $firstExtra - 1 : $firstExtra - 2);
+        $col = $firstExtra;
+        foreach (array_keys($extra) as $key) {
+            $letter = Coordinate::stringFromColumnIndex($col++);
+            $sheet->getStyle("{$letter}{$head}:{$letter}" . max($head, $r - 1))->getAlignment()->setHorizontal(
+                in_array($key, ['card_vin', 'stock_unit'], true) ? Alignment::HORIZONTAL_LEFT : Alignment::HORIZONTAL_RIGHT,
+            );
+        }
 
         if (($data['groups'] ?? []) !== []) {
             $byClient = ($f['group_by'] ?? '') === 'client';
@@ -264,6 +428,16 @@ final class StockReportXlsxExporter
             $groupHeaders = $byClient
                 ? ['Odběratel', 'Dokladů', 'Řádků', 'Množství', 'Celkem bez DPH', 'Měna']
                 : ['SKU', 'Název', 'Dokladů', 'Řádků', 'Množství', 'Celkem bez DPH', 'Měna'];
+            $firstGroupNum = count($groupHeaders) - 4;
+            $firstGroupFifoCol = count($groupHeaders) + 1;
+            if ($fifo !== null) {
+                $groupHeaders = [...$groupHeaders, ...$fifoHeaders];
+                $summary->setCellValue('A2', 'Součty FIFO zahrnují pouze úplné řádky.');
+            }
+            $czkCol = isset($extra['total_czk']) ? count($groupHeaders) + 1 : null;
+            if ($czkCol !== null) {
+                $groupHeaders[] = $extra['total_czk'];
+            }
             $this->headerRow($summary, 3, $groupHeaders);
             $r = 4;
             foreach ($data['groups'] as $group) {
@@ -277,18 +451,47 @@ final class StockReportXlsxExporter
                         $summary->setCellValue([$c, $r], (int) $group['documents']);
                         $summary->setCellValue([$c + 1, $r], (int) $group['lines']);
                         $summary->setCellValue([$c + 2, $r], (float) $group['qty']);
+                        if ($czkCol !== null && $group['total_czk'] !== null) {
+                            $summary->setCellValue([$czkCol, $r], (float) $group['total_czk']);
+                        }
+                        if (isset($group['fifo_summary'])) {
+                            $coverage = $group['fifo_summary'];
+                            $this->salesFifoCells($summary, $r, $firstGroupFifoCol, $coverage, $this->salesFifoCoverage($coverage));
+                        }
                     }
                     $summary->setCellValue([$c + 3, $r], (float) $amount['total_without_vat']);
                     $summary->setCellValueExplicit([$c + 4, $r], (string) $amount['currency'], DataType::TYPE_STRING);
                     $r++;
                 }
             }
-            $this->finishTable($summary, 3, $r - 1, count($groupHeaders), count($groupHeaders) - 4);
+            $groupCols = count($groupHeaders);
+            $this->finishTable($summary, 3, $r - 1, $groupCols, $firstGroupNum, $fifo === null ? null : $firstGroupFifoCol + count($fifoHeaders) - 2);
+            if ($czkCol !== null) {
+                $letter = Coordinate::stringFromColumnIndex($czkCol);
+                $summary->getStyle("{$letter}3:{$letter}" . ($r - 1))->getAlignment()->setHorizontal(Alignment::HORIZONTAL_RIGHT);
+            }
             // Seskupení si uživatel vybral kvůli souhrnu, proto se sešit otevře na něm.
             $ss->setActiveSheetIndexByName('Souhrn');
         }
 
-        return $this->out($ss, 'prodeje-skladovych-karet-' . (string) ($f['date_from'] ?? '') . '-' . (string) ($f['date_to'] ?? '') . '.xlsx');
+        $filePeriod = isset($f['invoice_id']) ? 'doklad-' . $f['invoice_id'] : implode('-', $dates);
+        return $this->out($ss, 'prodeje-skladovych-karet-' . $filePeriod . '.xlsx');
+    }
+
+    private function salesFifoCells(Worksheet $sheet, int $row, int $firstCol, array $values, string $coverage): void
+    {
+        foreach (['revenue_czk', 'cost_czk', 'gross_profit_czk', 'margin_percent'] as $index => $key) {
+            if ($values[$key] !== null) {
+                $sheet->setCellValue([$firstCol + $index, $row], (float) $values[$key]);
+            }
+        }
+        $sheet->setCellValue([$firstCol + 4, $row], $coverage);
+    }
+
+    private function salesFifoCoverage(array $values): string
+    {
+        $total = $values['complete_lines'] + $values['partial_lines'] + $values['unavailable_lines'];
+        return $values['complete_lines'] . ' / ' . $total . ' úplných';
     }
 
     /**

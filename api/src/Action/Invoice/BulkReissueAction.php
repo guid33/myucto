@@ -15,6 +15,7 @@ use MyInvoice\Service\Invoice\InvoiceCalculator;
 use MyInvoice\Service\Invoice\PaymentDueResolver;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Stats\StatsRecomputer;
+use MyInvoice\Service\Invoice\InvoiceRetention;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -30,7 +31,7 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *
  * Pro každou source fakturu:
  *   - vytvoří draft (status='draft', varsymbol=null)
- *   - kopie items + work_report (zatím work_report ne — M5)
+ *   - kopie items; u pásmového výkazu pouze hlavička ujednání, bez minulých záznamů
  *   - auto-increment měsíce v popisech (regex /\b(\d{1,2})\/(\d{4})\b/)
  *   - tax_date = today, due_date podle PaymentDueResolver (zakázka → klient → dodavatel)
  *
@@ -46,6 +47,7 @@ final class BulkReissueAction
         private readonly IpMatcher $ipMatcher,
         private readonly TaxConstantsRepository $taxConstants,
         private readonly StatsRecomputer $stats,
+        private readonly \MyInvoice\Repository\WorkReportRepository $workReports,
     ) {}
 
     public function __invoke(Request $request, Response $response): Response
@@ -194,6 +196,8 @@ final class BulkReissueAction
         $hasReminders = $this->db->hasColumn('invoices', 'auto_send_reminders');
         // Cenová hladina dokladu (migrace 1880): kopie urgentní objednávky zůstane urgentní.
         $hasPriceLevel = $this->db->hasColumn('invoices', 'price_level_id');
+        // Popis faktury (migrace 2479, #522): kopie řady drobných faktur ho přebírá.
+        $hasDescription = $this->repo->supportsInvoiceDescription();
         $supportsOss = $this->db->hasColumn('invoice_items', 'oss_applicable');
         // Vlastní guard, ne společný s ostatními OSS sloupci: mezi migracemi 0137 a 1293
         // je řada verzí, takže instance s OSS schématem a bez příznaku je běžný stav
@@ -211,10 +215,12 @@ final class BulkReissueAction
                     revenue_category_id, payment_variable_symbol, rounding_mode,'
                 . ($hasReminders ? ' auto_send_reminders,' : '')
                 . ($hasPriceLevel ? ' price_level_id,' : '')
+                . ($hasDescription ? ' invoice_description,' : '')
                 . ' status, created_by)
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,'
                 . ($hasReminders ? ' ?,' : '')
                 . ($hasPriceLevel ? ' ?,' : '')
+                . ($hasDescription ? ' ?,' : '')
                 . ' "draft", ?)'
             );
             $params = [
@@ -249,9 +255,29 @@ final class BulkReissueAction
             if ($hasPriceLevel) {
                 $params[] = isset($source['price_level_id']) ? (int) $source['price_level_id'] : null;
             }
+            if ($hasDescription) {
+                $params[] = $source['invoice_description'] ?? null;
+            }
             $params[] = $userId;
             $stmt->execute($params);
             $newId = (int) $pdo->lastInsertId();
+            // Pozastávka je smluvní podmínka zakázky, kopie faktury ji proto přebírá
+            // (procento se přepočte z nových součtů). Splatnost pozastávky jen pokud
+            // neleží před splatností kopie, jinak ji uživatel doplní.
+            if ($type === 'invoice' && in_array($source['retention_mode'] ?? null, InvoiceRetention::MODES, true)) {
+                $retentionDue = $source['retention_due_date'] ?? null;
+                $this->repo->saveRetention($newId, [
+                    'mode'     => (string) $source['retention_mode'],
+                    'percent'  => $source['retention_percent'] !== null ? (float) $source['retention_percent'] : null,
+                    'amount'   => (float) ($source['retention_amount'] ?? 0),
+                    'due_date' => $retentionDue !== null && (string) $retentionDue >= $dueDate ? (string) $retentionDue : null,
+                    'note'     => $source['retention_note'] ?? null,
+                ]);
+            }
+            $supportsBilling = $this->repo->supportsWorkReportBilling();
+            $newWorkReportId = $supportsBilling
+                ? $this->workReports->cloneForInvoice($sourceId, $newId, (int) $source['supplier_id'],
+                    (string) (($source['tax_date'] ?? null) ?: $source['issue_date']), $taxDate ?? $issueDate) : null;
 
             // Zkopíruj položky s případným inkrementem měsíce
             // Zachovává vat_classification_code ze source položky pokud existuje,
@@ -271,14 +297,15 @@ final class BulkReissueAction
                 $ossColumns[] = \MyInvoice\Service\Invoice\LineDiscount::LIST_COLUMN;
                 $ossColumns[] = \MyInvoice\Service\Invoice\LineDiscount::PERCENT_COLUMN;
             }
+            if ($supportsBilling) array_push($ossColumns, 'linked_work_report_id', 'work_report_billing_key');
             $itemStmt = $pdo->prepare(
                 'INSERT INTO invoice_items
                    (invoice_id, description, quantity, duration_minutes, unit, unit_price_without_vat,
                     vat_rate_id, vat_rate_snapshot,
                     total_without_vat, total_vat, total_with_vat, order_index, item_kind, vat_classification_code,
-                    stock_item_id, warehouse_id, revenue_account_code'
+                    stock_item_id, warehouse_id, revenue_account_code, counter_account_code, posting_rule_key, stock_item_code, stock_item_ean'
                 . ($ossColumns !== [] ? ', ' . implode(', ', $ossColumns) : '')
-                . ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?'
+                . ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?'
                 . str_repeat(', ?', count($ossColumns))
                 . ')'
             );
@@ -287,6 +314,14 @@ final class BulkReissueAction
                 (int) $source['supplier_id'],
                 array_map(static fn (array $it): int => (int) ($it['stock_item_id'] ?? 0), $source['items']),
             );
+            $tenantOutsideVat = \MyInvoice\Repository\InvoiceRepository::tenantSalesOutsideVat(
+                $pdo,
+                (int) $source['supplier_id'],
+                $taxDate ?? $issueDate,
+                (bool) ($source['reverse_charge'] ?? false),
+                $clientCountryIso2,
+            );
+            $newItemIds = [];
             foreach ($source['items'] as $item) {
                 $kind = (string) ($item['item_kind'] ?? 'standard');
                 // Slevovou položku needitujeme přes MonthIncrementer (popis "Sleva X %").
@@ -305,7 +340,8 @@ final class BulkReissueAction
                         $clientCountryIso2,
                         (string) ($item['unit'] ?? '') ?: null,
                         $standardRate,
-                    );
+                    )
+                    ?? \MyInvoice\Repository\InvoiceRepository::outsideScopeCodeIf($tenantOutsideVat);
                 $params = [
                     $newId,
                     $description,
@@ -323,6 +359,12 @@ final class BulkReissueAction
                     $item['warehouse_id'] ?? null,
                     // Výnosový účet položky (F1) je vlastností plnění, kopie ho nese dál.
                     $item['revenue_account_code'] ?? null,
+                    // Protiúčet a předkontace řádku patří k zaúčtování plnění stejně jako účet.
+                    $item['counter_account_code'] ?? null,
+                    $item['posting_rule_key'] ?? null,
+                    // Snímek kódu karty a EAN pro PDF jde s řádkem (migrace 2385, 2480).
+                    $item['stock_item_code'] ?? null,
+                    $item['stock_item_ean'] ?? null,
                 ];
                 if ($supportsOss) {
                     $ossApplicable = !empty($item['oss_applicable']);
@@ -347,8 +389,15 @@ final class BulkReissueAction
                 if ($supportsLineDiscount) {
                     array_push($params, ...\MyInvoice\Service\Invoice\LineDiscount::columns($item));
                 }
+                if ($supportsBilling) {
+                    array_push($params, empty($item['linked_work_report_id']) ? null : $newWorkReportId,
+                        $newWorkReportId === null ? null : ($item['work_report_billing_key'] ?? null));
+                }
                 $itemStmt->execute($params);
+                $newItemIds[(int) ($item['id'] ?? 0)] = (int) $pdo->lastInsertId();
             }
+            // Řádky recyklačního příspěvku jdou s kopií včetně vazby na řádek zboží.
+            \MyInvoice\Service\Invoice\RecyclingFeeLines::carry($this->db, $source['items'], $newItemIds);
             // Dimenze dokladu i položek jdou s kopií — položky leží ve stejném pořadí.
             (new \MyInvoice\Repository\DimensionAssignmentRepository($this->db))
                 ->copyDocument((int) $source['supplier_id'], 'invoice', $sourceId, $newId);

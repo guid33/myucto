@@ -40,24 +40,30 @@ final class MovementClassificationRepository
     /** Ověří, že pohyb (source_type/source_id) patří danému supplieru. */
     public function belongsToSupplier(int $supplierId, string $sourceType, int $sourceId): bool
     {
+        return $this->sourceDate($supplierId, $sourceType, $sourceId) !== null;
+    }
+
+    public function sourceDate(int $supplierId, string $sourceType, int $sourceId): ?string
+    {
         if ($sourceType === 'bank') {
             $ids = $this->journal->matchingStatementIds($supplierId);
             if ($ids === []) {
-                return false;
+                return null;
             }
             $in = implode(',', array_map('intval', $ids));
             $stmt = $this->db->pdo()->prepare(
-                "SELECT 1 FROM bank_transactions WHERE id = ? AND statement_id IN ({$in})"
+                "SELECT posted_at FROM bank_transactions WHERE id = ? AND statement_id IN ({$in})"
             );
             $stmt->execute([$sourceId]);
-            return $stmt->fetchColumn() !== false;
+        } else {
+            $stmt = $this->db->pdo()->prepare(
+                'SELECT issue_date FROM cash_documents WHERE id = ? AND supplier_id = ?'
+            );
+            $stmt->execute([$sourceId, $supplierId]);
         }
 
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT 1 FROM cash_documents WHERE id = ? AND supplier_id = ?'
-        );
-        $stmt->execute([$sourceId, $supplierId]);
-        return $stmt->fetchColumn() !== false;
+        $date = $stmt->fetchColumn();
+        return is_string($date) ? $date : null;
     }
 
     /**
@@ -74,6 +80,7 @@ final class MovementClassificationRepository
         string $taxBucket,
         ?string $note,
         ?int $userId,
+        bool $fromBankRule = false,
     ): array {
         $pdo = $this->db->pdo();
         $bankId = $sourceType === 'bank' ? $sourceId : null;
@@ -82,13 +89,14 @@ final class MovementClassificationRepository
 
         $pdo->prepare(
             'INSERT INTO de_movement_classification
-                (supplier_id, source_type, bank_transaction_id, cash_document_id, tax_bucket, note, classified_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+                (supplier_id, source_type, bank_transaction_id, cash_document_id, tax_bucket, note, classified_by, from_bank_rule)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                 tax_bucket = VALUES(tax_bucket),
                 note = VALUES(note),
-                classified_by = VALUES(classified_by)'
-        )->execute([$supplierId, $sourceType, $bankId, $cashId, $taxBucket, $note, $userId]);
+                classified_by = VALUES(classified_by),
+                from_bank_rule = VALUES(from_bank_rule)'
+        )->execute([$supplierId, $sourceType, $bankId, $cashId, $taxBucket, $note, $userId, (int) $fromBankRule]);
         if (($previous['tax_bucket'] ?? null) !== $taxBucket) {
             $this->recordHistory($supplierId, $sourceType, $sourceId, $previous['tax_bucket'] ?? null, $taxBucket, $userId);
         }

@@ -4,6 +4,7 @@ import test from 'node:test';
 // Katalog se načítá přes tools.mjs, ne přímo: invoice-tools.mjs z něj importuje
 // sdílené pomocné funkce (viz hlavička modulu).
 import { TOOLS_BY_NAME } from '../src/tools.mjs';
+import { validateToolArguments } from '../src/tool-args.mjs';
 
 class FakeClient {
   constructor(responses = {}) {
@@ -48,6 +49,14 @@ const tool = (name) => {
 
 const run = (client, name, args) => tool(name).run(client, args, name);
 
+test('Číslo objednávky odběratele má při založení i úpravě faktury limit 80 znaků', () => {
+  for (const [name, args] of [['create_invoice', { items: [{ item_kind: 'text', description: 'Test' }] }], ['update_invoice', { invoice_id: 7 }]]) {
+    const validate = (length) => validateToolArguments(tool(name), { ...args, supplier_order_number: 'X'.repeat(length) });
+    assert.doesNotThrow(() => validate(80));
+    assert.throws(() => validate(81), /supplier_order_number/);
+  }
+});
+
 const NEW_TOOLS = {
   delete_invoice_draft: 'destructive',
   cancel_invoice: 'destructive',
@@ -57,7 +66,8 @@ const NEW_TOOLS = {
   list_invoice_advance_candidates: 'read',
   list_proforma_final_candidates: 'read',
   link_invoice_advance: 'write',
-  unlink_invoice_advance: 'write',
+  unlink_invoice_advance: 'destructive',
+  remove_invoice_advance_drawdown: 'destructive',
   preview_invoice_penalty: 'read',
   create_invoice_penalty: 'write',
   add_invoice_payment: 'write',
@@ -65,6 +75,7 @@ const NEW_TOOLS = {
   create_payment_tax_document: 'write',
   unmark_invoice_paid: 'destructive',
   set_invoice_payment_schedule: 'write',
+  set_invoice_retention: 'write',
   get_invoice_isdoc: 'read',
   get_invoice_recipients: 'read',
   send_invoice_reminders_bulk: 'destructive',
@@ -75,6 +86,8 @@ const NEW_TOOLS = {
   resume_recurring_invoice: 'write',
   reschedule_recurring_invoice: 'write',
   run_recurring_invoice_now: 'destructive',
+  set_invoice_tags: 'write',
+  set_invoice_texts: 'write',
 };
 
 const issuedInvoice = (overrides = {}) => ({
@@ -114,7 +127,6 @@ test('jednoduché nástroje volají správnou cestu se správným tělem', async
     ['list_invoice_advance_candidates', { id: 42 }, 'GET', '/invoices/42/advance-candidates'],
     ['list_proforma_final_candidates', { id: 7 }, 'GET', '/invoices/7/final-candidates'],
     ['link_invoice_advance', { id: 42, advance_id: 7 }, 'POST', '/invoices/42/link-advance', { advance_id: 7 }],
-    ['unlink_invoice_advance', { id: 42 }, 'DELETE', '/invoices/42/link-advance'],
     ['preview_invoice_penalty', { id: 42, as_of: '2026-10-01' }, 'GET', '/invoices/42/penalty/preview'],
     ['create_invoice_penalty', { id: 42, principal: 1000 }, 'POST', '/invoices/42/penalty', { principal: 1000 }],
     ['add_invoice_payment', { id: 42, amount: 5000, paid_on: '2026-09-30', note: 'Hotově' },
@@ -123,6 +135,12 @@ test('jednoduché nástroje volají správnou cestu se správným tělem', async
     ['get_invoice_recipients', { id: 42, type: 'reminders' }, 'GET', '/invoices/42/recipients'],
     ['pause_recurring_invoice', { id: 5 }, 'POST', '/recurring/5/pause', {}],
     ['resume_recurring_invoice', { id: 5 }, 'POST', '/recurring/5/resume', {}],
+    ['set_invoice_tags', { id: 42, tags: ['Hosting', 'Servis'] }, 'POST', '/invoices/42/tags', { tags: ['Hosting', 'Servis'] }],
+    ['set_invoice_tags', { id: 42, tags: [] }, 'POST', '/invoices/42/tags', { tags: [] }],
+    ['set_invoice_texts', { id: 42, invoice_description: 'Hosting leden 2026' },
+      'POST', '/invoices/42/texts', { invoice_description: 'Hosting leden 2026' }],
+    ['set_invoice_texts', { id: 42, invoice_description: '' }, 'POST', '/invoices/42/texts', { invoice_description: null }],
+    ['set_invoice_texts', { id: 42, internal_note: 'Platí přes leasing' }, 'POST', '/invoices/42/texts', { internal_note: 'Platí přes leasing' }],
   ];
   for (const [name, args, method, path, body] of cases) {
     const client = new FakeClient();
@@ -226,6 +244,12 @@ test('mazání a storno odmítnou doklad ve špatném stavu ještě před zápis
   }
 });
 
+test('set_invoice_texts bez pole nic nezapíše', async () => {
+  const client = new FakeClient();
+  await assert.rejects(run(client, 'set_invoice_texts', { id: 42 }), /invoice_description.*internal_note/);
+  assert.deepEqual(client.writes(), []);
+});
+
 test('smazání neexistující platby nic nezapíše', async () => {
   const client = new FakeClient({ 'GET /invoices/42/payments': { payments: [{ id: 4 }] } });
   await assert.rejects(run(client, 'delete_invoice_payment', { id: 42, payment_id: 3, confirm: true }), /Platba #3/);
@@ -266,6 +290,7 @@ const calendarDraft = (overrides = {}) => ({
       small_asset_id: null, asset_id: null, accrual_from: '2026-10-01', accrual_to: '2027-09-30',
       oss_applicable: false, oss_consumer_country: null, total_with_vat: 14520,
       tracking_allocations: [{ quantity: '1.000', serial_number: 'VIN-A', lot_code: null, expires_on: null }],
+      revenue_account_code: '613', counter_account_code: '315', posting_rule_key: 'najem.kancelare',
     },
     { id: 102, description: 'Sleva 10 %', quantity: 1, unit: 'ks', unit_price_without_vat: -1200,
       vat_rate_id: 1, order_index: 1, item_kind: 'discount' },
@@ -278,7 +303,7 @@ const calendarClient = (invoice = calendarDraft()) => new FakeClient({
   'PUT /invoices/42': { id: 42, status: 'draft', total_with_vat: 12100 },
 });
 
-test('rozpis plateb pošle celou hlavičku i položky se skrytými poli', async () => {
+test('rozpis plateb pošle jen splátky a nepřepisuje položky dokladu', async () => {
   const client = calendarClient();
   const result = await run(client, 'set_invoice_payment_schedule', {
     invoice_id: 42,
@@ -292,27 +317,10 @@ test('rozpis plateb pošle celou hlavičku i položky se skrytými poli', async 
   assert.equal(puts.length, 1);
   assert.equal(puts[0].method, 'PUT');
   assert.equal(puts[0].path, '/invoices/42');
-  const body = puts[0].body;
-  assert.equal(body.invoice_type, 'rent_calendar');
-  assert.equal(body.calendar_contract_ref, 'Nájemní smlouva 1/2026');
-  assert.equal(body.client_id, 8);
-  assert.equal(body.project_id, 3);
-  assert.equal(body.note_below_items, 'Splátky podle smlouvy');
-  assert.equal(body.discount_percent, 10);
-  // Slevový řádek generuje server; ostatní položky jdou zpět i se skrytými poli.
-  assert.equal(body.items.length, 1);
-  assert.deepEqual(body.items[0], {
-    description: 'Nájem kanceláře', quantity: 12, duration_minutes: null, unit: 'měs',
-    unit_price_without_vat: 1000, list_unit_price: 1200, vat_rate_id: 1, order_index: 0, item_kind: 'standard', vat_classification_code: '1',
-    stock_item_id: null, warehouse_id: null, small_asset_id: null, asset_id: null,
-    accrual_from: '2026-10-01', accrual_to: '2027-09-30',
-    oss_applicable: false, oss_consumer_country: null,
-    tracking_allocations: [{ quantity: '1.000', serial_number: 'VIN-A', lot_code: null, expires_on: null }],
-  });
-  assert.deepEqual(body.payment_schedule, [
+  assert.deepEqual(puts[0].body, { payment_schedule: [
     { due_on: '2026-10-15', total_amount: 6050, tax_date: '2026-10-01', base_amount: 5000, vat_amount: 1050, note: 'první splátka' },
     { due_on: '2026-11-15', total_amount: 6050, base_amount: 5000, vat_amount: 1050 },
-  ]);
+  ] });
   assert.equal(result.invoice_id, 42);
   assert.equal(result.previous_payment_schedule.length, 1);
 });
@@ -356,7 +364,7 @@ test('platební kalendář DUZP splátky odmítne, bez něj rozpis uloží', asy
     invoice_id: 42,
     payment_schedule: [{ due_on: '2026-10-15', base_amount: 10000, vat_amount: 2100 }],
   });
-  assert.equal(client.writes()[0].body.invoice_type, 'advance_calendar');
+  assert.equal('invoice_type' in client.writes()[0].body, false);
   assert.deepEqual(client.writes()[0].body.payment_schedule, [
     { due_on: '2026-10-15', total_amount: 12100, base_amount: 10000, vat_amount: 2100 },
   ]);
@@ -418,7 +426,56 @@ test('create_invoice bez rozpisu posílá zadání beze změny', async () => {
   const args = { client_id: 8, items: [{ description: 'X', quantity: 1, unit_price_without_vat: 1, vat_rate_id: 1 }] };
   const client = new FakeClient();
   await run(client, 'create_invoice', args);
-  assert.equal(client.calls[0].body, args);
+  assert.deepEqual(client.calls[0].body, args);
+});
+
+test('create_invoice posílá pozastávku a `none` ji převede na null', async () => {
+  const client = new FakeClient();
+  await run(client, 'create_invoice', {
+    client_id: 8,
+    items: [{ description: 'Stavební práce', quantity: 1, unit_price_without_vat: 100000, vat_rate_id: 1 }],
+    retention_mode: 'percent',
+    retention_percent: 5,
+    retention_due_date: '',
+    retention_note: 'Dle smlouvy o dílo',
+  });
+  const body = client.calls[0].body;
+  assert.equal(body.retention_mode, 'percent');
+  assert.equal(body.retention_percent, 5);
+  assert.equal(body.retention_due_date, null, 'Prázdné datum = do dokončení díla.');
+  assert.equal(body.retention_note, 'Dle smlouvy o dílo');
+
+  const removed = new FakeClient();
+  await run(removed, 'create_invoice', {
+    client_id: 8,
+    items: [{ description: 'X', quantity: 1, unit_price_without_vat: 1, vat_rate_id: 1 }],
+    retention_mode: 'none',
+  });
+  assert.equal(removed.calls[0].body.retention_mode, null);
+});
+
+test('set_invoice_retention mění jen splatnost a poznámku vystavené faktury s pozastávkou', async () => {
+  const withRetention = issuedInvoice({ retention_state: { amount: 6050, outstanding: 6050 } });
+  const client = new FakeClient({ 'GET /invoices/42': withRetention });
+  await run(client, 'set_invoice_retention', { id: 42, retention_due_date: '2027-06-30', retention_note: '' });
+  assert.deepEqual(client.writes(), [{
+    method: 'PUT',
+    path: '/invoices/42/retention',
+    body: { retention_due_date: '2027-06-30', retention_note: null },
+    tool: 'set_invoice_retention',
+  }]);
+
+  const none = new FakeClient({ 'GET /invoices/42': issuedInvoice({ retention_state: null }) });
+  await assert.rejects(run(none, 'set_invoice_retention', { id: 42, retention_due_date: '2027-06-30' }), /nemá pozastávku/);
+  assert.deepEqual(none.writes(), []);
+
+});
+
+test('list_invoices předá filtr pozastávky', async () => {
+  const client = new FakeClient();
+  await run(client, 'list_invoices', { retention: 'open' });
+  assert.equal(client.calls[0].query.filter.retention, 'open');
+  assert.deepEqual(tool('list_invoices').inputSchema.properties.retention.enum, ['open', 'any']);
 });
 
 test('rozpis plateb u jiného typu než kalendáře create_invoice odmítne', async () => {
@@ -482,7 +539,8 @@ const recurringTemplate = () => ({
     id: 900, template_id: 5, price_list_item_id: null, catalog_policy: 'fixed',
     description_source: 'template', description: 'Správa serveru', quantity: 1,
     duration_minutes: null, unit: 'měs', unit_price_without_vat: 5000, vat_rate_id: 1,
-    vat_classification_code: '1', order_index: 0, stock_item_id: null, warehouse_id: null,
+    vat_classification_code: '1', order_index: 0, stock_item_id: 44, warehouse_id: 2,
+    revenue_account_code: '602.100', item_kind: 'standard',
     vat_code: 'standard', vat_rate_percent: 21, oss_applicable: false, oss_consumer_country: null,
   }],
 });
@@ -508,45 +566,28 @@ test('založení pravidelné fakturace posílá zadání a pořadí položek', a
   });
 });
 
-test('úprava pravidelné fakturace pošle celou šablonu a zachová položky', async () => {
-  const client = new FakeClient({ 'GET /recurring/5': recurringTemplate() });
+test('úprava hlavičky pravidelné fakturace ponechá uložené položky serveru', async () => {
+  const client = new FakeClient();
   await run(client, 'update_recurring_invoice', { id: 5, end_of_month: true, note_below_items: 'Nová poznámka' });
 
+  assert.equal(client.calls.length, 1);
   const [put] = client.writes();
   assert.equal(put.method, 'PUT');
   assert.equal(put.path, '/recurring/5');
-  assert.equal(put.body.client_id, 8);
-  assert.equal(put.body.project_id, 3);
-  assert.equal(put.body.name, 'Měsíční paušál');
-  assert.equal(put.body.anchor_date, '2026-01-05');
-  assert.equal(put.body.currency_id, 1);
-  assert.equal(put.body.payment_due_days, 14);
-  assert.equal(put.body.increment_month_in_descriptions, true);
-  assert.equal(put.body.end_of_month, true);
-  assert.equal(put.body.day_of_month, null, 'Den v měsíci se s koncem měsíce vylučuje.');
-  assert.equal(put.body.note_below_items, 'Nová poznámka');
-  assert.equal('status' in put.body, false);
-  assert.equal('next_run_date' in put.body, false);
-  assert.deepEqual(put.body.items, [{
-    price_list_item_id: null, catalog_policy: 'fixed', description_source: 'template',
-    description: 'Správa serveru', quantity: 1, duration_minutes: null, unit: 'měs',
-    unit_price_without_vat: 5000, vat_rate_id: 1, vat_classification_code: '1', order_index: 0,
-    oss_applicable: false, oss_consumer_country: null,
-  }]);
+  assert.deepEqual(put.body, { end_of_month: true, note_below_items: 'Nová poznámka' });
 });
 
 test('úprava pravidelné fakturace s položkami je nahradí a zakázku jde odebrat', async () => {
-  const client = new FakeClient({ 'GET /recurring/5': recurringTemplate() });
+  const client = new FakeClient();
   await run(client, 'update_recurring_invoice', {
     id: 5, project_id: 0,
     items: [{ description: 'Nová položka', quantity: 2, unit_price_without_vat: 100, vat_rate_id: 1 }],
   });
   const [put] = client.writes();
-  assert.equal(put.body.project_id, null);
-  assert.equal(put.body.day_of_month, 5);
-  assert.deepEqual(put.body.items, [
-    { unit: 'ks', description: 'Nová položka', quantity: 2, unit_price_without_vat: 100, vat_rate_id: 1, order_index: 0 },
-  ]);
+  assert.deepEqual(put.body, {
+    project_id: null,
+    items: [{ unit: 'ks', description: 'Nová položka', quantity: 2, unit_price_without_vat: 100, vat_rate_id: 1, order_index: 0 }],
+  });
 });
 
 test('přeplánování pošle očekávaný současný termín', async () => {

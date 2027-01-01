@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Submission\Jmhz\Transport;
 
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlSourceCatalog;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 
 /**
  * Překlad protokolu ČSSZ do podoby, se kterou se dá něco udělat.
@@ -42,8 +43,20 @@ final readonly class JmhzProtocolExplainer
     /**
      * @return list<array<string,mixed>>
      */
-    public function explain(JmhzProtocolReport $report): array
+    public function explain(JmhzProtocolReport $report, ?int $reportingYear = null): array
     {
+        if ($report->allErrors() === []) {
+            return [];
+        }
+        $year = $report->periodYear ?? $reportingYear ?? JmhzSpecVersion::FIRST_MONTHLY_REPORT_YEAR;
+        $catalog = $this->catalog;
+        if ($catalog === null) {
+            try {
+                $catalog = JmhzControlSourceCatalog::loadFor(JmhzSpecVersion::forPeriod($year, 1));
+            } catch (\DomainException|\RuntimeException|\JsonException) {
+            }
+        }
+
         // Protokoly nesou touž chybu dvakrát: jednou v souhrnu a jednou
         // u součásti, ke které patří. Vypsat obojí znamená ukázat uživateli
         // dvě chyby tam, kde je jedna — a on pak hledá druhou závadu, která
@@ -56,6 +69,7 @@ final readonly class JmhzProtocolExplainer
                     $part->formGuid,
                     $part->ikMpsv,
                     $part->idPpv,
+                    $catalog,
                 );
             }
         }
@@ -69,10 +83,32 @@ final readonly class JmhzProtocolExplainer
             if (isset($seen[$error->code . '|' . $error->message])) {
                 continue;
             }
-            $summary[] = $this->describe($error, null, null, null);
+            $summary[] = $this->describe($error, null, null, null, $catalog);
         }
 
         return [...$summary, ...$located];
+    }
+
+    /**
+     * Testovací ČSSZ má rozhodné datum formuláře REGZEC 2027 posunuté na
+     * 5. 10. 2026 (Otázky a odpovědi k NV2027, odpověď 26), ostrá na
+     * 1. 1. 2027. Přihláška s dřívějším nástupem je proto v testu odmítnutá,
+     * i když je pro ostré podání správně.
+     */
+    private static function isTestEnvironmentForm2027(string $message): bool
+    {
+        return preg_match('/05\.\s?10\.\s?2026.*REGZEC\s?(20)?27/u', $message) === 1;
+    }
+
+    /**
+     * Přihláška odmítnutá pro překryv: zaměstnanec už u ČSSZ přihlášený je
+     * a hláška nese ID PPV, které stačí opsat na kartu vztahu.
+     */
+    private static function existingEmploymentId(string $message): ?string
+    {
+        return preg_match('/ID existujícího PV je\s+(\d{1,22})\b/u', $message, $match) === 1
+            ? $match[1]
+            : null;
     }
 
     /** @return array<string,mixed> */
@@ -81,6 +117,7 @@ final readonly class JmhzProtocolExplainer
         ?string $formGuid,
         ?string $ikMpsv,
         ?string $idPpv,
+        ?JmhzControlSourceCatalog $catalog,
     ): array {
         // Registrační protokol nese kód post DIS validace bez kontroly (viz
         // JmhzProtocolError::fromRegistrationCode); ke kontrole 262/263 se
@@ -97,6 +134,8 @@ final readonly class JmhzProtocolExplainer
             'control' => null,
             'remediation' => null,
             'original_at_cssz' => $error->reportsExistingIdenticalSubmission(),
+            'test_environment_form_2027' => self::isTestEnvironmentForm2027($error->message),
+            'existing_employment_id' => self::existingEmploymentId($error->message),
         ];
         if ($controlId === null) {
             return $described;
@@ -104,7 +143,9 @@ final readonly class JmhzProtocolExplainer
         // Náprava nezávisí na připnutém katalogu: kontrolu 219 katalog
         // 1.4.2.10 zrušil, FAQ ČSSZ ji ale dál vysvětluje.
         $described['remediation'] = JmhzProtocolRemediationCatalog::forControl($controlId);
-        $catalog = $this->catalog ?? JmhzControlSourceCatalog::load();
+        if ($catalog === null) {
+            return $described;
+        }
         try {
             $definition = $catalog->definition($controlId->value);
         } catch (\OutOfBoundsException) {

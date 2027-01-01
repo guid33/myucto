@@ -1,8 +1,23 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
 import type { CashDocument } from '@/api/cash'
+import { stubSplitWidth } from '@/components/documents/__tests__/previewSplitTestUtils'
 
-const m = vi.hoisted(() => ({ canRead: vi.fn(), canWrite: vi.fn() }))
+const m = vi.hoisted(() => ({
+  canRead: vi.fn(),
+  canWrite: vi.fn(),
+  repostPlan: vi.fn(),
+  prefs: { value: {} as { flags?: Record<string, boolean> } },
+  patchPagePrefs: vi.fn(),
+}))
+
+vi.mock('@/api/accounting', () => ({ accountingApi: { repostPlan: m.repostPlan } }))
+
+vi.mock('@/composables/useUserPrefs', () => ({
+  ensurePrefsLoaded: () => Promise.resolve(),
+  getPagePrefs: () => m.prefs,
+  patchPagePrefs: m.patchPagePrefs,
+}))
 
 // Dimenze (Firma → Dimenze) jsou u firmy vypnuté — jejich komponenty se nevykreslí.
 vi.mock('@/composables/useDimensions', () => ({
@@ -14,6 +29,7 @@ vi.mock('@/composables/useDimensions', () => ({
     options: () => [], treeOf: () => [], pathOf: () => [], labelOf: () => '', valueLabel: () => '',
   }),
 }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplier: { payroll_enabled: true } }) }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: m.canRead, canWrite: m.canWrite }) }))
 vi.mock('@/components/documents/AttachmentCheckBadge.vue', () => ({
   default: {
@@ -55,6 +71,24 @@ describe('CashDocumentDetail — přílohy', () => {
     m.canWrite.mockReturnValue(true)
   })
 
+  it('u pokladního dokladu v podaném období nabídne storno s důvodem', async () => {
+    m.repostPlan.mockResolvedValueOnce({ strategy: 'blocked', reason_code: 'repost_vat_filed' })
+    const document = doc({ journal_entry_id: 50 })
+    const wrapper = mount(CashDocumentDetail, { props: { doc: document, purposeLabel: (p: string) => p } })
+    await flushPromises()
+    expect(m.repostPlan).toHaveBeenCalledWith('cash-documents', 42)
+    expect(wrapper.text()).toContain('accounting.repost.in_place_reasons.repost_vat_filed')
+    expect(wrapper.text()).not.toContain('accounting.repost.action')
+    await wrapper.findAll('button').find(b => b.text() === 'accounting.repost.use_storno')!.trigger('click')
+    expect(wrapper.emitted('reverse')).toEqual([[document]])
+  })
+
+  it('nabídne přechod na mzdové platby z výplaty mzdy', () => {
+    const wrapper = mount(CashDocumentDetail, { props: { doc: doc({ purpose: 'payroll' }), purposeLabel: (p: string) => p } })
+    expect(wrapper.findComponent({ name: 'RouterLink' }).props('to')).toEqual({ name: 'payroll-payments' })
+    expect(m.canRead).toHaveBeenCalledWith('payroll.payments')
+  })
+
   it('ukáže odznak porovnání s vytěženou přílohou tohoto dokladu', () => {
     m.canWrite.mockReturnValue(false)
     const wrapper = mount(CashDocumentDetail, { props: { doc: doc(), purposeLabel: (p: string) => p } })
@@ -93,6 +127,60 @@ describe('CashDocumentDetail — přílohy', () => {
       template: '<div @click="outer"><CashDocumentDetail :doc="d" :purpose-label="label" /></div>',
     })
     await wrapper.find('[data-testid="cash-attachments"]').trigger('click')
+    expect(outer).not.toHaveBeenCalled()
+  })
+})
+
+describe('CashDocumentDetail — náhled originálu', () => {
+  const pdf = { id: 7, title: 'uctenka.pdf', doc_type: 'pdf' }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    m.canRead.mockReturnValue(true)
+    m.canWrite.mockReturnValue(true)
+    m.prefs = { value: {} }
+  })
+  afterEach(() => { vi.restoreAllMocks() })
+
+  async function mountWithDocs(docs: Array<Record<string, unknown>>) {
+    const outer = vi.fn()
+    const wrapper = mount({
+      components: { CashDocumentDetail },
+      setup: () => ({ outer, d: doc(), label: (p: string) => p }),
+      template: '<div @click="outer"><CashDocumentDetail :doc="d" :purpose-label="label" /></div>',
+    })
+    await flushPromises()
+    wrapper.findComponent({ name: 'LinkedDocumentsPanel' }).vm.$emit('docs', docs)
+    await flushPromises()
+    return { wrapper, outer }
+  }
+
+  it('bez zobrazitelné přílohy přepínač nenabízí', async () => {
+    stubSplitWidth(976)
+    const { wrapper } = await mountWithDocs([{ id: 8, title: 'smlouva.docx', doc_type: 'docx' }])
+    expect(wrapper.find('[data-test="cash-preview-toggle"]').exists()).toBe(false)
+  })
+
+  it('otevře přílohu vedle detailu a ruční zavření uloží do agendy pokladny', async () => {
+    stubSplitWidth(976)
+    const { wrapper } = await mountWithDocs([{ id: 8, title: 'smlouva.docx', doc_type: 'docx' }, pdf])
+
+    expect(wrapper.find('[data-test="document-preview-splitter"]').exists()).toBe(true)
+    expect(wrapper.get('iframe').attributes('src')).toContain('/documents/7/preview')
+
+    await wrapper.get('[data-test="cash-preview-toggle"]').trigger('click')
+    expect(wrapper.find('iframe').exists()).toBe(false)
+    expect(m.patchPagePrefs).toHaveBeenCalledWith('cash_documents', { flags: { preview_open: false } })
+  })
+
+  it('v úzké mobilní kartě je náhled pod detailem a klik v něm kartu nezavře', async () => {
+    stubSplitWidth(360)
+    m.prefs = { value: { flags: { preview_open: true } } }
+    const { wrapper, outer } = await mountWithDocs([pdf])
+
+    expect(wrapper.find('[data-test="document-preview-splitter"]').exists()).toBe(false)
+    expect(wrapper.findAll('iframe')).toHaveLength(1)
+    await wrapper.get('[data-test="document-side-preview"]').trigger('click')
     expect(outer).not.toHaveBeenCalled()
   })
 })

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import type { DimensionOverview } from '@/api/dimensions'
@@ -12,8 +12,10 @@ import { journalEntryLink, journalSourceLink } from '@/utils/journalSourceLink'
 import DateInput from '@/components/ui/DateInput.vue'
 import JointAllocationKeyEditor from '@/components/accounting/JointAllocationKeyEditor.vue'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
+import { dimensionValueName } from '@/utils/dimensionValueLabel'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
+const route = useRoute()
 const auth = useAuthStore()
 const supplier = useSupplierStore()
 const canWrite = computed(() => auth.canWrite('accounting'))
@@ -47,10 +49,18 @@ const chosen = computed(() => versions.value.find(v => Number(v.id) === keyVersi
 const selectedRows = computed(() => rows.value.filter(row => selected.value.includes(row.id)))
 const effective = computed(() => !!chosen.value && targetDate.value >= chosen.value.valid_from && targetDate.value < chosen.value.valid_to)
 const canPreview = computed(() => !busy.value && effective.value && selected.value.length > 0)
-const valueName = (id: number) => catalog.value?.values.find(value => value.id === id)?.name ?? t('jointAllocations.missingValue')
+const valueName = (id: number) => {
+  const value = catalog.value?.values.find(row => row.id === id)
+  return value
+    ? dimensionValueName({ t, te }, value, catalog.value?.types.find(type => type.id === value.type_id)?.system_key, catalog.value?.values.filter(row => row.type_id === value.type_id))
+    : t('jointAllocations.missingValue')
+}
 const typeName = (id: number) => catalog.value?.types.find(type => type.id === id)?.name ?? t('jointAllocations.additionalAxes')
 const tuple = (cell: JointCell) => [...jointAxes.map(axis => valueName(cell[axis])), ...Object.values(cell.additional_dimensions ?? {}).map(valueName)].join(' · ')
-const dimensionsLabel = (dimensions: Record<number, number> | [], frozen?: JointPreview) => Object.values(dimensions).map(id => frozen?.semantic_values[id]?.name ?? valueName(id)).join(' · ')
+const dimensionsLabel = (dimensions: Record<number, number> | [], frozen?: JointPreview) => Object.values(dimensions).map(id => {
+  const value = frozen?.semantic_values[id]
+  return value ? dimensionValueName({ t, te }, value, value.system_key) : valueName(id)
+}).join(' · ')
 const sourceLabel = (source: JointCandidate) => [source.document_no || source.entry_description || t('jointAllocations.journalEntry'), source.account_code, source.account_name].join(' · ')
 const money = (amount: string, currency = 'CZK', red: boolean | 0 | 1 = false) => formatMoney(Number(amount) * (red ? -1 : 1), currency)
 
@@ -72,10 +82,21 @@ async function run(work: (sid: number, current: () => boolean) => Promise<void>)
     }
   } finally { if (current()) busy.value = false }
 }
+/** Alokace z odkazu (`?batch=`), např. z hlášky daňového posouzení činností o změněném zdroji. */
+function linkedBatch(): number | null {
+  const value = route?.query.batch
+  const id = typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : null
+  return id
+}
 async function load() {
   await run(async (sid, current) => {
     const [keys, overview, history] = await Promise.all([service.keys(sid), api.get<DimensionOverview>('/accounting/dimensions', { headers: { 'X-Supplier-Id': String(sid) } }), service.batches(sid)])
     if (current()) { versions.value = keys; catalog.value = overview.data; batches.value = history }
+    const linked = linkedBatch()
+    if (linked !== null) {
+      const result = await service.detail(sid, linked)
+      if (current()) { detail.value = result; cancelDate.value = ''; cancelReason.value = '' }
+    }
   })
 }
 function invalidate() { preview.value = null; applyToken = crypto.randomUUID() }
@@ -219,6 +240,7 @@ async function moreHistory() {
     <section v-if="preview" class="rounded-lg border border-primary-200 bg-surface p-4 space-y-3">
       <h2 class="font-semibold">{{ t('jointAllocations.preview') }} · {{ formatDate(preview.target_date) }}</h2>
       <p class="text-sm text-neutral-500">{{ t('jointAllocations.previewHelp') }}</p>
+      <p class="text-sm text-warning-700" data-test="cancel-period-restricted">{{ t('jointAllocations.cancelPeriodRestricted') }}</p>
       <div v-for="source in preview.plan.sources" :key="source.source_line_id" class="space-y-2 border-t border-neutral-200 pt-3">
         <p class="font-medium">{{ preview.source_lines.find(row => row.id === source.source_line_id) ? sourceLabel(preview.source_lines.find(row => row.id === source.source_line_id)!) : '' }}</p>
         <p class="text-sm">{{ t('jointAllocations.compensation') }}: {{ money(source.compensation.amount, 'CZK', source.compensation.is_red_storno) }} · {{ t(`jointAllocations.sides.${source.compensation.side}`) }}</p>
@@ -246,9 +268,11 @@ async function moreHistory() {
       <p v-for="(event, index) in detail.audit" :key="index" class="text-xs text-neutral-500">{{ formatDate(event.created_at) }} · {{ t(`jointAllocations.actions.${event.action}`) }} · {{ t(`jointAllocations.actors.${event.actor_source}`) }}</p>
       <form v-if="canWrite && !detail.cancellation" ref="cancellationForm" class="space-y-3 border-t border-neutral-200 pt-3" @submit.prevent="cancel">
         <p class="text-sm text-warning-700">{{ t('jointAllocations.cancelHelp') }}</p>
-        <div class="flex flex-wrap items-end gap-3"><label class="flex flex-col gap-1 text-sm">{{ t('jointAllocations.cancelDate') }}<DateInput v-model="cancelDate" required :disabled="busy" :min="detail.target_date" class="h-9 rounded border border-neutral-300 px-2" /></label>
+        <p class="text-sm text-warning-700" data-test="cancel-period-restricted-detail">{{ t('jointAllocations.cancelPeriodRestrictedDetail') }}</p>
+        <div class="flex flex-wrap items-end gap-3"><label class="flex flex-col gap-1 text-sm">{{ t('jointAllocations.cancelDate') }}<DateInput v-model="cancelDate" required :disabled="busy" :min="detail.target_date" :max="detail.period_ends_on ?? undefined" aria-describedby="joint-cancel-date-hint" class="h-9 rounded border border-neutral-300 px-2" /></label>
           <label class="flex flex-1 flex-col gap-1 text-sm">{{ t('jointAllocations.reason') }}<input v-model="cancelReason" required :disabled="busy" maxlength="4000" class="h-9 rounded border border-neutral-300 bg-surface px-2" /></label>
           <button type="submit" :class="btnFilled('danger')" :disabled="busy || !cancelDate || !cancelReason.trim()"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path :d="ICONS.x" /></svg>{{ t('jointAllocations.cancel') }}</button></div>
+        <p id="joint-cancel-date-hint" class="text-xs text-neutral-500" data-test="cancel-date-hint">{{ detail.period_ends_on ? t('jointAllocations.cancelDateHint', { from: formatDate(detail.target_date), to: formatDate(detail.period_ends_on) }) : t('jointAllocations.cancelDateHintFrom', { from: formatDate(detail.target_date) }) }}</p>
       </form>
     </section>
   </div>

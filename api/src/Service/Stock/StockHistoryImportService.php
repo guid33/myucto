@@ -38,6 +38,7 @@ final class StockHistoryImportService
         private readonly Connection $db,
         private readonly CatalogJobService $jobs,
         private readonly CatalogImportSourceStore $sources,
+        private readonly StockFifoService $fifo,
     ) {}
 
     public function preview(int $supplierId, int $sourceId, array $config, ?int $createdBy): array
@@ -63,6 +64,7 @@ final class StockHistoryImportService
         try {
             // Zámek firmy serializuje souběžná spuštění (jeden aktivní import na firmu).
             $pdo->prepare('SELECT id FROM supplier WHERE id = ? FOR UPDATE')->execute([$supplierId]);
+            $this->fifo->guardHistoryImport($supplierId);
             $stmt = $pdo->prepare('SELECT id FROM catalog_jobs WHERE supplier_id = ? AND id = ? FOR UPDATE');
             $stmt->execute([$supplierId, $previewId]);
             $source = $stmt->fetchColumn() === false ? null : $this->jobs->find($supplierId, $previewId);
@@ -77,6 +79,13 @@ final class StockHistoryImportService
                 throw new EshopException('history_import_empty', 'Náhled neobsahuje žádný doklad k převzetí.', 409);
             }
             $profile = $source['input']['profile'];
+            $end = max((string) $report['date_to'], $profile['cutover_date'] === null ? '' : self::dayBefore($profile['cutover_date']));
+            $firstA = $pdo->prepare("SELECT MIN(starts_on) FROM stock_accounting_methods WHERE supplier_id = ? AND method = 'A'");
+            $firstA->execute([$supplierId]);
+            $boundary = $firstA->fetchColumn();
+            if ($boundary !== null && $end >= $boundary) {
+                throw new EshopException('history_import_accounting_overlap', 'Převzatá historie musí skončit před prvním obdobím průběžného účtování zásob. V období A zadávejte doklady přímo ve skladu.', 409);
+            }
             if (($report['negative_count'] ?? 0) > 0 && !$profile['fill_negative']) {
                 throw new EshopException('history_import_negative_stock', 'Historie vede k zápornému stavu zásob. Doplňte chybějící příjem, nebo zapněte doplnění technickými příjemkami.', 409);
             }
@@ -101,7 +110,7 @@ final class StockHistoryImportService
                 SELECT ?, ?, ROW_NUMBER() OVER (ORDER BY doc_date, first_ordinal, ordinal), stock_item_id, source_row, input_json
                 FROM (SELECT ordinal, stock_item_id, source_row, input_json,
                         JSON_VALUE(input_json, '$.values.doc_date') AS doc_date,
-                        MIN(ordinal) OVER (PARTITION BY JSON_VALUE(input_json, '$.doc')) AS first_ordinal
+                        FIRST_VALUE(ordinal) OVER (PARTITION BY JSON_VALUE(input_json, '$.doc') ORDER BY ordinal) AS first_ordinal
                     FROM catalog_job_items WHERE supplier_id = ? AND job_id = ? AND status = 'ready') staged");
             $stmt->execute([$supplierId, $id, $supplierId, $previewId]);
             $total = $stmt->rowCount();
@@ -233,6 +242,7 @@ final class StockHistoryImportService
         $pdo->beginTransaction();
         try {
             $pdo->prepare('SELECT id FROM supplier WHERE id = ? FOR UPDATE')->execute([$supplierId]);
+            $this->fifo->guardHistoryImport($supplierId);
             $active = $this->active($supplierId);
             $orphan = $active === null ? $this->orphan($supplierId) : null;
             if (($active === null || $active['id'] !== $applyId) && ($orphan === null || $orphan !== $applyId)) {
@@ -461,6 +471,7 @@ final class StockHistoryImportService
      */
     public static function assertNotRunning(PDO $pdo, int $supplierId, string $message): void
     {
+        StockFifoAccountingService::lockSupplierForStock($pdo, $supplierId);
         // Sdílený zámek: převzetí i vrácení nastavují zámek pod zámkem firmy.
         $stmt = $pdo->prepare('SELECT stock_history_locked_until FROM supplier WHERE id = ? LOCK IN SHARE MODE');
         $stmt->execute([$supplierId]);

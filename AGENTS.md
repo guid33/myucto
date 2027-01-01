@@ -10,7 +10,7 @@ doklady, multi-supplier), daňová evidence i podvojné účetnictví s uzávěr
 DPH/KH/SH a EPO podání, banka, majetek, sklad a e-shop, mzdy a jejich podání,
 CRM, AI vytěžení dokladů, REST API a MCP server.
 Backend PHP 8.5 + Slim 4, frontend Vue 3 + TypeScript + Vite + Tailwind,
-databáze MariaDB 11.8+.
+databáze MariaDB 11.8 LTS (minimum) a 12.3.
 
 ## Layout repozitáře
 
@@ -34,7 +34,15 @@ podklady, data, konfigurace) v kódu, testech ani dokumentaci neodkazuj.
 - Namespace `MyInvoice\` a interní identifikátory (env vary, cookie/localStorage/Redis
   klíče) se **NEpřejmenovávají**: změna by rozbila běžící instalace. Branding
   „MyÚčto" patří jen do textů viditelných uživateli (UI, e-maily, dokumentace, loga).
-- DB baseline a minimální podporovaná verze je **MariaDB 11.8 LTS**.
+- DB baseline a minimální podporovaná verze je **MariaDB 11.8 LTS**, podporovaná je i **MariaDB 12.3**
+  (server Velín). Kód, SQL i migrace musí fungovat na obou; CI běží na 11.8, rozdíly ověřuj lokálně na 12.3.
+  - **Nová klíčová slova:** MariaDB 12 přidává funkce a klíčová slova (např. `TO_DATE`), která jako název
+    sloupce, aliasu nebo tabulky bez zpětných uvozovek skončí chybou syntaxe 1064. Nové identifikátory
+    nepojmenovávej podle SQL funkcí a klíčových slov; existující takové názvy vždy uzavírej do zpětných
+    uvozovek (`` `to_date` ``). Seznam klíčových slov serveru: `information_schema.KEYWORDS`.
+  - Další rozdíly 12.3 proti 11.8 (pořadí kaskády `ON DELETE CASCADE`, názvy automatických cizích klíčů
+    `1`, `2` místo `<tabulka>_ibfk_N`, text chyby 1568): nespoléhej na pořadí kaskády ani na jména FK
+    a chyby rozpoznávej podle kódu (`errorInfo[1]`), ne podle textu.
 
 ## Příkazy
 
@@ -65,7 +73,7 @@ php tools/generateManualHtml.php
 ### Migrace
 - Nová migrace = nový číslovaný soubor v `db/migrations/`, spouští se **výhradně** přes `php api/bin/migrate.php`.
 - Každá migrace musí být **idempotentní** (opakovatelně spustitelná): používej nativní MariaDB `IF [NOT] EXISTS` (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`, …), ne PREPARE/EXECUTE triky.
-- Cílová DB je MariaDB 11.8+: v SQL preferuj **window functions a CTE** před vnořenými subselecty; nepoužívej `SQL_CALC_FOUND_ROWS`.
+- Cílová DB je MariaDB 11.8+ a 12.3: v SQL preferuj **window functions a CTE** před vnořenými subselecty; nepoužívej `SQL_CALC_FOUND_ROWS`.
 - **Číslo je vždy nejbližší volné, nikdy „s rezervou".** Nové číslo = nejvyšší existující + 1. Nepřeskakuj na kulaté číslo, nenech si mezeru „pro jistotu" a nevolej po vlastním rozsahu — souvislá řada je jediný způsob, jak je poznat pořadí. Sáhne-li po číslech víc agentů naráz, kolizi řeší ten, kdo integruje: přečísluje na nejbližší volné, přejmenuje řádek v tabulce `migrations` v lokálních DB a opraví odkazy na název souboru v testech.
 - Migrace se eviduje **podle názvu souboru** (`migrations.filename`), takže přejmenování ji spustí znovu. Právě proto musí být idempotentní. Přečíslovat jde jen migraci, která ještě není nasazená u zákazníků; u nasazené se číslo nemění nikdy.
 - **Po každé nové migraci přegeneruj otisk struktury** `db/schema.snapshot.json` z čisté databáze postavené z migrací (`api/bin/schema-snapshot.php`, postup v jeho hlavičce). Podle otisku kontroluje Diagnostika strukturu databáze instalací; hlídá to `SchemaSnapshotCoverageTest` a v CI `check-schema.php --strict`.
@@ -107,6 +115,8 @@ php tools/generateManualHtml.php
 - Citlivé údaje (hesla, API klíče, connection stringy) nikdy do kódu, testů ani dokumentace.
 
 ### Frontend
+- **Layout a design aplikace se musí zachovat.** Nové funkce zapadají do stávajícího hlavního menu, horní lišty, pracovních panelů, stránek a komponent a vypadají stejně jako sousední obrazovky. Bez předchozí dohody s maintainerem v issue nezakládej vlastní layout, samostatnou plochu, boční menu, vlastní hlavičku ani paralelní verzi existující obrazovky pro jinou roli.
+- **Stejná funkce pro jinou roli se řeší právy, ne druhou obrazovkou.** Má-li funkce ekvivalent v hlavní aplikaci, rozšiř sdílenou komponentu a řiď ji oprávněními. Nová stránka pod `web/src/pages/portal` nebo nový layout je výjimka a PR musí uvést hlavní ekvivalent a důvod, proč nestačí sdílená komponenta. PR, který tohle nedodrží, se neslučuje.
 - Po každé změně ve `web/src` spusť `npm run build` — aplikace běží z `web/dist/`, takže bez buildu změnu neuvidíš ani neotestuješ; samotný `vue-tsc` nestačí. Do commitu `web/dist/` nepatří (je gitignorovaný), staví ho CI.
 - Drž se existujícího design language (sjednocené boxy, status badges, mobile cards) — před vymýšlením nového vzoru se podívej, jak to dělají sousední stránky.
 - **Akční tlačítka — jednotný koncept** (vzor detail faktury): každá akce má **ikonu + sémantickou barvu** dle smyslu (`primary` = hlavní krok, `success` = potvrzení/úhrada, `warning` = upomínka/admin zásah, `danger` = destrukce, `neutral` = utility). Na detailních stránkách přes sdílený `ActionBar`/`ActionItem` (`web/src/components/ui/ActionBar.vue`: 1 plná primární akce dle stavu, sekundární outline, utility/destrukce v „…"). Samostatná tlačítka mimo ActionBar přebírají stejné FILLED/OUTLINE styly a ikony — žádná ad-hoc tlačítka bez ikony a sémantické barvy. Platí i pro sekci Účetnictví a všechny nové stránky.
@@ -159,6 +169,32 @@ Praktické důsledky:
   mění (nativní vs. převzaté), s číslem dopadu na reálně vypadajících datech, a doložit
   test, který bez opravy padá. Feature PR na takové opravě může stavět, ale nesmí ji nést
   v sobě: maintainer ji musí posoudit a případně vrátit nezávisle na feature.
+
+### Mzdová vrstva
+
+Pro mzdy platí obě pravidla výše. Opakované audity mezd po jednotlivých modulech nechaly
+v kódu chyby, které testy samy potvrzovaly jako správné chování. Proto navíc:
+
+1. **Očekávaná hodnota se odvozuje z předpisu, ne z kódu.** Zákonný výpočet má druhý,
+   nezávislý výpočet v `tests/Invariants/PayrollStatutoryOracleTest.php` s čísly opsanými
+   z předpisu a s citací. Nový výpočet nebo nový rok v rulesetu ho musí rozšířit.
+   Text „neověřeno“ v commitu nebo komentáři je otevřený nález.
+2. **Testuje se životní cyklus, ne jen modul.** Přelom roku, převzaté období, oprava po
+   schválení, nové provedení po zamítnutí, souběh a hranice mají pro každou oblast buňku
+   v `tests/Fixtures/Payroll/scenario-matrix.json`. Nová funkce doplní nebo zpřesní buňky,
+   zavřená mezera sníží `max_gaps`.
+3. **Scénář nesmí obejít službu přímým SQL.** Stav, který uživatel v aplikaci neumí
+   vytvořit, nedokazuje, že funkce jde použít. Přímý zápis je přípustný jen pro stav,
+   který vzniká mimo aplikaci, a test to řekne.
+4. **Každá nová blokace má dvojici testů:** zakázaný případ a nejbližší oprávněný.
+   A v UI vede k místu opravy.
+5. **Měníte-li význam veličiny, projděte všechny její čtenáře:** obrazovku, PDF, XML,
+   zaúčtování, platbu, export a kontroly.
+6. **Oprava z auditu se porovná se základem.** Dělte ji na malé commity podle nálezu
+   a u každého ověřte, že nový test na původním kódu padá a že sousední oprávněné
+   případy dávají stejný výsledek jako dřív.
+7. **Limit počtu položek na serveru má protějšek ve webu** (`PayrollBatchLimitContractTest`)
+   a skripty v `api/bin` prochází `php api/bin/check-runtime-types.php`.
 
 ## Opakované připomínky z review
 
@@ -225,7 +261,7 @@ před odesláním PR.
 
 - Release tagy pushuj jednotlivě, nikdy přes `git push --tags` ani `--mirror`. Tag musí odpovídat `VERSION`, mít release notes a ukazovat do historie MyÚčto `master`.
 - V novém checkoutu aktivuj kontrolu tagů přes `git config core.hooksPath .githooks`. Hook kontroluje i atomický push `master` s tagem.
-- GitHub ruleset `MyUcto release series` povoluje vytváření a změny pouze tagů `v6.*.*`, bez bypassu. Před přechodem na další major verzi aktualizuj ruleset i `tools/release-guard.mjs`.
+- GitHub ruleset `MyUcto release series` povoluje vytváření a změny pouze tagů `v7.*.*`, bez bypassu. Před přechodem na další major verzi aktualizuj ruleset i `tools/release-guard.mjs`.
 - Ruční Docker build spouštěj z aktuálního `master` pouze s tagem `edge`, `test` nebo jejich prefixem (`edge-*`, `test-*`). Produkční tagy a `latest` vznikají vydáním.
 - Vydání = commit `release: …`, tag a GitHub release. Text release přebírá CI doslova z `.github/release-notes/vX.Y.Z.md`, takže tam patří jen obsah pro uživatele: žádné interní poznámky, HTML komentáře ani odkazy na lokální nástroje.
 - Docker tag `latest` dostane ta publikace, která doběhne poslední. Při vydání více verzí naráz pushuj nejvyšší verzi až jako poslední.

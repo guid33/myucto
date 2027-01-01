@@ -22,7 +22,7 @@ final class PayrollRegistrationInteractionResolver
      * @param array{
      *   work_started:bool,full_registration_data:bool,
      *   pre_registration_accepted:bool,did_not_start:bool,
-     *   employment_ended:bool,event_interaction:?string,
+     *   employment_ended:bool,event_interaction?:?string,
      *   activity_code?:?string,relationship_detail_code?:?string,
      *   regzec_variant_data_complete?:bool,full_registration_requested?:bool
      * } $context
@@ -44,7 +44,7 @@ final class PayrollRegistrationInteractionResolver
                 'registration_interaction_before_supported_window',
                 'Částečné přihlášení před nástupem (PREZEC P1) jde podat až '
                     . 'od 23. 6. 2026. Tenhle pracovní vztah začíná dřív, takže '
-                    . 'se zaměstnanec přihlašuje plnou registrací REGZEC A1 — '
+                    . 'se zaměstnanec přihlašuje plnou registrací REGZEC A1; '
                     . 'vyplňte profil registrace a podejte ji.',
             );
         }
@@ -91,7 +91,7 @@ final class PayrollRegistrationInteractionResolver
                     'registration_interaction_no_show_without_p1',
                     'Oznámení, že zaměstnanec nenastoupil (PREZEC P2), se podává '
                     . 'jen k částečnému přihlášení (PREZEC P1), které už ČSSZ '
-                    . 'přijala. Tady žádné přijaté P1 není — pokud jste '
+                    . 'přijala. Tady žádné přijaté P1 není; pokud jste '
                     . 'zaměstnance přihlašovali plnou registrací REGZEC, '
                     . 'použijte storno přihlášení (REGZEC A8).',
                 );
@@ -104,7 +104,16 @@ final class PayrollRegistrationInteractionResolver
                 10,
             );
         }
-        if ($context['employment_ended'] ?? false) {
+        // Skončený vztah, který u ČSSZ přihlášený NENÍ (nemá ID PPV), se
+        // přihlašuje dodatečně přihláškou A1 a skončení pak hlásí odhláška A2
+        // jako u každého jiného vztahu: A2 bez přihlášky (bez ID PPV) podat
+        // nejde. Bez toho by brigáda, kterou noční úloha po sjednaném konci
+        // ukončila dřív, než za ni účetní podala A1, zůstala nepřihlášená bez
+        // cesty dál. Údaje pro podporu v nezaměstnanosti a 10224 nese až A2;
+        // A1 s vyplněným 10224 by je podle EDV (ID 10224, 10376 a násl.)
+        // musela nést sama.
+        $registered = is_string($snapshot->employmentExternalIdentifier['value'] ?? null);
+        if (($context['employment_ended'] ?? false) && $registered) {
             $this->invalid(
                 'registration_regzec_a2_source_missing',
                 'Pracovní vztah už skončil, takže za něj nejde znovu podat '
@@ -139,7 +148,7 @@ final class PayrollRegistrationInteractionResolver
                 'registration_interaction_duplicate_p1',
                 'Částečné přihlášení před nástupem (PREZEC P1) už ČSSZ přijala, '
                 . 'takže se podruhé nepodává. Navažte plnou registrací '
-                . '(REGZEC A1) — v registraci u vztahu zvolte „Plná '
+                . '(REGZEC A1); v registraci u vztahu zvolte „Plná '
                 . 'registrace A1", jde to i před nástupem; pokud zaměstnanec '
                 . 'nenastoupil, podejte oznámení PREZEC P2.',
             );
@@ -165,7 +174,7 @@ final class PayrollRegistrationInteractionResolver
      * @param array{
      *   work_started:bool,full_registration_data:bool,
      *   pre_registration_accepted:bool,did_not_start:bool,
-     *   employment_ended:bool,event_interaction:?string,
+     *   employment_ended:bool,event_interaction?:?string,
      *   activity_code?:?string,relationship_detail_code?:?string,
      *   regzec_variant_data_complete?:bool,full_registration_requested?:bool
      * } $context
@@ -262,7 +271,7 @@ final class PayrollRegistrationInteractionResolver
                 'registration_prezec_identifier_required',
                 'Rodné číslo ani evidenční číslo pojištěnce (EČP) nejsou '
                     . 'vyplněné. Částečné přihlášení před nástupem (PREZEC) '
-                    . 'se bez jednoho z nich podat nedá — rodné číslo má 9 '
+                    . 'se bez jednoho z nich podat nedá; rodné číslo má 9 '
                     . 'nebo 10 číslic bez lomítka. Údaj doplňte na '
                     . PayrollRegistrationFieldVocabulary::WHERE_IDENTIFIERS
                     . '; pokud zaměstnanec ani jedno nemá, podejte místo toho '
@@ -275,7 +284,7 @@ final class PayrollRegistrationInteractionResolver
                 PayrollRegistrationFieldVocabulary::action(
                     $documentType,
                     $interaction->actionCode,
-                ) . ' se v této kombinaci nepodává — appka umí jen podání '
+                ) . ' se v této kombinaci nepodává; aplikace umí jen podání '
                     . 'z nabídky u pracovního vztahu. Vyberte druh podání znovu '
                     . 'z nabídky.',
             );

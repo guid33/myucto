@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Eet;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\Currency\PaymentExchangeRate;
+use MyInvoice\Service\Pos\PosDeviceProfile;
 use PDO;
 use Psr\Clock\ClockInterface;
 
@@ -94,7 +95,9 @@ final class EetCorrectionService
             }
         }
         return [
-            'original' => EetRecordPresenter::record($original),
+            'original' => EetRecordPresenter::record($original, $original['payment_event_id'] !== null
+                ? $this->events->find($supplierId, (int) $original['payment_event_id'])
+                : null),
             'corrected_total' => EetValues::fromCents(EetValues::toCents((string) $original['total_amount']) - $remaining),
             'remaining' => EetValues::fromCents($remaining),
             'foreign' => self::foreignSummary($state),
@@ -701,33 +704,36 @@ final class EetCorrectionService
      */
     private function correctionDevice(int $supplierId, array $original, ?int $requested, array $settings, \DateTimeImmutable $now): int
     {
+        $originalDevice = (int) $original['device_id'];
         if ($requested !== null && $requested > 0) {
+            if ($requested !== $originalDevice) {
+                $stmt = $this->db->pdo()->prepare('SELECT pos_profile FROM eet_devices WHERE supplier_id = ? AND id = ? FOR UPDATE');
+                $stmt->execute([$supplierId, $requested]);
+                if ($stmt->fetchColumn() === PosDeviceProfile::Kitchen->value) {
+                    throw EetCommandException::validation('Kuchyňský displej lze použít jen k opravě jeho původní tržby.', 'device_id');
+                }
+            }
             return $requested;
         }
         $day = EetValues::local($now)->format('Y-m-d');
+        $default = (int) ($settings['default_device_id'] ?? 0);
         $stmt = $this->db->pdo()->prepare(
-            'SELECT d.id, d.unit_id
+            'SELECT d.id
                FROM eet_devices d
                JOIN eet_units u ON u.id = d.unit_id AND u.supplier_id = d.supplier_id
               WHERE d.supplier_id = ? AND d.active = 1 AND u.valid_from <= ? AND (u.valid_to IS NULL OR u.valid_to >= ?)
-              ORDER BY d.id'
+                AND (d.id IN (?, ?) OR d.unit_id = ?)
+                AND (d.pos_profile <> ? OR d.id = ?)
+              ORDER BY d.id = ? DESC, d.id = ? DESC, d.id
+              LIMIT 1 FOR UPDATE',
         );
-        $stmt->execute([$supplierId, $day, $day]);
-        $usable = [];
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
-            $usable[(int) $row['id']] = (int) $row['unit_id'];
-        }
-        $originalDevice = (int) $original['device_id'];
-        $default = (int) ($settings['default_device_id'] ?? 0);
-        if (isset($usable[$originalDevice])) {
-            return $originalDevice;
-        }
-        if ($default > 0 && isset($usable[$default])) {
-            return $default;
-        }
-        $sameUnit = array_search((int) $original['unit_id'], $usable, true);
-        if ($sameUnit !== false) {
-            return (int) $sameUnit;
+        $stmt->execute([
+            $supplierId, $day, $day, $originalDevice, $default, (int) $original['unit_id'],
+            PosDeviceProfile::Kitchen->value, $originalDevice, $originalDevice, $default,
+        ]);
+        $usable = $stmt->fetchColumn();
+        if ($usable !== false) {
+            return (int) $usable;
         }
         throw EetCommandException::validation(
             'Opravu EET nelze vytvořit: původní pokladní zařízení není aktivní nebo jeho provozovna skončila a firma nemá jiné '
@@ -747,7 +753,7 @@ final class EetCorrectionService
         $stmt->execute([$supplierId, (int) $event['id']]);
         $record = $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
         $out = EetRecordPresenter::event($event, $record);
-        $out['correction'] = $record !== null ? EetRecordPresenter::record($record) : null;
+        $out['correction'] = $record !== null ? EetRecordPresenter::record($record, $event) : null;
         if ($record !== null && $record['corrects_record_id'] !== null) {
             $original = $this->original($supplierId, (int) $record['corrects_record_id'], false);
             $out['original_remaining'] = EetValues::fromCents($this->remainingCents($supplierId, $original));

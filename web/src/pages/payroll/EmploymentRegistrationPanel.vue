@@ -9,7 +9,6 @@ import {
   payrollApi,
   type PayrollJmhzTransportAttempt,
   type PayrollJmhzTransportPoll,
-  type PayrollJmhzTransportEnvironment,
   type PayrollRegistrationPreview,
   type PayrollRegistrationMode,
   type PayrollRegistrationEvent,
@@ -37,10 +36,14 @@ import {
   registrationMissingItems,
 } from './registrationMissingItems'
 import { registrationA1FieldLabel } from './registrationA1FieldLabels'
-import { registrationRemediation } from './registrationRemediation'
+import {
+  registrationErrorBeforeStart,
+  registrationRemediation,
+  registrationTooEarly,
+} from './registrationRemediation'
 import { usePersonCardSaveSection } from './personCardSave'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
-import { btnFilled, btnOutline, ICONS } from '@/components/ui/buttonStyles'
+import { btnFilled, btnOutline, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import CzIscoPicker from '@/components/payroll/CzIscoPicker.vue'
 // Formátování je sdílené (useFormat) — místní kopie se rozcházely v locale i tvaru.
@@ -51,11 +54,14 @@ import { fieldSelector, revealField } from '@/utils/revealField'
 import DateInput from '@/components/ui/DateInput.vue'
 import ProductionSendConfirmDialog from '@/components/payroll/ProductionSendConfirmDialog.vue'
 import { useProductionSendConfirm } from '@/composables/useProductionSendConfirm'
-import { useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
+import { useRememberedSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
 
 const props = defineProps<{
   employmentId: number
+  testRegistration?: boolean
   personId?: number
+  healthInsurerEffectiveFrom?: string
   canWrite: boolean
   /** Podklady A2 odvozené ze záznamu „Skončení vztahu" na kartě vztahu. */
   a2Prefill?: PayrollTerminationA2Prefill | null
@@ -102,11 +108,13 @@ const showXml = ref(false)
  * uživatele): po obnovení stránky se vrací produkce. Ručně zvolený Test je
  * zato zřetelně vidět u tlačítek i v oznámení pod hlavičkou.
  */
-const environment = ref<PayrollJmhzTransportEnvironment>('production')
-const { testAllowed: submissionTestAllowed } = useSubmissionEnvironment(environment)
+const { environment, testAllowed: submissionTestAllowed } = useRememberedSubmissionEnvironment(props.testRegistration ? 'test' : null)
 const transport =ref<PayrollJmhzTransportPoll | null>(null)
-const transportBusy = ref<'send' | 'poll' | 'close' | null>(null)
+const transportBusy = ref<'send' | 'poll' | 'close' | 'reprepare' | null>(null)
+/** Odeslání odmítlo zastaralý formát věty (REGZEC25 od 24. 12. 2026). */
+const staleSendRejected = ref(false)
 const transportMessage = ref('')
+let changesRequest = 0
 const changeDetection = ref<PayrollRegistrationChangeDetection | null>(null)
 const changesBusy = ref(false)
 const changeError = ref('')
@@ -120,6 +128,7 @@ const eventsBusy = ref(false)
 const eventSaving = ref(false)
 const eventError = ref('')
 const eventErrorCode = ref('')
+const a2OverrideReason = ref('')
 const selectedEventId = ref<number | null>(null)
 const eventFormOpen = ref(false)
 const eventInteraction = ref<PayrollRegistrationEventInteraction>('termination')
@@ -426,6 +435,17 @@ const a1Variant = computed(() => a1Draft.value?.variant ?? null)
 const a1IsFull = computed(() => a1Variant.value === 'OST')
 const a1IsLimited = computed(() => a1Variant.value === '10')
 const a1IsForeigner = computed(() => a1Draft.value?.foreigner === true)
+/** Občanství na kartě je české, ale profil dál nese doklad a přístup na trh práce cizince. */
+const a1StaleForeignData = computed(() => a1Draft.value !== null
+  && a1Draft.value.citizenship_country_code === 'CZ'
+  && a1Form.value !== null
+  && ((a1Form.value.proof_identity ?? null) !== null || (a1Form.value.foreign_worker ?? null) !== null))
+
+function removeA1ForeignData(): void {
+  if (a1Form.value === null) return
+  a1Form.value.proof_identity = null
+  a1Form.value.foreign_worker = null
+}
 /**
  * Odešla registrace na ČSSZ? Dokud ne, je profil rozepsaná práce: server
  * pracovní řádek při uložení přepisuje, historie žádná nevzniká, a číslo verze
@@ -569,12 +589,19 @@ const a1InsurerOptions = computed(() => {
  * Postavení v zaměstnání — jen čtyřmístné kódy NKPZ (ČSSZ kratší odmítá).
  * U druhu činnosti 15 a 16 číselník podle EDV zužuje na 1341 a 1342. Uložený
  * kód mimo nabídku (dřív se ukládaly dva znaky) se ukáže označený, aby ho
- * první uložení tiše nesmazalo.
+ * první uložení tiše nesmazalo. U dřívějšího nástupu se zobrazí tehdy platný název.
  */
 const a1EmploymentStatusOptions = computed(() => {
   const activity = a1Form.value.employment.activity_code
   const restricted = activity === '15' || activity === '16' ? ['1341', '1342'] : null
-  const options = (jmhzOptions.value?.employment_status_codes ?? [])
+  const start = a1Form.value.employment.actual_start_on
+  const revision = jmhzOptions.value?.employment_status_revision
+  const source = a1FromNextVintage.value
+    ? jmhzOptions.value?.from_2027?.employment_status_codes
+    : revision && isIsoDate(start) && start >= revision.effective_from
+      ? revision.options
+      : jmhzOptions.value?.employment_status_codes
+  const options = (source ?? [])
     .filter(option => restricted === null || restricted.includes(option.code))
     .map(option => ({ code: option.code, label: `${option.code} · ${option.label}` }))
   const current = a1Form.value.employment.employment_status_code?.trim() ?? ''
@@ -870,10 +897,11 @@ async function loadA1Profile(): Promise<void> {
   try {
     const view = await payrollApi.employmentRegistrationA1Profile(props.employmentId)
     a1Draft.value = view.draft
+    a1TakenFields.value = new Set()
     a1Stored.value = view.profile
     a1Warnings.value = view.warnings ?? []
     // Formulář dostane VLASTNÍ kopii: psaní do sdílené odpovědi přepisovalo
-    // i návrh z kmenových dat, na který se vrací „Vrátit návrh z kmenových dat".
+    // i návrh z kmenových dat, na který se vrací „Vyplnit znovu podle karty".
     a1Form.value = JSON.parse(JSON.stringify(
       view.profile === null ? view.draft.suggested : editableA1Profile(view.profile),
     )) as PayrollRegistrationA1ProfilePayload
@@ -916,10 +944,12 @@ async function saveA1Profile(): Promise<boolean> {
   a1ProfileError.value = ''
   a1ProfileErrorCode.value = ''
   a1ProfileMessage.value = ''
+  const before = a1Baseline.value === '' ? {} : JSON.parse(a1Baseline.value) as object
+  const edited = blankToNull(a1Form.value)
   try {
     const profile = await payrollApi.saveEmploymentRegistrationA1Profile(
       props.employmentId,
-      blankToNull(a1Form.value),
+      edited,
     )
     a1Stored.value = profile
     a1Form.value = editableA1Profile(profile)
@@ -948,12 +978,14 @@ async function saveA1Profile(): Promise<boolean> {
      * starou hodnotu a formulář ji donekonečna hlásí jako rozdíl proti
      * snímku — rozdíl, se kterým odsud nešlo nic udělat.
      *
-     * Zapisuje se jen to, co se OPRAVDU liší a co má v kmenových datech kam
-     * jít; když se neliší nic, neděje se nic. Výsledek se vypíše, nikdy
-     * potichu — zápis do evidence osoby se zamlčet nesmí.
+     * Zapisuje se jen údaj, který účetní v tomhle formuláři ZMĚNILA. Údaj,
+     * který se liší proto, že se mezitím opravila karta, by se jinak uložením
+     * vrátil na starou hodnotu. Výsledek se vypíše, nikdy potichu.
      */
     if (a1WriteMasterData.value) {
-      const writable = a1WritebackWritable.value.map(item => item.field)
+      const writable = a1WritebackWritable.value
+        .map(item => item.field)
+        .filter(field => a1FieldValue(edited, field) !== a1FieldValue(before, field))
       if (writable.length > 0) await writeA1MasterData(writable)
     }
     succeeded = true
@@ -981,15 +1013,27 @@ async function saveA1Profile(): Promise<boolean> {
  * Na kartě osoby se profil A1 ukládá společnou lištou dole jako každá jiná
  * sekce; Kontrola a Vrátit návrh zůstávají u formuláře, protože nic neukládají.
  */
+/**
+ * Chybějící údaj se doplnil na kartě osoby, formulář se proto nezměnil, ale
+ * uložený profil je dál rozpracovaný. Přihlášku odemkne až jeho uložení.
+ */
+const a1DraftReadyToSave = computed(() => a1Stored.value?.status === 'draft'
+  && a1Checked.value
+  && a1Problems.value.length === 0)
+
 const { managed: a1Managed } = usePersonCardSaveSection({
   label: () => t('payroll.people.card_save.a1_profile'),
   dirty: () => props.canWrite
     && a1ProfileOpen.value
     && !a1ProfileLoading.value
     && a1Baseline.value !== ''
-    && a1Comparable(a1Form.value) !== a1Baseline.value,
+    && (a1DraftReadyToSave.value || a1Comparable(a1Form.value) !== a1Baseline.value),
   save: saveA1Profile,
-  discard: () => { void loadA1Profile() },
+  discard: () => {
+    a1Checked.value = false
+    a1ProfileMessage.value = ''
+    void loadA1Profile()
+  },
   focus: () => a1ErrorPanel.value?.scrollIntoView?.({ behavior: 'smooth', block: 'center' }),
 })
 
@@ -1013,7 +1057,7 @@ async function checkA1Profile(): Promise<void> {
     a1Warnings.value = result.warnings ?? a1Warnings.value
     a1Checked.value = true
     a1ProfileMessage.value = result.complete
-      ? t('payroll.people.registration.a1.check_complete')
+      ? t(`payroll.people.registration.a1.${a1Stored.value?.status === 'draft' ? 'check_complete_draft' : 'check_complete'}`)
       : t('payroll.people.registration.a1.check_incomplete', {
         count: result.problems.length,
       }, result.problems.length)
@@ -1203,7 +1247,7 @@ async function focusA1Gap(field: string): Promise<void> {
  * a pracovního vztahu s tím, co účetní opravila ve formuláři.
  */
 /**
- * „Zapsat i do kmenových dat" u tlačítka Uložit.
+ * „Moje opravy zapsat i do karty" u tlačítka Uložit.
  *
  * Zapnuté je schválně: uživatel opakovaně říkal, že když něco opraví, chce to
  * mít opravené i v kartě osoby a nechápe, k čemu je rozdíl mezi poslední verzí
@@ -1215,10 +1259,50 @@ const a1WritebackBusy = ref(false)
 const a1WritebackMessage = ref('')
 const a1WritebackProblems = ref<{ label: string, reason: string }[]>([])
 
-const a1Writeback = computed(() => a1Draft.value?.writeback ?? [])
+function a1FieldValue(root: unknown, field: string): string {
+  const value = field.split('.').reduce<unknown>(
+    (node, key) => node !== null && typeof node === 'object'
+      ? (node as Record<string, unknown>)[key]
+      : undefined,
+    root,
+  )
+
+  return JSON.stringify(blankToNull(value) ?? null)
+}
+
+const a1Writeback = computed(() => (a1Draft.value?.writeback ?? []).filter(item =>
+  item.suggested === null || !a1TakenFields.value.has(item.field)
+  || a1FieldValue(a1Form.value, item.field) !== a1FieldValue(a1Draft.value?.suggested, item.field),
+))
 const a1WritebackWritable = computed(
-  () => a1Writeback.value.filter(item => item.writable),
+  () => a1Writeback.value.filter(item => item.writable && item.stored !== null),
 )
+const a1WritebackTakeable = computed(
+  () => a1Writeback.value.filter(item => item.suggested !== null),
+)
+
+/** Údaje převzaté z karty; ze seznamu rozdílů mizí hned, na server jdou uložením. */
+const a1TakenFields = ref(new Set<string>())
+
+function takeA1FromMasterData(fields: string[]): void {
+  const suggested = a1Draft.value?.suggested
+  if (!props.canWrite || suggested === undefined) return
+  for (const field of fields) {
+    const keys = field.split('.')
+    const last = keys.pop() as string
+    let target = a1Form.value as unknown as Record<string, unknown>
+    let source: unknown = suggested
+    for (const key of keys) {
+      if (target[key] === null || typeof target[key] !== 'object') target[key] = {}
+      target = target[key] as Record<string, unknown>
+      source = (source as Record<string, unknown> | null | undefined)?.[key]
+    }
+    target[last] = JSON.parse(JSON.stringify(
+      (source as Record<string, unknown> | null | undefined)?.[last] ?? null,
+    ))
+  }
+  a1TakenFields.value = new Set([...a1TakenFields.value, ...fields])
+}
 
 async function writeA1MasterData(fields: string[]): Promise<void> {
   if (!props.canWrite || a1WritebackBusy.value || fields.length === 0) return
@@ -1315,61 +1399,70 @@ const deltaValueReady = computed(() => {
 
 const settlementNeeded = computed(() => ['4', '5'].includes(terminationReason.value))
 
-const a2Ready = computed(() => {
+const a2Missing = computed<string[]>(() => {
   if (unemploymentMode.value === 'spec_early') {
-    return /^[0-9]$/u.test(earlyTerminationReason.value)
+    return /^[0-9]$/u.test(earlyTerminationReason.value) ? [] : ['early_termination_reason']
   }
+  const missing: string[] = []
   if (['not_provided_3', 'provided'].includes(unemploymentMode.value)) {
-    const periodsReady = pensionPeriods.value.length > 0
-      && pensionPeriods.value.every(period => period.from !== '' && period.to !== '')
-    if (!/^[0-9]{1,10}$/u.test(averageNetEarnings.value) || !periodsReady) return false
+    if (!/^[0-9]{1,10}$/u.test(averageNetEarnings.value)) missing.push('average_net_earnings')
+    if (pensionPeriods.value.length === 0
+      || pensionPeriods.value.some(period => period.from === '' || period.to === '')
+    ) missing.push('pension_periods')
   }
   if (unemploymentMode.value === 'provided' && employmentType.value !== 'omit') {
-    if (!/^[0-9]{1,3}$/u.test(terminationReason.value)) return false
+    if (!/^[0-9]{1,3}$/u.test(terminationReason.value)) missing.push('termination_reason')
     if (settlementNeeded.value) {
-      if (entitlement.value === 'omit') return false
+      if (entitlement.value === 'omit') missing.push('entitlement')
       if (entitlement.value === 'yes' && !/^[0-9]{1,10}$/u.test(settlementAmount.value)) {
-        return false
+        missing.push('settlement_amount')
       }
     }
   }
-  return true
+  return missing
 })
 
-const eventCanSave = computed(() => {
-  if (!props.canWrite || eventSaving.value || busy.value || submission.value !== null
-    || effectiveOn.value === ''
-  ) return false
-  if (sourceReferenceRequired.value && sourceReference.value.trim() === '') return false
-  if (eventInteraction.value === 'termination') return a2Ready.value
-  if (isCompletion.value) return true
-  if (eventInteraction.value === 'change') return deltaValueReady.value
-  if (eventInteraction.value === 'correction') {
-    return deltaValueReady.value
-      && (!correctionNeedsAttachment.value || cancellationAttachment.value !== null)
-      && discoveredOn.value !== ''
-      && sourceSubmissionId.value !== null
-      && sourceSubmissionId.value > 0
+/** Co ještě chybí, než jde zdroj události schválit. Vypisuje se u tlačítka. */
+const eventMissing = computed<string[]>(() => {
+  const missing: string[] = []
+  const need = (ready: boolean, key: string): void => { if (!ready) missing.push(key) }
+  const interaction = eventInteraction.value
+  const hasSource = sourceSubmissionId.value !== null && sourceSubmissionId.value > 0
+  need(effectiveOn.value !== '', 'effective_on')
+  need(!sourceReferenceRequired.value || sourceReference.value.trim() !== '', 'source_reference')
+  if (interaction === 'termination') return [...missing, ...a2Missing.value]
+  if (isCompletion.value) return missing
+  if (interaction === 'change' || interaction === 'correction') need(deltaValueReady.value, 'changed_value')
+  if (interaction === 'correction') {
+    need(!correctionNeedsAttachment.value || cancellationAttachment.value !== null, 'attachment')
+    need(discoveredOn.value !== '', 'discovered_on')
+    need(hasSource, 'source_submission')
   }
-  if (eventInteraction.value === 'variable_symbol_transfer') {
-    return /^[0-9]{8,10}$/u.test(newVariableSymbol.value)
+  if (interaction === 'variable_symbol_transfer') {
+    need(/^[0-9]{8,10}$/u.test(newVariableSymbol.value), 'new_variable_symbol')
   }
-  if (eventInteraction.value === 'czech_legislation_start') {
-    return foreignName.value.trim() !== '' && /^[A-Z]{2}$/u.test(foreignCountryCode.value)
+  if (interaction === 'czech_legislation_start' || interaction === 'czech_legislation_end') {
+    need(foreignName.value.trim() !== '', 'foreign_name')
+    need(/^[A-Z]{2}$/u.test(foreignCountryCode.value), 'foreign_country')
   }
-  if (eventInteraction.value === 'czech_legislation_end') {
-    return foreignName.value.trim() !== ''
-      && /^[A-Z]{2}$/u.test(foreignCountryCode.value)
-      && foreignIdentifier.value.trim() !== ''
+  if (interaction === 'czech_legislation_end') need(foreignIdentifier.value.trim() !== '', 'foreign_identifier')
+  if (interaction === 'cancellation') {
+    need(hasSource, 'source_submission')
+    if (cancellationReason.value === 'not_started') need(notStartedConfirmed.value, 'not_started_confirmation')
+    else need(cancellationAttachment.value !== null, 'attachment')
   }
-  if (eventInteraction.value === 'cancellation') {
-    return sourceSubmissionId.value !== null
-      && sourceSubmissionId.value > 0
-      && (cancellationReason.value === 'not_started'
-        ? notStartedConfirmed.value
-        : cancellationAttachment.value !== null)
-  }
-  return true
+  return missing
+})
+
+const eventCanSave = computed(() => props.canWrite && !eventSaving.value && !busy.value
+  && submission.value === null && eventMissing.value.length === 0)
+
+const eventBlockedNote = computed(() => {
+  if (submission.value !== null) return t('payroll.people.registration.event.blocked_by_submission')
+  if (eventMissing.value.length === 0) return ''
+  return t('payroll.people.registration.event.missing', {
+    items: eventMissing.value.map(key => t(`payroll.people.registration.event.missing_item.${key}`)).join(', '),
+  })
 })
 
 /**
@@ -1387,24 +1480,50 @@ const primaryAction = computed<'preview' | 'prepare' | 'done'>(() => {
  * stránky nevěděla, že podání už čeká ve frontě, a nabízela ho připravit znovu.
  */
 const currentRegistration = ref<PayrollRegistrationCurrent | null>(null)
-const QUEUE_ROUTE = { name: 'payroll-submissions-tab', params: { tab: 'queue' } } as const
+const queueRoute = computed(() => {
+  const target = submission.value ?? currentRegistration.value
+  return {
+    name: 'payroll-submissions-tab',
+    params: { tab: 'queue' },
+    query: { environment: environment.value, submission: target ? String(target.submission_id) : undefined },
+  }
+})
+let currentRequest = 0
 
 async function loadCurrentRegistration(): Promise<void> {
+  const request = ++currentRequest
+  const prepared = submission.value
+  const employmentId = props.employmentId
+  const target = environment.value
   try {
-    currentRegistration.value = await payrollApi.currentEmploymentRegistration(
-      props.employmentId,
-      environment.value,
-    )
+    const current = await payrollApi.currentEmploymentRegistration(employmentId, target)
+    if (request !== currentRequest || target !== environment.value || employmentId !== props.employmentId) return
+    currentRegistration.value = current
+    if (prepared && prepared === submission.value && !transportAttempt.value && !transportBusy.value
+      && ['direct_full_registration', 'full_registration_after_p1', 'limited_pre_registration'].includes(prepared.interaction)
+      && (current?.submission_id !== prepared.submission_id || current.sent)) {
+      resetPreparedFiling()
+    }
   } catch {
-    currentRegistration.value = null
+    if (request === currentRequest && target === environment.value) currentRegistration.value = null
   }
 }
+
+useWindowRefresh(loadCurrentRegistration, () => !busy.value && !transportBusy.value, { partial: true })
 
 /** Připravená přihláška čeká ve frontě: nová příprava se nenabízí. */
 const registrationInQueue = computed(() => submission.value === null
   && selectedEventId.value === null
   && currentRegistration.value !== null
   && !currentRegistration.value.sent)
+
+/** ČSSZ přihlášku odmítla a nová zatím nevznikla: zaměstnanec přihlášený není. */
+const registrationRejected = computed(() => currentRegistration.value?.status === 'rejected')
+
+const currentRegistrationKind = computed(() => {
+  if (registrationRejected.value) return 'rejected'
+  return currentRegistration.value?.sent ? 'sent' : 'ready'
+})
 
 const currentRegistrationStatus = computed(() => {
   const status = currentRegistration.value?.status ?? ''
@@ -1436,6 +1555,46 @@ const interactionLabel = computed(() => {
   return key ? t(`payroll.people.registration.interaction.${key}`) : ''
 })
 
+/** U událostí A2–A8 už zaměstnanec přihlášený je, texty o přihlášení na ně neplatí. */
+const isInitialRegistration = computed(() => ['direct_full_registration', 'full_registration_after_p1', 'limited_pre_registration']
+  .includes(submission.value?.interaction ?? preview.value?.interaction ?? ''))
+const filingLabel = computed(() => {
+  if (isInitialRegistration.value || interactionLabel.value === '') return agendaLabel.value
+  return interactionLabel.value.charAt(0).toLocaleUpperCase() + interactionLabel.value.slice(1)
+})
+
+/** Výsledek z protokolu ČSSZ; `null`, dokud se na něj čeká. */
+const filingOutcome = computed<'accepted' | 'partial' | 'rejected' | null>(() => {
+  switch (transport.value?.report?.status) {
+    case 'ProcessedAndComplete':
+    case 'ContainsPassableErrors':
+      return 'accepted'
+    case 'PartiallyAccepted':
+      return 'partial'
+    case 'NotAccepted':
+    case 'Rejected':
+      return 'rejected'
+  }
+  // Po obnovení karty protokol v ruce není, stav podání z něj ale už vychází.
+  switch (transportAttempt.value?.submission_status) {
+    case 'accepted': return 'accepted'
+    case 'partially_accepted': return 'partial'
+    case 'rejected': return 'rejected'
+    default: return null
+  }
+})
+const filingFailed = computed(() => filingOutcome.value === 'rejected' || filingOutcome.value === 'partial')
+const filingTitle = computed(() => {
+  const state = filingOutcome.value ?? (alreadySent.value ? 'sent' : 'prepared')
+  return t(`payroll.people.registration.${state}`, { agenda: filingLabel.value })
+})
+const filingNote = computed(() => {
+  if (filingOutcome.value === 'accepted') return ''
+  if (filingOutcome.value !== null) return t('payroll.people.registration.rejected_note')
+  const key = alreadySent.value ? 'sent_waiting' : 'not_sent_yet'
+  return t(`payroll.people.registration.${key}${isInitialRegistration.value ? '' : '_event'}`)
+})
+
 const deadline = computed(
   () => submission.value?.deadline ?? preview.value?.deadline ?? null,
 )
@@ -1443,6 +1602,9 @@ const deadline = computed(
 const transportAttempt = computed<PayrollJmhzTransportAttempt | null>(
   () => transport.value?.attempt ?? null,
 )
+
+const alreadySent = computed(() => transportAttempt.value !== null
+  && ['sent', 'awaiting_protocol', 'completed', 'possibly_delivered'].includes(transportAttempt.value.status))
 
 const canPoll = computed(
   () => transportAttempt.value?.status === 'awaiting_protocol',
@@ -1459,17 +1621,39 @@ const canSend = computed(() => transportAttempt.value === null || [
   'expired',
 ].includes(transportAttempt.value.status))
 
+/**
+ * Změna nebo oprava připravená ve formátu REGZEC25, kterou ČSSZ od 24. 12. 2026
+ * nepřijme: místo odeslání se nabízí Připravit znovu.
+ */
+const vintageExpired = computed(() => submission.value !== null
+  && transportAttempt.value === null
+  && (submission.value.vintage_expired === true || staleSendRejected.value))
+
 const transportActions = computed<ActionItem[]>(() => {
   if (!submission.value) return []
 
   return [
+    {
+      key: 'registration-reprepare',
+      label: t('payroll.people.registration.reprepare'),
+      icon: 'cycle',
+      tier: 'primary',
+      variant: 'warning',
+      show: vintageExpired.value,
+      disabled: !props.canWrite || transportBusy.value !== null,
+      disabledReason: !props.canWrite
+        ? t('payroll.people.registration.write_required')
+        : undefined,
+      loading: transportBusy.value === 'reprepare',
+      run: reprepare,
+    },
     {
       key: 'registration-send',
       label: t(`payroll.people.registration.send_${environment.value}`),
       icon: 'send',
       tier: 'primary',
       variant: 'primary',
-      show: canSend.value,
+      show: canSend.value && !vintageExpired.value,
       disabled: !props.canWrite || transportBusy.value !== null,
       disabledReason: !props.canWrite
         ? t('payroll.people.registration.write_required')
@@ -1511,6 +1695,7 @@ const transportActions = computed<ActionItem[]>(() => {
 function resetPreparedFiling(): void {
   preview.value = null
   submission.value = null
+  staleSendRejected.value = false
   transport.value = null
   transportMessage.value = ''
   showXml.value = false
@@ -1582,26 +1767,31 @@ function eventOptionLabel(event: PayrollRegistrationEvent): string {
   return `A${event.action_code} · ${formatDate(event.effective_on)} · ${t(`payroll.people.registration.interaction.${event.interaction}`)}${used}`
 }
 
+let eventsRequest = 0
 async function loadEvents(): Promise<void> {
+  const request = ++eventsRequest
   eventsBusy.value = true
   eventError.value = ''
   try {
-    events.value = await payrollApi.employmentRegistrationEvents(
+    const rows = await payrollApi.employmentRegistrationEvents(
       props.employmentId,
       environment.value,
     )
+    if (request !== eventsRequest) return
+    events.value = rows
     if (selectedEventId.value !== null
       && !events.value.some(event => event.id === selectedEventId.value)
     ) {
       selectedEventId.value = null
     }
   } catch (exception) {
+    if (request !== eventsRequest) return
     eventError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.event.load_failed'),
     )
   } finally {
-    eventsBusy.value = false
+    if (request === eventsRequest) eventsBusy.value = false
   }
 }
 
@@ -1808,6 +1998,9 @@ function eventPayload(): PayrollRegistrationEventInput {
   if (eventInteraction.value === 'termination' && identifiersVerifiedInCsszList.value) {
     payload.identifiers_verified_in_cssz_list = true
   }
+  if (eventInteraction.value === 'termination' && a2OverrideReason.value.trim() !== '') {
+    payload.jmhz_corrections_override_reason = a2OverrideReason.value.trim()
+  }
   return payload
 }
 
@@ -1824,6 +2017,7 @@ async function saveEvent(): Promise<void> {
     events.value = [event, ...events.value.filter(existing => existing.id !== event.id)]
     selectedEventId.value = event.id
     eventFormOpen.value = false
+    a2OverrideReason.value = ''
     resetEventForm()
     await run('preview')
   } catch (exception) {
@@ -1847,25 +2041,29 @@ async function saveEvent(): Promise<void> {
  */
 async function loadChangeDetection(): Promise<void> {
   if (!props.canWrite) return
+  const request = ++changesRequest
   changesBusy.value = true
   changeError.value = ''
   try {
-    changeDetection.value = await payrollApi.detectEmploymentRegistrationChanges(
+    const detected = await payrollApi.detectEmploymentRegistrationChanges(
       props.employmentId,
       environment.value,
     )
+    if (request !== changesRequest) return
+    changeDetection.value = detected
     for (const proposal of changeDetection.value.proposals) {
       if (proposal.effective_on && fileEffectiveOn.value[proposal.id] === undefined) {
         fileEffectiveOn.value[proposal.id] = proposal.effective_on
       }
     }
   } catch (exception) {
+    if (request !== changesRequest) return
     changeError.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.changes.load_failed'),
     )
   } finally {
-    changesBusy.value = false
+    if (request === changesRequest) changesBusy.value = false
   }
 }
 
@@ -1913,6 +2111,10 @@ async function dismissProposal(proposalId: number): Promise<void> {
   } finally {
     proposalBusy.value = null
   }
+}
+
+function healthInsurerChangePeriod(proposal: PayrollRegistrationChangeProposal): string {
+  return (props.healthInsurerEffectiveFrom ?? proposal.effective_on ?? proposal.detected_on).slice(0, 7)
 }
 
 function proposalTitle(proposal: PayrollRegistrationChangeProposal): string {
@@ -2017,9 +2219,16 @@ watch(employmentType, value => {
 watch(() => props.masterDataVersion ?? 0, (version, previous) => {
   if (version !== previous) void loadA1Profile()
 })
+watch(() => props.testRegistration, test => {
+  if (test && submissionTestAllowed.value && !busy.value && !submission.value) environment.value = 'test'
+})
 watch(environment, async () => {
+  events.value = []
+  changeDetection.value = null
+  fileEffectiveOn.value = {}
   selectedEventId.value = null
   resetPreparedFiling()
+  currentRegistration.value = null
   await Promise.all([loadEvents(), loadChangeDetection(), loadCurrentRegistration()])
 })
 onMounted(() => {
@@ -2087,13 +2296,17 @@ async function openA1ProfileFromError(): Promise<void> {
     ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
+const resultAnchor = ref<HTMLElement | null>(null)
+
 async function run(action: 'preview' | 'prepare'): Promise<void> {
   busy.value = true
   error.value = ''
   errorCode.value = ''
   errorProblems.value = []
+  staleSendRejected.value = false
   try {
     if (action === 'preview') {
+      if (submission.value && selectedEventId.value === null) await loadCurrentRegistration()
       submission.value = null
       transport.value = null
       transportMessage.value = ''
@@ -2166,6 +2379,12 @@ async function run(action: 'preview' | 'prepare'): Promise<void> {
     errorProblems.value = registrationMissingItems(exception)
     const code = apiErrorCode(exception)
     errorCode.value = code
+    // Náhled před nástupem neprošel (brzy, nebo částečné přihlášení nejde):
+    // volba částečná / plná se dřív ukázala až po úspěšném náhledu, takže
+    // rada „podejte plnou registraci" neměla v obrazovce kam vést.
+    if (selectedEventId.value === null && registrationErrorBeforeStart(code)) {
+      beforeStartChoice.value = true
+    }
     if (code === 'registration_already_prepared' || code === 'registration_already_filed') {
       void loadCurrentRegistration()
     }
@@ -2177,6 +2396,11 @@ async function run(action: 'preview' | 'prepare'): Promise<void> {
       )
   } finally {
     busy.value = false
+  }
+  // Mezi tlačítkem a výsledkem může být otevřený dlouhý formulář přihlášky.
+  if (a1ProfileOpen.value) {
+    await nextTick()
+    resultAnchor.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   }
 }
 
@@ -2203,9 +2427,38 @@ async function send(): Promise<void> {
       report: null,
     }
   } catch (exception) {
+    if (apiErrorCode(exception) === 'registration_regzec25_change_stale') {
+      staleSendRejected.value = true
+    }
     error.value = serverErrorMessage(
       exception,
       t('payroll.people.registration.send_failed'),
+    )
+  } finally {
+    transportBusy.value = null
+  }
+}
+
+/** Nová věta REGZEC27 ze stejné události; zastaralé podání server zruší. */
+async function reprepare(): Promise<void> {
+  if (!submission.value || !props.canWrite || selectedEventId.value === null) return
+  transportBusy.value = 'reprepare'
+  error.value = ''
+  transportMessage.value = ''
+  try {
+    submission.value = await payrollApi.prepareEmploymentRegistration(
+      props.employmentId,
+      environment.value,
+      selectedEventId.value,
+      'auto',
+      { replacesSubmissionId: submission.value.submission_id },
+    )
+    staleSendRejected.value = false
+    transport.value = null
+  } catch (exception) {
+    error.value = serverErrorMessage(
+      exception,
+      t('payroll.people.registration.reprepare_failed'),
     )
   } finally {
     transportBusy.value = null
@@ -2347,7 +2600,7 @@ async function copyXml(): Promise<void> {
         </button>
         <RouterLink
           v-if="registrationInQueue && currentRegistration"
-          :to="QUEUE_ROUTE"
+          :to="queueRoute"
           :class="btnFilled('primary')"
           data-test="registration-open-queue"
         >
@@ -2404,26 +2657,30 @@ async function copyXml(): Promise<void> {
     <div
       v-if="currentRegistration && submission === null && selectedEventId === null"
       class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
-      :class="currentRegistration.sent
+      :class="registrationRejected
+        ? 'border-danger-500/30 bg-danger-50 text-danger-700'
+        : currentRegistration.sent
         ? 'border-success-500/30 bg-success-50 text-success-800'
         : 'border-primary-200 bg-primary-50 text-primary-800'"
       role="status"
-      :data-test="`registration-existing-${currentRegistration.sent ? 'sent' : 'ready'}`"
+      :data-test="`registration-existing-${currentRegistrationKind}`"
     >
       <span>
-        {{ t(`payroll.people.registration.filing_state.existing_${currentRegistration.sent ? 'sent' : 'ready'}`, {
+        {{ t(`payroll.people.registration.filing_state.existing_${currentRegistrationKind}`, {
           id: currentRegistration.submission_id,
           status: currentRegistrationStatus,
         }) }}
       </span>
       <RouterLink
         v-if="currentRegistration.sent"
-        :to="QUEUE_ROUTE"
+        :to="{ ...queueRoute, params: { tab: 'transport' }, query: {
+          environment, submission: String(currentRegistration.submission_id),
+        } }"
         :class="btnOutline('neutral')"
         class="whitespace-nowrap"
         data-test="registration-existing-link"
       >
-        {{ t('payroll.people.registration.filing_state.open_queue') }}
+        {{ t('payroll.people.registration.filing_state.open_history') }}
       </RouterLink>
     </div>
 
@@ -2621,6 +2878,26 @@ async function copyXml(): Promise<void> {
           </p>
         </div>
 
+        <div
+          v-if="a1StaleForeignData"
+          class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-warning-300 bg-warning-50 p-3 text-xs text-warning-800"
+          data-test="registration-a1-stale-foreign"
+        >
+          <span>{{ t('payroll.people.registration.a1.stale_foreign') }}</span>
+          <button
+            v-if="canWrite"
+            type="button"
+            :class="btnOutline('warning')"
+            data-test="registration-a1-remove-foreign"
+            @click="removeA1ForeignData"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.x" />
+            </svg>
+            {{ t('payroll.people.registration.a1.stale_foreign_remove') }}
+          </button>
+        </div>
+
         <!-- Výsledek tlačítka „Kontrola". Souhrn je jen rozcestník: co brání
              podání, svítí červeně přímo u pole. -->
         <div
@@ -2699,7 +2976,16 @@ async function copyXml(): Promise<void> {
                 {{ t('payroll.people.registration.a1.gap_open') }}
               </button>
               <button
-                v-if="item.writable && canWrite"
+                v-if="item.suggested !== null && canWrite"
+                type="button"
+                class="ml-1 whitespace-nowrap rounded-full bg-primary-100 px-2 py-0.5 font-medium underline underline-offset-2 hover:bg-primary-200 hover:text-primary-900 focus:outline-none focus:ring-2 focus:ring-primary-500/40"
+                :data-test="`registration-a1-take-${item.field}`"
+                @click="takeA1FromMasterData([item.field])"
+              >
+                {{ t('payroll.people.registration.a1.master_data_take') }}
+              </button>
+              <button
+                v-if="item.writable && item.stored !== null && canWrite"
                 type="button"
                 class="ml-1 whitespace-nowrap rounded-full bg-primary-100 px-2 py-0.5 font-medium underline underline-offset-2 hover:bg-primary-200 hover:text-primary-900 focus:outline-none focus:ring-2 focus:ring-primary-500/40 disabled:opacity-50"
                 :disabled="a1WritebackBusy"
@@ -2716,10 +3002,22 @@ async function copyXml(): Promise<void> {
             </li>
           </ul>
           <div
-            v-if="canWrite && a1WritebackWritable.length > 1"
-            class="mt-2"
+            v-if="canWrite && (a1WritebackTakeable.length > 1 || a1WritebackWritable.length > 1)"
+            class="mt-2 flex flex-wrap gap-2"
           >
             <button
+              v-if="a1WritebackTakeable.length > 1"
+              type="button"
+              :class="btnFilled('primary')"
+              data-test="registration-a1-take-all"
+              @click="takeA1FromMasterData(a1WritebackTakeable.map(item => item.field))"
+            >
+              {{ t('payroll.people.registration.a1.master_data_take_all', {
+                count: a1WritebackTakeable.length,
+              }) }}
+            </button>
+            <button
+              v-if="a1WritebackWritable.length > 1"
               type="button"
               :class="btnOutline('primary')"
               :disabled="a1WritebackBusy"
@@ -3305,6 +3603,8 @@ async function copyXml(): Promise<void> {
               </span>
               <CzIscoPicker
                 v-model="a1Form.employment.profession_code"
+                :effective-on="a1Form.employment.actual_start_on"
+                categories-only
                 :class="a1FieldRing('employment.profession_code')"
                 :data-a1-field="'employment.profession_code'"
                 :disabled="a1Busy"
@@ -4161,9 +4461,7 @@ async function copyXml(): Promise<void> {
               :disabled="a1Busy"
               data-test="registration-a1-write-master-data"
             >
-            {{ t('payroll.people.registration.a1.write_master_data', {
-              count: a1WritebackWritable.length,
-            }) }}
+            {{ t('payroll.people.registration.a1.write_master_data') }}
           </label>
           <button
             type="button"
@@ -4274,11 +4572,19 @@ async function copyXml(): Promise<void> {
           >
             <span>{{ t('payroll.people.registration.changes.health_insurer_hoz') }}</span>
             <RouterLink
-              :to="{ path: '/payroll/submissions/health', query: { period: proposal.detected_on.slice(0, 7) } }"
+              :to="{
+                path: '/payroll/submissions/health',
+                query: {
+                  period: healthInsurerChangePeriod(proposal),
+                  kind: 'insurer_change',
+                  hoz: '1',
+                  ...(personId === undefined ? { employment: String(employmentId) } : { employee: String(personId) }),
+                },
+              }"
               class="font-semibold underline"
               data-test="registration-change-open-hoz"
             >
-              {{ t('payroll.people.registration.changes.open_hoz', { period: proposal.detected_on.slice(0, 7) }) }}
+              {{ t('payroll.people.registration.changes.open_hoz', { period: healthInsurerChangePeriod(proposal) }) }}
             </RouterLink>
           </div>
           <template v-else-if="!proposal.fileable">
@@ -4790,7 +5096,8 @@ async function copyXml(): Promise<void> {
           </template>
         </div>
 
-        <div class="mt-5 flex flex-wrap justify-end gap-2">
+        <p v-if="canWrite && eventBlockedNote" :class="[BTN_DISABLED_NOTE, 'ml-auto mt-5 text-right']" data-test="registration-event-missing">{{ eventBlockedNote }}</p>
+        <div class="mt-2 flex flex-wrap justify-end gap-2">
           <button type="button" :class="btnOutline('neutral')" :disabled="eventSaving" @click="eventFormOpen = false">
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
             {{ t('common.cancel') }}
@@ -4804,6 +5111,34 @@ async function copyXml(): Promise<void> {
 
       <div v-if="eventError" class="mt-3 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700" role="alert" data-test="registration-event-error">
         <p>{{ eventError }}</p>
+        <div
+          v-if="eventErrorCode === 'registration_a2_jmhz_corrections_incomplete' && canWrite"
+          class="mt-2 rounded-lg border border-warning-300 bg-warning-50 p-3 text-warning-900"
+          data-test="registration-a2-override"
+        >
+          <label class="block text-xs font-medium" for="registration-a2-override-reason">
+            {{ t('payroll.people.registration.event.a2_override_reason') }}
+          </label>
+          <textarea
+            id="registration-a2-override-reason"
+            v-model="a2OverrideReason"
+            rows="2"
+            maxlength="500"
+            class="mt-1 w-full rounded-lg border border-neutral-300 bg-surface px-2 py-1 text-sm text-neutral-900"
+            data-test="registration-a2-override-reason"
+          />
+          <button
+            type="button"
+            :class="btnFilled('warning')"
+            class="mt-2"
+            :disabled="eventSaving || !a2OverrideReason.trim()"
+            data-test="registration-a2-override-save"
+            @click="saveEvent"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.check" /></svg>
+            {{ t('payroll.people.registration.event.a2_override_save') }}
+          </button>
+        </div>
         <div v-if="registrationRemediation(eventErrorCode) !== null" class="mt-2 flex flex-wrap gap-2">
           <button
             v-if="registrationRemediation(eventErrorCode)?.kind === 'a1_profile'"
@@ -4836,13 +5171,15 @@ async function copyXml(): Promise<void> {
       </div>
     </div>
 
+    <div ref="resultAnchor" class="scroll-mt-60" />
+
     <div
       v-if="deadline"
       class="mt-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-xs text-neutral-700"
       data-test="registration-deadline"
     >
       <p class="font-medium text-neutral-900">
-        {{ agendaLabel }} · {{ interactionLabel }}
+        {{ isInitialRegistration ? `${agendaLabel} · ${interactionLabel}` : filingLabel }}
       </p>
       <p v-if="deadline.statutory === false" class="mt-1" data-test="registration-deadline-not-statutory">
         {{ t('payroll.people.registration.registration_window.not_statutory', {
@@ -4888,25 +5225,24 @@ async function copyXml(): Promise<void> {
 
     <div
       v-if="submission"
-      class="mt-3 rounded-lg border border-success-500/30 bg-success-50 p-3"
+      class="mt-3 rounded-lg border p-3"
+      :class="filingFailed ? 'border-danger-500/30 bg-danger-50' : 'border-success-500/30 bg-success-50'"
       data-test="registration-prepared"
     >
-      <p class="text-sm font-medium text-success-700">
-        {{ t('payroll.people.registration.prepared', {
-          agenda: agendaLabel,
-        }) }}
-      </p>
-      <!--
-        Záměrně NE „zaměstnanec je přihlášený": podání je připravené k odeslání
-        a potvrzení od ČSSZ zatím žádné není.
-      -->
-      <p class="mt-1 text-xs text-success-700">
-        {{ t('payroll.people.registration.not_sent_yet') }}
-      </p>
-      <p class="mt-1 break-all font-mono text-xs text-success-700">
-        {{ submission.artifact_sha256.slice(0, 16) }}…
+      <p class="text-sm font-medium" :class="filingFailed ? 'text-danger-700' : 'text-success-700'">{{ filingTitle }}</p>
+      <p v-if="filingNote" class="mt-1 text-xs" :class="filingFailed ? 'text-danger-700' : 'text-success-700'">{{ filingNote }}</p>
+      <p
+        v-if="vintageExpired"
+        class="mt-2 rounded-md border border-warning-300 bg-warning-50 px-2 py-1 text-xs text-warning-800"
+        role="alert"
+        data-test="registration-vintage-expired"
+      >
+        {{ t('payroll.people.registration.vintage_expired') }}
       </p>
 
+      <RouterLink v-if="!transportAttempt" :to="queueRoute" data-test="registration-prepared-queue" :class="btnOutline('neutral')" class="mt-2">
+        {{ t('payroll.people.registration.filing_state.open_queue') }}
+      </RouterLink>
       <div class="mt-3 border-t border-success-500/20 pt-3" data-test="registration-transport-actions">
         <ActionBar :actions="transportActions" />
       </div>
@@ -4970,6 +5306,9 @@ async function copyXml(): Promise<void> {
     </div>
 
     <div v-if="preview && !submission" class="mt-3">
+      <p v-if="preview.schema_validation?.valid" class="mb-2 text-sm font-medium text-success-700" data-test="registration-preview-xsd-valid">
+        {{ t('payroll.people.registration.xml_schema_valid', { schema: preview.schema_validation.schema_version }) }}
+      </p>
       <div class="flex flex-wrap gap-2">
         <button
           type="button"
@@ -5000,8 +5339,11 @@ async function copyXml(): Promise<void> {
 
     <div
       v-if="error"
-      class="mt-3 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700"
-      role="alert"
+      class="mt-3 rounded-lg border p-3 text-sm"
+      :class="registrationTooEarly(errorCode)
+        ? 'border-info-500/30 bg-info-50 text-info-700'
+        : 'border-danger-500/30 bg-danger-50 text-danger-700'"
+      :role="registrationTooEarly(errorCode) ? 'status' : 'alert'"
       data-test="registration-error"
     >
       <p>{{ error }}</p>

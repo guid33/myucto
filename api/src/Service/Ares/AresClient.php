@@ -6,8 +6,10 @@ namespace MyInvoice\Service\Ares;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\HandlerStack;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\PublicData\PublicDataProxy;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -20,14 +22,24 @@ use Psr\Log\LoggerInterface;
  */
 final class AresClient
 {
-    /** Verze výkladu registrací DPH, sdílená i s cache výsledků VIES odvozených z ARES. */
-    public const int NORMALIZATION_VERSION = 2;
+    /** Verze normalizace údajů ARES, sdílená i s cache výsledků VIES odvozených z ARES. */
+    public const int NORMALIZATION_VERSION = 3;
 
+    /** @var null|callable */
+    private $handler;
+
+    /**
+     * @param null|callable $handler Guzzle handler přímých dotazů (testy podstrčí MockHandler)
+     */
     public function __construct(
         private readonly Config $config,
         private readonly Connection $db,
         private readonly LoggerInterface $logger,
-    ) {}
+        private readonly ?PublicDataProxy $proxy = null,
+        ?callable $handler = null,
+    ) {
+        $this->handler = $handler;
+    }
 
     /**
      * @return array{found:bool, data?:array<string,mixed>, source:'cache'|'fresh'}|null
@@ -58,10 +70,23 @@ final class AresClient
         $url  = $base . '/' . $ico;
         $timeout = (int) $this->config->get('ares.timeout', 5);
 
+        $headers = ['Accept' => 'application/json'];
+
+        // Sdílená cache veřejných zdrojů (public_data.proxy), když nic nevrátí, ptáme se ARES
+        // přímo. HTTP 404 z cache je platná odpověď (neexistující IČO), viz PublicDataProxy.
+        $proxied = $this->proxy?->fetch($url, $headers, static fn (string $body): bool => is_array(json_decode($body, true)));
+
         try {
-            $client = new Client(['timeout' => $timeout, 'connect_timeout' => $timeout]);
-            $resp = $client->get($url, ['http_errors' => false, 'headers' => ['Accept' => 'application/json']]);
-            $status = $resp->getStatusCode();
+            if ($proxied !== null) {
+                $status = $proxied['status'];
+                $rawBody = $proxied['body'];
+            } else {
+                $client = new Client(['timeout' => $timeout, 'connect_timeout' => $timeout]
+                    + ($this->handler !== null ? ['handler' => HandlerStack::create($this->handler)] : []));
+                $resp = $client->get($url, ['http_errors' => false, 'headers' => $headers]);
+                $status = $resp->getStatusCode();
+                $rawBody = (string) $resp->getBody();
+            }
 
             if ($status === 404) {
                 $payload = ['found' => false];
@@ -73,7 +98,7 @@ final class AresClient
                 return null;
             }
 
-            $body = json_decode((string) $resp->getBody(), true);
+            $body = json_decode($rawBody, true);
             if (!is_array($body)) {
                 return null;
             }
@@ -88,9 +113,38 @@ final class AresClient
         }
     }
 
+    private static function completeStreet(array $seat): array
+    {
+        $house = (string) ($seat['cisloDomovni'] ?? '');
+        if ($house === '' || ($seat['kodStatu'] ?? 'CZ') !== 'CZ' || empty($seat['textovaAdresa'])) {
+            return $seat;
+        }
+        $line = trim(explode(',', (string) $seat['textovaAdresa'], 2)[0]);
+        if (!preg_match('~^(.+?)\s+([0-9]+)(?:\s*/\s*([1-9][0-9]*)([a-zA-Z]?))?$~uD', $line, $m)
+            || $m[2] !== $house || preg_match('~(?:^|\s)(?:č\.?\s*(?:p|ev)\.?|číslo (?:popisné|evidenční))$~iuD', $m[1])) {
+            return $seat;
+        }
+        $street = trim((string) ($seat['nazevUlice'] ?? ''));
+        $orientation = (string) ($seat['cisloOrientacni'] ?? '');
+        if (($street !== '' && mb_strtolower($street) !== mb_strtolower($m[1]))
+            || ($orientation !== '' && isset($m[3]) && $orientation !== $m[3])) {
+            return $seat;
+        }
+        if ($street === '') {
+            $seat['nazevUlice'] = $m[1];
+        }
+        if (isset($m[3]) && $orientation === '') {
+            $seat['cisloOrientacni'] = $m[3];
+        }
+        if (!empty($m[4]) && empty($seat['cisloOrientacniPismeno'])) {
+            $seat['cisloOrientacniPismeno'] = $m[4];
+        }
+        return $seat;
+    }
+
     private function normalize(array $raw): array
     {
-        $sidlo = $raw['sidlo'] ?? [];
+        $sidlo = self::completeStreet($raw['sidlo'] ?? []);
         $regs  = $raw['seznamRegistraci'] ?? [];
         $individualVatActive = ($regs['stavZdrojeDph'] ?? '') === 'AKTIVNI';
         $groupVatActive = ($regs['stavZdrojeSkDph'] ?? '') === 'AKTIVNI';
@@ -153,6 +207,7 @@ final class AresClient
     /**
      * Typ poplatníka z kódu právní formy (ARES `pravniForma`):
      *  - kódy 100–109 = fyzické osoby podnikající (OSVČ) → 'fo' (DPFO),
+     *  - 424 zahraniční fyzická osoba a 425 její odštěpný závod → 'fo',
      *  - jakýkoli jiný neprázdný kód = právnická osoba → 'po' (DPPO),
      *  - prázdné = '' (nedeterminujeme, necháme uživateli).
      */
@@ -161,7 +216,7 @@ final class AresClient
         if ($pf === '') {
             return '';
         }
-        return preg_match('/^10\d$/', $pf) === 1 ? 'fo' : 'po';
+        return preg_match('/^(10\d|424|425)$/', $pf) === 1 ? 'fo' : 'po';
     }
 
     /**

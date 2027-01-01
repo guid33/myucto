@@ -10,11 +10,13 @@ import {
 } from '@/api/recurring'
 import { useToast } from '@/composables/useToast'
 import { validateRescheduleDate } from '@/utils/recurringSchedule'
+import { invoicePaymentMethodLabel } from '@/utils/invoicePaymentMethod'
 import { useAuthStore } from '@/stores/auth'
 import { useSupplierStore } from '@/stores/supplier'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { appIsoDate } from '@/utils/date'
+import { hasSubCentPrice, UNIT_PRICE_DECIMALS } from '@/utils/timeBilling'
 import DateInput from '@/components/ui/DateInput.vue'
 import { FILLED, OUTLINE, ICONS } from '@/components/ui/buttonStyles'
 
@@ -84,6 +86,13 @@ function formatMoney(n: number, ccy: string): string {
   return n.toLocaleString('cs-CZ', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ' + ccy
 }
 
+function formatUnitPrice(n: number, ccy: string): string {
+  const decimals = hasSubCentPrice(n)
+    ? Math.min(UNIT_PRICE_DECIMALS, (n.toFixed(UNIT_PRICE_DECIMALS).replace(/0+$/, '').split('.')[1] ?? '').length)
+    : 2
+  return n.toLocaleString('cs-CZ', { minimumFractionDigits: decimals, maximumFractionDigits: decimals }) + ' ' + ccy
+}
+
 function round2(n: number): number {
   return Math.round(n * 100) / 100
 }
@@ -117,7 +126,8 @@ function displayUnitPriceNet(it: { unit_price_without_vat: number; vat_rate_perc
   const gross = Number(it.unit_price_without_vat) || 0
   if (tpl.value?.prices_include_vat) {
     const rate = tpl.value.reverse_charge ? 0 : (Number(it.vat_rate_percent) || 0)
-    return round2(gross * 100 / (100 + rate))
+    const net = gross * 100 / (100 + rate)
+    return hasSubCentPrice(gross) ? Math.round(net * 10 ** UNIT_PRICE_DECIMALS) / 10 ** UNIT_PRICE_DECIMALS : round2(net)
   }
   return gross
 }
@@ -328,6 +338,12 @@ const recurringActions = computed<ActionItem[]>(() => {
         <div v-if="tpl.last_error_at" class="mt-0.5 text-xs text-danger-600/80">{{ formatDate(tpl.last_error_at) }}</div>
       </div>
 
+      <div v-if="tpl.vat_review_required" class="rounded-lg border border-warning-200 bg-warning-50 px-4 py-3 text-sm text-warning-700">
+        <div class="font-semibold">{{ t('recurring.vat_review_title') }}</div>
+        <div class="mt-0.5">{{ t('recurring.vat_review_text') }}</div>
+        <RouterLink v-if="auth.canWrite('recurring')" :to="`/recurring/${tpl.id}/edit`" class="mt-1 inline-block font-medium underline">{{ t('recurring.vat_review_action') }}</RouterLink>
+      </div>
+
       <!-- Konfigurace -->
       <div class="grid md:grid-cols-3 gap-4">
         <div class="bg-surface border border-neutral-200 rounded-lg p-5 shadow-sm">
@@ -358,7 +374,7 @@ const recurringActions = computed<ActionItem[]>(() => {
             <div class="flex justify-between"><dt class="text-neutral-500">{{ t('recurring.invoice_type') }}</dt><dd>{{ t('type.' + tpl.invoice_type) }}</dd></div>
             <div class="flex justify-between"><dt class="text-neutral-500">{{ t('recurring.currency') }}</dt><dd class="font-mono">{{ tpl.currency }}</dd></div>
             <div class="flex justify-between"><dt class="text-neutral-500">{{ t('recurring.language') }}</dt><dd>{{ tpl.language.toUpperCase() }}</dd></div>
-            <div class="flex justify-between"><dt class="text-neutral-500">{{ t('payment_method.label') }}</dt><dd>{{ t('payment_method.' + tpl.payment_method) }}</dd></div>
+            <div class="flex justify-between"><dt class="text-neutral-500">{{ t('payment_method.label') }}</dt><dd>{{ invoicePaymentMethodLabel(t, tpl.payment_method, supplierStore.currentSupplier?.payment_gateway_name) }}</dd></div>
             <div class="flex justify-between"><dt class="text-neutral-500">{{ t('recurring.payment_due_days') }}</dt><dd>{{ tpl.payment_due_days }}</dd></div>
             <div v-if="tpl.discount_percent > 0" class="flex justify-between"><dt class="text-neutral-500">{{ t('invoice.discount.label') }}</dt><dd>{{ tpl.discount_percent }} %</dd></div>
             <div class="flex justify-between"><dt class="text-neutral-500">{{ t('recurring.revenue_category') }}</dt><dd>{{ tpl.revenue_category_id ? (tpl.revenue_category_label ?? `#${tpl.revenue_category_id}`) : t('recurring.revenue_category_fallback') }}</dd></div>
@@ -438,7 +454,7 @@ const recurringActions = computed<ActionItem[]>(() => {
               </td>
               <td class="px-4 py-2 text-right font-mono">{{ it.quantity }}</td>
               <td class="px-4 py-2">{{ it.unit }}</td>
-              <td class="px-4 py-2 text-right font-mono">{{ formatMoney(displayUnitPriceNet(it), tpl.currency ?? '') }}</td>
+              <td class="px-4 py-2 text-right font-mono">{{ formatUnitPrice(displayUnitPriceNet(it), tpl.currency ?? '') }}</td>
               <td class="px-4 py-2 text-center text-neutral-600">{{ Number(it.vat_rate_percent) > 0 ? it.vat_rate_percent + ' %' : '—' }}</td>
               </template>
             </tr>

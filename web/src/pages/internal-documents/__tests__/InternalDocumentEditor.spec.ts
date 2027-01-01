@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const m = vi.hoisted(() => ({
   create: vi.fn(),
+  clonePreview: vi.fn(),
   update: vi.fn(),
   get: vi.fn(),
   post: vi.fn(),
@@ -20,16 +21,18 @@ vi.mock('@/api/accounting', () => ({
       { id: 3, account_code: '546', name: 'Odpis pohledávky', is_active: true, account_type: 'expense' },
     ]),
     listCostCenters: vi.fn().mockResolvedValue([]),
+    getEntryForm: vi.fn().mockResolvedValue({ entry_form: 'composite', history: [] }),
   },
 }))
 vi.mock('@/api/internalDocuments', async () => {
   const actual = await vi.importActual<typeof import('@/api/internalDocuments')>('@/api/internalDocuments')
   return {
     ...actual,
-    internalDocumentsApi: { create: m.create, update: m.update, get: m.get, post: m.post },
+    internalDocumentsApi: { create: m.create, update: m.update, get: m.get, post: m.post, clonePreview: m.clonePreview },
   }
 })
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canWrite: m.canWrite }) }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: 7 }) }))
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn() }) }))
 vi.mock('@/composables/useDemoMode', () => ({ useDemoMode: () => ({ blockDemoMutation: () => false }) }))
 vi.mock('@/composables/useDimensions', async () => {
@@ -45,7 +48,8 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: m.routerPush, replace: m.routerReplace }),
   RouterLink: { template: '<a><slot /></a>' },
 }))
-vi.mock('vue-i18n', () => ({
+vi.mock('vue-i18n', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-i18n')>(),
   useI18n: () => ({ t: (key: string, params?: Record<string, unknown>) => (params ? `${key}:${JSON.stringify(params)}` : key) }),
 }))
 
@@ -109,6 +113,30 @@ describe('InternalDocumentEditor rychlé zadání', () => {
     wrapper.unmount()
   })
 
+  it('předvyplní kopii bez zápisu a první uložení vytvoří koncept se zdrojovým ID', async () => {
+    m.route.query = { copy_from: '17' }
+    m.clonePreview.mockResolvedValue({
+      kind: 'other', title: 'Předvyplněná kopie', note: null,
+      document_date: '2099-06-15', entry_date: '2099-06-15', partner_id: null, partner_name: null,
+      lines: [
+        { account_code: '311', side: 'debit', amount: 125 },
+        { account_code: '321', side: 'credit', amount: 125 },
+      ],
+    })
+    const wrapper = await mountEditor()
+    expect(m.clonePreview).toHaveBeenCalledWith(17)
+    expect(m.create).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-test="title"]').element).toHaveProperty('value', 'Předvyplněná kopie')
+    expect(wrapper.find('[data-test="save-post"]').exists()).toBe(false)
+    await wrapper.find('form').trigger('keydown', { key: 's', ctrlKey: true })
+    await flushPromises()
+    expect(m.create).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Předvyplněná kopie', cloned_from_id: 17, document_links: [],
+    }))
+    expect(m.post).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('nevyrovnaný doklad nejde zaúčtovat, ale uloží se jako koncept zkratkou Ctrl+S', async () => {
     const wrapper = await mountEditor()
     await wrapper.find('[data-test="title"]').setValue('Rozpracovaná oprava')
@@ -157,7 +185,7 @@ describe('InternalDocumentEditor rychlé zadání', () => {
     m.route.params = { id: '77' }
     m.get.mockResolvedValue({
       id: 77, status: 'draft', kind: 'write_off', title: 'Odpis', document_date: '2099-02-01', entry_date: '2099-02-01',
-      partner_id: null, partner_name: null, note: null, document_links: [{ doc_type: 'invoice', doc_id: 5, note: null }],
+      partner_id: null, partner_name: null, note: null, document_links: [{ doc_type: 'invoice', doc_id: 5, note: null, doc_title: 'FV2099001' }],
       lines: [{ account_code: '546', side: 'debit', amount: 800 }, { account_code: '311', side: 'credit', amount: 800 }],
     })
     const wrapper = await mountEditor()

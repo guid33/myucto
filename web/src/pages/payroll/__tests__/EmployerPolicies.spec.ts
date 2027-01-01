@@ -1,3 +1,4 @@
+import { formatDate } from '@/composables/useFormat'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import type { PayrollEmployerPolicy, PayrollSetupCheck } from '@/api/payroll'
@@ -7,6 +8,7 @@ const m = vi.hoisted(() => ({
   payrollSetupCheck: vi.fn(),
   createEmployerPolicy: vi.fn(),
   updateEmployerPolicy: vi.fn(),
+  activation: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
 }))
@@ -17,6 +19,7 @@ vi.mock('@/api/payroll', () => ({
     payrollSetupCheck: m.payrollSetupCheck,
     createEmployerPolicy: m.createEmployerPolicy,
     updateEmployerPolicy: m.updateEmployerPolicy,
+    activation: m.activation,
   },
 }))
 
@@ -152,6 +155,39 @@ describe('EmployerPolicies — výchozí sazby příplatků', () => {
     vi.clearAllMocks()
   })
 
+  it.each(['dřív', 'později'])('první politika začíná se začátkem mezd, i když se dozví %s než prázdný seznam', async order => {
+    let resolveStart!: (value: unknown) => void
+    m.employerPolicies.mockResolvedValue({ items: [], total: 0, limit: 25, offset: 0 })
+    m.activation.mockReturnValue(order === 'dřív'
+      ? Promise.resolve({ state: { start_period: '2026-12' } })
+      : new Promise(resolve => { resolveStart = resolve }))
+    const wrapper = mount(EmployerPolicies, { props: { canWrite: true } })
+    await flushPromises()
+    if (order === 'později') resolveStart({ state: { start_period: '2026-12' } })
+    await flushPromises()
+
+    const state = (wrapper.vm as unknown as { $: { setupState: { form: { valid_from: string } } } }).$.setupState
+    expect(state.form.valid_from).toBe('2026-12-01')
+  })
+
+  it('uloží volbu náhrady za svátek ve verzi politiky', async () => {
+    const wrapper = await mountComponent(true, [policy({
+      valid_from: '2026-07-01',
+      valid_to: '2026-07-31',
+    })])
+    await wrapper.findAll('button').find(button => button.text().includes('common.edit'))!.trigger('click')
+    await wrapper.get('[data-test="monthly-holiday-average"]').setValue(true)
+    await wrapper.findAll('button').find(button => button.text().includes('common.save'))!.trigger('click')
+    await flushPromises()
+
+    expect(m.updateEmployerPolicy).toHaveBeenCalledWith(41, expect.objectContaining({
+      valid_from: '2026-07-01',
+      valid_to: '2026-07-31',
+      pay_monthly_holiday_at_average: true,
+    }))
+    wrapper.unmount()
+  })
+
   it('pošle procento jako bázové body', async () => {
     const wrapper = await mountComponent(true, [])
 
@@ -241,7 +277,7 @@ describe('EmployerPolicies', () => {
     await flushPromises()
 
     expect(m.employerPolicies).toHaveBeenLastCalledWith(undefined, { limit: 25, offset: 25 })
-    expect(wrapper.find('table').text()).toContain('2029-01-01')
+    expect(wrapper.find('table').text()).toContain(formatDate('2029-01-01'))
     expect(wrapper.find('table').text()).not.toContain('2030-01-01')
 
     wrapper.unmount()
@@ -418,6 +454,32 @@ describe('EmployerPolicies', () => {
       .toEqual(['payroll.employer.policies.validation_fields.payday_day'])
 
     wrapper.unmount()
+  })
+
+  it('po Upravit posune stránku na formulář a pole výběru mají popisek', async () => {
+    const scrolled: string[] = []
+    // Třídy happy-dom sdílí víc souborů jednoho workeru a jiný test může nechat vlastní metodu
+    // na HTMLElement.prototype, která by přepsání na Element.prototype zakryla.
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value(this: HTMLElement) { scrolled.push(this.textContent ?? '') },
+    })
+    try {
+      const wrapper = await mountComponent()
+      const button = wrapper.findAll('button').find(item => item.text() === 'common.edit')
+      expect(button).toBeDefined()
+      await button!.trigger('click')
+      await flushPromises()
+      await vi.waitFor(() =>
+        expect(scrolled.some(text => text.includes('payroll.employer.policies.edit_title'))).toBe(true))
+      expect(wrapper.get('[data-test="policy-delivery-channel"] input').attributes('aria-label'))
+        .toBe('payroll.employer.policies.delivery_channel')
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', original)
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+    }
   })
 
   it('při úpravě zachová původ a optimistickou verzi', async () => {

@@ -41,9 +41,53 @@ v rámci firmy jedinečný. Nový účet vzniká jako aktivní. Kód účtu už 
 **Jak poznáte, že je hotovo:** Analytika je v seznamu odsazená pod rodičem a lze ji vybrat v zápisech,
 předkontacích a šablonách.
 
-> [!TIP]
-> Novou syntetiku tímto formulářem založit nejde. Pro řízený hromadný přenos slouží import
-> (viz [§ 66.5](#665-krok-za-krokem-import-a-export-osnovy)).
+### Založení vlastní syntetiky
+
+1. Klikněte na **Nová syntetika**.
+2. Zadejte třímístný **Kód** a **Název**. Vlastní syntetiku lze založit v účtových třídách 0 až 6
+   a v podrozvaze 75 až 79.
+3. Zvolte **Typ** podle třídy (například ve třídě 3 aktivum nebo závazek). U aktiv a závazků
+   můžete změnit obvyklou stranu nebo zvolit oboustranný účet, u nákladů daňovou uznatelnost.
+4. V poli **Ve výkazech jako účet** vyberte podobný syntetický účet stejné třídy a typu,
+   například pro nový nákladový účet 519 účet 518.
+5. Klikněte na **Vytvořit**.
+
+Rozvaha a výsledovka podle vyhlášky 500 řadí účty podle trojmístného kódu. Nový účet proto
+převezme zařazení vybraného účtu jako výjimku mapování firmy pro otevřená účetní období.
+Převezme i přiřazení funkce pro výkaz v účelovém členění, pokud ho vybraný účet má. Zařazení
+pak upravíte v `Účetnictví → Mapování účtů do výkazů`. Kód ze směrné osnovy (například chybějící
+417) převezme typ, stranu a zařazení ze šablony. V rámci 504 se účty řadí do výkazů podle
+dvoumístné skupiny, a aplikace proto ověří jen pravidla rámce 504.
+
+**Jak poznáte, že je hotovo:** Aplikace ohlásí „Účet 519 založen, ve výkazech jako účet 518“
+a syntetika je v seznamu. Pod ní pak zakládáte analytiky.
+
+> [!NOTE]
+> Syntetiku přes API token s omezeným rozsahem založit nejde. Hromadný přenos osnovy
+> umožňuje také import (viz [§ 66.5](#665-krok-za-krokem-import-a-export-osnovy)).
+
+### Založení analytiky přímo z pravidla nebo šablony
+
+Chybí-li vám analytika ve chvíli, kdy nastavujete pravidlo nebo šablonu, nemusíte obrazovku opouštět.
+U výběru účtu klikněte na ikonu **+** na pravém okraji pole, nebo na **Založit analytiku…** pod polem,
+když hledaný účet v osnově není. Otevře se okno **Nová analytika**:
+
+- **Syntetický účet (rodič)** se předvyplní podle zadaného čísla (např. `518.015` → `518`) nebo podle pole, například
+  u pravidla nákladů podle zvoleného druhu nákladu (služba → `518`, materiál → `501`). Nabízí se jen
+  syntetiky, které pole dovoluje, takže například u cílového účtu pravidla nákladů nejsou saldokontní,
+  daňové ani peněžní účty.
+- **Kód** navrhne další volné číslo analytiky (pod `518.010` a `518.020` je to `518.030`, bez analytik
+  `518.010`). Návrh můžete přepsat.
+- **Název** se předvyplní z hledaného textu, nebo z textu pravidla či šablony, ze kterého vzniká.
+
+Po kliknutí na **Založit a vybrat** se analytika založí v účtovém rozvrhu a rovnou vybere v poli.
+Platí stejné kontroly a oprávnění jako v účtovém rozvrhu. Existuje-li účet s tímto číslem (i neaktivní),
+okno to ohlásí a nabídne odkaz do účtového rozvrhu. Bez oprávnění k zápisu do účetnictví se akce nezobrazí.
+
+Akce je u výběru účtu v pravidlech nákladů a výnosů, v pravidlech zaúčtování banky (protiúčet, ne bankovní
+strana), v šablonách účetních zápisů, v předkontacích, v účetním profilu druhů ostatních pohledávek
+a závazků (účet položky a protiúčet vzniku, účet úroku a poplatku), u účtu úroku a poplatku vlastní kontace
+položky, ve výchozích účtech skladových položek a kategorií a v mapování mzdových kódů při převodu.
 
 ## 66.4 Krok za krokem: deaktivovat, aktivovat nebo smazat účet
 
@@ -62,6 +106,37 @@ předkontacích a šablonách.
 
 Má-li firma datované definice účtů, změna názvu nebo aktivity platí od dne provedení. Starší výkazy používají definici odpovídající svému účetnímu datu. Změnu zasahující do již zaúčtovaných řádků nebo uzamčeného období aplikace odmítne. Nový účet vzniká k datu založení a nenabízí se pro starší zápisy. Analytiku s datovanou historií nelze smazat; pro ukončení jejího používání ji deaktivujte.
 
+### Daňově neuznatelný nákladový účet
+
+U nákladových účtů ukazuje seznam štítek **nedaňový** a tlačítko **Označit jako nedaňový**,
+případně **Označit jako daňový**. Uživatel s právem zápisu do účetnictví tak nastaví například
+**513.000** nebo vlastní **518.999** jako daňově neuznatelný.
+
+1. V seznamu najděte nákladový účet (syntetiku nebo analytiku).
+2. Klikněte na **Označit jako nedaňový** a potvrďte.
+
+Novou nákladovou analytiku můžete rovnou založit jako nedaňovou: ve formuláři nové analytiky zvolte
+**Daňová uznatelnost → Nedaňový**. Bez volby analytika zdědí příznak syntetiky.
+
+> [!WARNING]
+> Změna příznaku se týká i zápisů, které už na účtu jsou. Daňová analytika, která je pod syntetikou
+> jediná, navíc přebírá zápisy na holou syntetiku (například 518 → 518.999). Nedaňový účet proto
+> zakládejte rovnou jako nedaňový a před přepnutím existujícího účtu zkontrolujte jeho obraty.
+
+Změna platí od začátku nejstaršího otevřeného účetního období, aby se týkala celého zdaňovacího
+období. Do uzavřeného nebo uzamčeného období nezasáhne. Náklady na nedaňovém účtu se v přiznání
+k dani z příjmů přičtou do ř. 40 DPPO (u fyzické osoby se vyloučí z výdajů § 7). Nové analytiky
+příznak zdědí po syntetice, stávající analytiky se nemění.
+
+**Jak poznáte, že je hotovo:** U účtu se v seznamu objeví štítek **nedaňový** a v podkladech přiznání
+(`Daně → Daň z příjmů`, kontrola **Nedaňové účty s obratem**) je účet mezi nedaňovými.
+
+**Vlastní nedaňová analytika místo 518.990.** U přijatého dokladu označeného jako daňově neuznatelný
+automatika zachová druh nákladu a přesune ho na nedaňovou analytiku téže syntetiky. Přednost má
+šablonová **501.990, 511.990, 518.990 a 548.990**. Chcete-li používat třeba **518.999**, označte
+ji jako nedaňovou a analytiku **518.990** deaktivujte. Automatika pak použije **518.999**
+(při více nedaňových analytikách tu s nejnižším kódem).
+
 ## 66.5 Krok za krokem: import a export osnovy
 
 Tlačítka **Export XLSX** a **Import** pracují s XLSX nebo CSV. Export zahrnuje i neaktivní účty,
@@ -70,7 +145,7 @@ aby šel použít jako úplný round-trip.
 **Export a úprava:**
 
 1. Na stránce `Nástroje → Účtový rozvrh` klikněte na **Export XLSX**.
-2. Soubor upravte v tabulkovém procesoru. Sloupce jsou `ucet`, `nazev`, `typ`, `strana`, `nadrizeny_ucet` a `aktivni`; XLSX obsahuje také list s nápovědou.
+2. Soubor upravte v tabulkovém procesoru. Sloupce jsou `ucet`, `nazev`, `typ`, `strana`, `nadrizeny_ucet`, `aktivni` a `danove_uznatelny`; XLSX obsahuje také list s nápovědou.
 
 **Import:**
 
@@ -149,8 +224,8 @@ a nedaňové nákladové analytiky **501.990 / 511.990 / 518.990 / 548.990**) a 
 Stejné založení lze bezpečně spustit znovu: existující firemní účty ani jejich názvy se neduplikují.
 Aktivační průvodce je popsán v kapitole [Aktivace účetnictví](68_Aktivace_ucetnictvi.md).
 
-Aktivace rámce **504/2002 Sb.** zůstává nedostupná. Jeho samostatná šablona zakládá pouze prázdný
-rozvrh a existující osnovu nepřevádí ani nedoplňuje účty jiného rámce. Používá třídy 0 až 3, 5, 6
+Rámec **504/2002 Sb.** má samostatnou šablonu osnovy, která existující osnovu jiného rámce nepřevádí
+ani nedoplňuje. Zapíná se v [Nastavení](96_Nastaveni.md) nebo řízeným převodem z rámce 500. Používá třídy 0 až 3, 5, 6
 a 9, včetně vlastního jmění a fondů 901/911, výsledku hospodaření 931/932/933 a závěrkových účtů
 961/962. Náklady této šablony nemají potvrzenou daňovou uznatelnost; výchozí nedaňový příznak
 nenahrazuje posouzení konkrétní činnosti a účetního případu.
@@ -167,6 +242,7 @@ identifikátoru účtu jiné firmy nestačí k jeho načtení nebo změně.
 ### 66.8.3 Syntetické a analytické účty
 
 - **Syntetický účet** je zpravidla třímístný účet standardní osnovy, například `311` nebo `501`.
+  Vlastní syntetiku založíte tlačítkem **Nová syntetika**.
 - **Analytický účet** je firemní podúčet syntetiky, například `311.100` nebo `501.200`.
 
 ### 66.8.4 Tečkovaný zápis analytik
@@ -210,8 +286,12 @@ Celý mechanismus jde firmě vypnout, pokud si přejete účtovat nad holými sy
 Všechny tři jsou závazkové a **saldní**: smějí stát na obou stranách, protože nadměrný odpočet je pohledávka
 za státem.
 
-Přednost má vždy **předkontace** vstupní a výstupní DPH faktur; analytika je jen výchozí hodnota. Kdo chce
-zůstat na plochém 343, přepíše si kontaci a nic se pro něj nemění.
+V **Účetnictví → Nástroje → Předkontace** lze nastavit **účty DPH podle sazby** zvlášť pro vstup
+a výstup. Prázdná volba použije společný účet daného směru. Účty podle sazby vyberte ze stejné
+syntetiky jako společný účet. Pro vstup, výstup a zúčtování používejte odlišné účty.
+Předkontace podle sazby platí pro faktury, dobropisy, daňové doklady k záloze, pokladní doklady a obě
+strany samovyměření. OSS používá samostatnou kontaci a ruční interní doklady účty zadané na řádcích.
+Převod z Money S3 doplní účty doložené předkontacemi zdrojové agendy.
 
 Firma, která analytiky nemá, o nic nepřijde. Chybí-li 343.100 nebo 343.200 v rozvrhu (nebo je někdo
 deaktivoval), aplikace se sama vrátí na holou **343** a účtuje jako dřív. Cena za to je, že se vstup
@@ -232,9 +312,9 @@ vstupní a výstupní daně na zúčtovací účet, přesně tak, jak to účetn
     MD 343.900 / D 343.100     daň na vstupu za období
 ```
 
-Po dokladu jsou 343.100 i 343.200 za období nulové a na **343.900 leží přesně to, co se odvede** (nebo co má
-finanční úřad vrátit). Ten zůstatek pak uzavře platba z banky, takže je průběžně srovnatelný se saldem
-u správce daně. Na plochém 343 to z principu nešlo.
+Zúčtování přidá jeden pár řádků pro každý společný účet DPH a účet podle sazby s nenulovým obratem.
+Náhled v přiznání k DPH ukáže částky po účtech. Po zápisu jsou účty daně za období nulové
+a na **343.900** zbývá částka k odvodu či vrácení. Zůstatek pak uzavře platba z banky.
 
 <!-- cols: 26 74 -->
 | Vlastnost | Chování |
@@ -243,10 +323,19 @@ u správce daně. Na plochém 343 to z principu nešlo.
 | Popis | „Zúčtování DPH za 01/2026“; v deníku je zdroj označený jako **Zúčtování DPH** |
 | Datum zápisu | **poslední den období**, takže zápis padne do správného období i při opožděném běhu |
 | Kdy běží | plánovaná úloha **1. den v měsíci ve 04:30** (viz [§ 5.5](05_Po_instalaci.md#55-krok-za-krokem-naplanovani-uloh-cron)), za období obsahující předchozí měsíc |
-| Opakované spuštění | doklad se **přepočítá, nikdy nezdvojí**; vlastní zúčtovací doklady se přitom z obratu vylučují, aby si samy sebe nepřičítaly |
+| Opakované spuštění | doklad se **přepočítá, nikdy nezdvojí**; vlastní zúčtovací doklady se přitom z obratu vylučují, aby si samy sebe nepřičítaly. Vyjde-li období nově nulové, doklad se smaže; je-li jeho řádek spárovaný s jiným zápisem v okruhu otevřených položek (typicky s platbou daně) nebo rozepsaný v saldokontu, nesmaže se a běh to nahlásí. Okruh pak zrušte v opisu účtu na záložce **Otevřené položky - párování** |
 | Zpětné dohnání | jde spustit ručně pro konkrétní období |
+| Zamčené datum | do data pod zámkem se zúčtovací doklad zapíše jen při ručním spuštění nebo podání, a jen když je za období podané přiznání k DPH (i zapsané jako podané mimo MyÚčto) a účetní období je otevřené. Výjimka se zapíše do auditní stopy a nic jiného nepovolí |
+| Období | počítá se podle periodicity podaného přiznání; čtvrtletí podané firmou, která je dnes měsíčním plátcem, se vyrovná celé |
 
-Do obratu se **nepočítají** uzávěrkové a otevírací zápisy, dřívější zúčtovací doklady ani nezaúčtované koncepty.
+Do obratu se **nepočítají** uzávěrkové a otevírací zápisy, dřívější zúčtovací doklady, nezaúčtované koncepty ani úhrady
+a vratky daně finančnímu úřadu (řádky 343 proti bance nebo pokladně bez další protistrany, platby na účty finančních
+úřadů). Bankovní zápis s daní z poplatku se počítá na všech účtech daně stejně.
+
+Období s deníkem převzatým z jiného programu automatická úloha nevyrovná. Přiznání zapsané jako podané mimo MyÚčto
+ani převzaté z Money S3 zúčtování nespouští; vyrovnání se vybírá v náhledu
+([§ 49.6.2](49_Archiv_podani_a_rekonciliace.md#4962-zapiste-podani-mimo-myucto)). Ani podání z MyÚčta za převzaté
+období nezaúčtuje vyrovnání, které předchozí program už zaúčtoval.
 
 **Kdo doklad nedostane** (a proč). Vždy se to zapíše do reportu úlohy, nikdy se to nestane tiše:
 
@@ -273,9 +362,12 @@ a obrat vyjde záporný, obrátí se strany zápisu, záporná částka se nikdy
 - Identitou je kód účtu.
 - `nadrizeny_ucet` označuje analytiku; rodič musí být syntetika existující v databázi nebo založená dříve
   ve stejném souboru.
-- U existujícího účtu lze změnit jen název a aktivní stav. Typ, obvyklou stranu ani rodiče nelze přepsat.
+- U existujícího účtu lze změnit název, aktivní stav a u nákladového účtu daňovou uznatelnost. Typ, obvyklou stranu ani rodiče nelze přepsat.
 - U nové syntetiky jsou povinné typ a název.
 - Nová analytika přebírá typ a stranu z rodiče; odlišné hodnoty v souboru jsou nahlášeny.
+- `danove_uznatelny` (ano/ne) platí jen pro nákladové účty. Prázdná hodnota znamená, že nová analytika
+  zdědí příznak syntetiky (například 513.000 je nedaňová) a u existujícího účtu se příznak nemění.
+  Vyplněná hodnota příznak nastaví i u existujícího účtu, a to k datu importu.
 - Deaktivace účtu používaného aktivní předkontací nebo nevyřazeným majetkem dostane varování. Import může
   projít, ale navazující automatické účtování bude vyžadovat opravu odkazu.
 - Import **nikdy nemaže**.
@@ -288,7 +380,8 @@ změněné, přeskočené a chybné řádky.
 
 Vedle existence a aktivity účtu hlídá centrální účetní služba i následující invarianty:
 
-- účty **701, 702 a 710** lze použít jen v řízeném závěrkovém nebo otevíracím zápisu,
+- účty typu **uzávěrkový** lze použít jen v řízeném závěrkovém nebo otevíracím
+  zápisu; ochrana zahrnuje například 701/702/710 v rámci 500 a 961/962 v rámci 504,
 - podrozvahové účty 75x/79x se nesmějí v jednom zápisu míchat s rozvahovým či výsledkovým účtem,
 - každý zápis musí být vyrovnaný na haléř,
 - datum musí patřit do otevřeného období a nesmí spadat do zámku účtování k datu.

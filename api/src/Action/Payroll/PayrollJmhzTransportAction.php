@@ -7,7 +7,9 @@ namespace MyInvoice\Action\Payroll;
 use MyInvoice\Http\Json;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\Payroll\PayrollImportedJmhzProtocolRepository;
+use MyInvoice\Repository\Payroll\PayrollSubmissionQueueRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionTransportAttemptRepository;
+use MyInvoice\Repository\Submission\SubmissionInboxRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
@@ -15,6 +17,7 @@ use MyInvoice\Service\Payroll\PayrollProductionGate;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Payroll\PayrollProductionGateException;
+use MyInvoice\Service\Payroll\Submission\PayrollObligationSubjectResolver;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionAttemptDeletionService;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionManualAcceptanceReader;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService;
@@ -22,6 +25,8 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzDispatchOutcome;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzDispatchService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzProtocolExplainer;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzTransportException;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationTransportService;
+use MyInvoice\Service\Payroll\Submission\Vrep\CsszFormVrepTransportService;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use MyInvoice\Support\PeriodFilter;
@@ -63,6 +68,10 @@ final class PayrollJmhzTransportAction
         // v nabídce chyběl a protokol by se nedal najít.
         private readonly PayrollImportedJmhzProtocolRepository $protocols,
         private readonly PayrollSubmissionManualAcceptanceReader $manualAcceptances,
+        private readonly SubmissionInboxRepository $inbox,
+        private readonly PayrollObligationSubjectResolver $subjects,
+        private readonly PayrollRegistrationTransportService $registrations,
+        private readonly CsszFormVrepTransportService $csszForms,
     ) {}
 
     /** @param array{submissionId:string} $args */
@@ -150,12 +159,14 @@ final class PayrollJmhzTransportAction
             return $this->invalid($response, $exception->getMessage());
         }
         $supplierId = $this->currentSupplierId($request);
+        $focus = filter_var($query['focus_submission_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         $page = $this->attempts->listRecentPage(
             $supplierId,
             $environment,
             $limit,
             $offset,
             $period,
+            $focus === false ? null : $focus,
         );
         // Rozsah obrazovky „Stav odeslání" je právě JMHZ. Je to obrazovka
         // kanálu VREP/APEP (variabilní symbol, doptání na protokol, uzavření
@@ -184,11 +195,21 @@ final class PayrollJmhzTransportAction
 
         // Tlačítko smazání rozhoduje server stejným pravidlem jako samotné
         // smazání, aby UI nenabízelo smazat ostré podání.
+        $subjects = $this->subjects->resolve($supplierId, $page['items']);
         $attempts = array_map(
-            fn (array $attempt): array => $attempt + [
-                'can_delete' => $this->deletion->blockedReason($attempt) === null,
-            ],
+            function (array $attempt, array $subject): array {
+                $decorated = $attempt + $subject + [
+                    'can_delete' => $this->deletion->blockedReason($attempt) === null,
+                    'registration_action' => $attempt['agenda_code'] === null
+                        ? null
+                        : PayrollSubmissionQueueRepository::registrationAction($attempt),
+                ];
+                unset($decorated['source_event_reference'], $decorated['registration_event_action']);
+
+                return $decorated;
+            },
             $page['items'],
+            $subjects,
         );
 
         // Ruční potvrzení přijetí ke každému zobrazenému podání — štítek karty
@@ -200,6 +221,9 @@ final class PayrollJmhzTransportAction
         $manualAcceptances = array_values(
             $this->manualAcceptances->summaries($supplierId, $environment, $submissionIds),
         );
+        $inboxProtocols = RequestAuthorization::allows($request, 'settings.signing', AccessLevel::READ)
+            ? $this->inbox->jmhzProtocolMessages($supplierId, $environment, $submissionIds)
+            : [];
 
         return $this->noStore(Json::ok($response, [
             'environment' => $environment,
@@ -207,6 +231,7 @@ final class PayrollJmhzTransportAction
             'ready_submissions' => $readySubmissions,
             'dispatched_submissions' => $dispatchedSubmissions,
             'manual_acceptances' => $manualAcceptances,
+            'inbox_protocols' => $inboxProtocols,
             'total' => $page['total'],
             'years' => $this->availableYears($supplierId, $environment),
             'limit' => $limit,
@@ -231,7 +256,11 @@ final class PayrollJmhzTransportAction
             $this->attempts->availableYears(
                 $supplierId,
                 $environment,
-                [JmhzSubmissionBridgeService::AGENDA_CODE],
+                [
+                    JmhzSubmissionBridgeService::AGENDA_CODE,
+                    ...PayrollSubmissionTransportAttemptRepository::REGISTRATION_AGENDAS,
+                    ...CsszFormVrepTransportService::AGENDAS,
+                ],
             ),
             $this->protocols->availableYears($supplierId, $environment),
         ));
@@ -247,7 +276,7 @@ final class PayrollJmhzTransportAction
             return $denied;
         }
         $variableSymbol = $this->queryVariableSymbol($request);
-        if ($variableSymbol === null) {
+        if ($variableSymbol === null && array_key_exists('variable_symbol', $request->getQueryParams())) {
             return $this->invalid(
                 $response,
                 'Variabilní symbol zaměstnavatele musí mít nejvýše deset číslic.',
@@ -259,13 +288,56 @@ final class PayrollJmhzTransportAction
             $args,
             $variableSymbol,
         ): JmhzDispatchOutcome {
-            return $this->dispatch->poll(
+            $supplierId = $this->currentSupplierId($request);
+            $attemptId = $this->id($args, 'attemptId');
+            $service = $this->agendaTransport($supplierId, $environment, $attemptId);
+
+            return $service === null
+                ? $this->dispatch->poll($supplierId, $environment, $attemptId, $variableSymbol)
+                : $service->poll($supplierId, $environment, $attemptId);
+        });
+    }
+
+    /**
+     * Uložený protokol pokusu ve stejném tvaru jako dotaz na výsledek.
+     *
+     * @param array{attemptId:string} $args
+     */
+    public function protocol(Request $request, Response $response, array $args): Response
+    {
+        if (($denied = $this->authorize($request, $response, AccessLevel::READ)) !== null) {
+            return $denied;
+        }
+
+        return $this->run($request, $response, function (string $environment) use ($request, $args): JmhzDispatchOutcome {
+            return $this->dispatch->storedReport(
                 $this->currentSupplierId($request),
                 $environment,
                 $this->id($args, 'attemptId'),
-                $variableSymbol,
+            ) ?? throw new JmhzTransportException(
+                'jmhz_protocol_reverify_not_found',
+                'Protokol k tomuto odeslání zatím není uložený.',
+                404,
             );
         });
+    }
+
+    /**
+     * Historie slévá pokusy všech agend, ale na výsledek se každá ptá svou
+     * třídou podání a variabilní symbol má v datové větě jinde. `null` = JMHZ.
+     */
+    private function agendaTransport(
+        int $supplierId,
+        string $environment,
+        int $attemptId,
+    ): PayrollRegistrationTransportService|CsszFormVrepTransportService|null {
+        $agenda = $this->attempts->agendaCode($supplierId, $environment, $attemptId);
+
+        return match (true) {
+            in_array($agenda, PayrollSubmissionTransportAttemptRepository::REGISTRATION_AGENDAS, true) => $this->registrations,
+            in_array($agenda, CsszFormVrepTransportService::AGENDAS, true) => $this->csszForms,
+            default => null,
+        };
     }
 
     /** @param array{attemptId:string} $args */
@@ -275,7 +347,7 @@ final class PayrollJmhzTransportAction
             return $denied;
         }
         $variableSymbol = $this->queryVariableSymbol($request);
-        if ($variableSymbol === null) {
+        if ($variableSymbol === null && array_key_exists('variable_symbol', $request->getQueryParams())) {
             return $this->invalid(
                 $response,
                 'Variabilní symbol zaměstnavatele musí mít nejvýše deset číslic.',
@@ -286,12 +358,12 @@ final class PayrollJmhzTransportAction
             return $this->invalid($response, 'Prostředí musí být test nebo production.');
         }
         try {
-            $result = $this->dispatch->close(
-                $this->currentSupplierId($request),
-                $environment,
-                $this->id($args, 'attemptId'),
-                $variableSymbol,
-            );
+            $supplierId = $this->currentSupplierId($request);
+            $attemptId = $this->id($args, 'attemptId');
+            $service = $this->agendaTransport($supplierId, $environment, $attemptId);
+            $result = $service === null
+                ? $this->dispatch->close($supplierId, $environment, $attemptId, $variableSymbol)
+                : $service->close($supplierId, $environment, $attemptId);
         } catch (JmhzTransportException $exception) {
             return $this->transportError($response, $exception);
         } catch (\InvalidArgumentException $exception) {
@@ -400,7 +472,7 @@ final class PayrollJmhzTransportAction
         ) {
             return $this->invalid(
                 $response,
-                'Verze pokusu musí být kladné celé číslo — bez ní by se dal smazat'
+                'Verze pokusu musí být kladné celé číslo; bez ní by se dal smazat'
                     . ' pokus, který se mezitím pohnul.',
             );
         }
@@ -471,7 +543,7 @@ final class PayrollJmhzTransportAction
                 'original_at_cssz' => $outcome->report->originalAlreadyAtCssz(),
                 // Chyby se posílají vysvětlené: samotná hláška z protokolu
                 // říká, co je špatně, ale ne u koho a ve kterém údaji.
-                'errors' => $this->explainer->explain($outcome->report),
+                'errors' => $this->explainer->explain($outcome->report, $outcome->reportingYear),
             ],
         ]));
     }
@@ -547,7 +619,7 @@ final class PayrollJmhzTransportAction
     ): ?Response {
         // Odeslání úředního podání jménem firmy se nikdy nespouští přes token:
         // token se dá odcizit a na rozdíl od relace u něj není druhý faktor.
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

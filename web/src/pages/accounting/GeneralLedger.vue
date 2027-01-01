@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { ref, onMounted, reactive, computed, nextTick } from 'vue'
+import AiAssistantContextButton from '@/components/ai/AiAssistantContextButton.vue'
+import { assistantOrigin } from '@/utils/aiAssistantContext'
+import { ref, onMounted, reactive, computed, nextTick, watch, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import {
@@ -7,7 +9,11 @@ import {
   type AccountingPeriod,
   type GeneralLedgerReport,
   type GeneralLedgerAccount,
+  type AccountCounterTotal,
   type AccountStatementItem,
+  type AccountStatementParams,
+  type AccountStatementReport,
+  type ChartAccount,
 } from '@/api/accounting'
 import { useToast } from '@/composables/useToast'
 import { formatDate, formatMoney } from '@/composables/useFormat'
@@ -20,20 +26,26 @@ import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
 import { useSavedFilters, savedFilterTone, type SavedFilterTone } from '@/composables/useSavedFilters'
 import { ensurePrefsLoaded } from '@/composables/useUserPrefs'
 import type { SavedFilter } from '@/api/preferences'
-import { ICONS, btnOutline } from '@/components/ui/buttonStyles'
+import { ICONS, btnOutline, btnOutlineSm, btnFilled } from '@/components/ui/buttonStyles'
+import { formInput } from '@/components/ui/formStyles'
+import Modal from '@/components/ui/Modal.vue'
+import { errorResponseData } from '@/utils/downloadFile'
 import ActivationBanner from '@/components/settings/activation/ActivationBanner.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { usePaneDom } from '@/composables/usePaneDom'
-import { allAccountingPeriodsRange, findAccountingPeriod } from '@/utils/accountingPeriod'
+import { allAccountingPeriodsRange, findAccountingPeriod, fiscalPeriodLabel } from '@/utils/accountingPeriod'
 import DateInput from '@/components/ui/DateInput.vue'
-import DimensionReportFilter from '@/components/dimensions/DimensionReportFilter.vue'
+import DimensionReportFilters from '@/components/dimensions/DimensionReportFilters.vue'
+import { dimensionValueIdsParam, parseDimensionValueIds } from '@/utils/dimensionFilter'
 import DimensionReportLinks from '@/components/dimensions/DimensionReportLinks.vue'
+import ChartAccountSelect from '@/components/accounting/ChartAccountSelect.vue'
 
 const { t } = useI18n()
 const toast = useToast()
 const route = useRoute()
 const router = useRouter()
 const paneDom = usePaneDom()
+const accountFieldId = `ledger-account-${useId()}`
 
 const periods = ref<AccountingPeriod[]>([])
 const report = ref<GeneralLedgerReport | null>(null)
@@ -45,17 +57,25 @@ const filters = reactive({
   to: '',
   analytics: false,
   after_closing: false,
+  // Skrýt účty, na kterých se pohyby v období vyrušily (nulový obrat i zůstatek).
+  hide_zero: false,
   // Hledání dle protistrany/položky zdrojového dokladu (§ hlavní kniha, vzor Journal.vue).
   vendor: '',
   client: '',
   item: '',
   // Filtr na hodnotu dimenze (Firma → Dimenze) — bere jen řádky deníku s hodnotou.
-  dimension_value_id: null as number | null,
+  dimension_value_ids: [] as number[],
   dimension_descendants: true,
+  // Rozsah účtů (prefixový včetně krajů: 5 až 5 = celá třída 5); platí pro knihu i export.
+  account_from: '',
+  account_to: '',
 })
+// Účtová osnova pro našeptávač rozsahu účtů.
+const chartAccounts = ref<ChartAccount[]>([])
+const chartAccountsLoading = ref(true)
 
-function onDimensionValue(valueId: number | null) {
-  filters.dimension_value_id = valueId
+function onDimensionValues(valueIds: number[]) {
+  filters.dimension_value_ids = valueIds
   load()
 }
 
@@ -73,11 +93,14 @@ function queryParams() {
     to: filters.to || undefined,
     analytics: filters.analytics ? (1 as const) : undefined,
     after_closing: filters.after_closing ? (1 as const) : undefined,
+    hide_zero: filters.hide_zero ? (1 as const) : undefined,
     vendor: filters.vendor || undefined,
     client: filters.client || undefined,
     item: filters.item || undefined,
-    ...(filters.dimension_value_id
-      ? { dimension_value_id: filters.dimension_value_id, dimension_descendants: (filters.dimension_descendants ? 1 : 0) as 0 | 1 }
+    account_from: filters.account_from || undefined,
+    account_to: filters.account_to || undefined,
+    ...(filters.dimension_value_ids.length > 0
+      ? { dimension_value_id: dimensionValueIdsParam(filters.dimension_value_ids), dimension_descendants: (filters.dimension_descendants ? 1 : 0) as 0 | 1 }
       : {}),
   }
 }
@@ -86,23 +109,39 @@ function resetFilters() {
   filters.vendor = ''
   filters.client = ''
   filters.item = ''
-  filters.dimension_value_id = null
+  filters.account_from = ''
+  filters.account_to = ''
+  filters.dimension_value_ids = []
   load()
 }
 
+// Parametry knihy, která je na obrazovce: export z nich vychází, ne z rozepsaných polí filtru.
+const loadedQuery = ref<ReturnType<typeof queryParams> | null>(null)
+
+// Pořadí načtení: starší pomalejší odpověď nesmí přepsat novější knihu ani adresu.
+let loadSeq = 0
+
 async function load() {
   if (periods.value.length === 0) return
+  const seq = ++loadSeq
   loading.value = true
   expandedId.value = null
   closeMonth()
+  // Parametry i adresa ze stavu filtrů v okamžiku požadavku, ne až po odpovědi.
+  const params = queryParams()
+  const query = buildQuery(true)
   try {
-    report.value = await accountingApi.getGeneralLedger(queryParams())
-    void router.replace({ query: { ...buildQuery(true), ...(route.query.account_id ? { account_id: route.query.account_id } : {}) } })
+    const data = await accountingApi.getGeneralLedger(params)
+    if (seq !== loadSeq) return
+    report.value = data
+    loadedQuery.value = params
+    void router.replace({ query: { ...query, ...(route.query.account_id ? { account_id: route.query.account_id } : {}) } })
   } catch (e: any) {
+    if (seq !== loadSeq) return
     toast.error(e?.response?.data?.error?.message || t('common.error'))
     report.value = null
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -240,7 +279,8 @@ const expandedId = ref<number | null>(null)
 function toggleExpand(a: GeneralLedgerAccount) {
   const next = expandedId.value === a.account_id ? null : a.account_id
   expandedId.value = next
-  if (next === null) closeMonth()
+  // Řádky měsíce patří účtu, pod kterým byly otevřené.
+  closeMonth()
 }
 
 /** Karta účtu = rozcestník (kmen, analytiky, odkazy na opis/deník). */
@@ -261,15 +301,25 @@ function statementLink(a: GeneralLedgerAccount, from?: string, to?: string) {
 }
 
 // ── Rozpad měsíce na řádky deníku ──────────────────────────────────────────
-// Data bere existující opis účtu (`account-statement`) zúžený na hranice měsíce —
-// tytéž pohyby, které se sčítají do měsíčního obratu, jen nezagregované. Vlastní
-// endpoint by znamenal druhý výklad toho, co do obratu patří.
+// Data bere existující opis účtu (`account-statement`) zúžený na dny měsíce uvnitř
+// rozsahu knihy a se stejnými filtry jako zobrazená kniha (dimenze, dodavatel,
+// odběratel, položka, stav po uzavření) — tytéž pohyby, které se sčítají do měsíčního
+// obratu, jen nezagregované. Vlastní endpoint by znamenal druhý výklad toho, co do
+// obratu patří.
 const MONTH_LINE_LIMIT = 200
 
 const openMonth = ref<string | null>(null)
 const monthLines = ref<AccountStatementItem[]>([])
 const monthTotal = ref(0)
+const monthPage = ref(0)
 const monthLoading = ref(false)
+const monthFailed = ref(false)
+const monthCounterId = ref<number | null>(null)
+const monthCounterOptions = ref<AccountCounterTotal[]>([])
+const monthCounterInfo = ref<AccountStatementReport['counter_filter']>(null)
+const monthCanLoadMore = computed(() => monthPage.value * MONTH_LINE_LIMIT < monthTotal.value)
+
+const monthCounterBlocked = computed(() => Boolean(loadedQuery.value?.dimension_value_id))
 
 function monthBounds(ym: string): { from: string; to: string } {
   const [y, m] = ym.split('-').map(Number)
@@ -277,32 +327,103 @@ function monthBounds(ym: string): { from: string; to: string } {
   return { from: `${ym}-01`, to: `${ym}-${String(last).padStart(2, '0')}` }
 }
 
-function closeMonth() {
-  openMonth.value = null
+/** Dny měsíce, které kniha opravdu sčítá: obrat měsíce na krajích rozsahu od–do je jen jeho část. */
+function monthLineRange(ym: string): { from: string; to: string } {
+  const { from, to } = monthBounds(ym)
+  const bookFrom = report.value?.from ?? from
+  const bookTo = report.value?.to ?? to
+  return { from: from < bookFrom ? bookFrom : from, to: to > bookTo ? bookTo : to }
+}
+
+/** Zúžení řádků měsíce podle zobrazené knihy; sdílí ho rozpad měsíce i odkaz na opis účtu. */
+function monthScope(): Omit<AccountStatementParams, 'from' | 'to'> {
+  const q = loadedQuery.value
+  const scope: Omit<AccountStatementParams, 'from' | 'to'> = {
+    after_closing: q?.after_closing,
+    // Otevírací zápis začátku knihy patří do PS, další (přelom roku ve všech obdobích
+    // po uzavření) je pohybem měsíce. Všechna období před uzavřením vyřazují všechny,
+    // což je výchozí pravidlo opisu.
+    opening_date: report.value?.all_periods && !q?.after_closing ? undefined : report.value?.from,
+    // S rozpadem je řádek syntetiky jen její vlastní pohyby, analytiky mají řádky své.
+    include_analytics: q?.analytics ? 0 : undefined,
+    vendor: q?.vendor,
+    client: q?.client,
+    item: q?.item,
+    dimension_value_id: q?.dimension_value_id,
+    dimension_descendants: q?.dimension_value_id ? q.dimension_descendants : undefined,
+  }
+  return Object.fromEntries(Object.entries(scope).filter(([, v]) => v !== undefined && v !== null && v !== ''))
+}
+
+// Pořadí požadavků na řádky měsíce: odpověď na zavřený měsíc, jiný účet, starý filtr
+// nebo předchozí stránku po znovuotevření se nesmí přimíchat k aktuálním řádkům.
+let monthSeq = 0
+
+function resetMonthLines() {
+  monthSeq++
   monthLines.value = []
   monthTotal.value = 0
+  monthPage.value = 0
+  monthLoading.value = false
+  monthFailed.value = false
+  monthCounterInfo.value = null
+}
+
+function closeMonth() {
+  resetMonthLines()
+  openMonth.value = null
+  monthCounterId.value = null
+  monthCounterOptions.value = []
 }
 
 async function toggleMonth(a: GeneralLedgerAccount, ym: string) {
-  if (openMonth.value === ym) { closeMonth(); return }
+  const alreadyOpen = openMonth.value === ym
+  closeMonth()
+  if (alreadyOpen) return
   openMonth.value = ym
-  monthLines.value = []
-  monthTotal.value = 0
+  await loadMonthLines(a, ym)
+}
+
+async function setMonthCounter(a: GeneralLedgerAccount, ym: string, accountId: number | null) {
+  if (monthCounterBlocked.value || monthCounterId.value === accountId) return
+  monthCounterId.value = accountId
+  resetMonthLines()
+  await loadMonthLines(a, ym)
+}
+
+/** Další stránka řádků měsíce; opis účtu bez filtrů knihy by ukázal jinou množinu řádků. */
+function loadMoreMonthLines(a: GeneralLedgerAccount, ym: string) {
+  if (!monthLoading.value && monthCanLoadMore.value) {
+    void loadMonthLines(a, ym, monthPage.value + 1)
+  }
+}
+
+async function loadMonthLines(a: GeneralLedgerAccount, ym: string, page = 1) {
+  const seq = monthSeq
   monthLoading.value = true
-  const { from, to } = monthBounds(ym)
+  monthFailed.value = false
+  const { from, to } = monthLineRange(ym)
   try {
     const r = await accountingApi.getAccountStatement(a.account_id, {
-      from, to, page: 1, per_page: MONTH_LINE_LIMIT,
+      from, to, page, per_page: MONTH_LINE_LIMIT,
+      ...monthScope(),
+      ...(monthCounterId.value === null ? {} : { counter_account_id: monthCounterId.value }),
     })
-    // Mezitím mohl uživatel měsíc zavřít nebo otevřít jiný — pozdní odpověď zahoď.
-    if (openMonth.value !== ym) return
-    monthLines.value = r.items
+    // Mezitím mohl uživatel měsíc zavřít, otevřít jiný nebo změnit knihu — pozdní odpověď zahoď.
+    if (seq !== monthSeq) return
+    monthLines.value = page === 1 ? r.items : [...monthLines.value, ...r.items]
     monthTotal.value = r.total
+    monthPage.value = page
+    if (page === 1) {
+      monthCounterOptions.value = (r.counter_totals ?? []).filter(row => row.account_id !== null)
+      monthCounterInfo.value = r.counter_filter ?? null
+    }
   } catch (e: any) {
-    if (openMonth.value === ym) closeMonth()
+    if (seq !== monthSeq) return
+    if (page === 1) monthFailed.value = true
     toast.error(e?.response?.data?.error?.message || t('common.error'))
   } finally {
-    monthLoading.value = false
+    if (seq === monthSeq) monthLoading.value = false
   }
 }
 
@@ -310,9 +431,13 @@ function lineLink(it: AccountStatementItem) {
   return journalSourceLink(it) ?? journalEntryLink(it.entry_id)
 }
 
+/** Opis účtu za dny měsíce se stejným zúžením jako rozbalené řádky (opis ukáže filtry jako štítky). */
 function monthStatementLink(a: GeneralLedgerAccount, ym: string) {
-  const { from, to } = monthBounds(ym)
-  return statementLink(a, from, to)
+  const { from, to } = monthLineRange(ym)
+  const link = statementLink(a, from, to)
+  const scope = Object.fromEntries(Object.entries(monthScope()).map(([k, v]) => [k, String(v)]))
+  const counter = monthCounterId.value === null ? {} : { counter: String(monthCounterId.value) }
+  return { ...link, query: { ...link.query, ...scope, ...counter } }
 }
 
 /**
@@ -336,21 +461,42 @@ async function focusAccount(id: number) {
     next.delete(group.key)
     closedGroups.value = next
   }
+  if (expandedId.value !== id) closeMonth()
   expandedId.value = id
   await nextTick()
   paneDom.querySelector(`#gl-account-${id}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
 }
 
 const exporting = ref(false)
+const showExport = ref(false)
+const exportOptions = reactive({ include_documents: false, without_reversed: false, format: 'pdf' as 'pdf' | 'xlsx' })
+// Podle načtené knihy, ne rozepsaných polí: upozornění popisuje, co je na obrazovce.
+const analyticBoundWithoutBreakdown = computed(() => {
+  const q = loadedQuery.value
+  // Syntetika má 3 znaky; delší mez je analytika (501.100 i bez tečky 501100).
+  return !!q && !q.analytics && [q.account_from, q.account_to].some(code => (code ?? '').length > 3)
+})
+// Rozpis s doklady je zatím jen v PDF (podobu XLSX je potřeba domluvit s maintainerem).
+watch(() => exportOptions.include_documents, (detail) => { if (detail) exportOptions.format = 'pdf' })
+function openExport() {
+  showExport.value = true
+}
 async function exportFile(format: 'pdf' | 'xlsx') {
-  if (!report.value) return
+  if (!report.value || !loadedQuery.value) return
   exporting.value = true
   try {
-    const r = await accountingApi.exportReport('/accounting/reports/general-ledger/export', { ...queryParams(), format })
-    const label = report.value.all_periods ? 'vse' : report.value.period?.fiscal_year
-    downloadBlob(r.data as unknown as Blob, `hlavni-kniha-${label}.${format}`)
+    const r = await accountingApi.exportReport('/accounting/reports/general-ledger/export', {
+      ...loadedQuery.value, format,
+      include_documents: exportOptions.include_documents ? 1 : 0,
+      // Vynechání stornovaných zápisů server přijme jen u rozpisu dokladů.
+      without_reversed: exportOptions.include_documents && exportOptions.without_reversed ? 1 : 0,
+    })
+    const label = report.value.all_periods ? 'vse' : fiscalPeriodLabel(report.value.period?.fiscal_year).replace('/', '-')
+    const suffix = exportOptions.include_documents && exportOptions.without_reversed ? '-bez-storna' : ''
+    downloadBlob(r.data as unknown as Blob, `hlavni-kniha-${exportOptions.include_documents ? 'doklady-' : ''}${label}${suffix}.${format}`)
+    showExport.value = false
   } catch (e: any) {
-    toast.error(e?.response?.data?.error?.message || t('common.error'))
+    toast.error((await errorResponseData(e))?.error?.message || t('common.error'))
   } finally {
     exporting.value = false
   }
@@ -373,11 +519,14 @@ function buildQuery(includeAfterClosing = false): Record<string, string> {
   if (filters.to) q.to = filters.to
   q.analytics = filters.analytics ? '1' : '0'
   if (includeAfterClosing && filters.after_closing) q.after_closing = '1'
+  if (filters.hide_zero) q.hide_zero = '1'
   if (filters.vendor) q.vendor = filters.vendor
   if (filters.client) q.client = filters.client
   if (filters.item) q.item = filters.item
-  if (filters.dimension_value_id) {
-    q.dimension_value_id = String(filters.dimension_value_id)
+  if (filters.account_from) q.account_from = filters.account_from
+  if (filters.account_to) q.account_to = filters.account_to
+  if (filters.dimension_value_ids.length > 0) {
+    q.dimension_value_id = dimensionValueIdsParam(filters.dimension_value_ids) as string
     if (!filters.dimension_descendants) q.dimension_descendants = '0'
   }
   return q
@@ -389,11 +538,13 @@ function applyQueryToPage(q: Record<string, string>) {
   filters.to = q.to ?? ''
   filters.analytics = q.analytics === '1'
   filters.after_closing = q.after_closing === '1'
+  filters.hide_zero = q.hide_zero === '1'
   filters.vendor = q.vendor ?? ''
   filters.client = q.client ?? ''
   filters.item = q.item ?? ''
-  const valueId = Number(q.dimension_value_id)
-  filters.dimension_value_id = Number.isSafeInteger(valueId) && valueId > 0 ? valueId : null
+  filters.account_from = q.account_from ?? ''
+  filters.account_to = q.account_to ?? ''
+  filters.dimension_value_ids = parseDimensionValueIds(q.dimension_value_id)
   filters.dimension_descendants = q.dimension_descendants !== '0'
   load()
 }
@@ -477,10 +628,14 @@ onMounted(async () => {
   await ensurePrefsLoaded()
   filters.analytics = tbl.flag('analytics')
   try { periods.value = await accountingApi.listPeriods() } catch { periods.value = [] }
+  // Našeptávač je jen pomůcka: bez osnovy jde rozsah zadat ručně. Neaktivní účty se
+  // počítají do mezí (staré pohyby), nabídka je i tak ukazuje jen aktivní.
+  accountingApi.listAccounts({ includeInactive: true }).then(list => { chartAccounts.value = list }).catch(() => { chartAccounts.value = [] })
+    .finally(() => { chartAccountsLoading.value = false })
   if (Object.keys(route.query).length === 0 && await saved.applyDefaultIfAny()) return
   const open = periods.value.filter(p => p.status === 'open')
   const def = open.length
-    ? open.reduce((a, b) => (b.fiscal_year > a.fiscal_year ? b : a))
+    ? open.reduce((a, b) => (b.starts_on > a.starts_on ? b : a))
     : periods.value[0]
   // Drill-down z karty účtu / jiné sestavy — období, rozsah i rozpad analytik
   // z URL mají přednost před výchozím otevřeným obdobím.
@@ -496,8 +651,7 @@ onMounted(async () => {
   filters.period_id = periodId
   if (typeof q.from === 'string' && q.from) filters.from = q.from
   if (typeof q.to === 'string' && q.to) filters.to = q.to
-  const valueId = Number(q.dimension_value_id)
-  if (Number.isSafeInteger(valueId) && valueId > 0) filters.dimension_value_id = valueId
+  filters.dimension_value_ids = parseDimensionValueIds(q.dimension_value_id)
   filters.dimension_descendants = q.dimension_descendants !== '0'
   if (periodId === '') {
     const allRange = allAccountingPeriodsRange(periods.value)
@@ -506,9 +660,12 @@ onMounted(async () => {
   }
   if (q.analytics === '1' || q.analytics === '0') filters.analytics = q.analytics === '1'
   if (q.after_closing === '1') filters.after_closing = true
+  if (q.hide_zero === '1') filters.hide_zero = true
   if (typeof q.vendor === 'string') filters.vendor = q.vendor
   if (typeof q.client === 'string') filters.client = q.client
   if (typeof q.item === 'string') filters.item = q.item
+  if (typeof q.account_from === 'string') filters.account_from = q.account_from
+  if (typeof q.account_to === 'string') filters.account_to = q.account_to
   await load()
   await focusAccountFromQuery()
 })
@@ -523,16 +680,16 @@ onMounted(async () => {
         <p class="text-sm text-neutral-500 mt-0.5">{{ t('accounting.general_ledger.subtitle') }}</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <AiAssistantContextButton v-if="report?.period && !report.analytics && !report.dimension && !report.vendor && !report.client && !report.item
+          && !report.account_from && !report.account_to && !filters.after_closing && !filters.hide_zero" :disabled="loading" :context="{ kind: 'general_ledger', period_id: report.period.id,
+          date_from: report.from, date_to: report.to, currency: 'CZK', intent: 'diagnose' }"
+          :origin="assistantOrigin('/accounting/general-ledger', { period_id: report.period.id, from: report.from, to: report.to })" />
         <SavedFiltersMenu :ctrl="saved" />
         <ColumnPicker class="hidden md:block" :ctrl="tbl" />
         <DensityToggle class="hidden md:block" :ctrl="tbl" />
-        <button :disabled="!report || exporting" @click="exportFile('pdf')" :class="btnOutline('primary')">
+        <button :disabled="!report || loading || exporting" @click="openExport" :class="btnOutline('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" /></svg>
-          {{ t('accounting.general_ledger.export_pdf') }}
-        </button>
-        <button :disabled="!report || exporting" @click="exportFile('xlsx')" :class="btnOutline('primary')">
-          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" /></svg>
-          {{ t('accounting.general_ledger.export_xlsx') }}
+          {{ t('accounting.general_ledger.export_open') }}
         </button>
       </div>
     </div>
@@ -582,7 +739,7 @@ onMounted(async () => {
           <select v-model="filters.period_id" @change="onPeriodChange"
             class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface">
             <option value="">{{ t('accounting.general_ledger.all_periods') }}</option>
-            <option v-for="p in periods" :key="p.id" :value="p.id">{{ p.fiscal_year }}</option>
+            <option v-for="p in periods" :key="p.id" :value="p.id">{{ fiscalPeriodLabel(p.fiscal_year) }}</option>
           </select>
         </div>
         <div>
@@ -613,6 +770,12 @@ onMounted(async () => {
             {{ t('accounting.reports.after_closing') }}
           </label>
         </div>
+        <div class="flex items-end pb-2">
+          <label class="inline-flex items-center gap-2 text-sm cursor-pointer" data-test="general-ledger-hide-zero">
+            <input v-model="filters.hide_zero" type="checkbox" @change="load" class="rounded border-neutral-300" />
+            {{ t('accounting.general_ledger.filter_hide_zero') }}
+          </label>
+        </div>
         <div>
           <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.general_ledger.filter_vendor') }}</label>
           <input v-model.trim="filters.vendor" type="search" @keyup.enter="load" @search="load"
@@ -631,17 +794,28 @@ onMounted(async () => {
             :placeholder="t('accounting.general_ledger.filter_item_placeholder')"
             class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm" />
         </div>
+        <div>
+          <label :for="`${accountFieldId}-from`" class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.general_ledger.filter_account_from') }}</label>
+          <ChartAccountSelect v-model.trim="filters.account_from" :input-id="`${accountFieldId}-from`" :accounts="chartAccounts" :loading="chartAccountsLoading" allow-prefix
+            :placeholder="t('accounting.general_ledger.filter_account_placeholder')" input-class="h-9 text-sm" @change="load" />
+        </div>
+        <div>
+          <label :for="`${accountFieldId}-to`" class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.general_ledger.filter_account_to') }}</label>
+          <ChartAccountSelect v-model.trim="filters.account_to" :input-id="`${accountFieldId}-to`" :accounts="chartAccounts" :loading="chartAccountsLoading" allow-prefix
+            :placeholder="t('accounting.general_ledger.filter_account_placeholder')" input-class="h-9 text-sm" @change="load" />
+        </div>
       </div>
-      <DimensionReportFilter class="mt-3"
-        :value-id="filters.dimension_value_id" :descendants="filters.dimension_descendants"
-        @update:value-id="onDimensionValue" @update:descendants="onDimensionDescendants" />
+      <p v-if="analyticBoundWithoutBreakdown" class="mt-2 text-xs text-warning-700">{{ t('accounting.general_ledger.range_analytics_hint') }}</p>
+      <DimensionReportFilters class="mt-3"
+        :value-ids="filters.dimension_value_ids" :descendants="filters.dimension_descendants"
+        @update:value-ids="onDimensionValues" @update:descendants="onDimensionDescendants" />
       <div class="flex flex-wrap items-center justify-end gap-2 mt-2">
         <button @click="resetFilters" class="cursor-pointer text-xs text-neutral-500 hover:text-neutral-700">{{ t('accounting.general_ledger.reset_filters') }}</button>
       </div>
     </div>
 
     <DimensionReportLinks current="ledger" :from="filters.from || report?.from || ''" :to="filters.to || report?.to || ''"
-      :value-id="filters.dimension_value_id" :descendants="filters.dimension_descendants" />
+      :value-ids="filters.dimension_value_ids" :descendants="filters.dimension_descendants" />
 
     <p v-if="report?.dimension" class="mb-4 rounded-md border border-primary-200 bg-primary-50 px-3 py-2 text-xs text-primary-800">
       {{ t('dimensions.filter_active_note') }}
@@ -657,7 +831,7 @@ onMounted(async () => {
     <EmptyState v-else-if="!report || report.accounts.length === 0" boxed accent="neutral" icon="chart" :title="t('accounting.general_ledger.empty')" />
 
     <div v-else class="bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-hidden">
-      <div class="overflow-x-auto">
+      <div class="@container overflow-x-auto">
         <table v-column-labels="tbl" class="w-full text-sm" :class="tbl.densityClass.value">
           <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
             <tr>
@@ -746,6 +920,7 @@ onMounted(async () => {
                     <tbody class="divide-y divide-neutral-200">
                       <template v-for="m in report.months" :key="m">
                         <tr class="hover:bg-neutral-100"
+                          :data-test="`ledger-month-${m}`"
                           :class="[
                             (a.months[m]?.md || a.months[m]?.d) ? 'cursor-pointer' : 'text-neutral-400',
                             openMonth === m ? 'bg-neutral-100' : '',
@@ -761,7 +936,8 @@ onMounted(async () => {
                         </tr>
                         <tr v-if="openMonth === m">
                           <td colspan="4" class="px-2 py-2">
-                            <div class="bg-surface border border-neutral-200 rounded-md overflow-hidden">
+                            <div class="bg-surface border border-neutral-200 rounded-md overflow-hidden max-w-[calc(100cqw-2.5rem)]"
+                              data-test="month-movements">
                               <div class="px-2 py-1.5 bg-neutral-50 border-b border-neutral-100 flex flex-wrap items-center justify-between gap-2">
                                 <span class="text-xs font-medium text-neutral-500">
                                   {{ t('accounting.general_ledger.month_lines', { month: m }) }}
@@ -771,9 +947,41 @@ onMounted(async () => {
                                   {{ t('accounting.account_statement.title') }}
                                 </RouterLink>
                               </div>
-                              <div v-if="monthLoading" class="px-2 py-4 text-center text-xs text-neutral-500">{{ t('common.loading') }}</div>
+                              <div class="flex flex-wrap items-end gap-x-3 gap-y-2 border-b border-neutral-100 px-2 py-2">
+                                <span v-if="monthCounterBlocked" class="text-xs text-neutral-500" data-test="month-counter-blocked">
+                                  {{ t('accounting.general_ledger.month_counter_blocked') }}
+                                </span>
+                                <template v-else>
+                                  <label class="flex w-full min-w-0 max-w-64 flex-col gap-1 text-xs text-neutral-600">
+                                    <span>{{ t('accounting.account_statement.filter_counter') }}</span>
+                                    <select :class="formInput" :value="monthCounterId ?? ''" data-test="month-counter-filter"
+                                      @change="setMonthCounter(a, m, Number(($event.target as HTMLSelectElement).value) || null)">
+                                      <option value="">{{ t('accounting.account_statement.counter_all') }}</option>
+                                      <option v-if="monthCounterInfo && !monthCounterOptions.some(option => option.account_id === monthCounterId)" :value="monthCounterInfo.account_id">
+                                        {{ monthCounterInfo.account_code }} {{ monthCounterInfo.name }}
+                                      </option>
+                                      <option v-for="option in monthCounterOptions" :key="option.account_id ?? 0" :value="option.account_id ?? ''">
+                                        {{ option.account_code }} {{ option.name }}
+                                      </option>
+                                    </select>
+                                  </label>
+                                  <p v-if="monthCounterInfo" class="min-w-0 max-w-full break-words py-1 text-xs text-neutral-600"
+                                    aria-live="polite" data-test="month-counter-totals">
+                                    {{ t('accounting.general_ledger.month_counter_share', {
+                                      md: formatMoney(monthCounterInfo.md), d: formatMoney(monthCounterInfo.d),
+                                    }) }}
+                                  </p>
+                                </template>
+                              </div>
+                              <div v-if="monthLoading && monthLines.length === 0" class="px-2 py-4 text-center text-xs text-neutral-500">{{ t('common.loading') }}</div>
+                              <div v-else-if="monthFailed" class="px-2 py-4 text-center">
+                                <button type="button" :class="btnOutlineSm('neutral')" @click="loadMonthLines(a, m)">
+                                  <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-width="2" :d="ICONS.cycle" /></svg>
+                                  {{ t('common.retry') }}
+                                </button>
+                              </div>
                               <div v-else-if="monthLines.length === 0" class="px-2 py-4 text-center text-xs text-neutral-500">
-                                {{ t('accounting.general_ledger.month_empty') }}
+                                {{ t(monthCounterId === null ? 'accounting.general_ledger.month_empty' : 'accounting.general_ledger.month_counter_empty') }}
                               </div>
                               <div v-else class="overflow-x-auto">
                                 <table class="w-full text-sm">
@@ -782,6 +990,7 @@ onMounted(async () => {
                                       <th class="px-2 py-1 text-left font-medium w-24">{{ t('accounting.account_statement.col_date') }}</th>
                                       <th class="px-2 py-1 text-left font-medium w-36">{{ t('accounting.account_statement.col_document') }}</th>
                                       <th class="px-2 py-1 text-left font-medium w-24">{{ t('accounting.account_statement.col_line_account') }}</th>
+                                      <th class="px-2 py-1 text-left font-medium w-28">{{ t('accounting.account_statement.col_counter_account') }}</th>
                                       <th class="px-2 py-1 text-left font-medium">{{ t('accounting.account_statement.col_description') }}</th>
                                       <th class="px-2 py-1 text-right font-medium w-28">{{ t('accounting.account_statement.col_md') }}</th>
                                       <th class="px-2 py-1 text-right font-medium w-28">{{ t('accounting.account_statement.col_d') }}</th>
@@ -800,6 +1009,7 @@ onMounted(async () => {
                                              :title="t('accounting.journal.bank_ref_hint', { ref: it.source_bank_ref })">{{ it.source_bank_ref }}</div>
                                       </td>
                                       <td class="px-2 py-1 font-mono text-xs text-neutral-500">{{ it.account_code }}</td>
+                                      <td class="px-2 py-1 font-mono text-xs text-neutral-600 whitespace-nowrap" data-test="month-counter">{{ it.counter_accounts || '' }}<span v-if="it.pair_status === 'composite_mn'" class="ml-1 font-sans text-[10px] px-1.5 py-0.5 rounded bg-warning-50 text-warning-600 font-medium" :title="t('accounting.pairs.statement.mn_title')">{{ t('accounting.pairs.badge_mn') }}</span></td>
                                       <td class="px-2 py-1">{{ it.description || '—' }}</td>
                                       <td class="px-2 py-1 text-right font-mono">
                                         <template v-if="it.side === 'debit'">{{ formatMoney(it.amount) }}</template>
@@ -811,11 +1021,16 @@ onMounted(async () => {
                                   </tbody>
                                 </table>
                               </div>
-                              <div v-if="monthTotal > monthLines.length" class="px-2 py-1.5 border-t border-neutral-100 text-xs text-neutral-500">
-                                {{ t('accounting.general_ledger.month_more', { shown: monthLines.length, total: monthTotal }) }}
-                                <RouterLink :to="monthStatementLink(a, m)" class="text-primary-600 hover:underline ml-1">
-                                  {{ t('accounting.account_statement.title') }}
-                                </RouterLink>
+                              <div v-if="monthCanLoadMore" class="px-2 py-1.5 border-t border-neutral-100 flex flex-wrap items-center gap-2 text-xs text-neutral-500">
+                                {{ t('accounting.general_ledger.month_more', { shown: Math.min(monthPage * MONTH_LINE_LIMIT, monthTotal), total: monthTotal }) }}
+                                <span v-if="monthLoading">{{ t('common.loading') }}</span>
+                                <button v-else type="button" :class="btnOutlineSm('neutral')" class="whitespace-nowrap"
+                                  @click="loadMoreMonthLines(a, m)">
+                                  <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                                  </svg>
+                                  {{ t('accounting.general_ledger.month_load_more') }}
+                                </button>
                               </div>
                             </div>
                           </td>
@@ -844,5 +1059,45 @@ onMounted(async () => {
         </table>
       </div>
     </div>
+    <Modal v-if="showExport && report" :title="t('accounting.general_ledger.export_title')" width-class="max-w-lg" @close="!exporting && (showExport = false)">
+      <div class="space-y-5">
+        <fieldset class="space-y-2">
+          <legend class="text-sm font-semibold mb-2">{{ t('accounting.general_ledger.export_content') }}</legend>
+          <label class="flex items-center gap-2 text-sm cursor-pointer"><input v-model="exportOptions.include_documents" type="radio" name="ledger-export-content" :value="false" />{{ t('accounting.general_ledger.export_summary') }}</label>
+          <label class="flex items-center gap-2 text-sm cursor-pointer"><input v-model="exportOptions.include_documents" type="radio" name="ledger-export-content" :value="true" />{{ t('accounting.general_ledger.export_detail') }}</label>
+          <label v-if="exportOptions.include_documents" class="flex items-start gap-2 text-sm cursor-pointer pl-6">
+            <input v-model="exportOptions.without_reversed" type="checkbox" class="mt-0.5" />
+            <span>{{ t('accounting.general_ledger.export_without_reversed') }}<span class="block text-xs text-neutral-500">{{ t('accounting.general_ledger.export_without_reversed_hint') }}</span></span>
+          </label>
+        </fieldset>
+        <fieldset>
+          <legend class="text-sm font-semibold mb-2">{{ t('accounting.general_ledger.export_format') }}</legend>
+          <div class="flex flex-wrap gap-5">
+            <label class="inline-flex items-center gap-2 text-sm cursor-pointer"><input v-model="exportOptions.format" type="radio" name="ledger-export-format" value="pdf" />PDF</label>
+            <label class="inline-flex items-center gap-2 text-sm" :class="exportOptions.include_documents ? 'text-neutral-400' : 'cursor-pointer'"><input v-model="exportOptions.format" type="radio" name="ledger-export-format" value="xlsx" :disabled="exportOptions.include_documents" />XLSX</label>
+          </div>
+          <p v-if="exportOptions.include_documents" class="mt-1 text-xs text-neutral-500">{{ t('accounting.general_ledger.export_detail_pdf_only') }}</p>
+        </fieldset>
+        <div class="rounded-lg bg-neutral-50 border border-neutral-200 p-3 text-xs text-neutral-600 space-y-1">
+          <p class="font-medium">{{ t('accounting.general_ledger.export_scope') }}</p>
+          <p>{{ formatDate(report.from) }} – {{ formatDate(report.to) }}</p>
+          <p>{{ loadedQuery?.analytics ? t('accounting.general_ledger.filter_analytics') : t('accounting.general_ledger.export_without_analytics') }}</p>
+          <p>{{ loadedQuery?.after_closing ? t('accounting.reports.after_closing') : t('accounting.general_ledger.export_before_closing') }}</p>
+          <p v-if="loadedQuery?.vendor">{{ t('accounting.general_ledger.filter_vendor') }}: {{ loadedQuery.vendor }}</p>
+          <p v-if="loadedQuery?.client">{{ t('accounting.general_ledger.filter_client') }}: {{ loadedQuery.client }}</p>
+          <p v-if="loadedQuery?.item">{{ t('accounting.general_ledger.filter_item') }}: {{ loadedQuery.item }}</p>
+          <p v-if="loadedQuery?.account_from || loadedQuery?.account_to">{{ t('accounting.general_ledger.export_accounts', { from: loadedQuery.account_from || '…', to: loadedQuery.account_to || '…' }) }}</p>
+          <p v-if="report.dimension?.label">{{ t('accounting.general_ledger.export_dimension') }}: {{ report.dimension.label }}</p>
+          <p class="pt-1">{{ t('accounting.general_ledger.export_scope_hint') }}</p>
+        </div>
+        <p v-if="exporting" class="text-xs text-neutral-500" role="status" aria-live="polite">{{ t('accounting.general_ledger.export_preparing_hint') }}</p>
+      </div>
+      <template #footer>
+        <div class="flex flex-wrap justify-end gap-2">
+          <button type="button" :disabled="exporting" :class="btnOutline('neutral')" @click="showExport = false"><svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" d="M6 18L18 6M6 6l12 12" /></svg>{{ t('common.cancel') }}</button>
+          <button type="button" :disabled="exporting || loading || !loadedQuery" :class="btnFilled('primary')" @click="exportFile(exportOptions.format)"><svg v-if="exporting" class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" /><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v4a4 4 0 0 0-4 4H4z" /></svg><svg v-else class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" /></svg>{{ exporting ? t('accounting.general_ledger.export_preparing') : t('accounting.general_ledger.export_submit') }}</button>
+        </div>
+      </template>
+    </Modal>
   </div>
 </template>

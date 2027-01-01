@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { ref } from 'vue'
+import { reactive, ref } from 'vue'
 
 const m = vi.hoisted(() => ({
   reportStatus: vi.fn(),
+  reportSales: vi.fn(),
   reportExportUrl: vi.fn(),
+  accountingOptions: vi.fn(),
   listWarehouses: vi.fn(),
   listCategories: vi.fn(),
   listAttributes: vi.fn(),
@@ -15,16 +17,20 @@ const m = vi.hoisted(() => ({
 vi.mock('@/api/stock', () => ({
   stockApi: {
     reportStatus: m.reportStatus,
+    reportSales: m.reportSales,
     reportExportUrl: m.reportExportUrl,
+    accountingOptions: m.accountingOptions,
     listWarehouses: m.listWarehouses,
   },
 }))
 vi.mock('@/api/eshop', () => ({ eshopApi: { listCategories: m.listCategories, listAttributes: m.listAttributes } }))
 vi.mock('@/api/catalogJobs', () => ({ catalogJobsApi: {} }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: (key: string) => m.readable.has(key), canWrite: () => true }) }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: 1, currentSupplier: { accounting_mode: 'double_entry' } }) }))
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: vi.fn(), warning: vi.fn() }) }))
 vi.mock('@/composables/useFormat', () => ({
   formatMoney: (value: number) => String(value), formatDate: (value: string) => value, formatNumber: (value: number) => String(value),
+  formatPercent: (value: number) => `${value} %`,
 }))
 vi.mock('@/composables/useTablePrefs', () => ({
   useTablePrefs: (_key: string, columns: Array<{ key: string; defaultHidden?: boolean }>) => ({
@@ -35,13 +41,17 @@ vi.mock('@/composables/useTablePrefs', () => ({
 }))
 vi.mock('@/components/ui/buttonStyles', () => ({ ICONS: new Proxy({}, { get: () => 'M0 0' }), btnOutline: () => '' }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), RouterLink: { template: '<a><slot /></a>' } }))
+const route = reactive<{ query: Record<string, string> }>({ query: {} })
+vi.mock('vue-router', () => ({
+  useRouter: () => ({ replace: vi.fn() }), useRoute: () => route, RouterLink: { template: '<a><slot /></a>' },
+}))
 
 import Reports from '../Reports.vue'
 
 const stubs = {
   ClientSearchSelect: true, PaginationBar: true, EmptyState: true, DateInput: true, CatalogJobProgress: true, ColumnPicker: true,
   RouterLink: { template: '<a><slot /></a>' },
+  StockReconciliationPanel: { props: ['initialDate', 'initialSection'], template: '<p data-test="reconciliation-panel">{{ initialDate }} {{ initialSection }}</p>' },
 }
 
 function row(over: Record<string, unknown> = {}) {
@@ -61,6 +71,8 @@ describe('Reports – stav zásob', () => {
     m.listAttributes.mockResolvedValue([{ id: 14, name: 'VIN', unit: null, data_type: 'text', archived: false }])
     m.reportStatus.mockResolvedValue({ items: [row()], totals: { value_total: '10.00', count: 1 } })
     m.reportExportUrl.mockReturnValue('/export')
+    m.accountingOptions.mockResolvedValue({ supplier_id: 1, features: { settlements: true } })
+    route.query = {}
   })
 
   it('keeps the default request without new parameters', async () => {
@@ -70,6 +82,16 @@ describe('Reports – stav zásob', () => {
     expect(params.category_id).toBeUndefined()
     expect(params.columns).toBeUndefined()
     expect(params.attribute_id).toBeUndefined()
+  })
+
+  it('respektuje odkaz uzávěrky do již otevřené sestavy', async () => {
+    m.readable.add('accounting')
+    const wrapper = mount(Reports, { global: { stubs } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="reconciliation-panel"]').exists()).toBe(false)
+    route.query = { accounting_tab: 'reconciliation', reconciliation: '2098-12-31', reconciliation_section: 'sources' }
+    await flushPromises()
+    expect(wrapper.get('[data-test="reconciliation-panel"]').text()).toBe('2098-12-31 sources')
   })
 
   it('sends category, chosen columns and parameter to data and export', async () => {
@@ -134,5 +156,41 @@ describe('Reports – stav zásob', () => {
     mount(Reports, { global: { stubs } })
     await flushPromises()
     expect(m.reportStatus.mock.calls[0][0].columns).toBe('none')
+  })
+
+  it('nabídne FIFO v prodejích, zobrazuje pouze doložený zisk a po vypnutí ho neposílá do exportu', async () => {
+    m.readable = new Set(['eshop', 'invoices', 'accounting'])
+    const item = { invoice_item_id: 1, invoice_id: 4, name: 'Skladová karta', qty: '1.000', unit: 'ks', unit_price: '20.00',
+      total_without_vat: '20.00', currency: 'CZK', identifiers: [] }
+    m.reportSales.mockImplementation(async ({ include_fifo }) => ({
+      fifo_available: true,
+      totals: { lines: 2, qty: '2.000', units: ['ks'], amounts: [{ currency: 'CZK', total_without_vat: '40.00' }] },
+      pagination: { pages: 1 },
+      groups: [],
+      items: include_fifo ? [
+        { ...item, fifo: { status: 'complete', allocated_qty: '1.000', cost_czk: '10.00', gross_profit_czk: '10.00', margin_percent: '50.00' } },
+        { ...item, invoice_item_id: 2, fifo: { status: 'unavailable', allocated_qty: '0.000', cost_czk: null, gross_profit_czk: null } },
+      ] : [item],
+      fifo_summary: include_fifo
+        ? { complete_lines: 1, unavailable_lines: 1, partial_lines: 0, cost_czk: '10.00', gross_profit_czk: '10.00', revenue_czk: '20.00', margin_percent: '50.00' }
+        : undefined,
+    }))
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    const wrapper = mount(Reports, { global: { stubs } })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === 'stock.reports.tab_sales')!.trigger('click')
+    await flushPromises()
+    expect(m.reportSales).toHaveBeenLastCalledWith(expect.objectContaining({ include_fifo: true }))
+    expect(wrapper.find('[data-test="fifo-summary"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="fifo-unavailable"]').exists()).toBe(true)
+    expect(wrapper.get('#stock-sales-category').classes()).toContain('form-select')
+    expect(wrapper.get('#stock-report-warehouse').classes()).toContain('form-select')
+    await wrapper.get('[data-test="include-fifo"]').setValue(false)
+    await flushPromises()
+    expect(wrapper.find('[data-test="fifo-summary"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="fifo-line"]').exists()).toBe(false)
+    await wrapper.findAll('button').find(b => b.text() === 'stock.reports.export_xlsx')!.trigger('click')
+    expect(m.reportExportUrl).toHaveBeenCalledWith('sales', 'xlsx', expect.objectContaining({ include_fifo: undefined }))
+    open.mockRestore()
   })
 })

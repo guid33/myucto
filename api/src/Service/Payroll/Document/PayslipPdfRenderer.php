@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Payroll\Document;
 use Mpdf\Mpdf;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Config\RuntimePaths;
+use MyInvoice\Service\Payroll\PayrollPeriodLabel;
 use MyInvoice\Service\Pdf\MpdfFontConfig;
 use MyInvoice\Service\Pdf\TwigCache;
 use Twig\Environment;
@@ -37,8 +38,20 @@ final class PayslipPdfRenderer
      * docházka, dovolená, rozpad mzdy, pojistné, daň a výplata. Účetní
      * a výpočtová stopa (kontace, otisky) z pásky zmizela; revize zůstává
      * v patičce, otisky v metadatech PDF.
+     *
+     * v6 (hodinová v7): srážková daň nebo záloha ze samostatného základu
+     * a nepeněžní plnění snižují už čistou mzdu, ne až výplatu, takže čistá
+     * na pásce je táž jako v běhu a na mzdovém listu.
+     *
+     * v8 (hodinová v9): období se tiskne slovy.
      */
-    public const VERSION = 'mz-16-payslip-v4';
+    public const VERSION = 'mz-16-payslip-v8';
+    public const HOURLY_VERSION = 'mz-16-payslip-v9';
+
+    public static function versionFor(PayslipDocumentData $data): string
+    {
+        return $data->hourlyClaims === [] ? self::VERSION : self::HOURLY_VERSION;
+    }
 
     private ?Environment $twig = null;
 
@@ -63,16 +76,16 @@ final class PayslipPdfRenderer
             'autoPageBreak' => true,
             ...MpdfFontConfig::options(),
         ]);
-        $mpdf->SetTitle('Výplatní páska ' . $data->period);
+        $mpdf->SetTitle('Výplatní páska ' . PayrollPeriodLabel::inWords($data->period));
         $mpdf->SetSubject('Výplatní páska, revize ' . $data->revisionLabel());
-        $mpdf->SetKeywords('mzdy, výplatní páska, ' . self::VERSION);
+        $mpdf->SetKeywords('mzdy, výplatní páska, ' . self::versionFor($data));
         $mpdf->SetCreator('MyÚčto.cz');
         $mpdf->AddCustomProperty('PayrollRevision', $data->revisionId);
         if ($data->revisionNumber !== null) {
             $mpdf->AddCustomProperty('PayrollRevisionNumber', (string) $data->revisionNumber);
         }
         $mpdf->AddCustomProperty('PayrollSourceSnapshotSHA256', $data->sourceSnapshotSha256);
-        $mpdf->AddCustomProperty('PayrollRendererVersion', self::VERSION);
+        $mpdf->AddCustomProperty('PayrollRendererVersion', self::versionFor($data));
         $mpdf->SetHTMLFooter(self::footerHtml($data));
         $mpdf->WriteHTML($body);
         $pdfBytes = $mpdf->Output('', 'S');
@@ -80,12 +93,12 @@ final class PayslipPdfRenderer
             throw new \UnexpectedValueException('mPDF did not return payslip bytes.');
         }
 
-        return RenderedPayslipDocument::fromPdf($pdfBytes, $data, self::VERSION);
+        return RenderedPayslipDocument::fromPdf($pdfBytes, $data, self::versionFor($data));
     }
 
     public static function footerHtml(PayslipDocumentData $data): string
     {
-        $footerPeriod = htmlspecialchars($data->period, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $footerPeriod = htmlspecialchars(PayrollPeriodLabel::inWords($data->period), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $footerRevision = htmlspecialchars($data->revisionLabel(), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 
         return '<table style="width:100%; border-collapse:collapse; border-top:0.3pt solid #DEC8D4;'
@@ -103,7 +116,7 @@ final class PayslipPdfRenderer
     public function renderHtml(PayslipDocumentData $data): string
     {
         $templateData = $data->toTemplateData();
-        $templateData['renderer_version'] = self::VERSION;
+        $templateData['renderer_version'] = self::versionFor($data);
 
         return $this->twig()->render('payslip.twig', $templateData);
     }
@@ -138,6 +151,10 @@ final class PayslipPdfRenderer
                 static fn (?int $minutes): string => self::formatMillihours(
                     $minutes === null ? null : (int) round($minutes * 1000 / 60),
                 ),
+            ));
+            $this->twig->addFilter(new \Twig\TwigFilter(
+                'payslip_date',
+                static fn (string $date): string => (new \DateTimeImmutable($date))->format('j. n. Y'),
             ));
             $this->twig->addFilter(new \Twig\TwigFilter(
                 'minor_money',

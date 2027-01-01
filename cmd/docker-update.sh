@@ -15,8 +15,26 @@
 # Idempotent — safe to re-run. Volumes (DB data) persist; backup is your responsibility.
 set -Eeuo pipefail
 
-PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Skript se pouští ze dvou umístění (stejně jako docker-ghcr.sh):
+#   a) klon repa: cmd/docker-update.sh, compose soubor o úroveň výš,
+#   b) instalace bez klonu: vedle docker-compose.production.yml v jedné složce.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/docker-compose.production.yml" || -f "${SCRIPT_DIR}/docker-compose.yml" ]]; then
+  PROJECT_ROOT="${SCRIPT_DIR}"
+else
+  PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+fi
 cd "$PROJECT_ROOT"
+
+# Pomocné knihovny: klon má cmd/lib/, instalace bez klonu je má v lib/ nebo
+# přímo vedle skriptu (stahuje je tam docker-ghcr.sh).
+find_helper() {
+  local c
+  for c in "${PROJECT_ROOT}/cmd/lib/$1" "${SCRIPT_DIR}/lib/$1" "${SCRIPT_DIR}/$1"; do
+    if [[ -f "$c" ]]; then printf '%s\n' "$c"; return 0; fi
+  done
+  return 1
+}
 
 # Žádné tiché selhání (issue #14): dřív se dalo skončit uprostřed updatu bez
 # jediného řádku výstupu (např. `x=$(… | grep …)`, kde grep nic nenašel → pod
@@ -44,12 +62,15 @@ fi
 # takže hodnota s mezerou bez uvozovek (`MYINVOICE_SMTP_FROM_NAME=Jan Novak`)
 # shell rozsekala a zbytek se pokusil spustit jako příkaz → update umřel hned
 # tady. Navíc to byl RCE vektor (`.env` = spustitelný kód).
-if [[ ! -f "${PROJECT_ROOT}/cmd/lib/env-load.sh" ]]; then
+ENV_LOADER="$(find_helper env-load.sh || true)"
+if [[ -z "$ENV_LOADER" ]]; then
   echo "ERROR: chybí cmd/lib/env-load.sh — instalace je neúplná, dotáhni repo (git pull)." >&2
+  echo "       V instalaci bez klonu ho stáhni vedle skriptu:" >&2
+  echo "       curl -O https://raw.githubusercontent.com/radekhulan/myucto/master/cmd/lib/env-load.sh" >&2
   exit 1
 fi
 # shellcheck source=lib/env-load.sh
-. "${PROJECT_ROOT}/cmd/lib/env-load.sh"
+. "$ENV_LOADER"
 dotenv_load ./.env
 
 # Detect mode z IMAGE běžícího app kontejneru (autoritativní — nezávisí na tom,
@@ -117,6 +138,8 @@ port_holder_status() {
 }
 
 # --- 1. fetch new code/image ---------------------------------------------
+target_image=""
+pin_compose=""
 if [[ "${MODE}" == "source" ]]; then
   if [[ -n "$(git status --porcelain)" ]]; then
     echo "WARN: working tree is dirty — local changes won't be pulled." >&2
@@ -128,8 +151,44 @@ if [[ "${MODE}" == "source" ]]; then
   echo "==> Rebuilding app image…"
   "${DC[@]}" build --pull app
 else
-  echo "==> Pulling latest image from registry…"
-  "${DC[@]}" pull app
+  requested_version="${MYINVOICE_TARGET_VERSION:-}"
+  if [[ "$requested_version" =~ ^v?[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]]; then
+    IMAGE_TAG_LIB="$(find_helper image-tag.sh || true)"
+    if [[ -z "$IMAGE_TAG_LIB" ]]; then
+      echo "ERROR: Chybí cmd/lib/image-tag.sh, dotáhni repo." >&2
+      echo "       V instalaci bez klonu ho stáhni vedle skriptu:" >&2
+      echo "       curl -O https://raw.githubusercontent.com/radekhulan/myucto/master/cmd/lib/image-tag.sh" >&2
+      exit 1
+    fi
+    # shellcheck source=lib/image-tag.sh
+    . "$IMAGE_TAG_LIB"
+    bump="$("${DC[@]}" config | image_tag_bump - "$requested_version")"
+    if [[ -n "$bump" ]]; then
+      if [[ -n "$COMPOSE_ARGS" ]]; then
+        pin_compose="${COMPOSE_ARGS#-f }"
+      elif [[ -z "${COMPOSE_FILE:-}" ]]; then
+        compose_files=()
+        for file in compose.yaml compose.yml docker-compose.yaml docker-compose.yml \
+          compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml; do
+          [[ ! -f "$file" ]] || compose_files+=("$file")
+        done
+        if [[ "${#compose_files[@]}" == 1 && "${compose_files[0]}" != *.override.* ]]; then
+          pin_compose="${compose_files[0]}"
+        fi
+      fi
+      if [[ -z "$pin_compose" || -L "$pin_compose" || "$(image_tag_bump "$pin_compose" "$requested_version")" != "$bump" ]]; then
+        echo "ERROR: Připnutý image služby app nelze jednoznačně změnit v souboru Compose. Nastav cílovou verzi ručně." >&2
+        exit 1
+      fi
+      read -r pinned_image target_image <<< "$bump"
+      echo "==> Připnutá verze ${pinned_image##*:} → cílová ${target_image##*:}"
+      docker pull "$target_image"
+    fi
+  fi
+  if [[ -z "$target_image" ]]; then
+    echo "==> Pulling latest image from registry…"
+    "${DC[@]}" pull app
+  fi
 fi
 
 # --- 1b. detect legacy 3-volume layout and auto-migrate (3.5.x → 3.6.0) --
@@ -169,7 +228,12 @@ if [[ "$has_old" == "true" ]] && [[ "$has_new" == "false" ]]; then
   echo "#  Staré volumes NEMAZÁM — po ověření je smaž ručně příkazy z výpisu."
   echo "############################################################"
   echo ""
-  bash "$PROJECT_ROOT/cmd/docker-migrate-volumes.sh"
+  if [[ ! -f "${SCRIPT_DIR}/docker-migrate-volumes.sh" ]]; then
+    echo "ERROR: Chybí docker-migrate-volumes.sh vedle tohoto skriptu." >&2
+    echo "       Stáhni ho: curl -O https://raw.githubusercontent.com/radekhulan/myucto/master/cmd/docker-migrate-volumes.sh" >&2
+    exit 1
+  fi
+  bash "${SCRIPT_DIR}/docker-migrate-volumes.sh"
   echo ""
 fi
 
@@ -237,6 +301,21 @@ done
 
 # App až po zdravé DB. Nový image → compose app tak jako tak rekreuje; s
 # --remove-orphans + auto-recovery níže je restart odolný proti kolizi portu/sítě.
+if [[ -n "$target_image" ]]; then
+  compose_before="$(cksum < "$pin_compose")"
+  compose_stage="$(mktemp "${pin_compose}.XXXXXX")"
+  trap 'rm -f -- "$compose_stage"' EXIT
+  cp -p -- "$pin_compose" "$compose_stage"
+  image_tag_write "$compose_stage" "$pinned_image" "$target_image"
+  resolved_image="$(docker compose -f "$compose_stage" config | image_tag_app_image -)"
+  if [[ "$resolved_image" != "$target_image" || "$(cksum < "$pin_compose")" != "$compose_before" ]]; then
+    echo "ERROR: Změnu připnuté verze služby app v $pin_compose se nepodařilo ověřit." >&2
+    exit 1
+  fi
+  mv -f -- "$compose_stage" "$pin_compose"
+  trap - EXIT
+  echo "    $pin_compose: $target_image"
+fi
 echo "==> Restarting app…"
 "${DC[@]}" up -d --remove-orphans app
 
@@ -264,6 +343,14 @@ for i in {1..90}; do
     exit 1
   fi
 done
+
+if [[ -n "$target_image" ]]; then
+  actual_version="$("${DC[@]}" exec -T app cat /var/www/html/VERSION)"
+  if [[ "$actual_version" != "${target_image##*:}" ]]; then
+    echo "ERROR: Služba app hlásí verzi '$actual_version', očekávána je '${target_image##*:}'." >&2
+    exit 1
+  fi
+fi
 
 # --- 3c. úklid osiřelých vrstev po updatu (bezpečné — jen dangling) -------
 echo "==> Úklid dangling image vrstev…"

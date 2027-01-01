@@ -61,35 +61,29 @@ final class FinancialStatementService
         private readonly Statement504Service $statements504,
         private readonly NetTurnoverProjection $turnover,
         private readonly InterimAccrualAdjustment $interimAccruals,
+        private readonly InterimInventoryAdjustment $interimInventory,
     ) {}
-
-    /**
-     * Zvolené řádky výnosů obchodního modelu pro daný výkaz: jen povolené volby a bez
-     * duplicit. Překryv rodičů a podřádků řeší projekce účetních zůstatků.
-     *
-     * @return list<string>
-     */
-    private function netTurnoverExtraRows(string $type, int $supplierId): array
-    {
-        return NetTurnoverPolicy::extraRows($type, $this->settings->getNetTurnoverExtraRows($supplierId)[$type] ?? []);
-    }
 
     /**
      * `$accrualSpread` = průběžné časové rozlišení mimo deník ({@see InterimAccrualAdjustment}).
      * Je to jen pohled pro průběžné výkazy: zapíná ho výhradně volba v Účetnictví → Výkazy,
      * podání, závěrka, DPPO ani kontroly ho nepředávají a počítají s deníkem tak, jak je.
+     * Totéž platí pro `$inventoryValuation` = průběžné ocenění zásob mimo deník
+     * ({@see InterimInventoryAdjustment}); obě volby jsou na sobě nezávislé.
      *
      * @param 'full'|'small'|'micro'|'auto' $scope
      * @return array<string,mixed> struktura dle spec §2.7
      */
-    public function balanceSheet(int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false): array
+    public function balanceSheet(int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false, bool $inventoryValuation = false): array
     {
         $context = $this->frameworkResolver->context($supplierId, $periodId, $asOf);
         if ($context['framework'] === 'cz_504') {
-            return $this->statements504->build('balance_sheet', $supplierId, $context, $this->scope504($supplierId, $periodId, $scope), $dimension)
-                + ['entity' => $this->loadEntity($supplierId)];
+            return $this->withLaterEntries(
+                $this->statements504->build('balance_sheet', $supplierId, $context, $this->scope504($supplierId, $periodId, $scope), $dimension),
+                $supplierId, $context['period'], (string) $context['as_of'],
+            ) + ['entity' => $this->loadEntity($supplierId)];
         }
-        $ctx = $this->buildStatement('balance_sheet', $supplierId, $periodId, $asOf, $scope, $dimension, $accrualSpread);
+        $ctx = $this->buildStatement('balance_sheet', $supplierId, $periodId, $asOf, $scope, $dimension, $accrualSpread, $inventoryValuation);
 
         // D1 (audit 2026-07, H8): §3a odst. 2 písm. b) vyhl. 500/2002 Sb. — zkrácená
         // rozvaha malé ÚJ obsahuje položky písmen a římských číslic (level ≤ 2) A NAVÍC
@@ -141,6 +135,10 @@ final class FinancialStatementService
         $profitFromBalances = $this->profitFromBalances($ctx['balances']);
         $mapped431 = $ctx['mapped']['P.A.V.']['gross'] ?? 0.0;
         $profitInBalanceSheet = round($this->netOf($ctx['values'], 'P.A.V.') - $mapped431, 2);
+        $difference = self::cents($assetsNet) - self::cents($liabilitiesTotal);
+        $matchesOpenResult = $difference !== 0 && $dimension === null && !$ctx['unmapped']
+            && ($ctx['prev_period']['status'] ?? null) === 'open'
+            && $difference === self::cents($ctx['previous_profit']);
 
         return [
             'statement_type' => 'balance_sheet',
@@ -160,14 +158,16 @@ final class FinancialStatementService
                 'assets_net'        => $assetsNet,
                 'liabilities_total' => $liabilitiesTotal,
                 'balanced'          => self::cents($assetsNet) === self::cents($liabilitiesTotal),
+                ...($matchesOpenResult ? ['open_previous_result' => $ctx['previous_profit']] : []),
                 'profit_current'    => $profitFromBalances,
                 'profit_matches'    => self::cents($profitInBalanceSheet) === self::cents($profitFromBalances),
                 'unmapped_accounts' => $ctx['unmapped'],
                 'negative_net_rows' => self::negativeNetRows($ctx['rows'], $ctx['values'], $ctx['values_prev']),
                 // null = firma souhrnné vykázání daní vůči FÚ nepoužívá; jinak započtená částka.
                 'tax_authority_offset' => $ctx['tax_offset'],
+                'later_entries'     => $this->laterEntries($supplierId, $ctx['period'], $ctx['as_of']),
             ],
-        ] + self::accrualSpreadOut($ctx);
+        ] + self::accrualSpreadOut($ctx) + self::inventoryValuationOut($ctx);
     }
 
     /**
@@ -241,9 +241,9 @@ final class FinancialStatementService
      * @param 'full'|'small'|'micro'|'auto' $scope
      * @return array<string,mixed>
      */
-    public function incomeStatementByFunction(int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false): array
+    public function incomeStatementByFunction(int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false, bool $inventoryValuation = false): array
     {
-        $out = $this->incomeStatementFor(self::TYPE_PURPOSE, $supplierId, $periodId, $asOf, $scope, $dimension, $accrualSpread);
+        $out = $this->incomeStatementFor(self::TYPE_PURPOSE, $supplierId, $periodId, $asOf, $scope, $dimension, $accrualSpread, $inventoryValuation);
 
         $unmapped = $out['checks']['unmapped_accounts'];
         if ($unmapped !== []) {
@@ -261,14 +261,14 @@ final class FinancialStatementService
     }
 
     /**
-     * `$accrualSpread` viz {@see balanceSheet()}.
+     * `$accrualSpread` a `$inventoryValuation` viz {@see balanceSheet()}.
      *
      * @param 'full'|'small'|'micro'|'auto' $scope
      * @return array<string,mixed> struktura dle spec §2.7
      */
-    public function incomeStatement(int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false): array
+    public function incomeStatement(int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false, bool $inventoryValuation = false): array
     {
-        return $this->incomeStatementFor('income_statement', $supplierId, $periodId, $asOf, $scope, $dimension, $accrualSpread);
+        return $this->incomeStatementFor('income_statement', $supplierId, $periodId, $asOf, $scope, $dimension, $accrualSpread, $inventoryValuation);
     }
 
     /**
@@ -279,14 +279,16 @@ final class FinancialStatementService
      * @param 'full'|'small'|'micro'|'auto' $scope
      * @return array<string,mixed>
      */
-    private function incomeStatementFor(string $type, int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false): array
+    private function incomeStatementFor(string $type, int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false, bool $inventoryValuation = false): array
     {
         $context = $this->frameworkResolver->context($supplierId, $periodId, $asOf);
         if ($context['framework'] === 'cz_504') {
-            return $this->statements504->build($type, $supplierId, $context, $this->scope504($supplierId, $periodId, $scope), $dimension)
-                + ['entity' => $this->loadEntity($supplierId)];
+            return $this->withLaterEntries(
+                $this->statements504->build($type, $supplierId, $context, $this->scope504($supplierId, $periodId, $scope), $dimension),
+                $supplierId, $context['period'], (string) $context['as_of'],
+            ) + ['entity' => $this->loadEntity($supplierId)];
         }
-        $ctx = $this->buildStatement($type, $supplierId, $periodId, $asOf, $scope, $dimension, $accrualSpread);
+        $ctx = $this->buildStatement($type, $supplierId, $periodId, $asOf, $scope, $dimension, $accrualSpread, $inventoryValuation);
 
         $rows = [];
         foreach ($ctx['rows'] as $r) {
@@ -326,8 +328,44 @@ final class FinancialStatementService
                 'net_turnover'   => $this->netOf($ctx['values'], 'OBRAT'),
                 'profit_matches' => self::cents($profitCurrent) === self::cents($profitFromBalances),
                 'unmapped_accounts' => $ctx['unmapped'],
+                'later_entries'  => $this->laterEntries($supplierId, $ctx['period'], $ctx['as_of']),
             ],
-        ] + self::accrualSpreadOut($ctx);
+        ] + self::accrualSpreadOut($ctx) + self::inventoryValuationOut($ctx);
+    }
+
+    /**
+     * Zaúčtované zápisy období s datem po dni výkazu, které výkaz nezahrnuje
+     * ({@see LedgerReportRepository::laterDatedEntries()}). Null, když výkaz končí
+     * koncem období nebo takové zápisy nejsou. Obrazovka výkazu je ukáže s nabídkou
+     * zobrazit výkaz ke konci období: bez toho se VZZ k dnešku tiše lišila od předvahy
+     * a hlavní knihy za celé období.
+     *
+     * @param array<string,mixed> $period
+     * @return array{entries:int, profit_entries:int, last_date:?string, profit_effect:float, period_ends_on:string}|null
+     */
+    private function laterEntries(int $supplierId, array $period, string $asOf): ?array
+    {
+        $endsOn = (string) $period['ends_on'];
+        if ($asOf >= $endsOn) {
+            return null;
+        }
+        $later = $this->ledger->laterDatedEntries($supplierId, $asOf, $endsOn);
+
+        return $later['entries'] === 0 ? null : $later + ['period_ends_on' => $endsOn];
+    }
+
+    /**
+     * Výkaz 504 dostane stejnou kontrolu pozdějších zápisů jako výkaz 500.
+     *
+     * @param array<string,mixed> $report
+     * @param array<string,mixed> $period
+     * @return array<string,mixed>
+     */
+    private function withLaterEntries(array $report, int $supplierId, array $period, string $asOf): array
+    {
+        $report['checks'] = (array) ($report['checks'] ?? []) + ['later_entries' => $this->laterEntries($supplierId, $period, $asOf)];
+
+        return $report;
     }
 
     /**
@@ -340,6 +378,86 @@ final class FinancialStatementService
     private static function accrualSpreadOut(array $ctx): array
     {
         return $ctx['accrual_spread'] === null ? [] : ['accrual_spread' => $ctx['accrual_spread']];
+    }
+
+    /**
+     * Souhrn průběžného ocenění zásob. Klíč `inventory_valuation` je ve výstupu u každé firmy,
+     * které se volba nabízí ({@see InterimInventoryAdjustment::offered()}), i s vypnutou volbou
+     * (`requested: false`), aby obrazovka věděla, že přepínač má ukázat.
+     *
+     * @param array<string,mixed> $ctx
+     * @return array<string,mixed>
+     */
+    private static function inventoryValuationOut(array $ctx): array
+    {
+        return $ctx['inventory_valuation'] === null ? [] : ['inventory_valuation' => $ctx['inventory_valuation']];
+    }
+
+    /**
+     * Úpravy průběžného ocenění zásob pro výkaz ({@see InterimInventoryAdjustment::compute()}),
+     * nebo null, když se volba firmě nenabízí, není zapnutá nebo ji výkaz neuplatní.
+     *
+     * @param array<string,mixed> $period
+     * @return array<string,mixed>|null
+     */
+    private function inventoryAdjustment(int $supplierId, array $period, string $asOf, bool $on): ?array
+    {
+        return $on && $this->interimInventory->offered($supplierId, $asOf) ? $this->interimInventory->compute($supplierId, $period, $asOf) : null;
+    }
+
+    /**
+     * Souhrn průběžného ocenění zásob pro výstup výkazu i pohledu po účtech. `status`:
+     * `off` = volba vypnutá, `dimension` = výkaz za hodnotu dimenze ji neuplatní, `applied`
+     * = úpravy jsou ve výkazu, `posted` = krok Zásoby za období už proběhl (nic se
+     * neupravuje), `unavailable` = ocenění zásob k datu není k dispozici (`reason`).
+     *
+     * @param array<string,mixed>|null $inventory výstup {@see InterimInventoryAdjustment::compute()}
+     * @return array<string,mixed>|null
+     */
+    private function inventoryValuationSummary(int $supplierId, string $asOf, bool $requested, bool $dimension, ?array $inventory): ?array
+    {
+        if (!$this->interimInventory->offered($supplierId, $asOf)) {
+            return null;
+        }
+        $status = match (true) {
+            !$requested => 'off',
+            $dimension => 'dimension',
+            default => (string) ($inventory['status'] ?? 'off'),
+        };
+        $out = [
+            'offered' => true,
+            'requested' => $requested,
+            'applied' => $status === 'applied',
+            'status' => $status,
+            'reason' => $inventory['reason'] ?? null,
+        ];
+        if ($inventory === null || $status === 'off' || $status === 'dimension') {
+            return $out;
+        }
+        return $out + [
+            'closing' => $inventory['closing'],
+            'booked' => $inventory['booked'],
+            'shortage' => $inventory['shortage'],
+            'surplus' => $inventory['surplus'],
+            'vh_effect' => $status === 'applied' ? $inventory['vh_effect'] : 0.0,
+        ] + (isset($inventory['valuation_method']) ? ['valuation_method' => $inventory['valuation_method']] : []);
+    }
+
+    /**
+     * Sloučí úpravy mimo deník (účet => MD − D) z průběžného rozlišení a ocenění zásob.
+     *
+     * @param array<string,float> ...$sets
+     * @return array<string,float>
+     */
+    private static function mergeDeltas(array ...$sets): array
+    {
+        $cents = [];
+        foreach ($sets as $set) {
+            foreach ($set as $code => $delta) {
+                $cents[(string) $code] = ($cents[(string) $code] ?? 0) + self::cents($delta);
+            }
+        }
+        return array_map(static fn (int $c): float => $c / 100, array_filter($cents, static fn (int $c): bool => $c !== 0));
     }
 
     /**
@@ -356,20 +474,37 @@ final class FinancialStatementService
      * zdaněním a po zdanění, nebo za ním. Účet mimo mapu jde do skupiny „nezařazené"
      * a VH ho zahrnuje, výkaz VZZ ho ale nemá, proto ho kontroly vypíšou.
      *
+     * S `$columns` přidá klíč `columns` ({@see StatementAccountColumns}). Je to jen pro
+     * obrazovku, XLSX a PDF: chce navíc dotaz na obraty měsíce, který souhrny nad více firmami
+     * neplatí. Rámec 504 má vlastní pohled a sloupce nemá.
+     *
+     * `$accrualSpread` = průběžné časové rozlišení a odpisy mimo deník ({@see InterimAccrualAdjustment}),
+     * stejné úpravy jako výkaz: přičtou se k obratům období (i měsíce dne výkazu) a ke konečným
+     * stavům dotčených listových účtů, jako by byly zaúčtované k datu výkazu. Řádky nesou
+     * úpravu v klíči `spread`, souhrn je v `accrual_spread`.
+     *
+     * `$inventoryValuation` = průběžné ocenění zásob mimo deník ({@see InterimInventoryAdjustment}),
+     * přičte se stejně (účty zásob a 501/504/583, 549, 648) a řádky ho nesou ve stejném klíči
+     * `spread`; souhrn je v `inventory_valuation`.
+     *
+     * @param array{hide_zero:bool, analytics:bool}|null $columns
      * @return array<string,mixed>
      */
-    public function accountView(int $supplierId, int $periodId, ?string $asOf, ?DimensionFilter $dimension = null): array
+    public function accountView(int $supplierId, int $periodId, ?string $asOf, ?DimensionFilter $dimension = null, ?array $columns = null, bool $accrualSpread = false, bool $inventoryValuation = false): array
     {
         $context = $this->frameworkResolver->context($supplierId, $periodId, $asOf);
         if ($context['framework'] === 'cz_504') {
-            return $this->statements504->accountView($supplierId, $context, $dimension) + ['entity' => $this->loadEntity($supplierId)];
+            return $this->withLaterEntries(
+                $this->statements504->accountView($supplierId, $context, $dimension),
+                $supplierId, $context['period'], (string) $context['as_of'],
+            ) + ['entity' => $this->loadEntity($supplierId)];
         }
         $period = $this->periods->findById($supplierId, $periodId);
         if ($period === null) {
             throw new ReportException('period_not_found', 'Účetní období #' . $periodId . ' neexistuje.', 404);
         }
         if ($asOf === null || $asOf === '') {
-            $asOf = min((string) $period['ends_on'], date('Y-m-d'));
+            $asOf = StatementDate::defaultFor($period);
         }
         $from = (string) $period['starts_on'];
 
@@ -384,6 +519,25 @@ final class FinancialStatementService
             $supplierId, $from, $asOf, $from, true,
             $dimension !== null ? ['dimension' => $dimension] : [], true,
         );
+        $spreadOn = $accrualSpread && $dimension === null;
+        $spread = $spreadOn ? $this->interimAccruals->compute($supplierId, $from, $asOf) : null;
+        $inventory = $this->inventoryAdjustment($supplierId, $period, $asOf, $inventoryValuation && $dimension === null);
+        $deltas = self::mergeDeltas($spread['deltas'] ?? [], $inventory['deltas'] ?? []);
+        $spreadById = [];
+        if ($deltas !== []) {
+            [$raw, $spreadById] = $this->applySpreadToTrialBalance($supplierId, $asOf, $raw, $deltas);
+        }
+        $inventorySummary = $this->inventoryValuationSummary($supplierId, $asOf, $inventoryValuation, $dimension !== null, $inventory);
+
+        $sectionOf = function (string $accountCode) use ($map, $sectionByRow): string {
+            foreach ($this->mapper->entriesFor($map, $accountCode, null) as $m) {
+                $section = $sectionByRow[(string) $m['row_code']] ?? null;
+                if ($section !== null) {
+                    return $section;
+                }
+            }
+            return 'unassigned';
+        };
 
         $balanceLeaves = [];
         $plLeaves = [];
@@ -403,18 +557,11 @@ final class FinancialStatementService
                 'synthetic_code' => (string) ($r['parent_code'] ?? $r['account_code']),
                 'synthetic_name' => (string) ($r['parent_name'] ?? $r['name']),
                 'delta'          => $delta,
-            ];
+            ] + (isset($r['spread']) ? ['spread' => self::cents($r['spread'])] : []);
             if (in_array($type, ['asset', 'liability', 'equity'], true)) {
                 $balanceLeaves[] = $leaf;
             } elseif ($type === 'revenue' || $type === 'expense') {
-                $section = null;
-                foreach ($this->mapper->entriesFor($map, $leaf['account_code'], null) as $m) {
-                    $section = $sectionByRow[(string) $m['row_code']] ?? null;
-                    if ($section !== null) {
-                        break;
-                    }
-                }
-                $leaf['section'] = $section ?? 'unassigned';
+                $leaf['section'] = $sectionOf($leaf['account_code']);
                 $plLeaves[] = $leaf;
             } elseif ($type === 'closing') {
                 $technicalCents += $delta;
@@ -501,8 +648,89 @@ final class FinancialStatementService
                 'profit_matches'     => $profitBalance === $profitLoss,
                 'technical_residual' => $money($technicalCents),
                 'unassigned_count'   => count($sections['unassigned']['expenses']) + count($sections['unassigned']['revenues']),
+                'later_entries'      => $this->laterEntries($supplierId, $period, $asOf),
             ],
-        ];
+        ] + ($columns === null ? [] : ['columns' => $this->accountColumns($supplierId, $raw, $sectionOf, $from, $asOf, $dimension, $columns, $spreadById)])
+          + ($accrualSpread ? ['accrual_spread' => self::accrualSpreadSummary($spreadOn, $spread, null)] : [])
+          + ($inventorySummary !== null ? ['inventory_valuation' => $inventorySummary] : []);
+    }
+
+    /**
+     * Dopad úprav průběžného rozlišení na výsledek hospodaření: výnosy − náklady úprav, tedy
+     * záporný součet MD − D výsledkových účtů (třídy 5 a 6).
+     *
+     * @param array<string,float> $deltas
+     */
+    public static function spreadProfitEffect(array $deltas): float
+    {
+        $cents = 0;
+        foreach ($deltas as $code => $delta) {
+            if (in_array(substr((string) $code, 0, 1), ['5', '6'], true)) {
+                $cents -= self::cents($delta);
+            }
+        }
+        return $cents / 100;
+    }
+
+    /**
+     * Přičte úpravy průběžného rozlišení (účet => MD − D) k obratům období řádků předvahy
+     * s analytikami. Účet bez pohybu se doplní z osnovy platné k `asOf`. Účet, který osnova
+     * nezná, je chyba: úprava by z pohledu tiše vypadla a rozvaha by nebilancovala.
+     *
+     * @param list<array<string,mixed>> $raw
+     * @param array<string,float> $deltas
+     * @return array{0:list<array<string,mixed>>, 1:array<int,float>} řádky, úprava podle id účtu
+     */
+    private function applySpreadToTrialBalance(int $supplierId, string $asOf, array $raw, array $deltas): array
+    {
+        $byCode = [];
+        foreach ($raw as $i => $r) {
+            $byCode[(string) $r['account_code']] = $i;
+        }
+        $missing = array_values(array_filter(array_map('strval', array_keys($deltas)), static fn (string $c): bool => !isset($byCode[$c])));
+        foreach ($this->ledger->trialBalanceAccounts($supplierId, $asOf, $missing) as $r) {
+            $byCode[(string) $r['account_code']] = count($raw);
+            $raw[] = $r + ['ps_md' => 0.0, 'ps_d' => 0.0, 'to_md' => 0.0, 'to_d' => 0.0, 'to_count' => 0];
+        }
+        $byId = [];
+        foreach ($deltas as $code => $delta) {
+            $i = $byCode[(string) $code] ?? null;
+            if ($i === null) {
+                throw new ReportException('accrual_account_missing', 'Účet ' . $code . ' z průběžné úpravy výkazu (časové rozlišení, odpisy, ocenění zásob) není v účtové osnově firmy.');
+            }
+            $delta = round((float) $delta, 2);
+            if ($delta > 0) {
+                $raw[$i]['to_md'] = round((float) $raw[$i]['to_md'] + $delta, 2);
+            } else {
+                $raw[$i]['to_d'] = round((float) $raw[$i]['to_d'] - $delta, 2);
+            }
+            $raw[$i]['spread'] = round((float) ($raw[$i]['spread'] ?? 0.0) + $delta, 2);
+            $byId[(int) $raw[$i]['id']] = $raw[$i]['spread'];
+        }
+        usort($raw, static fn (array $a, array $b): int => strcmp((string) $a['account_code'], (string) $b['account_code']));
+        return [$raw, $byId];
+    }
+
+    /**
+     * @param list<array<string,mixed>> $raw
+     * @param callable(string):string $sectionOf
+     * @param array{hide_zero:bool, analytics:bool} $options
+     * @return array<string,mixed>
+     */
+    private function accountColumns(int $supplierId, array $raw, callable $sectionOf, string $from, string $asOf, ?DimensionFilter $dimension, array $options, array $spreadById = []): array
+    {
+        // Období nemusí začínat prvním dnem měsíce, obrat měsíce pak jde od jeho začátku.
+        $monthFrom = max(substr($asOf, 0, 7) . '-01', $from);
+        $monthRows = $this->ledger->monthlyTurnovers(
+            $supplierId, $monthFrom, $asOf, true, $dimension !== null ? ['dimension' => $dimension] : [], true,
+        );
+        // Úprava průběžného rozlišení patří k datu výkazu, tedy i do obratu jeho měsíce.
+        foreach ($spreadById as $accountId => $delta) {
+            $monthRows[] = ['account_id' => $accountId, 'month' => substr($asOf, 0, 7), 'md' => max(0.0, $delta), 'd' => max(0.0, -$delta)];
+        }
+        return StatementAccountColumns::build($raw, $monthRows, $sectionOf, self::ACCOUNT_VIEW_SECTIONS, $options + [
+            'from' => $from, 'month_from' => $monthFrom, 'as_of' => $asOf,
+        ]);
     }
 
     /** Skupiny výsledkových účtů pohledu po účtech, v pořadí výsledovky. */
@@ -576,7 +804,10 @@ final class FinancialStatementService
                 'name'         => $leaf['name'],
                 'md'           => $md / 100,
                 'd'            => $d / 100,
-            ];
+            ] + (isset($leaf['spread']) ? ['spread' => $leaf['spread'] / 100] : []);
+            if (isset($leaf['spread'])) {
+                $out[$key]['spread'] = (($out[$key]['spread'] ?? 0) + $leaf['spread']);
+            }
         }
         ksort($out, SORT_STRING);
         return array_values(array_map(static function (array $s): array {
@@ -585,6 +816,9 @@ final class FinancialStatementService
             }
             $s['md'] /= 100;
             $s['d'] /= 100;
+            if (isset($s['spread'])) {
+                $s['spread'] /= 100;
+            }
             return $s;
         }, $out));
     }
@@ -595,14 +829,14 @@ final class FinancialStatementService
      * @param 'balance_sheet'|'income_statement'|'income_statement_purpose' $type
      * @return array<string,mixed>
      */
-    private function buildStatement(string $type, int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false): array
+    private function buildStatement(string $type, int $supplierId, int $periodId, ?string $asOf, string $scope, ?DimensionFilter $dimension = null, bool $accrualSpread = false, bool $inventoryValuation = false): array
     {
         $period = $this->periods->findById($supplierId, $periodId);
         if ($period === null) {
             throw new ReportException('period_not_found', 'Účetní období #' . $periodId . ' neexistuje.', 404);
         }
         if ($asOf === null || $asOf === '') {
-            $asOf = min((string) $period['ends_on'], date('Y-m-d'));
+            $asOf = StatementDate::defaultFor($period);
         }
 
         $version = $this->definitions->findVersion($type, $asOf);
@@ -624,12 +858,16 @@ final class FinancialStatementService
             unset($mapping);
         }
         $splitCodes = $this->mapper->noCompensationPrefixes($map);
-        $analyticPrefixes = $this->mapper->analyticPrefixes($map);
+        $turnoverExtra = $type === 'balance_sheet' ? [] : $this->settings->getNetTurnoverExtraRows($supplierId);
+        $analyticPrefixes = [...$this->mapper->analyticPrefixes($map), ...NetTurnoverPolicy::analytics($turnoverExtra, $period['starts_on'])];
 
         // Průběžné časové rozlišení mimo deník (volba výkazu). Výkaz za hodnotu dimenze ho
         // nepoužije: úprava se počítá za celé doklady, ne za díl řádků s hodnotou dimenze.
         $spreadOn = $accrualSpread && $dimension === null;
         $spread = $spreadOn ? $this->interimAccruals->compute($supplierId, (string) $period['starts_on'], $asOf) : null;
+        // Průběžné ocenění zásob mimo deník (volba výkazu), ze stejného důvodu jen bez dimenze.
+        $inventoryOn = $inventoryValuation && $dimension === null;
+        $inventory = $this->inventoryAdjustment($supplierId, $period, $asOf, $inventoryOn);
 
         $balances = $this->ledger->syntheticBalances(
             $supplierId,
@@ -639,7 +877,7 @@ final class FinancialStatementService
             $analyticPrefixes,
             $dimension,
             null,
-            $spread['deltas'] ?? [],
+            self::mergeDeltas($spread['deltas'] ?? [], $inventory['deltas'] ?? []),
         );
         $mapped   = $this->mapper->map($rows, $map, $balances);
         // § 58 odst. 2 vyhl.: souhrnné vykázání daňových pohledávek a závazků vůči FÚ, jen na
@@ -657,9 +895,9 @@ final class FinancialStatementService
             $map,
             $balances,
             $type === 'balance_sheet' ? ['asset', 'liability', 'equity'] : ['revenue', 'expense'],
+            $rows,
         );
         $startsOn = (string) $period['starts_on'];
-        $turnoverExtra = $this->netTurnoverExtraRows($type, $supplierId);
         $values   = $this->computeValues($rows, $mapped, $balances, $type, $startsOn, $turnoverExtra, $map);
 
         // R13: minulé období stejným během k ends_on předchozího období, stejná verze.
@@ -681,15 +919,18 @@ final class FinancialStatementService
             $spreadPrev = $spreadOn
                 ? $this->interimAccruals->compute($supplierId, (string) $prevPeriod['starts_on'], (string) $prevPeriod['ends_on'])
                 : null;
+            // Zásoby minulého období stejně k jeho konci; rok s provedeným krokem Zásoby
+            // (nebo uzavřený) se nemění.
+            $inventoryPrev = $this->inventoryAdjustment($supplierId, $prevPeriod, (string) $prevPeriod['ends_on'], $inventoryOn);
             $balancesPrev = $this->ledger->syntheticBalances(
                 $supplierId,
                 (string) $prevPeriod['ends_on'],
                 (string) $prevPeriod['starts_on'],
                 $prevSplitCodes,
-                $this->mapper->analyticPrefixes($prevMap),
+                [...$this->mapper->analyticPrefixes($prevMap), ...NetTurnoverPolicy::analytics($turnoverExtra, $prevPeriod['starts_on'])],
                 $dimension,
                 null,
-                $spreadPrev['deltas'] ?? [],
+                self::mergeDeltas($spreadPrev['deltas'] ?? [], $inventoryPrev['deltas'] ?? []),
             );
             $mappedPrev = $this->mapper->map($rows, $prevMap, $balancesPrev);
             if ($comparativeFromPriorYear ? $offsetIn((int) $prevPeriod['fiscal_year']) : $taxOffsetOn) {
@@ -741,6 +982,7 @@ final class FinancialStatementService
         return [
             'period'      => $period,
             'prev_period' => $prevPeriod,
+            'previous_profit' => $type === 'balance_sheet' && isset($balancesPrev) ? $this->profitFromBalances($balancesPrev) : null,
             'version'     => $version,
             'as_of'       => $asOf,
             'scope'       => $resolvedScope,
@@ -752,18 +994,39 @@ final class FinancialStatementService
             'values'      => $values,
             'values_prev' => $valuesPrev,
             'tax_offset'  => $taxOffsetOn ? $taxOffset : null,
-            'accrual_spread' => !$accrualSpread ? null : [
-                'applied' => $spreadOn,
-                // Důvod, proč se volba neuplatnila (výkaz za hodnotu dimenze).
-                'skipped_reason' => $spreadOn ? null : 'dimension',
-                'prepaid_expense' => $spread['prepaid_expense'] ?? 0.0,
-                'deferred_revenue' => $spread['deferred_revenue'] ?? 0.0,
-                'documents' => $spread['documents'] ?? 0,
-                'prev' => $spreadPrev === null ? null : [
-                    'prepaid_expense' => $spreadPrev['prepaid_expense'],
-                    'deferred_revenue' => $spreadPrev['deferred_revenue'],
-                    'documents' => $spreadPrev['documents'],
-                ],
+            'accrual_spread' => !$accrualSpread ? null : self::accrualSpreadSummary($spreadOn, $spread, $spreadPrev),
+            'inventory_valuation' => $this->inventoryValuationSummary($supplierId, $asOf, $inventoryValuation, $dimension !== null, $inventory),
+        ];
+    }
+
+    /**
+     * Souhrn průběžného rozlišení pro výstup výkazu i pohledu po účtech. `vh_effect` = o kolik
+     * úpravy mění výsledek hospodaření (Σ úprav rozvahových účtů, MD − D).
+     *
+     * @param array<string,mixed>|null $spread výstup {@see InterimAccrualAdjustment::compute()}
+     * @param array<string,mixed>|null $prev totéž k ends_on minulého období
+     * @return array<string,mixed>
+     */
+    private static function accrualSpreadSummary(bool $applied, ?array $spread, ?array $prev): array
+    {
+        return [
+            'applied' => $applied,
+            // Důvod, proč se volba neuplatnila (výkaz za hodnotu dimenze).
+            'skipped_reason' => $applied ? null : 'dimension',
+            'prepaid_expense' => $spread['prepaid_expense'] ?? 0.0,
+            'deferred_revenue' => $spread['deferred_revenue'] ?? 0.0,
+            'documents' => $spread['documents'] ?? 0,
+            'depreciation' => $spread['depreciation'] ?? 0.0,
+            'depreciation_assets' => $spread['depreciation_assets'] ?? 0,
+            'accrual_agenda' => $spread['accrual_agenda'] ?? 0.0,
+            'vh_effect' => self::spreadProfitEffect($spread['deltas'] ?? []),
+            'later_dated' => $spread['later_dated'] ?? ['deferred_revenue' => 0.0, 'prepaid_expense' => 0.0, 'depreciation' => 0.0, 'entries' => 0],
+            'prev' => $prev === null ? null : [
+                'prepaid_expense' => $prev['prepaid_expense'],
+                'deferred_revenue' => $prev['deferred_revenue'],
+                'documents' => $prev['documents'],
+                'depreciation' => $prev['depreciation'],
+                'depreciation_assets' => $prev['depreciation_assets'],
             ],
         ];
     }
@@ -793,7 +1056,7 @@ final class FinancialStatementService
         }
 
         $turnover = $type === 'balance_sheet' ? 0.0 : $this->turnover->project(
-            $rows, $map, $balances, $type, $periodStartsOn, $turnoverExtra,
+            $rows, $map, $balances, $type, $periodStartsOn, $turnoverExtra[$type] ?? [], $turnoverExtra['accounts'] ?? [],
         )['amount'];
         $memo = [];
         $resolve = null;
@@ -801,7 +1064,7 @@ final class FinancialStatementService
             $v = $resolve($code);
             return round($v['gross'] - $v['correction'], 2);
         };
-        $resolve = function (string $code) use (&$resolve, &$memo, $byCode, $children, $mapped, $balances, $type, $net, $periodStartsOn, $turnoverExtra, $turnover): array {
+        $resolve = function (string $code) use (&$resolve, &$memo, $byCode, $children, $mapped, $balances, $type, $net, $turnover): array {
             if (isset($memo[$code])) {
                 return $memo[$code];
             }

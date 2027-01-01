@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
+vi.mock('@/composables/useSessionAwarePolling', () => ({ useSessionAwarePolling: vi.fn() }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: 1 }) }))
+
 const m = vi.hoisted(() => ({
   employerSettings: vi.fn(),
   profile: vi.fn(),
@@ -29,6 +32,8 @@ const m = vi.hoisted(() => ({
   closeJmhzTransportAttempt: vi.fn(),
   jmhzExternalSubmissions: vi.fn(() => Promise.resolve({ environment: 'production', items: [] })),
   routeParams: {} as Record<string, string>,
+  routeQuery: {} as Record<string, string>,
+  routeHash: '',
   testAllowed: true,
   routerReplace: vi.fn(),
 }))
@@ -38,7 +43,8 @@ const m = vi.hoisted(() => ({
 // exporty (RouterLink).
 vi.mock('vue-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('vue-router')>()),
-  useRoute: () => ({ name: 'payroll-submissions', params: m.routeParams, query: {} }),
+  RouterLink: { name: 'RouterLink', props: ['to'], template: '<a><slot /></a>' },
+  useRoute: () => ({ name: 'payroll-submissions', params: m.routeParams, query: m.routeQuery, hash: m.routeHash }),
   useRouter: () => ({ replace: m.routerReplace }),
 }))
 
@@ -155,6 +161,7 @@ function setup() {
   })
   m.profile.mockResolvedValue({
     suggested_tax_office_workplace_code: null,
+    supplemental_preparation_available: true,
     profile: {
       supplier_id: 1,
       social_enterprise: false,
@@ -308,6 +315,11 @@ function setup() {
     },
   }))
   m.prepareHealthOverview.mockResolvedValue({
+    supplier_id: 1,
+    environment: 'production',
+    agenda_code: 'PPZ_2026',
+    period: '2026-08',
+    revision_id: 18,
     submission_id: 31,
     artifact_id: 51,
     pdf_artifact_id: 52,
@@ -512,8 +524,52 @@ describe('PayrollSubmissions', () => {
     // předat dalšímu testu.
     sessionStorage.clear()
     m.routeParams = {}
+    m.routeQuery = {}
+    m.routeHash = ''
     m.testAllowed = true
     setup()
+  })
+
+  it('odkaz z karty vztahu odkryje výběr události HOZ i při sbalených podrobnostech', async () => {
+    m.routeParams = { tab: 'health' }
+    m.routeQuery = { period: '2027-01', hoz: '1', employment: '5', kind: 'employment_start', insurer: '111' }
+    const wrapper = mount(PayrollSubmissions, {
+      global: { stubs: { PayrollHealthNotificationPanel: true, PayrollSubmissionOverviewPanel: true, RouterLink: true } },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-test="submissions-details-health"]').attributes('open')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('formát příloh pro pojišťovny otevře viditelné tlačítko přímo na záložce', async () => {
+    m.routeParams = { tab: 'health' }
+    const wrapper = mount(PayrollSubmissions, {
+      global: { stubs: { PayrollHealthNotificationPanel: true, PayrollHealthFormatDialog: true, PayrollSubmissionOverviewPanel: true, RouterLink: true } },
+    })
+    await flushPromises()
+    const button = wrapper.get('[data-test="health-formats-open"]')
+    expect(button.element.closest('details')).toBeNull()
+    expect(wrapper.find('payroll-health-format-dialog-stub').exists()).toBe(false)
+    await button.trigger('click')
+    expect(wrapper.find('payroll-health-format-dialog-stub').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('lets transport history own its own filters and loads REGZEL only on that tab', async () => {
+    m.routeParams = { tab: 'transport' }
+    const wrapper = mount(PayrollSubmissions, { global: { stubs: { PayrollTransportHistoryPanel: true, RouterLink: true } } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="submissions-period-bar"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="submissions-refresh-regzel"]').exists()).toBe(false)
+    expect(m.profile).not.toHaveBeenCalled()
+    expect(m.monthlyChecklist).not.toHaveBeenCalled()
+
+    await clickTab(wrapper, 'regzel')
+    expect(m.profile).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-test="submissions-refresh-regzel"]').trigger('click')
+    await flushPromises()
+    expect(m.profile).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
   })
 
   /*
@@ -544,7 +600,7 @@ describe('PayrollSubmissions', () => {
    * a účetní ji nenašla. Viditelné jsou záložky každého měsíce, mimořádná
    * podání mají vlastní nabídku a „Další" drží jen správu.
    */
-  it('ukáže měsíční rutinu jako hlavní záložky, mimořádná podání a správu v nabídkách', async () => {
+  it('ukáže měsíční rutinu i přihlášky zaměstnanců přímo a občasná podání v jedné nabídce', async () => {
     const wrapper = mount(PayrollSubmissions)
     await flushPromises()
 
@@ -555,30 +611,26 @@ describe('PayrollSubmissions', () => {
       'payroll.submissions.tabs.monthly',
       'payroll.submissions.tabs.jmhz',
       'payroll.submissions.tabs.health',
-      'payroll.submissions.tabs.tax_statements',
+      'payroll.submissions.tabs.registration_a1',
       'payroll.submissions.tabs.queue',
       'payroll.submissions.tabs.transport',
     ])
     const groups = nav.findAll(':scope > div > button[aria-haspopup]').map(button => button.text())
-    expect(groups[0]).toContain('payroll.submissions.tabs_extraordinary')
-    expect(groups[1]).toContain('payroll.submissions.tabs_more')
-    const extraordinary = wrapper.get('[data-test="submissions-extraordinary-menu"]')
-      .findAll('[role="tab"]').map(tab => tab.text())
-    expect(extraordinary).toEqual([
-      'payroll.submissions.tabs.statutory',
-      'payroll.submissions.tabs.regzel',
-      'payroll.submissions.tabs.registration_completion',
-      'payroll.submissions.tabs.discount_intents',
-      'payroll.submissions.tabs.sickness',
-      'payroll.submissions.tabs.eldp',
-      'payroll.submissions.tabs.other',
-    ])
+    expect(groups).toEqual(['payroll.submissions.tabs_more'])
     const more = wrapper.get('[data-test="submissions-more-menu"]')
       .findAll('[role="tab"]').map(tab => tab.text())
     expect(more).toEqual([
+      'payroll.submissions.tabs.sickness',
+      'payroll.submissions.tabs.registration_completion',
+      'payroll.submissions.tabs.regzel',
+      'payroll.submissions.tabs.discount_intents',
+      'payroll.submissions.tabs.eldp',
+      'payroll.submissions.tabs.tax_statements',
+      'payroll.submissions.tabs.other',
       'payroll.submissions.tabs.inbox',
       'payroll.submissions.tabs.certificate',
     ])
+    expect(wrapper.get('[data-test="submissions-open-statutory"]').text()).toBe('payroll.submissions.tabs.statutory')
   })
 
   /* Jedno období pro celou stránku: návrh serveru, v adrese, sdílené záložkami. */
@@ -595,7 +647,7 @@ describe('PayrollSubmissions', () => {
     await flushPromises()
 
     expect((wrapper.get('[data-test="submissions-period"]').element as HTMLInputElement).value).toBe('2026-05')
-    expect(m.routerReplace).toHaveBeenCalledWith({ query: { period: '2026-05' } })
+    expect(m.routerReplace).toHaveBeenCalledWith({ query: { period: '2026-05', submission: undefined } })
     await clickTab(wrapper, 'health')
     expect(m.monthlyChecklist).toHaveBeenLastCalledWith('production', '2026-05')
   })
@@ -624,6 +676,44 @@ describe('PayrollSubmissions', () => {
     expect(card.find('[data-test="monthly-checklist-panel"]').exists()).toBe(true)
   })
 
+  it('odkaz na zmrazené JMHZ rozbalí podrobnosti a předá ID podání', async () => {
+    m.routeParams = { tab: 'jmhz' }
+    m.routeQuery = { period: '2026-04', environment: 'test', submission: '15' }
+    const wrapper = mount(PayrollSubmissions, {
+      global: {
+        directives: { 'column-labels': {} },
+        stubs: { PayrollSubmissionOverviewPanel: { name: 'PayrollSubmissionOverviewPanel', props: ['submissionId', 'period', 'environment'], template: '<div />' } },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-test="submissions-details-jmhz"]').attributes('open')).toBeDefined()
+    const panel = wrapper.findComponent({ name: 'PayrollSubmissionOverviewPanel' })
+    expect(panel.props('submissionId')).toBe(15)
+    expect(panel.props('period')).toBe('2026-04')
+    expect(panel.props('environment')).toBe('test')
+  })
+
+  it('odkaz na podklady JMHZ otevře i u staré adresy správnou záložku a vybraný měsíc', async () => {
+    m.routeQuery = { period: '2026-04' }
+    m.routeHash = '#jmhz-ordinary-evidence'
+    const wrapper = mount(PayrollSubmissions, {
+      global: {
+        stubs: { PayrollSubmissionOverviewPanel: {
+          name: 'PayrollSubmissionOverviewPanel',
+          props: ['period', 'focusOrdinaryEvidence'],
+          template: '<div />',
+        } },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text())
+      .toContain('payroll.submissions.tabs.jmhz')
+    expect(wrapper.get('[data-test="submissions-details-jmhz"]').attributes('open')).toBeDefined()
+    expect(wrapper.getComponent({ name: 'PayrollSubmissionOverviewPanel' }).props())
+      .toMatchObject({ period: '2026-04', focusOrdinaryEvidence: true })
+  })
+
   it('oddělí test a produkci, používá standardní záložky a SearchableSelect', async () => {
     const wrapper = mount(PayrollSubmissions)
     await flushPromises()
@@ -637,9 +727,11 @@ describe('PayrollSubmissions', () => {
     // Čtrnáctá je Dohlášení údajů (REGZEC A3) za zaměstnance přihlášené přes ONZ.
     // Patnáctá je roční vyúčtování daně (DPZVD6/DPSVD2), které se podává do EPO
     // a mezi daňová přiznání nepatří.
+    // Šestnáctá jsou přihlášky k podání (REGZEC A1) připravované hromadně.
     const tabs = wrapper.findAll('[role="tab"]')
     expect(tabs).toHaveLength(15)
-    expect(tabs.some(tab => tab.text().includes('payroll.submissions.tabs.statutory'))).toBe(true)
+    expect(tabs.some(tab => tab.text().includes('payroll.submissions.tabs.registration_a1'))).toBe(true)
+    expect(wrapper.find('[data-test="submissions-open-statutory"]').exists()).toBe(true)
     expect(tabs.some(tab => tab.text().includes('payroll.submissions.tabs.registration_completion'))).toBe(true)
     await clickTab(wrapper, 'regzel')
     await flushPromises()
@@ -821,6 +913,56 @@ describe('PayrollSubmissions', () => {
     )
   })
 
+  it('po ukončení REGZELDOPL nabídne ZREZAM a ponechá stažení archivního XML', async () => {
+    m.profile.mockResolvedValue({ profile: null, supplemental_preparation_available: false })
+    const snapshot = {
+      id: 9,
+      environment: 'production',
+      office_id: 42,
+      xsd_version: '1.2',
+      created_at: '2026-12-29 12:00:00',
+      xml_byte_size: 123,
+    }
+    m.snapshots.mockResolvedValue({ items: [snapshot], total: 1 })
+
+    const wrapper = mount(PayrollSubmissions)
+    await flushPromises()
+    await clickTab(wrapper, 'regzel')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="regzel-successor"]').attributes('href'))
+      .toBe('https://eportal.cssz.gov.cz/tiskopis-zrezam')
+    expect(wrapper.find('[data-test="regzel-prepare"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="submissions-period-bar"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('payroll.regzel.prepare.profile_required')
+
+    await wrapper.get('article button').trigger('click')
+    expect(m.download).toHaveBeenCalledWith(snapshot)
+
+    await wrapper.get('[data-test="regzel-environment"] [data-test="environment-switch-test"]').trigger('click')
+    await flushPromises()
+    expect(m.snapshots).toHaveBeenLastCalledWith('test', { limit: 25, offset: 0 })
+    expect(m.prepare).not.toHaveBeenCalled()
+  })
+
+  it('přepne už otevřený formulář na ZREZAM, když mezitím nastane termín ukončení', async () => {
+    m.prepare.mockRejectedValue({
+      isAxiosError: true,
+      response: { data: { error: { code: 'regzel_supplemental_discontinued' } } },
+    })
+
+    const wrapper = mount(PayrollSubmissions)
+    await flushPromises()
+    await clickTab(wrapper, 'regzel')
+    await flushPromises()
+    expect(wrapper.find('[data-test="regzel-successor"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="regzel-prepare"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="regzel-prepare"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="regzel-successor"]').exists()).toBe(true)
+  })
+
   /**
    * Tohle je důkaz, o který se opírá `health_insurer_export: available = true`
    * v {@see \MyInvoice\Service\Payroll\SupportMatrix}: účetní se k oznamovací
@@ -890,6 +1032,40 @@ describe('PayrollSubmissions', () => {
     expect(m.downloadJmhzPreview).toHaveBeenCalledWith(
       expect.objectContaining({ revision_id: 18, workflow_status: 'preview_only' }),
     )
+  })
+
+  it('PVPOJ náhled sčítá vyměřovací základ ze všech bloků § 5a', async () => {
+    const original = m.jmhzPreview.getMockImplementation()
+    m.jmhzPreview.mockImplementation(async (revisionId: number, officeId?: number | null) => {
+      const preview = await original!(revisionId, officeId)
+      return {
+        ...preview,
+        pvpoj: {
+          ...preview.pvpoj,
+          pojistne: {
+            zakladZamestnavateleA: 10_000,
+            pojistneZamestnavateleA: 2_480,
+            zakladZamestnavateleC: 7_000,
+            pojistneZamestnavateleC: 1_946,
+            pojistneZamestnavateleCelkem: 4_426,
+            pojistneZamestnance: 1_207,
+            pojistneCelkem: 5_633,
+          },
+        },
+      }
+    })
+    const wrapper = mount(PayrollSubmissions)
+    await flushPromises()
+
+    await clickTab(wrapper, 'jmhz')
+    await flushPromises()
+
+    const expected = new Intl.NumberFormat('cs-CZ', {
+      style: 'currency',
+      currency: 'CZK',
+      maximumFractionDigits: 0,
+    }).format(17_000)
+    expect(wrapper.get('[data-test="jmhz-pvpoj-previews"] article dl').text()).toContain(expected)
   })
 
   it('stará immutable ordinary evidence vede účetní k nové revizi, ne k editaci vztahu', async () => {

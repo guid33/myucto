@@ -154,6 +154,16 @@ final class PayrollPersonCreateValidatorTest extends TestCase
         self::assertSame('40.00', $result['employment']['terms']['weekly_hours']);
     }
 
+    public function testAgreementSupportsExplicitlyUnspecifiedWeeklyHoursWithoutChangingLegacyOmission(): void
+    {
+        $input = ['relation_type' => 'dpp', 'fixed_term_end_on' => '2026-12-31'] + self::baseInput();
+        $validator = self::validator();
+        $terms = $validator->validate(['weekly_hours' => null] + $input)['employment']['terms'];
+        self::assertNull($terms['weekly_hours']);
+        self::assertSame('2026-12-31', $terms['fixed_term_end_on']);
+        self::assertSame('40.00', $validator->validate($input)['employment']['terms']['weekly_hours']);
+    }
+
     /**
      * Pojišťovna je nepovinná — bez ní musí zakládání fungovat dál (zpětná
      * kompatibilita s klienty, které o poli nevědí).
@@ -243,6 +253,22 @@ final class PayrollPersonCreateValidatorTest extends TestCase
 
         self::assertSame('900412/1236', $result['birth_number']);
         self::assertArrayNotHasKey('birth_number', $result['employee']);
+    }
+
+    /**
+     * Osoba založená s rodným číslem dostane i datum narození z něj (import
+     * docházky agentury s DPP zakládal osoby s `birth_date = NULL`). Zadané
+     * datum má přednost.
+     */
+    public function testBirthDateIsDerivedFromBirthNumberWhenMissing(): void
+    {
+        $derived = self::validator()->validate(['birth_number' => '9004121236'] + self::baseInput());
+        self::assertSame('1990-04-12', $derived['employee']['birth_date']);
+
+        $female = self::validator()->validate(['birth_number' => '0155120009'] + self::baseInput());
+        self::assertSame('2001-05-12', $female['employee']['birth_date']);
+
+        self::assertNull(self::validator()->validate(self::baseInput())['employee']['birth_date']);
     }
 
     public function testBirthNumberStaysOptional(): void

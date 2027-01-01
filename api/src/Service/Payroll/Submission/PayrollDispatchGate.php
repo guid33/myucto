@@ -20,6 +20,25 @@ namespace MyInvoice\Service\Payroll\Submission;
  */
 final class PayrollDispatchGate
 {
+    /** @param array<string,mixed> $row */
+    public static function coversVrepIsdsOutbox(array $row): bool
+    {
+        if (($row['channel'] ?? null) !== 'isds' || ($row['artifact_kind'] ?? null) !== 'payroll_submission') {
+            return false;
+        }
+        return self::allowsVrepAndIsds((string) $row['agenda_code']);
+    }
+
+    public static function allowsVrepAndIsds(string $agendaCode): bool
+    {
+        $capability = (new PayrollDispatchCapabilityCatalog())->forAgenda($agendaCode);
+        $modes = [$capability->mode, $capability->alternateMode];
+
+        return in_array(PayrollDispatchCapabilityCatalog::MODE_ISDS_PAYROLL, $modes, true)
+            && (in_array(PayrollDispatchCapabilityCatalog::MODE_VREP_JMHZ, $modes, true)
+                || in_array(PayrollDispatchCapabilityCatalog::MODE_VREP_CSSZ_FORM, $modes, true));
+    }
+
     /**
      * @param array<string,mixed> $row řádek z
      *        {@see \MyInvoice\Repository\Payroll\PayrollSubmissionQueueRepository}
@@ -38,6 +57,12 @@ final class PayrollDispatchGate
         //    může přijít, nebo taky ne (ČSSZ zprávu převezme a zpracovat ji
         //    odmítne), a rozhodnout o tom umí jen člověk, který ji vidí.
         $status = (string) ($row['submission_status'] ?? '');
+        if ($status === 'rejected') {
+            return 'Úřad podání nepřijal, důvod je na záložce Odesláno.'
+                . ' Opravte, co vytkl, a připravte podání znovu. Je-li obsah'
+                . ' správně (chyba byla třeba v certifikátu), stačí pokus'
+                . ' zahodit a podat znovu.';
+        }
         if (in_array(
             $status,
             PayrollSubmissionStateMachine::REOPENABLE_STATUSES,
@@ -51,8 +76,8 @@ final class PayrollDispatchGate
         // 2. Nezmrazené podání. Je to jediný důvod, se kterým může uživatel
         //    rovnou něco udělat.
         if ($status !== 'ready') {
-            return 'Podání zatím není zmrazené k odeslání. Dokončete jeho'
-                . ' přípravu v příslušné agendě; teprve zmrazené podání se dá'
+            return 'Podání zatím není uzamčené k odeslání. Dokončete jeho'
+                . ' přípravu v příslušné agendě; teprve uzamčené podání se dá'
                 . ' odeslat.';
         }
 
@@ -62,17 +87,8 @@ final class PayrollDispatchGate
         }
 
         // 4. Kanál umíme, ale ne v tomhle prostředí.
-        if ($capability->productionOnly && $environment !== 'production') {
-            return 'Datová schránka příjemce je doložená jen pro ostré'
-                . ' prostředí, takže v testovacím prostředí tohle podání'
-                . ' odeslat nejde.';
-        }
-
-        if ($capability->testEnvironmentOnly && $environment !== 'test') {
-            return 'Odeslání přes VREP je u téhle agendy zatím ověřené jen'
-                . ' v testovacím prostředí ČSSZ, takže ho aplikace do ostrého'
-                . ' prostředí neodešle. Připravené XML stáhněte a podejte ho'
-                . ' obvyklou cestou.';
+        if (($environmentReason = self::environmentReason($capability, $environment)) !== null) {
+            return $environmentReason;
         }
 
         // 5. Už se odesílalo.
@@ -83,7 +99,7 @@ final class PayrollDispatchGate
         if (is_array($attempt) && !self::attemptAllowsRetry($attempt)) {
             return sprintf(
                 'Podání už bylo odesláno (pokus č. %d, stav „%s"). Znovu se'
-                    . ' neodesílá — u úřadu by vzniklo jako duplicita. Jak'
+                    . ' neodesílá; u úřadu by vzniklo jako duplicita. Jak'
                     . ' dopadlo, uvidíte ve stavu odeslání.',
                 (int) ($attempt['attempt_no'] ?? 0),
                 (string) ($attempt['status'] ?? ''),
@@ -110,9 +126,30 @@ final class PayrollDispatchGate
         if ($blockingIssues > 0) {
             return sprintf(
                 'Podání má %d nevyřešených chyb, které brání odeslání.'
-                    . ' Opravte je v jeho agendě a podání zmrazte znovu.',
+                    . ' Opravte je v jeho agendě a podání uzamkněte znovu.',
                 $blockingIssues,
             );
+        }
+
+        return null;
+    }
+
+    /** Kanál aplikace umí, ale ve zvoleném prostředí jím odeslat nejde. */
+    public static function environmentReason(
+        PayrollDispatchCapability $capability,
+        string $environment,
+    ): ?string {
+        if ($capability->productionOnly && $environment !== 'production') {
+            return 'Datová schránka příjemce je doložená jen pro ostré'
+                . ' prostředí, takže v testovacím prostředí tohle podání'
+                . ' odeslat nejde.';
+        }
+
+        if ($capability->testEnvironmentOnly && $environment !== 'test') {
+            return 'Odeslání přes VREP je u téhle agendy zatím ověřené jen'
+                . ' v testovacím prostředí ČSSZ, takže ho aplikace do ostrého'
+                . ' prostředí neodešle. Připravené XML stáhněte a podejte ho'
+                . ' obvyklou cestou.';
         }
 
         return null;
@@ -224,7 +261,9 @@ final class PayrollDispatchGate
      * Důvodů, proč úřad podání nepřijme, je víc, než kolik jich umíme spolehlivě
      * rozpoznat z protokolu — proto o opakování nerozhoduje automatika podle textu
      * odpovědi, ale člověk, který ten text vidí. Zahození se zapisuje do auditní
-     * stopy a pokus zůstává v ledgeru; nezmizí, jen přestane blokovat.
+     * stopy a pokus zůstává v ledgeru; nezmizí, jen přestane blokovat. Pokus,
+     * který byl v tu chvíli už uzavřený (dotažený protokol, vzdaný automatikou),
+     * se nepřepisuje a nese místo toho `released_at`.
      *
      * Všechny ostatní stavy (včetně `failed` PO odeslání a `expired`, které vzdala
      * automatika) dál blokují: tam se pořád neví, co úřad přijal.
@@ -239,6 +278,9 @@ final class PayrollDispatchGate
      */
     public static function attemptAllowsRetry(array $attempt): bool
     {
+        if (($attempt['released_at'] ?? null) !== null) {
+            return true;
+        }
         $status = (string) ($attempt['status'] ?? '');
         if ($status === 'failed' && ($attempt['sent_at'] ?? null) === null) {
             return true;
@@ -250,5 +292,19 @@ final class PayrollDispatchGate
                 [self::ABANDONED_ERROR_CODE, self::RETRY_CONFIRMED_ERROR_CODE],
                 true,
             );
+    }
+
+    /**
+     * Zůstal po pokusu u úřadu doklad, kvůli kterému podání nejde zrušit a
+     * sestavit znovu? Neodeslaný ani vědomě zahozený pokus nic takového
+     * nedrží. Potvrzené opakování ano: posílá se stejný GUID právě proto, že
+     * původní zpráva u úřadu být může.
+     *
+     * @param array<string,mixed> $attempt
+     */
+    public static function attemptBlocksWithdrawal(array $attempt): bool
+    {
+        return !self::attemptAllowsRetry($attempt)
+            || ($attempt['error_code'] ?? null) === self::RETRY_CONFIRMED_ERROR_CODE;
     }
 }

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Jmhz;
 
+use MyInvoice\Service\Payroll\Component\PayrollComponentDefaults;
+
 /**
  * JEDINÉ pravidlo „co je se zařazením mzdové složky do JMHZ špatně".
  *
@@ -45,9 +47,22 @@ final class JmhzComponentSourceRule
      * Dřív chybějící zařazení hlásilo `component_jmhz_mapping_missing` a každé
      * skončení s odstupným zablokovalo hlášení za poslední měsíc, přičemž
      * katalog cílů správný atribut ani nenabízel.
+     *
+     * Totéž platí pro zdaněnou (nadlimitní) cestovní náhradu, kterou pokyny
+     * k 10328 jmenují výslovně („Nezahrnují se … cestovní náhrady“). Katalog
+     * cílů pro ni nenabízí nic než kolonky mzdy, příplatků a náhrad mzdy,
+     * takže účetní musela vybrat kolonku, do které plnění nepatří.
+     *
+     * Bezplatné užívání služebního vozidla k soukromým účelům (§ 6 odst. 6
+     * ZDP) sem NEPATŘÍ: pokyny ho mezi vyloučenými plněními nejmenují
+     * a 10328 zahrnuje i „plnění peněžité hodnoty (naturální mzda)“. Zda jde
+     * o naturální mzdu, nebo o plnění bez charakteru mzdy, je výklad, který
+     * aplikace za účetní neudělá: složka proto zařazení vyžaduje jako každá
+     * jiná a účetní ji zařadí (typicky přímo na úhrn 10328).
      */
     private const TAXED_KINDS_OUTSIDE_WAGE_BREAKDOWN = [
         'severance',
+        'travel_reimbursement',
     ];
 
     /**
@@ -59,6 +74,7 @@ final class JmhzComponentSourceRule
         mixed $treatment,
         mixed $taxTreatment,
         mixed $componentKind,
+        mixed $componentCode = null,
     ): bool {
         if ($treatment !== 'included') {
             return false;
@@ -68,7 +84,8 @@ final class JmhzComponentSourceRule
         }
 
         return $taxTreatment === 'included'
-            && in_array($componentKind, self::TAXED_KINDS_OUTSIDE_WAGE_BREAKDOWN, true);
+            && (in_array($componentKind, self::TAXED_KINDS_OUTSIDE_WAGE_BREAKDOWN, true)
+                || ($componentKind === 'other' && $componentCode === PayrollComponentDefaults::INJURY_INCOME_LOSS));
     }
 
     /**
@@ -86,6 +103,7 @@ final class JmhzComponentSourceRule
         ?array $mapping,
         mixed $taxTreatment = null,
         mixed $componentKind = null,
+        mixed $componentCode = null,
     ): ?string {
         if ($treatment === 'manual_review') {
             return 'component_jmhz_manual_review';
@@ -102,7 +120,7 @@ final class JmhzComponentSourceRule
              * jen s druhy benefitů, pro které detailní atribut neexistuje.
              */
             if ($mapping === null
-                && self::belongsOutsideWageBreakdown($treatment, $taxTreatment, $componentKind)
+                && self::belongsOutsideWageBreakdown($treatment, $taxTreatment, $componentKind, $componentCode)
             ) {
                 return null;
             }

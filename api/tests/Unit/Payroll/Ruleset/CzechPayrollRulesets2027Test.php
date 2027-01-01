@@ -64,6 +64,33 @@ final class CzechPayrollRulesets2027Test extends TestCase
     /** @return iterable<string, array{0:string, 1:string, 2:int}> */
     public static function moneyParameters(): iterable
     {
+        yield 'stravování za směnu' => ['income_tax', 'benefit_exemption.meal.per_shift', 13_440];
+        foreach ([
+            'fuel.average_price.diesel_per_litre' => 4_490,
+            'fuel.average_price.electricity_per_kwh' => 650,
+            'fuel.average_price.petrol_95_per_litre' => 3_970,
+            'fuel.average_price.petrol_98_per_litre' => 4_330,
+            'meal_allowance.band_1.minimum' => 16_200,
+            'meal_allowance.band_1.tax_exempt_maximum' => 19_200,
+            'meal_allowance.band_2.minimum' => 24_500,
+            'meal_allowance.band_2.tax_exempt_maximum' => 29_600,
+            'meal_allowance.band_3.minimum' => 38_500,
+            'meal_allowance.band_3.tax_exempt_maximum' => 46_000,
+            'vehicle.basic_compensation.car_per_km' => 600,
+            'vehicle.basic_compensation.single_track_per_km' => 160,
+        ] as $key => $expected) {
+            yield $key => ['travel_allowances', $key, $expected];
+        }
+        foreach ([
+            'energy_flat.monthly' => 230_000,
+            'fully_attachable.threshold.monthly' => 3_284_064,
+            'life_minimum.monthly' => 550_000,
+            'normative_rent.monthly' => 862_032,
+            'protected_amount.calculation_base.monthly' => 1_642_032,
+            'protected_amount.debtor_base.monthly' => 1_477_829,
+        ] as $key => $expected) {
+            yield $key => ['enforcement_deductions', $key, $expected];
+        }
         yield 'hranice 23 % zálohy = 3 × 51 663' =>
             ['income_tax', 'advance.high_threshold.monthly', 15_498_900];
         yield 'měsíční příjem pro bonus = polovina min. mzdy dolů' =>
@@ -273,16 +300,26 @@ final class CzechPayrollRulesets2027Test extends TestCase
         $outlook = PayrollRulesetYearOutlook::forProvider($provider, new \DateTimeImmutable('2026-10-28'));
         self::assertSame(2027, $outlook[0]['year']);
         self::assertTrue($outlook[0]['covered']);
-        self::assertSame('ok', $outlook[0]['severity']);
+        self::assertSame([], $outlook[0]['missing_domains']);
         self::assertSame(2028, $outlook[1]['year']);
         self::assertFalse($outlook[1]['covered']);
     }
 
-    /**
-     * Nedoložené domény 2027 se NEDOPLŇUJÍ hodnotami roku 2026: cestovní
-     * náhrady (vyhláška pro rok 2027 nevyšla), nezabavitelné částky a lhůty,
-     * číselníky a podání JMHZ selžou na chybějícím rulesetu.
-     */
+    public function testYear2027IncludesTravelDeductionsAndMeals(): void
+    {
+        $provider = CzechPayrollRulesets::provider();
+        $outlook = PayrollRulesetYearOutlook::forProvider($provider, new \DateTimeImmutable('2026-12-27'));
+        self::assertSame(['codebooks', 'submissions'], $outlook[0]['missing_agenda_domains']);
+        self::assertSame([], $outlook[0]['pending_parameters']);
+
+        // Rok 2026 má všechny agendy i hodnoty: žádná mezera.
+        self::assertSame([], PayrollRulesetYearOutlook::agendaGaps($provider, 2026));
+        self::assertSame([], PayrollRulesetYearOutlook::pendingParameters($provider, 2026));
+        // Nepokrytý rok 2028 mezery agend nehlásí, chybí mu celá sada.
+        self::assertSame([], $outlook[1]['missing_agenda_domains']);
+        self::assertSame([], $outlook[1]['pending_parameters']);
+    }
+
     /**
      * Lhůta JMHZ za období 2027 (§ 7 odst. 1 z. č. 323/2025 Sb.): od 1. do 20.
      * dne následujícího měsíce, konec posunutý na nejbližší pracovní den.
@@ -306,8 +343,6 @@ final class CzechPayrollRulesets2027Test extends TestCase
     {
         $provider = CzechPayrollRulesets::provider();
         foreach ([
-            PayrollRulesetDomain::TravelAllowances,
-            PayrollRulesetDomain::EnforcementDeductions,
             PayrollRulesetDomain::Codebooks,
             PayrollRulesetDomain::Submissions,
         ] as $domain) {
@@ -320,27 +355,12 @@ final class CzechPayrollRulesets2027Test extends TestCase
         }
     }
 
-    /**
-     * Stravenkový paušál (70 % stravného 2027) a starý volnočasový koš (od 2027
-     * zrušený limit) jsou ruční posouzení: výpočet osvobození fail-closed
-     * selže, místo aby použil číslo roku 2026.
-     */
-    public function testUndocumentedBenefitLimitsFailClosed(): void
+    public function testMealLimitFollowsTravelDecreeOfEachYear(): void
     {
-        $version = CzechPayrollRulesets::provider()->forDate(PayrollRulesetDomain::IncomeTax, '2027-06-15');
-        foreach (['benefit_exemption.meal.per_shift', 'benefit_exemption.non_cash_leisure.yearly'] as $key) {
-            self::assertSame(PayrollRulesetCapability::ManualReview, $version->parameters[$key]->capability, $key);
-            self::assertStringContainsString('K OVĚŘENÍ', (string) $version->parameters[$key]->value, $key);
-            self::assertNotNull(PayrollRuleParameterCatalog::manualReview('income_tax', $key), $key);
-        }
-
         $baskets = new PayrollBenefitBasketService(CzechPayrollRulesets::provider());
-        try {
-            $baskets->limitMinor(PayrollBenefitExemptionBasket::MealPerShift, '2027-03-01', 10);
-            self::fail('Stravenkový paušál nesmí mít pro rok 2027 limit, dokud nevyjde vyhláška.');
-        } catch (PayrollRulesetException) {
-            self::addToAssertionCount(1);
-        }
+        self::assertSame(129_500, $baskets->limitMinor(PayrollBenefitExemptionBasket::MealPerShift, '2026-12-31', 10));
+        self::assertSame(134_400, $baskets->limitMinor(PayrollBenefitExemptionBasket::MealPerShift, '2027-01-01', 10));
+
         // Volnočasový koš je od 2027 ze zákona bez limitu (§ 6 odst. 9 písm. d) bod 2
         // ve znění zák. č. 180/2026 Sb.) – starý parametr se už nečte.
         self::assertNull($baskets->limitMinor(PayrollBenefitExemptionBasket::NonCashLeisure, '2027-03-01', 10));
@@ -349,6 +369,45 @@ final class CzechPayrollRulesets2027Test extends TestCase
             self::AVERAGE_WAGE_MINOR,
             $baskets->limitMinor(PayrollBenefitExemptionBasket::NonCashHealth, '2027-03-01'),
         );
+    }
+
+    /**
+     * § 6 odst. 9 písm. d) ZDP ve znění zák. č. 180/2026 Sb.: bod 2 (sport,
+     * kultura, vzdělávací a předškolní zařízení) od 1. 1. 2027 bez číselného
+     * limitu, bod 3 (rekreace a zájezd) do 20 000 Kč za zdaňovací období.
+     * Sada to musí říct hodnotou, ne ručním posouzením, a výpočet se podle
+     * toho musí chovat.
+     */
+    public function testLeisureBasketOf2027IsUnlimitedAndRecreationCapped(): void
+    {
+        $version = CzechPayrollRulesets::provider()->forDate(PayrollRulesetDomain::IncomeTax, '2027-06-15');
+        $leisure = $version->parameters['benefit_exemption.non_cash_leisure.yearly'];
+        self::assertSame(PayrollRulesetCapability::Supported, $leisure->capability);
+        self::assertSame(PayrollBenefitExemptionBasket::UNLIMITED_RULESET_VALUE, $leisure->value);
+        self::assertSame('bez číselného limitu', PayrollRuleParameterCatalog::valueLabel($leisure->value));
+
+        // Hodnota v sadě a zákonné pravidlo v kódu se nesmí rozejít v žádném ročníku.
+        $provider = CzechPayrollRulesets::provider();
+        foreach ([2025, 2026, 2027] as $year) {
+            $value = $provider->forDate(PayrollRulesetDomain::IncomeTax, "{$year}-12-31")
+                ->parameters['benefit_exemption.non_cash_leisure.yearly']->value;
+            self::assertSame(
+                PayrollBenefitExemptionBasket::NonCashLeisure->isUnlimited($year),
+                $value === PayrollBenefitExemptionBasket::UNLIMITED_RULESET_VALUE,
+                (string) $year,
+            );
+        }
+
+        $baskets = new PayrollBenefitBasketService($provider);
+        $leisureSplit = $baskets->split(PayrollBenefitExemptionBasket::NonCashLeisure, '2027-03-01', 0, 5_000_000);
+        self::assertNull($leisureSplit->limitMinor);
+        self::assertSame(5_000_000, $leisureSplit->exemptMinor);
+        self::assertSame(0, $leisureSplit->taxableMinor);
+
+        $recreationSplit = $baskets->split(PayrollBenefitExemptionBasket::Recreation, '2027-03-01', 0, 2_500_000);
+        self::assertSame(2_000_000, $recreationSplit->limitMinor);
+        self::assertSame(2_000_000, $recreationSplit->exemptMinor);
+        self::assertSame(500_000, $recreationSplit->taxableMinor);
     }
 
     /**
@@ -389,8 +448,16 @@ final class CzechPayrollRulesets2027Test extends TestCase
     {
         foreach (CzechPayrollRulesets2027::provider()->versions() as $version) {
             foreach ($version->sources as $source) {
-                self::assertStringStartsWith('https://www.zakonyprolidi.cz/cs/', $source->url, $source->id);
-                self::assertSame(CzechPayrollRulesets2027::RETRIEVED_ON, $source->retrievedOn, $source->id);
+                if ($source->id === 'msp-2027') {
+                    self::assertSame('https://msp.gov.cz/web/msp/nezabaviteln%C3%A1-%C4%8D%C3%A1stka', $source->url);
+                } else {
+                    self::assertStringStartsWith('https://www.zakonyprolidi.cz/cs/', $source->url, $source->id);
+                }
+                $updated = $source->id === 'sb-2026-301' || in_array($version->domain, [
+                    PayrollRulesetDomain::TravelAllowances,
+                    PayrollRulesetDomain::EnforcementDeductions,
+                ], true);
+                self::assertSame($updated ? '2026-12-27' : CzechPayrollRulesets2027::RETRIEVED_ON, $source->retrievedOn, $source->id);
             }
         }
     }

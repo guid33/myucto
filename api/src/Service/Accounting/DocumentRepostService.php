@@ -7,10 +7,18 @@ namespace MyInvoice\Service\Accounting;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Repository\CashDocumentRepository;
+use MyInvoice\Repository\CashRegisterRepository;
 use MyInvoice\Repository\ChartOfAccountsRepository;
+use MyInvoice\Repository\InternalDocumentRepository;
+use MyInvoice\Repository\TaxSubmissionRepository;
 use MyInvoice\Repository\JournalEntryRepository;
+use MyInvoice\Repository\DimensionAssignmentRepository;
 use MyInvoice\Service\Accounting\Bank\BankPostingService;
+use MyInvoice\Service\Accounting\EntryForm\EntryFormService;
+use MyInvoice\Service\Accounting\Pair\JournalPairInvariant;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Vat\FiledVatPeriodLookup;
 
 /**
  * Přeúčtování zaúčtovaného dokladu — opravená kontace místo té, která v deníku už je.
@@ -50,7 +58,8 @@ final class DocumentRepostService
     public const STRATEGY_BLOCKED = 'blocked';
 
     /** Zdroje, které přeúčtování umí. Mzdy schválně chybí — {@see PostingService::reverse()}. */
-    public const SOURCES = ['invoice', 'purchase_invoice', 'bank'];
+    public const SOURCES = ['invoice', 'purchase_invoice', 'bank', 'internal_document', 'cash'];
+    public const IN_PLACE_SOURCES = ['internal_document', 'cash'];
 
     public function __construct(
         private readonly Connection $db,
@@ -60,6 +69,7 @@ final class DocumentRepostService
         private readonly ChartOfAccountsRepository $accounts,
         private readonly ActivityLogger $activity,
         private readonly BankPostingService $bankPosting,
+        private readonly EntryFormService $entryForms,
     ) {}
 
     /**
@@ -70,7 +80,7 @@ final class DocumentRepostService
      * data vrací `tax_neutral_available`: pokud oprava bude jen přesunem mezi účty, zápis
      * se přepíše na místě. S řádky (potvrzení) už je rozhodnutí definitivní.
      *
-     * @param 'invoice'|'purchase_invoice'|'bank' $sourceType
+     * @param 'invoice'|'purchase_invoice'|'bank'|'internal_document'|'cash' $sourceType
      * @param list<array{account_code:string, side:string, amount:float}>|null $lines opravené řádky
      *
      * @return array{entry_id:int, entry_date:string, document_no:?string, description:?string,
@@ -84,6 +94,10 @@ final class DocumentRepostService
      */
     public function plan(int $supplierId, string $sourceType, int $docId, ?array $lines = null): array
     {
+        if (in_array($sourceType, self::IN_PLACE_SOURCES, true)) {
+            return $this->planInPlace($supplierId, $sourceType, $docId);
+        }
+
         $groups = new DocumentPostingGroup($this->db);
         $members = $groups->active($supplierId, $sourceType, $docId, $this->db->pdo()->inTransaction());
         $entry = $members[0] ?? ($this->db->pdo()->inTransaction()
@@ -179,7 +193,7 @@ final class DocumentRepostService
      * nezapíše. Dialog podle něj ukáže, jestli se zápis přepíše na místě, nebo proč
      * je potřeba storno. Bez něj by se o tom rozhodovalo až po potvrzení.
      *
-     * @param 'invoice'|'purchase_invoice'|'bank' $sourceType
+     * @param 'invoice'|'purchase_invoice'|'bank'|'internal_document'|'cash' $sourceType
      * @param list<array{account_code:string, side:string, amount:float}> $lines
      *
      * @return array<string,mixed> totéž co {@see plan()}
@@ -190,7 +204,159 @@ final class DocumentRepostService
             $lines = $this->bankPosting->prepareRepostLines($supplierId, $docId, $lines);
         }
 
-        return $this->plan($supplierId, $sourceType, $docId, $lines);
+        $plan = $this->plan($supplierId, $sourceType, $docId, $lines);
+        if ($sourceType === 'cash' && $plan['strategy'] === self::STRATEGY_REPLACE) {
+            $this->assertCashLines($plan['lines'], $this->posting->previewLines($supplierId, $lines, $plan['target_date']));
+        }
+        $targetDate = $plan['target_date'];
+        if ($targetDate !== null && array_filter($lines, static fn (array $line): bool => isset($line['pair_no'])) !== []
+            && !$this->entryForms->formAt($supplierId, $targetDate)->isSingle()
+        ) {
+            throw new PostingException(JournalPairInvariant::COMPOSITE_FORM, JournalPairInvariant::message(JournalPairInvariant::COMPOSITE_FORM));
+        }
+        return $plan;
+    }
+
+    private function planInPlace(int $supplierId, string $sourceType, int $docId): array
+    {
+        $currentRead = $this->db->pdo()->inTransaction();
+        if ($sourceType === 'cash') {
+            $cash = new CashDocumentRepository($this->db);
+            $document = $currentRead ? $cash->lockForPost($supplierId, $docId) : $cash->find($supplierId, $docId);
+        } else {
+            $document = (new InternalDocumentRepository($this->db))->find($supplierId, $docId, $currentRead);
+        }
+
+        if ($document === null) {
+            throw new PostingException('not_found', 'Doklad nebyl nalezen.', 404);
+        }
+        if ($document['journal_entry_id'] === null) {
+            throw new PostingException('entry_not_found', 'Doklad nemá účetní zápis, který lze přeúčtovat.', 409);
+        }
+        $entryId = (int) $document['journal_entry_id'];
+        $entry = $currentRead ? $this->journal->findForUpdate($entryId, $supplierId) : $this->journal->find($entryId, $supplierId);
+        if ($entry === null || $entry['posted_at'] === null) {
+            throw new PostingException('entry_not_found', 'Doklad nemá účetní zápis, který lze přeúčtovat.', 409);
+        }
+
+        $date = (string) $entry['entry_date'];
+        $period = $currentRead
+            ? $this->periods->findForUpdate((int) $entry['period_id'], $supplierId)
+            : $this->periods->findById($supplierId, (int) $entry['period_id']);
+        $lockedUntil = $this->lockedUntil($supplierId);
+        $reversed = $document['status'] !== 'posted' || $entry['reversed_by'] !== null;
+        $reason = match (true) {
+            $reversed => 'entry_reversed',
+            ($period['status'] ?? null) !== 'open' || in_array($entry['source_type'], ['opening', 'closing'], true) => 'period_not_open',
+            self::locked($date, $lockedUntil) => 'date_locked',
+            ($document['kind'] ?? null) === 'offset' || $entry['source_type'] === 'offset'
+                || $this->belongsToOffset($supplierId, $entryId, $sourceType === 'internal_document' ? $docId : null) => 'repost_offset',
+            $sourceType === 'cash' && $document['vat_mode'] === 'vat'
+                && self::locked((string) ($document['tax_date'] ?? $document['issue_date']), $lockedUntil) => 'date_locked',
+            $sourceType === 'cash' && $document['vat_mode'] === 'vat'
+                && (new FiledVatPeriodLookup(new TaxSubmissionRepository($this->db)))->describe(
+                    $supplierId, (string) ($document['tax_date'] ?? $document['issue_date']), includeOss: false, currentRead: $currentRead,
+                ) !== null => 'repost_vat_filed',
+            ($sourceType === 'cash' && ($entry['source_type'] !== 'cash' || $entry['source_id'] !== $docId))
+                || ($sourceType === 'internal_document' && ($entry['source_type'] !== 'manual' || $entry['source_id'] !== null)) => 'repost_managed_entry',
+            default => null,
+        };
+
+        $lines = $this->snapshotLines($supplierId, $date, $entry['lines']);
+        if ($sourceType === 'cash') {
+            $register = (new CashRegisterRepository($this->db))->find($supplierId, (int) $document['register_id']);
+            $vat = $this->posting->vatPostingCodes($supplierId, $document['doc_type'] === 'in' ? 'output' : 'input');
+            $protected = array_merge([$register['account_code'] ?? null, $vat['common']], array_values($vat['rates']));
+            foreach ($lines as &$line) {
+                $line['account_locked'] = self::cashAccountLocked($line['account_code'], $protected);
+            }
+            unset($line);
+        }
+
+        return [
+            'entry_id' => $entryId,
+            'entry_date' => $date,
+            'document_no' => $entry['document_no'],
+            'description' => $entry['description'],
+            'period_status' => $period['status'] ?? null,
+            'locked_until' => $lockedUntil,
+            'already_reversed' => $reversed,
+            'lines' => $lines,
+            'posting_entries' => [['id' => $entryId, 'entry_date' => $date, 'row_version' => (int) $entry['row_version']]],
+            'posting_form' => $this->entryForms->formAt($supplierId, $date, $currentRead)->value,
+            'strategy' => $reason === null ? self::STRATEGY_REPLACE : self::STRATEGY_BLOCKED,
+            'reason_code' => $reason,
+            'needs_reversal' => false,
+            'target_date' => $reason === null ? $date : null,
+            'date_shifted' => false,
+            'tax_neutral_available' => false,
+            'tax_neutral_violation' => null,
+        ];
+    }
+
+    private function belongsToOffset(int $supplierId, int $entryId, ?int $internalId): bool
+    {
+        $pdo = $this->db->pdo();
+        $lock = $pdo->inTransaction() ? ' FOR UPDATE' : '';
+        $offset = $pdo->prepare(
+            "SELECT 1 FROM offset_agreements WHERE supplier_id = ? AND journal_entry_id = ? AND status = 'confirmed' LIMIT 1" . $lock
+        );
+        $offset->execute([$supplierId, $entryId]);
+        if ($offset->fetchColumn() !== false) {
+            return true;
+        }
+        if ($internalId === null) {
+            return false;
+        }
+        $allocation = $pdo->prepare(
+            'SELECT 1 FROM other_item_allocations WHERE supplier_id = ? AND internal_document_id = ? LIMIT 1' . $lock
+        );
+        $allocation->execute([$supplierId, $internalId]);
+        return $allocation->fetchColumn() !== false;
+    }
+
+    private static function cashAccountLocked(?string $code, array $protected): bool
+    {
+        return $code === null || in_array($code, $protected, true) || in_array(substr($code, 0, 3), ['211', '343', '349'], true);
+    }
+
+    private function assertCashLines(array $old, array $new): void
+    {
+        $protected = array_column(array_filter($old, static fn (array $line): bool => $line['account_locked']), 'account_code');
+        if (count($old) !== count($new)) {
+            throw new PostingException('repost_cash_lines_fixed', 'Přeúčtováním pokladního dokladu nelze přidávat ani odebírat řádky.', 422);
+        }
+        foreach ($new as $i => $line) {
+            $before = $old[$i];
+            if ($before['side'] !== $line['side']
+                || (bool) $before['is_red_storno'] !== (bool) ($line['is_red_storno'] ?? false)
+                || JournalLineAmount::cents($before['amount']) !== JournalLineAmount::cents($line['amount'])) {
+                throw new PostingException('repost_cash_lines_fixed', 'Přeúčtováním pokladního dokladu nelze měnit částky ani strany MD a Dal.', 422);
+            }
+            if ($before['account_code'] !== $line['account_code']
+                && ($before['account_locked'] || self::cashAccountLocked($line['account_code'], $protected))) {
+                throw new PostingException('repost_cash_account_fixed', 'Účet pokladny a účty DPH nelze přeúčtováním změnit.', 422);
+            }
+        }
+    }
+
+    private function snapshotLines(int $supplierId, string $date, array $lines): array
+    {
+        $currentRead = $this->db->pdo()->inTransaction();
+        $accounts = $this->accounts->idToAccountMap($supplierId, $date, $currentRead);
+        $assignments = new DimensionAssignmentRepository($this->db);
+        $lineIds = array_column($lines, 'id');
+        $dimensions = $assignments->lineDimensions($supplierId, $lineIds, $currentRead);
+        $splits = $assignments->lineSplits($supplierId, $lineIds, $currentRead);
+        return array_map(static function (array $line) use ($accounts, $dimensions, $splits): array {
+            $account = $accounts[(int) $line['account_id']] ?? [];
+            return $line + [
+                'account_code' => $account['code'] ?? null,
+                'account_name' => $account['name'] ?? null,
+                'dimensions' => $dimensions[(int) $line['id']] ?? [],
+                'dimension_splits' => $splits[(int) $line['id']] ?? [],
+            ];
+        }, $lines);
     }
 
     /**
@@ -303,7 +469,7 @@ final class DocumentRepostService
      * který automatika opravdu vytvořila, a přeúčtování je ruční zásah účetní
      * ({@see PostingOriginService} ho z activity_logu pozná a provenienci přebije).
      *
-     * @param 'invoice'|'purchase_invoice'|'bank' $sourceType
+     * @param 'invoice'|'purchase_invoice'|'bank'|'internal_document'|'cash' $sourceType
      * @param list<array{account_code:string, side:'debit'|'credit', amount:float}> $lines
      * @param array<string,mixed> $meta audit kontext (user_id, ip, user_agent) + description
      *
@@ -319,15 +485,16 @@ final class DocumentRepostService
         array $lines,
         array $meta,
         bool $confirmDateShift = false,
+        ?callable $saveDimensions = null,
     ): array {
         return TransactionFailure::retrying($this->db->pdo(),
             fn (): array => (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->transaction(
-                fn (): array => $this->repostOnce($supplierId, $sourceType, $docId, $lines, $meta, $confirmDateShift),
+                fn (): array => $this->repostOnce($supplierId, $sourceType, $docId, $lines, $meta, $confirmDateShift, $saveDimensions),
             ),
         );
     }
 
-    private function repostOnce(int $supplierId, string $sourceType, int $docId, array $lines, array $meta, bool $confirmDateShift): array
+    private function repostOnce(int $supplierId, string $sourceType, int $docId, array $lines, array $meta, bool $confirmDateShift, ?callable $saveDimensions): array
     {
         (new \MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard($this->db))->lockPeriods($supplierId);
         // Bankovní invarianty se ověřují UVNITŘ transakce a PŘED stornem: jinak by
@@ -351,17 +518,33 @@ final class DocumentRepostService
             }
         }
 
+        if (in_array($sourceType, self::IN_PLACE_SOURCES, true)) {
+            return $this->repostInPlace($supplierId, $sourceType, $docId, $lines, $meta, $plan, $saveDimensions);
+        }
+
         if ($plan['strategy'] === self::STRATEGY_BLOCKED) {
             throw new PostingException(
                 $plan['reason_code'] === 'date_locked' ? 'date_locked' : 'period_not_open',
                 $plan['reason_code'] === 'date_locked'
                     ? 'Účetnictví je zamčené k ' . (string) $plan['locked_until']
-                        . ' včetně dneška — opravu není kam zapsat. Posuň zámek v nastavení účetnictví (jen admin).'
+                        . ' včetně dneška — opravu není kam zapsat. Posuň zámek v nastavení účetnictví (smí správce nebo role s právem posunout zámek).'
                     : 'Zápis je v období „' . (string) $plan['period_status']
                         . '" a pro dnešek není otevřené účetní období — opravu není kam zapsat.',
                 409,
             );
         }
+        // Hromadné přeúčtování v režimu „jen opravit zápis" nesmí po náhledu tiše přejít
+        // na storno: rozhodnutí se počítá znovu tady pod zámkem, takže i kontrola musí.
+        if (isset($meta['require_strategy']) && $plan['strategy'] !== $meta['require_strategy']) {
+            throw new PostingException(
+                'repost_strategy_changed',
+                'Zápis už nejde opravit na místě (' . (string) ($plan['reason_code'] ?? $plan['strategy']) . ').',
+                409,
+                ['strategy' => $plan['strategy'], 'reason_code' => $plan['reason_code']],
+            );
+        }
+        $bulkJobId = isset($meta['bulk_rebook_job_id']) ? (int) $meta['bulk_rebook_job_id'] : null;
+        unset($meta['require_strategy'], $meta['bulk_rebook_job_id']);
         if ($plan['date_shifted'] && !$confirmDateShift) {
             $why = $plan['tax_neutral_available'] && $plan['tax_neutral_violation'] !== null
                 ? ' Přepsat zápis na místě nejde, protože '
@@ -406,14 +589,20 @@ final class DocumentRepostService
             // PostingService podmínky ověří znovu sám, pod zámkem zápisu.
             $postMeta['tax_neutral_rewrite'] = true;
         }
-        $entryId = $this->posting->postDocument($supplierId, $sourceType, $docId, $lines, $postMeta);
+        $traceIds = array_column($plan['posting_entries'], 'id') ?: [(int) $plan['entry_id']];
+        $entryId = $this->posting->postDocument($supplierId, $sourceType, $docId,
+            $this->withCurrentDimensions($supplierId, $sourceType, array_map('intval', $traceIds), $targetDate, $lines), $postMeta);
         // Přeúčtování stornem vytvoří nový zápis — poznámky případu jdou s ním.
         (new \MyInvoice\Repository\JournalEntryNoteRepository($this->db))
             ->copyToEntry((int) $plan['entry_id'], $entryId, $supplierId);
 
-        $itemsSynced = $sourceType === 'purchase_invoice'
-            ? $this->syncPurchaseItemAccounts($supplierId, $docId, $plan['lines'], $lines)
-            : 0;
+        $itemsSynced = 0;
+        if ($sourceType === 'invoice' || $sourceType === 'purchase_invoice') {
+            $itemsSynced = $this->syncItemAccounts($supplierId, $sourceType, $docId, $targetDate, $plan['lines'], $lines);
+            if ($itemsSynced === 0) {
+                $itemsSynced = $this->syncSettlementAccount($supplierId, $sourceType, $docId, $plan['lines'], $lines);
+            }
+        }
 
         $this->activity->log(
             'accounting.reposted',
@@ -434,7 +623,7 @@ final class DocumentRepostService
                 'before'             => $plan['lines'],
                 'after'              => $lines,
                 'items_synced'       => $itemsSynced,
-            ],
+            ] + ($bulkJobId !== null ? ['bulk_rebook_job_id' => $bulkJobId] : []),
             $meta['ip'] ?? null,
             $meta['user_agent'] ?? null,
             $supplierId,
@@ -449,6 +638,102 @@ final class DocumentRepostService
             'date_shifted'      => (bool) $plan['date_shifted'],
             'items_synced'      => $itemsSynced,
         ];
+    }
+
+    private function repostInPlace(int $supplierId, string $sourceType, int $docId, array $lines, array $meta, array $plan, ?callable $saveDimensions): array
+    {
+        if ($plan['strategy'] !== self::STRATEGY_REPLACE) {
+            throw new PostingException('repost_requires_storno', 'Přeúčtování na místě není možné. Použijte akci Storno.', 409,
+                ['reason_code' => $plan['reason_code'], 'locked_until' => $plan['locked_until']]);
+        }
+
+        $cash = $sourceType === 'cash';
+        $entryId = (int) $plan['entry_id'];
+        $version = $plan['posting_entries'][0]['row_version'];
+        $before = $plan['lines'];
+        if ($cash) {
+            $this->assertCashLines($before, $lines);
+            foreach ($lines as $i => &$line) {
+                $line = array_intersect_key($line, array_flip(['account_code', 'side', 'amount', 'is_red_storno']))
+                    + array_intersect_key($before[$i], array_flip(['pair_no', 'line_text', 'cost_center', 'project_id']));
+            }
+            unset($line);
+            if ($saveDimensions !== null) {
+                $saveDimensions();
+            }
+        } elseif (count($lines) > InternalDocumentService::MAX_LINES
+            || array_any($lines, static fn (array $line): bool => $line['amount'] > InternalDocumentService::MAX_AMOUNT)) {
+            throw new PostingException('validation_failed', 'Počet řádků nebo částka interního dokladu překračují povolený rozsah.');
+        }
+
+        if ($saveDimensions === null) {
+            $lines = $this->withCurrentDimensions($supplierId, $sourceType, [$entryId], $plan['entry_date'], $lines);
+        }
+        $this->posting->postDocument($supplierId, $cash ? 'cash' : 'manual', $cash ? $docId : null, $lines, [
+            'entry_date' => $plan['entry_date'],
+            'expected_row_version' => $version,
+            'inherit_line_trace_from' => [$entryId],
+            'explicit_repost' => true,
+            'user_id' => $meta['user_id'] ?? null,
+            'ip' => $meta['ip'] ?? null,
+            'user_agent' => $meta['user_agent'] ?? null,
+        ], rewriteEntryId: $entryId);
+
+        $after = $this->snapshotLines($supplierId, $plan['entry_date'], $this->journal->linesForEntry($entryId, $supplierId, true));
+        if ($cash) {
+            $protected = array_column(array_filter($before, static fn (array $line): bool => $line['account_locked']), 'account_code');
+            if (self::cashLineTotals($before, $protected) !== self::cashLineTotals($after, $protected)) {
+                throw new PostingException('repost_cash_account_fixed', 'Přeúčtování by změnilo částky nebo účty pokladny a DPH.', 422);
+            }
+        } else {
+            $amount = 0;
+            foreach ($after as $line) {
+                if ($line['side'] === 'debit') $amount += JournalLineAmount::signedCents($line);
+            }
+            if (abs($amount) > JournalLineAmount::cents(InternalDocumentService::MAX_AMOUNT)) {
+                throw new PostingException('validation_failed', 'Částka interního dokladu je mimo povolený rozsah.');
+            }
+            $documents = new InternalDocumentRepository($this->db);
+            $documents->replaceLines($supplierId, $docId, $after);
+            $documents->updatePostedAmount($supplierId, $docId, $amount / 100, $meta['user_id'] ?? null);
+        }
+
+        $this->activity->log('journal_entry.reposted', $meta['user_id'] ?? null, 'journal_entry', $entryId, [
+            'source_type' => $sourceType,
+            'source_id' => $docId,
+            'strategy' => self::STRATEGY_REPLACE,
+            'entry_date' => $plan['entry_date'],
+            'row_version' => $version + 1,
+            'before' => $before,
+            'after' => $after,
+        ], $meta['ip'] ?? null, $meta['user_agent'] ?? null, $supplierId);
+
+        return [
+            'strategy' => self::STRATEGY_REPLACE,
+            'entry_id' => $entryId,
+            'reversal_entry_id' => null,
+            'reversal_entry_ids' => [],
+            'entry_date' => $plan['entry_date'],
+            'date_shifted' => false,
+            'items_synced' => 0,
+        ];
+    }
+
+    private static function cashLineTotals(array $lines, array $protected): array
+    {
+        $totals = [];
+        foreach ($lines as $line) {
+            $cents = JournalLineAmount::signedCents($line);
+            $side = $line['side'] . ':' . (int) ($cents < 0);
+            $totals[$side] = ($totals[$side] ?? 0) + $cents;
+            $code = $line['account_code'];
+            if (self::cashAccountLocked($code, $protected)) {
+                $key = $side . ':' . $code;
+                $totals[$key] = ($totals[$key] ?? 0) + $cents;
+            }
+        }
+        ksort($totals);
+        return $totals;
     }
 
     /**
@@ -480,70 +765,161 @@ final class DocumentRepostService
             $this->journal->linesForEntry($entryId, $supplierId, $this->db->pdo()->inTransaction()),
             $after,
             $this->accounts->idToAccountMap($supplierId),
-            $this->posting->incomeTaxFiledForYear($supplierId, (int) substr($entryDate, 0, 4)),
+            $this->posting->incomeTaxFiledForDate($supplierId, $entryDate),
         );
     }
 
     /**
-     * Přenese přeúčtovaný nákladový účet i na položky přijaté faktury.
+     * Přenese přeúčtovaný účet výnosu (vydaná faktura) nebo nákladu (přijatá faktura)
+     * i na položky dokladu.
      *
-     * Zaúčtování přijaté faktury se staví z `purchase_invoice_items.expense_account_code`.
-     * Kdyby na položce zůstal starý účet, vrátila by ho do deníku každá další úprava
-     * dokladu nebo doúčtování, a detail faktury by ukazoval jiný účet než deník.
+     * Zaúčtování faktury se staví z účtů položek ({@see PostingService::buildFromInvoice()},
+     * {@see PostingService::buildFromPurchaseInvoice()}). Kdyby položka dál vedla na starý
+     * účet, vrátila by ho do deníku každá další úprava dokladu nebo jeho znovuzaúčtování,
+     * a detail faktury by ukazoval jiný účet než deník.
      *
-     * Přenáší se jen jednoznačný případ: na straně MD zmizel právě jeden nákladový účet
-     * a stejná částka přibyla na právě jednom jiném nákladovém účtu. Rozdělení nákladu
-     * na víc účtů se na položky rozpočítat nedá a zůstane na účetní.
+     * Přenáší se jen jednoznačný případ: z zápisu zmizel právě jeden účet a stejná částka
+     * přibyla na právě jednom jiném, a ten původní je účtem, na který podle dokladu míří
+     * některá jeho položka (SSOT {@see PostingService::issuedItemRevenueAccounts()} a
+     * {@see PostingService::purchaseItemExpenseAccounts()}, ne jen vyplněný sloupec: účet
+     * z předkontace, produktu nebo pravidla by jinak zůstal beze změny). Rozdělení na víc
+     * účtů se na položky rozpočítat nedá a zůstane na účetní.
      *
+     * Po zápisu se účty položek spočítají znovu. Když tytéž položky nemíří na nový účet
+     * (např. nedaňová analytika se odvozuje znovu), zápis do položek se vrátí: doklad
+     * zůstane, jak byl, a deník nese přeúčtování jako dosud.
+     *
+     * @param 'invoice'|'purchase_invoice' $sourceType
      * @param list<array{account_code:?string, side:string, amount:float}> $before
      * @param list<array{account_code:string, side:string, amount:float}> $after
      */
-    private function syncPurchaseItemAccounts(int $supplierId, int $docId, array $before, array $after): int
+    private function syncItemAccounts(int $supplierId, string $sourceType, int $docId, string $entryDate, array $before, array $after): int
     {
-        $debits = [];
+        $moved = $this->movedAccount($supplierId, $before, $after);
+        if ($moved === null) {
+            return 0;
+        }
+        [$from, $to] = $moved;
+
+        $resolve = fn (): array => array_map(
+            fn (string $code): string => $this->posting->redirectedAccountCode($supplierId, $code, $entryDate, true),
+            $sourceType === 'invoice'
+                ? $this->posting->issuedItemRevenueAccounts($supplierId, $docId, $entryDate, true)['accounts']
+                : $this->posting->purchaseItemExpenseAccounts($supplierId, $docId, $entryDate, true),
+        );
+        try {
+            $itemIds = array_map('intval', array_keys(array_filter($resolve(), static fn (string $c): bool => $c === $from)));
+        } catch (PostingException) {
+            return 0;
+        }
+        if ($itemIds === []) {
+            return 0;
+        }
+
+        [$table, $fk, $column, $extra] = $sourceType === 'invoice'
+            ? ['invoice_items', 'invoice_id', 'revenue_account_code', []]
+            : ['purchase_invoice_items', 'purchase_invoice_id', 'expense_account_code', ['expense_rule_id', 'expense_classification_source']];
+        $parent = $sourceType === 'invoice' ? 'invoices' : 'purchase_invoices';
+        $in = implode(', ', array_fill(0, count($itemIds), '?'));
+        $columns = implode(', ', array_map(static fn (string $c): string => 'it.' . $c, [$column, ...$extra]));
+        $read = $this->db->pdo()->prepare(
+            "SELECT it.id, {$columns} FROM {$table} it JOIN {$parent} d ON d.id = it.{$fk}
+              WHERE d.id = ? AND d.supplier_id = ? AND it.id IN ({$in}) FOR UPDATE"
+        );
+        $read->execute([$docId, $supplierId, ...$itemIds]);
+        $previous = $read->fetchAll(\PDO::FETCH_ASSOC);
+
+        $set = implode(', ', ["it.{$column} = ?", ...array_map(static fn (string $c): string => "it.{$c} = NULL", $extra)]);
+        $update = $this->db->pdo()->prepare(
+            "UPDATE {$table} it JOIN {$parent} d ON d.id = it.{$fk}
+                SET {$set}
+              WHERE d.id = ? AND d.supplier_id = ? AND it.id IN ({$in})"
+        );
+        $update->execute([$to, $docId, $supplierId, ...$itemIds]);
+
+        try {
+            $now = $resolve();
+            $consistent = array_filter($itemIds, static fn (int $id): bool => ($now[$id] ?? null) === $to) === $itemIds;
+        } catch (PostingException) {
+            $consistent = false;
+        }
+        if ($consistent) {
+            return count($itemIds);
+        }
+        $restore = $this->db->pdo()->prepare(
+            "UPDATE {$table} SET " . implode(', ', array_map(static fn (string $c): string => "{$c} = ?", [$column, ...$extra]))
+            . " WHERE id = ? AND {$fk} = ?"
+        );
+        foreach ($previous as $row) {
+            $restore->execute([...array_map(static fn (string $c): mixed => $row[$c], [$column, ...$extra]), (int) $row['id'], $docId]);
+        }
+        return 0;
+    }
+
+    /**
+     * Přenese přeúčtovaný saldokontní účet (závazek přijaté, pohledávka vydané faktury)
+     * do protiúčtu řádků dokladu ({@see SettlementAccountRebook::persist}), aby ho další
+     * úprava nebo znovuzaúčtování dokladu nevrátily. Stejný jednoznačný případ jako
+     * {@see syncItemAccounts()}: zmizel právě jeden účet, a to saldokontní účet dokladu.
+     * Uhrazený doklad, doklad bez saldokonta a doklad se zálohou se nemění: uhrazený si
+     * účet svého zápisu drží sám ({@see PartnerSettlementAccount::keptForPaidDocument}).
+     *
+     * @param 'invoice'|'purchase_invoice' $sourceType
+     * @param list<array{account_code:?string, side:string, amount:float}> $before
+     * @param list<array{account_code:string, side:string, amount:float}> $after
+     */
+    private function syncSettlementAccount(int $supplierId, string $sourceType, int $docId, array $before, array $after): int
+    {
+        $moved = $this->movedAccount($supplierId, $before, $after);
+        if ($moved === null) {
+            return 0;
+        }
+        [$from, $to] = $moved;
+        $rebook = new SettlementAccountRebook($this->db, $this->posting);
+        if ((new PartnerSettlementAccount($this->db))->hasPayment($supplierId, $sourceType, $docId)
+            || $this->posting->documentCounterAccountBlocker($supplierId, $sourceType, $docId) !== null
+            || !$rebook->wasSettlementAccount($supplierId, $sourceType, $before, $from)
+        ) {
+            return 0;
+        }
+        return $rebook->persist($supplierId, $sourceType, $docId, $to);
+    }
+
+    /**
+     * Jednoznačná výměna účtu mezi řádky před a po: z deníku zmizel právě jeden účet a stejná
+     * částka přibyla na právě jednom jiném (kódy po přesměrování syntetiky). Jinak null.
+     *
+     * @param list<array<string,mixed>> $before
+     * @param list<array<string,mixed>> $after
+     * @return array{0:string, 1:string}|null [z, na]
+     */
+    private function movedAccount(int $supplierId, array $before, array $after): ?array
+    {
+        $volume = [];
         foreach ([[$before, -1], [$after, 1]] as [$lines, $sign]) {
             foreach ($lines as $line) {
-                if (($line['side'] ?? '') !== 'debit' || ($line['account_code'] ?? null) === null) {
+                if (($line['account_code'] ?? null) === null) {
                     continue;
                 }
                 $code = $this->posting->redirectedAccountCode($supplierId, (string) $line['account_code']);
-                $debits[$code] = ($debits[$code] ?? 0) + $sign * (int) round(((float) $line['amount']) * 100.0);
+                $volume[$code] = ($volume[$code] ?? 0) + $sign * JournalLineAmount::cents($line['amount'] ?? 0);
             }
         }
-        $removed = array_keys(array_filter($debits, static fn (int $c): bool => $c < 0));
-        $added = array_keys(array_filter($debits, static fn (int $c): bool => $c > 0));
+        $removed = array_keys(array_filter($volume, static fn (int $c): bool => $c < 0));
+        $added = array_keys(array_filter($volume, static fn (int $c): bool => $c > 0));
         if (count($removed) !== 1 || count($added) !== 1) {
-            return 0;
+            return null;
         }
         [$from, $to] = [(string) $removed[0], (string) $added[0]];
-        if ($debits[$from] + $debits[$to] !== 0 || !str_starts_with($from, '5') || !str_starts_with($to, '5')) {
-            return 0;
+        if ($volume[$from] + $volume[$to] !== 0) {
+            return null;
         }
-        $stillOnFrom = array_filter(
-            $after,
-            fn (array $l): bool => ($l['side'] ?? '') === 'debit'
-                && $this->posting->redirectedAccountCode($supplierId, (string) $l['account_code']) === $from,
-        );
-        if ($stillOnFrom !== []) {
-            return 0;
+        foreach ($after as $line) {
+            if ($this->posting->redirectedAccountCode($supplierId, (string) ($line['account_code'] ?? '')) === $from) {
+                return null;
+            }
         }
-
-        // Položka může nést syntetiku, ze které se při zápisu stala analytika (511 → 511.100).
-        $candidates = [$from];
-        if (str_contains($from, '.')) {
-            $candidates[] = substr($from, 0, 3);
-        }
-        $in = implode(', ', array_fill(0, count($candidates), '?'));
-        $stmt = $this->db->pdo()->prepare(
-            "UPDATE purchase_invoice_items pii
-               JOIN purchase_invoices pi ON pi.id = pii.purchase_invoice_id
-                SET pii.expense_account_code = ?, pii.expense_rule_id = NULL,
-                    pii.expense_classification_source = NULL
-              WHERE pi.id = ? AND pi.supplier_id = ? AND pii.expense_account_code IN ({$in})"
-        );
-        $stmt->execute([$to, $docId, $supplierId, ...$candidates]);
-
-        return $stmt->rowCount();
+        return [$from, $to];
     }
 
     /** Zámek účetnictví k datu (§35 soft-close) — zamčené je datum <= locked_until. */
@@ -561,6 +937,76 @@ final class DocumentRepostService
         $stmt->execute([$supplierId]);
         $value = $stmt->fetchColumn();
         return $value === false || $value === null ? null : (string) $value;
+    }
+
+    /**
+     * Přeúčtování přijaté faktury nebo zápisu ve formě single: řádek, který se shoduje s původním (účet, strana, částka,
+     * červené storno), nese jeho stávající dimenze. Razítko dimenzí ho pak znovu nerozdělí
+     * podle položek dokladu ({@see Dimension\DimensionStamper::assign()}), takže opakované
+     * zaúčtování dá tytéž díly s původem dimenze. Řádek s rozpadem dimenze se vyhodnotí z dokladu.
+     *
+     * @param list<int> $entryIds původní zápisy dokladu
+     * @param list<array<string,mixed>> $lines opravené řádky
+     * @return list<array<string,mixed>>
+     */
+    private function withCurrentDimensions(int $supplierId, string $sourceType, array $entryIds, string $entryDate, array $lines): array
+    {
+        if ($entryIds === [] || (!in_array($sourceType, ['purchase_invoice', ...self::IN_PLACE_SOURCES], true) && !$this->entryForms->formAt($supplierId, $entryDate, true)->isSingle())) {
+            return $lines;
+        }
+        $assignments = new DimensionAssignmentRepository($this->db);
+        $dims = [];
+        $origins = [];
+        $splits = [];
+        foreach ($entryIds as $entryId) {
+            $dims += $assignments->entryLineDimensions($supplierId, $entryId, true);
+            $origins += $assignments->entryLineOrigins($supplierId, $entryId, true);
+            $splits += $assignments->entryLineSplits($supplierId, $entryId, true);
+        }
+        if ($dims === []) {
+            return $lines;
+        }
+        $old = (new DocumentPostingGroup($this->db))->lines($supplierId, $entryIds, true);
+        $siblings = [];
+        foreach ($old as $o) {
+            $key = $o['account_code'] . '|' . $o['side'];
+            $siblings[$key] = ($siblings[$key] ?? 0) + 1;
+        }
+        $carry = function (int $i, array $o) use (&$lines, $dims, $origins, $splits, $siblings): void {
+            $lineId = (int) $o['id'];
+            if (isset($dims[$lineId]) && !isset($splits[$lineId])) {
+                $lines[$i]['current_dimensions'] = $dims[$lineId];
+                $lines[$i]['current_dimension_origins'] = $origins[$lineId] ?? [];
+                $lines[$i]['split_siblings'] = $siblings[$o['account_code'] . '|' . $o['side']];
+            }
+        };
+        $sameMovement = static fn (array $o, array $line): bool => (string) $o['side'] === (string) ($line['side'] ?? '')
+            && (bool) $o['is_red_storno'] === (bool) ($line['is_red_storno'] ?? false)
+            && JournalLineAmount::cents((string) $o['amount']) === JournalLineAmount::cents($line['amount'] ?? 0);
+        // Nejdřív řádky beze změny (týž účet), pak řádek s přeúčtovaným účtem: dimenze
+        // převezme, jen když mu zbyl jediný původní řádek se stejnou stranou a částkou.
+        $unmatched = [];
+        foreach ($lines as $i => $line) {
+            $code = (string) ($line['account_code'] ?? '');
+            $codes = [$code, $this->posting->redirectedAccountCode($supplierId, $code)];
+            foreach ($old as $j => $o) {
+                if (in_array((string) $o['account_code'], $codes, true) && $sameMovement($o, $line)) {
+                    unset($old[$j]);
+                    $carry($i, $o);
+                    continue 2;
+                }
+            }
+            $unmatched[] = $i;
+        }
+        foreach ($unmatched as $i) {
+            $candidates = array_filter($old, static fn (array $o): bool => $sameMovement($o, $lines[$i]));
+            if (count($candidates) === 1) {
+                $j = array_key_first($candidates);
+                $carry($i, $old[$j]);
+                unset($old[$j]);
+            }
+        }
+        return $lines;
     }
 
     /**

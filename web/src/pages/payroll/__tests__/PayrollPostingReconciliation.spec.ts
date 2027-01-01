@@ -7,7 +7,11 @@ import type {
 
 const m = vi.hoisted(() => ({
   reconciliation: vi.fn(),
+  routeQuery: {} as Record<string, string>,
+  replace: vi.fn(),
 }))
+
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: m.routeQuery }), useRouter: () => ({ replace: m.replace }) }))
 
 vi.mock('@/api/payrollPosting', () => ({
   payrollPostingApi: { reconciliation: m.reconciliation },
@@ -25,7 +29,7 @@ vi.mock('@/composables/useFormat', () => ({
 }))
 vi.mock('@/pages/payroll/payrollComponentsUi', () => ({
   // Mzdové obrazovky se otevírají na zpracovávaném měsíci, tedy předchozím.
-  payrollWorkingPeriod: () => '2026-08',
+  payrollQueryPeriod: (query: Record<string, string>) => query.period ?? '2026-08',
 }))
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({ locale: { value: 'cs' },
@@ -88,7 +92,32 @@ function deferred<T>() {
 describe('PayrollPostingReconciliation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    m.routeQuery = {}
     m.reconciliation.mockResolvedValue(reconciliation())
+  })
+
+  it('otevře období z mzdového běhu i při přímém prokliku', async () => {
+    m.routeQuery = { period: '2026-11' }
+    const wrapper = mount(PayrollPostingReconciliationPage)
+    await flushPromises()
+    expect(m.reconciliation).toHaveBeenCalledWith('2026-11')
+    expect(wrapper.get<HTMLInputElement>('input[type="month"]').element.value).toBe('2026-11')
+  })
+
+  it('při překryvu zobrazí varování a dovolí prohlédnout samotnou účtárnu', async () => {
+    m.reconciliation.mockResolvedValue(reconciliation({
+      run: null, revision: null, overall_status: 'diff', categories: [], overlapping_employment_ids: [11],
+      runs: [
+        { ...reconciliation(), office_id: 1, office_name: 'Brno' },
+        { ...reconciliation(), office_id: 2, office_name: 'Praha', run: { id: 11, status: 'approved' } },
+      ],
+    }))
+    const wrapper = mount(PayrollPostingReconciliationPage)
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('overlap')
+    expect(wrapper.find('[data-test="reconciliation-desktop"]').exists()).toBe(false)
+    await wrapper.get('[data-test="reconciliation-scope"]').setValue('1')
+    expect(wrapper.get('[data-test="reconciliation-desktop"]').text()).toContain('money:1000')
   })
 
   it('renders match, difference and not-applicable categories in statutory order on desktop and mobile', async () => {

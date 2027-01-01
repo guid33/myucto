@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import TabIcon from '@/components/ui/TabIcon.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { separateTaxKey } from '@/utils/separateTaxBase'
+import { formatUtcDateTime } from '@/composables/useFormat'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import {
   payrollApi,
@@ -10,6 +13,7 @@ import {
   type PayrollDocumentBatch,
   type PayrollDocumentBatchItem,
   type PayrollDocumentList,
+  type PayrollDocumentDeliverySummary,
   type PayrollDocumentSecureLink,
   type PayrollPeriodExportJob,
   type PayrollPeriodExportScope,
@@ -19,6 +23,7 @@ import {
   type PayrollTaxCertificateGenerationPayload,
 } from '@/api/payroll'
 import { apiErrorMessage } from '@/api/errors'
+import { isAnnualBatchDismissed, rememberAnnualBatchDismissed } from '@/utils/annualBatchDismissal'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 import {
@@ -40,6 +45,11 @@ import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
 
+const tabIcons = {
+  monthly: 'doc',
+  annual: 'calendar',
+  archive: 'archive',
+} as const
 const { t } = useI18n()
 const auth = useAuthStore()
 const toast = useToast()
@@ -75,8 +85,17 @@ const loading = ref(true)
  */
 const loadFailed = ref(false)
 const generatingBatchId = ref<number | null>(null)
+const selectedRevisionId = ref<number | null>(null)
 const documentBatch = ref<PayrollDocumentBatch | null>(null)
+const documentBatchPeriod = ref<string | null>(null)
 const documentBatchItems = ref<PayrollDocumentBatchItem[]>([])
+const batchDetailsOpen = ref(false)
+const batchDetailOffset = ref(0)
+const batchDetailTotal = ref(0)
+const batchDetailPageSize = 25
+const batchDetailPage = computed(() => Math.floor(batchDetailOffset.value / batchDetailPageSize) + 1)
+const batchDetailLoading = ref(false)
+const batchDetailError = ref('')
 const retryingBatchItemId = ref<number | null>(null)
 type AnnualGenerationKind = 'payroll_sheet' | PayrollTaxCertificateKind
 const generatingAnnualKind = ref<AnnualGenerationKind | null>(null)
@@ -92,6 +111,10 @@ const exportJob = ref<PayrollPeriodExportJob | null>(null)
 const rerunningExportJob = ref(false)
 let loadSequence = 0
 let batchPollTimer: ReturnType<typeof setTimeout> | null = null
+/** Kdy se naposledy stáhl seznam položek dávky a jak často se smí za běhu obnovit. */
+let batchItemsLoadedAt = 0
+const BATCH_ITEMS_REFRESH_MS = 10_000
+const BATCH_WORKER_GRACE_MS = 30_000
 let annualBatchPollTimer: ReturnType<typeof setTimeout> | null = null
 let exportPollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -125,9 +148,18 @@ function reload(): void {
   void load()
 }
 
+function changePeriod(): void {
+  void router.replace({ query: { ...route.query, period: period.value, remember: undefined } })
+  if (activeTab.value === 'monthly') reload()
+}
+
 const canGenerate = computed(() =>
   auth.canWrite('payroll.documents') && (data.value?.revisions.length ?? 0) > 0,
 )
+const revisions = computed(() => canGenerate.value ? (data.value?.revisions ?? []) : [])
+const selectedRevision = computed(() => revisions.value.length === 1
+  ? revisions.value[0] ?? null
+  : revisions.value.find(revision => revision.revision_id === selectedRevisionId.value) ?? null)
 // Zúžení podle osoby zná SERVER (`employee_id` na obou výpisech) a padá do téhož
 // dotazu jako stránkování. Dokud filtroval prohlížeč nad načtenou stránkou,
 // dokument z druhé strany se tiše neprojevil a `total` v pageru mluvilo o celém
@@ -265,6 +297,33 @@ const batchNoIncome = computed(() =>
     .filter(item => item.status === 'skipped' && item.last_error_code === 'annual_certificate_no_income')
     .map(item => item.employee_name))
 /**
+ * Doménová chyba nese větu pro uživatele (tutéž ukáže vystavení po jednom),
+ * ostatní výjimky jsou technické a řeší je podpora.
+ */
+function workerFailure(item: {
+  last_error_code: string | null
+  last_error_message: string | null
+  employee_id?: number | null
+}): {
+  reason: string
+  link: { to: string; label: string; icon: string }
+} {
+  const code = item.last_error_code ?? ''
+  const employerData = code.endsWith('_payroll_document_employer_data_missing_exception')
+  const paymentMissing = code.endsWith('_payroll_document_payment_missing_exception')
+  const known = (employerData || paymentMissing || code.endsWith('_domain_exception')) && !!item.last_error_message
+  return {
+    reason: known ? item.last_error_message! : t('payroll.documents.worker_failure'),
+    link: employerData
+      ? { to: '/admin/settings', label: t('payroll.documents.open_company_settings'), icon: ICONS.link }
+      : paymentMissing
+        ? { to: '/payroll/payments', label: t('payroll.documents.open_payments'), icon: ICONS.link }
+        : known && item.employee_id
+          ? { to: `/payroll/people/${item.employee_id}`, label: t('payroll.documents.open_person'), icon: ICONS.link }
+        : { to: '/admin/support', label: t('nav.support'), icon: ICONS.help },
+  }
+}
+/**
  * Chyba se hlásí za KAŽDÉHO ČLOVĚKA jménem i důvodem, ne jako počet — to byla
  * jediná věc, kterou klientská smyčka uměla dobře, a nesmí se ztratit.
  */
@@ -274,7 +333,7 @@ const batchFailures = computed(() =>
     .map(item => ({
       id: item.id,
       name: item.employee_name,
-      reason: t('payroll.documents.worker_failure'),
+      ...workerFailure(item),
       technical: [item.last_error_code, item.last_error_message].filter(Boolean).join(': '),
       retriable: true,
     })))
@@ -286,6 +345,7 @@ function clearAnnualBatchPoll(): void {
 
 /** Zavře jen zprávu v prohlížeči. Dávka na serveru běží dál. */
 function dismissAnnualBatch(): void {
+  if (annualBatch.value?.status === 'completed') rememberAnnualBatchDismissed(annualBatch.value.id)
   clearAnnualBatchPoll()
   annualBatch.value = null
   annualBatchItems.value = []
@@ -330,6 +390,32 @@ async function pollAnnualBatch(loadItems = false): Promise<void> {
     annualBatchPollTimer = setTimeout(() => void pollAnnualBatch(), 2500)
   } catch (error) {
     toast.error(apiErrorMessage(error, t('payroll.documents.batch_annual.poll_failed')))
+  }
+}
+
+async function showUnresolvedAnnualBatch(): Promise<void> {
+  const requestedYear = year.value
+  if (annualBatch.value !== null) {
+    if (annualBatch.value.tax_year === requestedYear) {
+      if (annualBatchPollTimer === null && annualBatchOpen.value) await pollAnnualBatch()
+      return
+    }
+    clearAnnualBatchPoll()
+    annualBatch.value = null
+    annualBatchItems.value = []
+  }
+  try {
+    const batches = await payrollApi.unresolvedAnnualDocumentBatches(requestedYear)
+    if (year.value !== requestedYear || annualBatch.value !== null || enqueuingAnnualKind.value !== null) return
+    const batch = batches.find(row =>
+      row.document_kind !== 'annual_settlement_result' && !isAnnualBatchDismissed(row.id))
+    if (!batch) return
+    batchScope.value = 'all'
+    annualBatch.value = batch
+    await loadAnnualBatchItems(batch.id)
+    if (batch.status !== 'completed') await pollAnnualBatch()
+  } catch {
+    // Zpráva o dávce je doplněk seznamu; její výpadek seznam nezastaví.
   }
 }
 
@@ -430,7 +516,7 @@ const annualActions = computed<ActionItem[]>(() => {
     },
     {
       key: 'tax-certificate-withholding',
-      label: t('payroll.documents.generate_tax_certificate_withholding'),
+      label: t(separateTaxKey('payroll.documents.generate_tax_certificate_withholding', year.value)),
       icon: 'doc',
       tier: 'secondary',
       variant: 'primary',
@@ -444,7 +530,10 @@ const annualActions = computed<ActionItem[]>(() => {
 })
 
 function kindLabel(item: PayrollDocument): string {
-  return t(`payroll.documents.kind.${item.document_kind}`)
+  const key = `payroll.documents.kind.${item.document_kind}`
+  return t(item.document_kind === 'taxable_income_withholding_certificate'
+    ? separateTaxKey(key, item.tax_year)
+    : key)
 }
 
 function formatSize(bytes: number): string {
@@ -566,6 +655,7 @@ async function load(): Promise<void> {
         annualItems.value = loaded.items
         total.value = loaded.total
         void loadSecureLinksFor(loaded.items)
+        void showUnresolvedAnnualBatch()
       }
     }
   } catch (error) {
@@ -654,7 +744,7 @@ async function settlePeriodExport(job: PayrollPeriodExportJob): Promise<void> {
     clearExportPoll()
     exportingScope.value = null
     toast.error(
-      t('payroll.documents.worker_failure'),
+      workerFailure(job).reason,
     )
     return
   }
@@ -763,15 +853,33 @@ async function generateTaxCertificate(
 const sendingPayslipsRevisionId = ref<number | null>(null)
 const payslipDelivery = ref<PayrollRevisionPayslipDeliveryResult | null>(null)
 
+async function refreshDeliveryStates(requestedPeriod: string): Promise<void> {
+  const sequence = loadSequence
+  try {
+    const loaded = await payrollApi.listDocuments(
+      requestedPeriod,
+      { limit: pageSize, offset: offset.value },
+      focusPersonId.value ?? undefined,
+    )
+    if (sequence !== loadSequence || activeTab.value !== 'monthly') return
+    data.value = loaded
+    total.value = loaded.total
+    await loadSecureLinksFor(loaded.items)
+  } catch {
+    // Pásky jsou zařazené; stav se dotáhne při dalším načtení stránky.
+  }
+}
+
 async function sendRevisionPayslips(revision: PayrollDocumentList['revisions'][number]): Promise<void> {
   if (sendingPayslipsRevisionId.value !== null) return
   if (!window.confirm(t('payroll.documents.payslip_delivery.confirm', {
     office: revision.office_name || t('payroll.documents.company'),
   }))) return
   sendingPayslipsRevisionId.value = revision.revision_id
+  const requestedPeriod = period.value
   try {
     const result = await payrollApi.sendRevisionPayslips(revision.run_id, revision.revision_id)
-    payslipDelivery.value = result
+    if (period.value === requestedPeriod) payslipDelivery.value = result
     if (result.total === 0) {
       toast.warning(t('payroll.documents.payslip_delivery.none'))
     } else {
@@ -779,13 +887,10 @@ async function sendRevisionPayslips(revision: PayrollDocumentList['revisions'][n
         queued: result.queued,
         already: result.already_queued,
       }))
+      await refreshDeliveryStates(requestedPeriod)
     }
-  } catch (error: any) {
-    const reason = error?.response?.data?.error?.reason as PayrollSecureDeliveryBlockedReason | undefined
-    toast.error(
-      secureDeliveryReasonMessage(reason)
-      ?? apiErrorMessage(error, t('payroll.documents.payslip_delivery.failed')),
-    )
+  } catch (error) {
+    showSecureDeliveryError(error, t('payroll.documents.payslip_delivery.failed'), requestedPeriod)
   } finally {
     sendingPayslipsRevisionId.value = null
   }
@@ -798,13 +903,17 @@ function payslipSkipReason(row: PayrollRevisionPayslipDeliveryResult['skipped'][
 async function generateBatch(revision: PayrollDocumentList['revisions'][number]): Promise<void> {
   if (generatingBatchId.value !== null) return
   generatingBatchId.value = revision.revision_id
+  const requestedPeriod = period.value
   try {
-    documentBatch.value = await payrollApi.generateDocumentBatch(
+    const batch = await payrollApi.generateDocumentBatch(
       revision.run_id,
       revision.revision_id,
     )
     toast.success(t('payroll.documents.batch_queued'))
-    await loadDocumentBatch(true)
+    if (period.value === requestedPeriod) {
+      setDocumentBatch(batch)
+      await loadDocumentBatch(true)
+    }
   } catch (error) {
     toast.error(apiErrorMessage(error, t('payroll.documents.batch_failed')))
   } finally {
@@ -817,21 +926,55 @@ function clearBatchPoll(): void {
   batchPollTimer = null
 }
 
-async function loadAllBatchItems(batchId: number): Promise<void> {
-  const items: PayrollDocumentBatchItem[] = []
-  let nextOffset = 0
-  let total = 1
-  while (nextOffset < total) {
-    const page = await payrollApi.documentBatchItems(batchId, {
-      limit: 100,
-      offset: nextOffset,
-    })
-    items.push(...page.items)
-    total = page.total
-    nextOffset += page.items.length
-    if (page.items.length === 0) break
+function setDocumentBatch(batch: PayrollDocumentBatch): void {
+  if (documentBatch.value?.id !== batch.id) {
+    batchDetailSequence += 1
+    batchDetailsOpen.value = false
+    batchDetailLoading.value = false
+    batchDetailOffset.value = 0
+    batchDetailTotal.value = 0
+    batchDetailError.value = ''
+    documentBatchItems.value = []
   }
-  if (documentBatch.value?.id === batchId) documentBatchItems.value = items
+  documentBatch.value = batch
+  documentBatchPeriod.value = period.value
+}
+
+let batchDetailSequence = 0
+async function loadBatchItems(): Promise<void> {
+  const batchId = documentBatch.value?.id
+  if (batchId === undefined || !batchDetailsOpen.value) return
+  const sequence = ++batchDetailSequence
+  batchDetailLoading.value = true
+  batchDetailError.value = ''
+  try {
+    const page = await payrollApi.documentBatchItems(batchId, {
+      limit: batchDetailPageSize,
+      offset: batchDetailOffset.value,
+    })
+    if (sequence !== batchDetailSequence || documentBatch.value?.id !== batchId) return
+    documentBatchItems.value = page.items
+    batchDetailTotal.value = page.total
+    batchItemsLoadedAt = Date.now()
+  } catch (error) {
+    if (sequence === batchDetailSequence && documentBatch.value?.id === batchId) {
+      batchDetailError.value = apiErrorMessage(error, t('payroll.documents.batch_poll_failed'))
+    }
+  } finally {
+    if (sequence === batchDetailSequence) batchDetailLoading.value = false
+  }
+}
+
+function toggleBatchDetails(event: Event): void {
+  const open = (event.currentTarget as HTMLDetailsElement).open
+  if (open === batchDetailsOpen.value) return
+  batchDetailsOpen.value = open
+  if (open) void loadBatchItems()
+}
+
+function goToBatchDetailPage(page: number): void {
+  batchDetailOffset.value = (page - 1) * batchDetailPageSize
+  void loadBatchItems()
 }
 
 /*
@@ -840,13 +983,18 @@ async function loadAllBatchItems(batchId: number): Promise<void> {
  * fronta stojí, i tlačítko, kterým ji jde spustit.
  */
 async function showOpenBatch(revisions: PayrollDocumentList['revisions']): Promise<void> {
-  if (documentBatch.value !== null) return
+  const requestedPeriod = period.value
+  const current = documentBatch.value
+  if (current && documentBatchPeriod.value === requestedPeriod) {
+    if (current.status === 'queued' || current.status === 'running') await loadDocumentBatch()
+    return
+  }
   const batchId = revisions.find(revision => (revision.open_batch_id ?? null) !== null)?.open_batch_id
   if (!batchId) return
   try {
     const batch = await payrollApi.documentBatch(batchId)
-    if (documentBatch.value !== null) return
-    documentBatch.value = batch
+    if (period.value !== requestedPeriod || documentBatchPeriod.value === requestedPeriod) return
+    setDocumentBatch(batch)
     await loadDocumentBatch(true)
   } catch {
     // Průběh dávky je doplněk seznamu; jeho výpadek seznam nezastaví.
@@ -855,18 +1003,31 @@ async function showOpenBatch(revisions: PayrollDocumentList['revisions']): Promi
 
 async function loadDocumentBatch(loadItems = false): Promise<void> {
   const batchId = documentBatch.value?.id
-  if (!batchId) return
+  if (!batchId || documentBatchPeriod.value !== period.value || activeTab.value !== 'monthly') return
   clearBatchPoll()
   try {
     const previous = documentBatch.value
     const current = await payrollApi.documentBatch(batchId)
-    if (documentBatch.value?.id !== batchId) return
+    if (documentBatch.value?.id !== batchId || documentBatchPeriod.value !== period.value || activeTab.value !== 'monthly') return
     documentBatch.value = current
-    const changed = previous === null
+    /*
+     * Průběh nesou stav a počty dávky. Seznam položek se za běhu nestahuje při
+     * každém přírůstku hotových pásek (u 150 osob to byly všechny položky
+     * každých 2,5 s, dohromady stovky kB), ale jen když se změní stav dávky
+     * nebo počet chyb (položku jde zopakovat) a jinak nejvýš jednou za
+     * BATCH_ITEMS_REFRESH_MS, ať řádky za průběhem nezůstanou stát.
+     */
+    const decisive = previous === null
       || previous.status !== current.status
-      || previous.succeeded_count !== current.succeeded_count
       || previous.failed_count !== current.failed_count
-    if (loadItems || changed) await loadAllBatchItems(batchId)
+    const progressed = previous !== null && previous.succeeded_count !== current.succeeded_count
+    if (loadItems || decisive
+      || (progressed && Date.now() - batchItemsLoadedAt >= BATCH_ITEMS_REFRESH_MS)
+    ) {
+      if (batchDetailsOpen.value && !batchDetailLoading.value) await loadBatchItems()
+    }
+    // Fronta se rozběhla: příští zaseknutí smí tlačítko nabídnout znovu.
+    if (!current.worker_stalled) batchWorkerStartedAt.value = null
     if (current.status === 'completed') {
       toast.success(t('payroll.documents.batch_complete'))
       await load()
@@ -880,14 +1041,32 @@ async function loadDocumentBatch(loadItems = false): Promise<void> {
 }
 
 const startingBatchWorker = ref(false)
+/**
+ * Kdy se zpracování naposledy spustilo ručně. Server hlásí frontu jako stojící
+ * ještě chvíli po spuštění, takže tlačítko zůstávalo aktivní a šlo zmáčknout
+ * podruhé. Po úspěšném spuštění se proto na BATCH_WORKER_GRACE_MS zamkne;
+ * když se fronta do té doby nerozběhne, nabídne se znovu.
+ */
+const batchWorkerStartedAt = ref<number | null>(null)
+
+function batchWorkerBusy(): boolean {
+  return startingBatchWorker.value
+    || (batchWorkerStartedAt.value !== null
+      && Date.now() - batchWorkerStartedAt.value < BATCH_WORKER_GRACE_MS)
+}
 
 async function startBatchWorker(): Promise<void> {
   const batchId = documentBatch.value?.id
-  if (!batchId || startingBatchWorker.value) return
+  if (!batchId || batchWorkerBusy()) return
   startingBatchWorker.value = true
   try {
-    await payrollApi.runDocumentBatch(batchId)
-    toast.success(t('payroll.documents.batch_worker_started'))
+    const batch = await payrollApi.runDocumentBatch(batchId)
+    if (batch.worker_start_error) {
+      toast.error(batch.worker_start_error.message)
+    } else {
+      batchWorkerStartedAt.value = Date.now()
+      toast.success(t('payroll.documents.batch_worker_started'))
+    }
     await loadDocumentBatch(true)
   } catch (error) {
     toast.error(apiErrorMessage(error, t('payroll.documents.batch_worker_start_failed')))
@@ -990,7 +1169,7 @@ function liveSecureLink(documentId: number): PayrollDocumentSecureLink | null {
 }
 
 async function loadSecureLinksFor(items: PayrollDocument[]): Promise<void> {
-  const candidates = items.filter(item => item.employee_id !== null && item.delivery?.secure_link_sent_at)
+  const candidates = items.filter(item => item.employee_id !== null && (item.delivery?.secure_link_sent_at || item.delivery?.secure_link_state))
   await Promise.all(candidates.map(async (item) => {
     try {
       const links = await payrollApi.documentSecureLinks(item.id)
@@ -1003,6 +1182,7 @@ async function loadSecureLinksFor(items: PayrollDocument[]): Promise<void> {
 
 const SECURE_DELIVERY_REASON_KEYS: Record<string, string> = {
   secure_delivery_disabled: 'payroll.documents.secure_delivery.reason.secure_delivery_disabled',
+  employer_policy_missing: 'payroll.documents.secure_delivery.reason.employer_policy_missing',
   employer_channel_not_portal: 'payroll.documents.secure_delivery.reason.employer_channel_not_portal',
   employer_channel_unverified: 'payroll.documents.secure_delivery.reason.employer_channel_unverified',
   employee_prefers_paper: 'payroll.documents.secure_delivery.reason.employee_prefers_paper',
@@ -1017,11 +1197,52 @@ function secureDeliveryReasonMessage(reason: PayrollSecureDeliveryBlockedReason 
   return key ? t(key) : null
 }
 
+function showSecureDeliveryError(error: unknown, fallback: string, documentPeriod?: string): void {
+  const reason = (error as { response?: { data?: { error?: { reason?: PayrollSecureDeliveryBlockedReason } } } } | null)
+    ?.response?.data?.error?.reason
+  const message = secureDeliveryReasonMessage(reason) ?? apiErrorMessage(error, fallback)
+  if (reason === 'secure_delivery_disabled') {
+    toast.error(message, {
+      label: t('payroll.documents.secure_delivery.open_guide'),
+      handler: () => { window.open('/manual?ch=83_Dokumenty_a_vystupy#834-krok-za-krokem-rozeslat-vyplatni-pasky', '_blank', 'noopener') },
+    })
+  } else if (reason === 'employer_policy_missing' || reason === 'employer_channel_not_portal' || reason === 'employer_channel_unverified') {
+    if (auth.canWrite('payroll.settings')) {
+      toast.error(message, {
+        label: t('payroll.documents.secure_delivery.open_policy'),
+        handler: async () => {
+          await router.push({ name: 'payroll-settings', query: { tab: 'policies', period: documentPeriod } })
+        },
+      })
+    } else {
+      toast.error(`${message} ${t('payroll.documents.secure_delivery.ask_payroll_admin')}`)
+    }
+  } else {
+    toast.error(message)
+  }
+}
+
+function secureLinkState(link: PayrollDocumentSecureLink): NonNullable<PayrollDocumentDeliverySummary['secure_link_state']> {
+  if (link.revoked_at !== null || link.dispatch_state === 'cancelled') return 'revoked'
+  if (link.dispatch_state === 'failed') return 'failed'
+  if (!link.is_live) return 'expired'
+  return link.dispatch_state === 'sent' ? 'sent' : 'queued'
+}
+
 /** Kompaktní stav řádku: "Neodesláno" / "Odesláno <datum>" / "Převzato <datum>". */
 function secureDeliveryStatusText(item: PayrollDocument): string {
   const delivery = item.delivery
   if (delivery?.self_downloaded_at) {
     return t('payroll.documents.secure_delivery.status.picked_up', { date: formatCreated(delivery.self_downloaded_at) })
+  }
+  const latest = secureLinksByDocument.value.get(item.id)?.[0]
+  const state = latest ? secureLinkState(latest) : delivery?.secure_link_state
+  if (state && state !== 'sent') {
+    const retrying = latest ? latest.last_error_code !== null : delivery?.secure_link_retrying === true
+    return t(`payroll.documents.secure_delivery.status.${state === 'queued' && retrying ? 'retrying' : state}`)
+  }
+  if (latest?.sent_at) {
+    return t('payroll.documents.secure_delivery.status.sent', { date: formatUtcDateTime(latest.sent_at) })
   }
   if (delivery?.secure_link_sent_at) {
     return t('payroll.documents.secure_delivery.status.sent', { date: formatCreated(delivery.secure_link_sent_at) })
@@ -1031,18 +1252,19 @@ function secureDeliveryStatusText(item: PayrollDocument): string {
 
 async function sendSecureLink(item: PayrollDocument): Promise<void> {
   if (sendingSecureLinkDocumentId.value !== null || isSuperseded(item)) return
+  const documentPeriod = activeTab.value === 'monthly' ? period.value : undefined
   sendingSecureLinkDocumentId.value = item.id
   try {
     const result = await payrollApi.sendDocumentSecureLink(item.id)
-    toast.success(t('payroll.documents.secure_delivery.link_sent', { recipient: result.recipient_masked }))
+    if (result.created) {
+      toast.success(t('payroll.documents.secure_delivery.link_sent', { recipient: result.recipient_masked }))
+    } else {
+      toast.warning(t('payroll.documents.secure_delivery.link_already_exists', { recipient: result.recipient_masked }))
+    }
     const links = await payrollApi.documentSecureLinks(item.id)
     secureLinksByDocument.value.set(item.id, links)
-  } catch (error: any) {
-    const reason = error?.response?.data?.error?.reason as PayrollSecureDeliveryBlockedReason | undefined
-    toast.error(
-      secureDeliveryReasonMessage(reason)
-      ?? apiErrorMessage(error, t('payroll.documents.secure_delivery.send_failed')),
-    )
+  } catch (error) {
+    showSecureDeliveryError(error, t('payroll.documents.secure_delivery.send_failed'), documentPeriod)
   } finally {
     sendingSecureLinkDocumentId.value = null
   }
@@ -1069,6 +1291,17 @@ watch(activeTab, () => {
   cancelCorrection()
   reload()
 })
+watch(period, () => {
+  clearBatchPoll()
+  payslipDelivery.value = null
+  selectedRevisionId.value = null
+})
+watch(() => route.query.period, () => {
+  const next = payrollQueryPeriod(route.query)
+  if (next === period.value) return
+  period.value = next
+  if (activeTab.value === 'monthly') reload()
+})
 watch([selectedEmployeeId, year], cancelCorrection)
 onMounted(load)
 onBeforeUnmount(() => {
@@ -1093,7 +1326,7 @@ onBeforeUnmount(() => {
             type="month"
             min="2024-01"
             class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 focus:border-payroll-500 focus:ring-payroll-500/20"
-            @change="reload"
+            @change="changePeriod"
           >
         </label>
         <label v-else-if="activeTab === 'annual'" class="block">
@@ -1136,47 +1369,54 @@ onBeforeUnmount(() => {
               ? 'payroll.documents.monthly_overview.running'
               : 'payroll.documents.monthly_overview.run') }}
           </button>
+          <label v-if="revisions.length > 1" class="block min-w-48">
+            <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll.documents.revision') }}</span>
+            <select v-model="selectedRevisionId" class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-2 text-sm" data-test="document-batch-revision">
+              <option :value="null">—</option>
+              <option v-for="revision in revisions" :key="revision.revision_id" :value="revision.revision_id">
+                {{ revision.office_name || t('payroll.documents.company') }} · {{ t('payroll.documents.revision') }} {{ revision.revision_no }}
+              </option>
+            </select>
+          </label>
           <button
-            v-for="revision in canGenerate ? data?.revisions ?? [] : []"
-            :key="`batch-${revision.revision_id}`"
+            v-if="selectedRevision"
             type="button"
             data-test="generate-document-batch"
             :class="btnFilled('primary')"
             :disabled="generatingBatchId !== null"
-            @click="generateBatch(revision)"
+            @click="generateBatch(selectedRevision)"
           >
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path :d="ICONS.doc" />
             </svg>
             {{
               t(
-                generatingBatchId === revision.revision_id
+                generatingBatchId === selectedRevision.revision_id
                   ? 'payroll.documents.batch_running'
                   : 'payroll.documents.batch_run',
-                { office: revision.office_name || t('payroll.documents.company') },
+                { office: selectedRevision.office_name || t('payroll.documents.company') },
               )
             }}
           </button>
           <button
-            v-for="revision in canGenerate ? data?.revisions ?? [] : []"
-            :key="`send-${revision.revision_id}`"
+            v-if="selectedRevision"
             type="button"
             data-test="send-revision-payslips"
             :class="btnOutline('success')"
             class="whitespace-nowrap"
             :title="t('payroll.documents.payslip_delivery.hint')"
             :disabled="sendingPayslipsRevisionId !== null"
-            @click="sendRevisionPayslips(revision)"
+            @click="sendRevisionPayslips(selectedRevision)"
           >
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path :d="ICONS.send" />
             </svg>
             {{
               t(
-                sendingPayslipsRevisionId === revision.revision_id
+                sendingPayslipsRevisionId === selectedRevision.revision_id
                   ? 'payroll.documents.payslip_delivery.running'
                   : 'payroll.documents.payslip_delivery.run',
-                { office: revision.office_name || t('payroll.documents.company') },
+                { office: selectedRevision.office_name || t('payroll.documents.company') },
               )
             }}
           </button>
@@ -1210,9 +1450,9 @@ onBeforeUnmount(() => {
           {{ t('common.close') }}
         </button>
       </div>
-      <template v-if="payslipDelivery.skipped.length > 0">
-        <p class="mt-3 text-sm text-neutral-700">{{ t('payroll.documents.payslip_delivery.skipped_intro') }}</p>
-        <ul class="mt-2 divide-y divide-neutral-100 rounded-md border border-neutral-200 bg-surface text-sm">
+      <details v-if="payslipDelivery.skipped.length > 0" class="mt-2">
+        <summary class="cursor-pointer text-sm text-neutral-700">{{ t('payroll.documents.payslip_delivery.skipped_intro') }}</summary>
+        <ul class="mt-2 max-h-64 divide-y divide-neutral-100 overflow-auto rounded-md border border-neutral-200 bg-surface text-sm">
           <li
             v-for="row in payslipDelivery.skipped"
             :key="row.document_id"
@@ -1223,11 +1463,11 @@ onBeforeUnmount(() => {
             <span class="text-neutral-600">{{ payslipSkipReason(row) }}</span>
           </li>
         </ul>
-      </template>
+      </details>
     </section>
 
     <section
-      v-if="documentBatch"
+      v-if="activeTab === 'monthly' && documentBatch && documentBatchPeriod === period"
       class="rounded-lg border p-4"
       :class="documentBatch.status === 'completed'
         ? 'border-success-500/30 bg-success-50'
@@ -1252,7 +1492,7 @@ onBeforeUnmount(() => {
           {{ t(`payroll.documents.batch_status.${documentBatch.status}`) }}
         </span>
       </div>
-      <div class="mt-3 h-2 overflow-hidden rounded-full bg-neutral-200" role="progressbar" :aria-valuemin="0" :aria-valuemax="documentBatch.item_count" :aria-valuenow="documentBatch.succeeded_count">
+      <div v-if="documentBatch.status !== 'completed' && documentBatch.status !== 'failed'" class="mt-3 h-2 overflow-hidden rounded-full bg-neutral-200" role="progressbar" :aria-valuemin="0" :aria-valuemax="documentBatch.item_count" :aria-valuenow="documentBatch.succeeded_count">
         <div class="h-full bg-success-500 transition-all" :style="{ width: `${documentBatch.item_count ? Math.round(documentBatch.succeeded_count * 100 / documentBatch.item_count) : 0}%` }" />
       </div>
       <div
@@ -1268,14 +1508,18 @@ onBeforeUnmount(() => {
         <button
           type="button"
           :class="[btnFilled('warning'), 'whitespace-nowrap']"
-          :disabled="startingBatchWorker"
+          :disabled="batchWorkerBusy()"
           data-test="document-batch-start-worker"
           @click="startBatchWorker()"
         >
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path :d="ICONS.play" />
           </svg>
-          {{ t(startingBatchWorker ? 'payroll.documents.batch_worker_starting' : 'payroll.documents.batch_worker_start') }}
+          {{ t(startingBatchWorker
+            ? 'payroll.documents.batch_worker_starting'
+            : batchWorkerBusy()
+              ? 'payroll.documents.batch_worker_running'
+              : 'payroll.documents.batch_worker_start') }}
         </button>
       </div>
       <div v-if="documentBatch.bundle_document_id" class="mt-3 flex flex-wrap items-center gap-3">
@@ -1305,7 +1549,17 @@ onBeforeUnmount(() => {
       >
         {{ bundleError }}
       </p>
-      <div v-if="documentBatchItems.length" class="mt-4 max-h-80 overflow-auto rounded-md border border-neutral-200 bg-surface">
+      <details :key="documentBatch.id" :open="batchDetailsOpen" class="mt-3 text-sm" data-test="document-batch-details" @toggle="toggleBatchDetails">
+        <summary class="cursor-pointer font-medium text-neutral-800">{{ t('common.detail') }}</summary>
+        <p v-if="batchDetailLoading && documentBatchItems.length === 0" class="mt-2 text-neutral-600" role="status">{{ t('common.loading') }}</p>
+        <div v-if="batchDetailError" class="mt-2 text-danger-700" role="alert">
+          {{ batchDetailError }}
+          <button type="button" :class="btnOutlineSm('neutral')" @click="loadBatchItems">
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.cycle" /></svg>
+            {{ t('payroll.documents.reload') }}
+          </button>
+        </div>
+        <div v-if="batchDetailsOpen && documentBatchItems.length" class="mt-2 max-h-72 overflow-auto rounded-md border border-neutral-200 bg-surface">
         <div v-for="item in documentBatchItems" :key="item.id" class="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-100 px-3 py-2 text-sm last:border-b-0" data-test="document-batch-item">
           <div class="min-w-0">
             <p class="truncate font-medium text-neutral-900">{{ item.employee_name }}</p>
@@ -1313,10 +1567,10 @@ onBeforeUnmount(() => {
               {{ t(`payroll.documents.batch_item_status.${item.status}`) }} · {{ t('payroll.documents.batch_attempts', { count: item.attempt_count }) }}
             </p>
             <template v-if="item.status === 'failed' || item.status === 'retry_wait'">
-              <p class="mt-1 text-xs text-danger-700" data-test="document-worker-failure-message">{{ t('payroll.documents.worker_failure') }}</p>
-              <RouterLink to="/admin/support" :class="[btnOutlineSm('neutral'), 'mt-2']" data-test="document-worker-support">
-                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.help" /></svg>
-                {{ t('nav.support') }}
+              <p class="mt-1 text-xs text-danger-700" data-test="document-worker-failure-message">{{ workerFailure(item).reason }}</p>
+              <RouterLink :to="workerFailure(item).link.to" :class="[btnOutlineSm('neutral'), 'mt-2']" data-test="document-worker-support">
+                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="workerFailure(item).link.icon" /></svg>
+                {{ workerFailure(item).link.label }}
               </RouterLink>
               <details v-if="item.last_error_message || item.last_error_code" class="mt-2 text-xs" data-test="document-worker-failure-technical">
                 <summary class="cursor-pointer">{{ t('payroll.documents.worker_failure_technical') }}</summary>
@@ -1328,7 +1582,7 @@ onBeforeUnmount(() => {
             v-if="item.status === 'failed' || item.status === 'retry_wait'"
             type="button"
             :class="btnOutline('warning')"
-            :disabled="retryingBatchItemId !== null"
+            :disabled="retryingBatchItemId !== null || batchDetailLoading"
             data-test="retry-document-batch-item"
             @click="retryBatchItem(item)"
           >
@@ -1336,13 +1590,16 @@ onBeforeUnmount(() => {
             {{ t('payroll.documents.batch_retry') }}
           </button>
         </div>
-      </div>
+        </div>
+        <PaginationBar v-if="batchDetailTotal > batchDetailPageSize" data-test="document-batch-pagination" :page="batchDetailPage" :per-page="batchDetailPageSize" :total="batchDetailTotal" @update:page="goToBatchDetailPage" />
+      </details>
     </section>
 
     <PayrollFocusNotice
       v-if="activeTab !== 'archive' && focusMissing"
       :name="focusName ?? t('payroll.agendas.focus.unknown_person')"
-      missing
+      :missing="focusPersonName === null"
+      :empty="focusPersonName !== null"
       named
       @clear="clearFocus"
     />
@@ -1358,13 +1615,14 @@ onBeforeUnmount(() => {
         :key="tab"
         type="button"
         :class="[
-          'cursor-pointer whitespace-nowrap border-b-2 px-4 py-3 text-sm font-medium transition-colors',
+          'inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border-b-2 px-4 py-3 text-sm font-medium transition-colors',
           activeTab === tab
             ? 'border-payroll-500 text-payroll-600'
             : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900',
         ]"
         @click="activeTab = tab"
       >
+        <TabIcon :name="tabIcons[tab]" />
         {{ t(`payroll.documents.tabs.${tab}`) }}
       </button>
     </nav>
@@ -1401,13 +1659,14 @@ onBeforeUnmount(() => {
           </p>
           <div class="mt-4 flex flex-wrap items-end gap-3">
             <label class="block min-w-44 flex-1">
-              <span class="form-label">{{ t('payroll.documents.period') }}</span>
+              <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll.documents.period') }}</span>
               <input
                 v-model="period"
                 data-test="period-export-month"
                 type="month"
                 min="2024-01"
                 class="mt-1 h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 focus:border-payroll-500 focus:ring-payroll-500/20"
+                @change="changePeriod"
               >
             </label>
             <button
@@ -1436,7 +1695,7 @@ onBeforeUnmount(() => {
           </p>
           <div class="mt-4 flex flex-wrap items-end gap-3">
             <label class="block min-w-44 flex-1">
-              <span class="form-label">{{ t('payroll.documents.year') }}</span>
+              <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll.documents.year') }}</span>
               <input
                 v-model.number="year"
                 data-test="period-export-year"
@@ -1499,10 +1758,10 @@ onBeforeUnmount(() => {
           {{ exportProgressLabel }}
         </p>
         <div v-if="exportJob.status === 'failed'" class="mt-2 text-xs text-danger-600">
-          <p>{{ t('payroll.documents.worker_failure') }}</p>
-          <RouterLink to="/admin/support" :class="[btnOutlineSm('neutral'), 'mt-2']" data-test="period-export-support">
-            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.help" /></svg>
-            {{ t('nav.support') }}
+          <p>{{ workerFailure(exportJob).reason }}</p>
+          <RouterLink :to="workerFailure(exportJob).link.to" :class="[btnOutlineSm('neutral'), 'mt-2']" data-test="period-export-support">
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="workerFailure(exportJob).link.icon" /></svg>
+            {{ workerFailure(exportJob).link.label }}
           </RouterLink>
           <details v-if="exportJob.last_error_message || exportJob.last_error_code" class="mt-2" data-test="period-export-failure-technical">
             <summary class="cursor-pointer">{{ t('payroll.documents.worker_failure_technical') }}</summary>
@@ -1552,7 +1811,7 @@ onBeforeUnmount(() => {
 
       <div class="mt-3 flex flex-wrap items-end gap-3">
         <div v-if="batchScope === 'selected'" class="min-w-64 flex-1">
-          <span class="form-label">{{ t('payroll.documents.select_employee') }}</span>
+          <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll.documents.select_employee') }}</span>
           <PayrollPersonSearchSelect
             v-model="selectedEmployeeId"
             :placeholder="t('payroll.documents.select_employee_placeholder')"
@@ -1632,9 +1891,9 @@ onBeforeUnmount(() => {
               <div class="min-w-0">
                 <p class="font-medium">{{ row.name }}</p>
                 <p data-test="annual-worker-failure-message">{{ row.reason }}</p>
-                <RouterLink to="/admin/support" :class="[btnOutlineSm('neutral'), 'mt-2']" data-test="annual-worker-support">
-                  <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.help" /></svg>
-                  {{ t('nav.support') }}
+                <RouterLink :to="row.link.to" :class="[btnOutlineSm('neutral'), 'mt-2']" data-test="annual-worker-support">
+                  <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="row.link.icon" /></svg>
+                  {{ row.link.label }}
                 </RouterLink>
                 <details v-if="row.technical" class="mt-2 text-xs" data-test="annual-worker-failure-technical">
                   <summary class="cursor-pointer">{{ t('payroll.documents.worker_failure_technical') }}</summary>
@@ -1681,7 +1940,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <label class="mt-4 block">
-          <span class="form-label">{{ t('payroll.documents.correction_reason') }}</span>
+          <span class="mb-1 block text-xs font-medium text-neutral-600">{{ t('payroll.documents.correction_reason') }}</span>
           <textarea
             v-model="correctionReason"
             data-test="correction-reason"
@@ -1800,7 +2059,7 @@ onBeforeUnmount(() => {
                   </span>
                 </td>
                 <td v-if="tbl.isVisible('employee')" class="px-4 py-3 text-neutral-600">{{ item.employee_name || t('payroll.documents.company') }}</td>
-                <td v-if="tbl.isVisible('office')" class="px-4 py-3 text-neutral-600">{{ item.office_name || (item.tax_year ? String(item.tax_year) : t('payroll.documents.company')) }}</td>
+                <td v-if="tbl.isVisible('office')" class="px-4 py-3 text-neutral-600">{{ item.office_name || (item.tax_year ? '–' : t('payroll.documents.company')) }}</td>
                 <td v-if="tbl.isVisible('revision')" class="px-4 py-3 text-neutral-600">{{ item.annual_revision_no ?? item.revision_no ?? '—' }}</td>
                 <td v-if="tbl.isVisible('document_revision')" class="px-4 py-3 text-neutral-600">{{ item.document_revision_no ?? '—' }}</td>
                 <td v-if="tbl.isVisible('created')" class="whitespace-nowrap px-4 py-3 text-neutral-600">{{ formatCreated(item.created_at) }}</td>
@@ -1924,7 +2183,7 @@ onBeforeUnmount(() => {
             </div>
             <div>
               <dt class="text-neutral-500">{{ t('payroll.documents.office') }}</dt>
-              <dd class="mt-0.5 text-neutral-800">{{ item.office_name || (item.tax_year ? String(item.tax_year) : t('payroll.documents.company')) }}</dd>
+              <dd class="mt-0.5 text-neutral-800">{{ item.office_name || (item.tax_year ? '–' : t('payroll.documents.company')) }}</dd>
             </div>
             <div>
               <dt class="text-neutral-500">{{ t('payroll.documents.document_revision') }}</dt>

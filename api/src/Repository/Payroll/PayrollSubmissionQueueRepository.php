@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 use MyInvoice\Service\Payroll\Submission\PayrollSubmissionStateMachine;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationSubmissionService;
 use PDO;
@@ -111,6 +112,9 @@ final class PayrollSubmissionQueueRepository
      * shodu hlídá `PayrollSubmissionQueueStatusSqlTest`. Rozejít se nesmí:
      * v SQL navíc znamená řádek, který zmizel, aniž by k němu vedla akce;
      * v PHP navíc znamená řádek s tlačítkem, které server odmítne.
+     *
+     * Neplatí pro podání, které úřad zpracoval a zamítl: tam doručená zpráva
+     * nic nepodala a zahození je jediná cesta k novému odeslání.
      */
     private const DELIVERY_PROVEN_SQL =
         'outbox.dispatch_state = "delivered"
@@ -142,6 +146,7 @@ final class PayrollSubmissionQueueRepository
                              attempt.channel, attempt.error_code,
                              attempt.error_message, attempt.sent_at,
                              attempt.correlation_reference,
+                             attempt.released_at,
                              ROW_NUMBER() OVER (
                                  PARTITION BY attempt.supplier_id,
                                               attempt.environment,
@@ -160,6 +165,9 @@ final class PayrollSubmissionQueueRepository
            AND attempt.submission_id = submission.id
           -- Zařazení do odchozí fronty datové schránky. Bez něj by u agend
           -- na ISDS fronta pořád nabízela „Zařadit", i když už zařazené je.
+          -- Zpráva uzavřená zamítnutím další odeslání nedrží
+          -- (PayrollSubmissionRepository::CLOSED_ISDS_OUTBOX_SQL); u samotného
+          -- zamítnutého podání se ale ukazuje dál.
           LEFT JOIN submission_outbox outbox
             ON outbox.id = (
                SELECT MAX(candidate.id)
@@ -173,6 +181,8 @@ final class PayrollSubmissionQueueRepository
                   AND candidate.environment = submission.environment
                   AND candidate.channel = "isds"
                   AND candidate.artifact_kind = "payroll_submission"
+                  AND (submission.status = "rejected"
+                       OR NOT ' . PayrollSubmissionRepository::CLOSED_ISDS_OUTBOX_SQL . ')
             )
          WHERE submission.supplier_id = ?
            AND submission.environment = ?
@@ -182,6 +192,7 @@ final class PayrollSubmissionQueueRepository
            -- vede cesta ven (viz DELIVERY_PROVEN_SQL).
            AND (
                 submission.status IN (' . self::QUEUED_STATUSES_SQL . ')
+             OR (submission.status = "rejected" AND outbox.acceptance_state <> "accepted")
              OR outbox.id IS NULL
              OR NOT (' . self::DELIVERY_PROVEN_SQL . ')
            )
@@ -192,7 +203,8 @@ final class PayrollSubmissionQueueRepository
            AND (
                 submission.status IN (' . self::QUEUED_STATUSES_SQL . ')
              OR obligation.status NOT IN ("fulfilled", "cancelled")
-           )';
+           )
+           AND NOT ' . PayrollSubmissionRepository::SETTLED_REJECTION_SQL;
 
     /**
      * Řazení. Výchozí je podle lhůty — fronta se čte shora dolů a co je
@@ -232,6 +244,7 @@ final class PayrollSubmissionQueueRepository
         int $offset = 0,
         ?string $agendaCode = null,
         string $sort = 'due',
+        ?int $submissionId = null,
     ): array {
         $limit = max(1, min(self::LIST_MAX_LIMIT, $limit));
         $offset = max(0, $offset);
@@ -244,6 +257,10 @@ final class PayrollSubmissionQueueRepository
         ];
         if ($agendaCode !== null) {
             $params[] = $agendaCode;
+        }
+        if ($submissionId !== null) {
+            $filter .= ' AND submission.id = ?';
+            $params[] = $submissionId;
         }
 
         $countStatement = $this->db->pdo()->prepare(
@@ -376,6 +393,7 @@ final class PayrollSubmissionQueueRepository
                     attempt.error_message AS attempt_error_message,
                     attempt.sent_at AS attempt_sent_at,
                     attempt.correlation_reference AS attempt_correlation,
+                    attempt.released_at AS attempt_released_at,
                     outbox.id AS outbox_id,
                     outbox.dispatch_state AS outbox_dispatch_state,
                     outbox.acceptance_state AS outbox_acceptance_state,
@@ -421,6 +439,7 @@ final class PayrollSubmissionQueueRepository
                     'correlation_reference' => self::nullableString(
                         $row['attempt_correlation'],
                     ),
+                    'released_at' => self::nullableString($row['attempt_released_at']),
                 ],
                 'outbox' => $row['outbox_id'] === null ? null : [
                     'id' => (int) $row['outbox_id'],
@@ -476,57 +495,6 @@ final class PayrollSubmissionQueueRepository
     }
 
     /**
-     * Jména zaměstnanců k `subject_reference` tvaru `employment:{id}`.
-     *
-     * Tohle je hlavní důvod, proč fronta existuje: u registrací a ELDP je
-     * předmětem povinnosti pracovní VZTAH a bez jména by účetní musela každý
-     * řádek rozklikávat, aby zjistila, koho se týká.
-     * {@see \MyInvoice\Service\Payroll\Submission\PayrollObligationSubjectFormatter}
-     * to schválně neumí — pracuje nad daty, která jméno nemají; tady se
-     * dohledává dotazem.
-     *
-     * @param list<int> $employmentIds
-     * @return array<int,array{full_name:string,employee_id:int}> `employment_id` → osoba
-     */
-    public function employmentNames(int $supplierId, array $employmentIds): array
-    {
-        $employmentIds = array_values(array_unique(array_filter(
-            $employmentIds,
-            static fn (int $id): bool => $id > 0,
-        )));
-        if ($employmentIds === []) {
-            return [];
-        }
-        $placeholders = implode(', ', array_fill(0, count($employmentIds), '?'));
-        $statement = $this->db->pdo()->prepare(
-            'SELECT employment.id, employee.id AS employee_id, employee.full_name
-               FROM payroll_employments employment
-               JOIN payroll_employees employee
-                 ON employee.supplier_id = employment.supplier_id
-                AND employee.id = employment.employee_id
-              WHERE employment.supplier_id = ?
-                AND employment.id IN (' . $placeholders . ')',
-        );
-        $statement->execute([$supplierId, ...$employmentIds]);
-
-        $names = [];
-        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-            $name = trim((string) $row['full_name']);
-            if ($name !== '') {
-                $names[(int) $row['id']] = [
-                    'full_name' => $name,
-                    'employee_id' => (int) $row['employee_id'],
-                ];
-            }
-        }
-
-        return $names;
-    }
-
-    /**
      * Akce registrace ČSSZ (A1 přihláška, A2 odhláška, A3 změna, A4 oprava).
      * Agenda REGZEC nese všechny, takže samotný název „Změna v registraci"
      * u nového nástupu mátl (Q15-28). Podání bez události je prvotní
@@ -534,13 +502,12 @@ final class PayrollSubmissionQueueRepository
      *
      * @param array<string,mixed> $row
      */
-    private static function registrationAction(array $row): ?string
+    public static function registrationAction(array $row): ?string
     {
         $agenda = (string) $row['agenda_code'];
-        if (!in_array($agenda, [
-            PayrollRegistrationSubmissionService::AGENDA_REGZEC,
-            PayrollRegistrationSubmissionService::AGENDA_PREZEC,
-        ], true)) {
+        if ($agenda !== PayrollRegistrationSubmissionService::AGENDA_PREZEC
+            && !in_array($agenda, JmhzSpecVersion::REGISTRATION_AGENDA_CODES, true)
+        ) {
             return null;
         }
         if ($row['registration_event_action'] !== null) {
@@ -548,10 +515,7 @@ final class PayrollSubmissionQueueRepository
         }
         $reference = (string) ($row['source_event_reference'] ?? '');
 
-        return $agenda === PayrollRegistrationSubmissionService::AGENDA_REGZEC
-            && str_starts_with($reference, 'payroll_employment_registration:')
-            ? 'A1'
-            : null;
+        return PayrollRegistrationSubmissionService::isA1Source($agenda, $reference) ? 'A1' : null;
     }
 
     private static function nullableInt(mixed $value): ?int

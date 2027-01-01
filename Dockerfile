@@ -19,6 +19,8 @@ COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN corepack enable && corepack prepare pnpm@latest --activate \
  && pnpm install --frozen-lockfile
 COPY web/ ./
+# Editor sdílí statický popis bloků s API; relativní import vede nad /app.
+COPY api/resources/dashboard/layouts.json ../api/resources/dashboard/layouts.json
 # Image staví jen artefakt (kontroly + vite build). Typová kontrola vue-tsc potřebuje přes 3 GB
 # haldy a v Docker Desktop VM se 4 GB paměti padala na „heap out of memory"; kód typově
 # ověřuje CI (`pnpm type-check` ve frontend jobu, včetně testů).
@@ -62,7 +64,7 @@ COPY --from=mlocati/php-extension-installer:latest /usr/bin/install-php-extensio
 # poppler-utils = `pdftoppm`, záložní cesta k obrázkům stránek PDF pro vision modely
 # v Ollamě (PdfPageRasterizer) — parita s Dockerfile.alpine.
 RUN install-php-extensions \
-        pdo_mysql gd mbstring intl zip opcache exif bcmath redis sodium soap imagick \
+        pdo_mysql gd mbstring intl zip opcache exif bcmath redis-6.3.0 sodium soap imagick \
  && apt-get update \
  && apt-get install -y --no-install-recommends tini cron mariadb-client libstdc++6 poppler-utils \
  && if [ "$INSTALL_RSVG" = "1" ]; then \

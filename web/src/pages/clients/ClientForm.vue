@@ -11,12 +11,20 @@ import { revenueCategoriesApi, type RevenueCategory } from '@/api/revenueCategor
 import { useToast } from '@/composables/useToast'
 import { useDemoMode } from '@/composables/useDemoMode'
 import { useSupplierStore } from '@/stores/supplier'
+import { useAuthStore } from '@/stores/auth'
+import { accountingApi, type ChartAccount } from '@/api/accounting'
+import ChartAccountSelect from '@/components/accounting/ChartAccountSelect.vue'
 import { settingsApi, type BrandingProfile } from '@/api/settings'
 import { eshopApi, type PriceLevel } from '@/api/eshop'
 import InvoiceCounterField from '@/components/settings/InvoiceCounterField.vue'
 import EntityDimensionDefaults from '@/components/dimensions/EntityDimensionDefaults.vue'
+import ClientDocumentDicDialog from '@/components/clients/ClientDocumentDicDialog.vue'
+import { clientDocumentDicApi, type ClientDocumentDicPreview } from '@/api/partnerIdentity'
 import { formatDate } from '@/composables/useFormat'
 import { addDaysIso, appIsoDate } from '@/utils/date'
+import NumberTemplateInput from '@/components/ui/NumberTemplateInput.vue'
+import { numberTemplateState, type NumberTemplateOptions } from '@/utils/numberTemplate'
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import {
   CLIENT_EMAIL_DEFAULT_ATTACHMENT_NAME,
   CLIENT_EMAIL_DEFAULT_SUBJECT,
@@ -43,6 +51,7 @@ const { t, locale } = useI18n()
 const toast = useToast()
 const { blockDemoMutation } = useDemoMode()
 const supplierStore = useSupplierStore()
+const auth = useAuthStore()
 const brandingProfiles = ref<BrandingProfile[]>([])
 
 /** Volby předvolené formy úhrady (migrace 1128); null = „nemá názor". */
@@ -145,6 +154,8 @@ const form = ref<ClientPayload>({
   is_customer: route.query.role !== 'vendor',
   is_vendor: route.query.role === 'vendor',
   is_fuel_station: false,
+  // Drobný zákazník (#310): bez adresy, jen zjednodušené daňové doklady (§ 30 ZDPH).
+  simplified_only: false,
   auto_send_reminders: true,
   payment_due_default: null,
   payment_due_unit: null,
@@ -162,6 +173,7 @@ const form = ref<ClientPayload>({
   email_attachment_name_format: null,
   email_attach_isdoc: null,
 })
+const personName = computed(() => [form.value.first_name, form.value.last_name].map((v) => (v ?? '').trim()).filter(Boolean).join(' '))
 
 // Cenová hladina odběratele — jen se zapnutým skladem. Drží se mimo `form`, aby se bez
 // skladu vůbec neposlala (backend pak hladinu nemění). null = hladina „Default".
@@ -193,6 +205,37 @@ const priceLevelsLoaded = ref(false)
 const priceLevelId = ref<number | null>(null)
 const priceLevelName = ref<string | null>(null)
 const priceLevelOptions = computed(() => priceLevels.value.filter(l => l.is_active || l.id === priceLevelId.value))
+
+// Účty poskytnutých záloh dodavatele (314) — jen podvojné účetnictví a role s právem
+// zápisu do účetnictví. Drží se mimo `form`, aby se jinak vůbec neposlaly (server je
+// pak nemění). Prázdné pole = předkontace firmy.
+const advanceAccountsEnabled = computed(() => auth.hasCommercialFeatures
+  && supplierStore.currentSupplier?.accounting_mode === 'double_entry'
+  && auth.canWrite('accounting'))
+const advanceAccounts = ref({ advance_paid_account_code: '', advance_paid_vat_account_code: '' })
+const chartAccounts = ref<ChartAccount[]>([])
+const advanceAccountOptions = computed(() => chartAccounts.value
+  .filter(a => a.account_code === '314' || a.account_code.startsWith('314.')))
+const advanceAccountsOpen = ref(false)
+
+// Účet závazku (dodavatel) a pohledávky (odběratel) partnera — stejná pravidla jako
+// účty záloh. Prázdné pole = předkontace dokladu, server ověří druh účtu.
+const settlementAccounts = ref({ payable_account_code: '', receivable_account_code: '' })
+const settlementAccountsOpen = ref(false)
+const payableAccountOptions = computed(() => chartAccounts.value.filter(a => a.account_type === 'liability'
+  && a.account_code.startsWith('3') && !a.account_code.startsWith('343') && !a.account_code.startsWith('314')))
+const receivableAccountOptions = computed(() => chartAccounts.value
+  .filter(a => a.account_code === '311' || a.account_code.startsWith('311.')))
+
+async function loadAdvanceAccountOptions() {
+  if (!advanceAccountsEnabled.value) return
+  try {
+    chartAccounts.value = (await accountingApi.listAccounts()).filter(a => a.is_active)
+  } catch {
+    // Bez osnovy zůstane pole prostým textem, kód ověří server.
+    chartAccounts.value = []
+  }
+}
 
 async function loadPriceLevels() {
   if (!stockEnabled.value) return
@@ -254,6 +297,8 @@ function setContactRecipient(c: ClientEmailContact, r: EmailContactRecipient) {
 // přejmenuje na „IČ DPH" (DIČ s prefixem SK = IČ DPH, samostatné DIČ je bez prefixu).
 const taxNumberLabel = computed(() => TAX_NUMBER_LABELS[form.value.country_iso2] ?? null)
 const isSkClient = computed(() => form.value.country_iso2 === 'SK')
+/** Tuzemský partner má IČO o 8 číslicích, zahraniční identifikátor své země (Validation::icError). */
+const isDomesticClient = computed(() => !form.value.country_iso2 || form.value.country_iso2 === 'CZ')
 
 const countries = ref<Country[]>([])
 const currencies = ref<Currency[]>([])
@@ -271,6 +316,8 @@ const INLINE_ERROR_FIELDS = [
   'company_name', 'first_name', 'last_name', 'main_email', 'hourly_rate',
   'ic', 'street', 'zip', 'city', 'phone', 'price_level_id',
   'email_subject_format', 'email_attachment_name_format', 'email_attach_isdoc',
+  'advance_paid_account_code', 'advance_paid_vat_account_code',
+  'payable_account_code', 'receivable_account_code',
 ]
 const unplacedErrors = computed(() =>
   Object.entries(errors.value)
@@ -284,6 +331,10 @@ const aresError = ref('')
 const viesLoading = ref(false)
 const viesError = ref('')
 const viesResult = ref<import('@/api/clients').ViesLookupResult | null>(null)
+const simplifiedHintOpen = ref(false)
+/** Člen spolku: adresa není povinná, server ji u něj nevyžaduje. */
+const nonprofitMember = ref(false)
+const addressOptional = computed(() => form.value.simplified_only || nonprofitMember.value)
 const duplicateIc = ref<{ id: number; name: string } | null>(null)
 const duplicateDic = ref<{ id: number; name: string } | null>(null)
 
@@ -318,8 +369,14 @@ async function loadVatPayerDetails() {
   }
 }
 
+const formReady = ref(false)
 onMounted(async () => {
+  try { await prepareForm() } finally { formReady.value = true }
+})
+
+async function prepareForm() {
   void loadPriceLevels()
+  void loadAdvanceAccountOptions()
   const [c, cur, ec, rc, bp] = await Promise.all([
     codebooksApi.countries(),
     codebooksApi.currencies(),
@@ -339,9 +396,20 @@ onMounted(async () => {
   if (isEdit.value && clientId.value) {
     const c = await clientsApi.get(clientId.value)
     Object.assign(form.value, sanitize(c))
+    nonprofitMember.value = c.is_nonprofit_member === true
     emailFormatOpen.value = !!(c.email_subject_format || c.email_attachment_name_format) || c.email_attach_isdoc != null
     priceLevelId.value = c.price_level_id ?? null
     priceLevelName.value = c.price_level_name ?? null
+    advanceAccounts.value = {
+      advance_paid_account_code: c.advance_paid_account_code ?? '',
+      advance_paid_vat_account_code: c.advance_paid_vat_account_code ?? '',
+    }
+    advanceAccountsOpen.value = !!(c.advance_paid_account_code || c.advance_paid_vat_account_code)
+    settlementAccounts.value = {
+      payable_account_code: c.payable_account_code ?? '',
+      receivable_account_code: c.receivable_account_code ?? '',
+    }
+    settlementAccountsOpen.value = !!(c.payable_account_code || c.receivable_account_code)
     emailContacts.value = (c.email_contacts ?? []).map(ec => ({
       ...ec,
       usages: (ec.usages ?? []).map(u => ({ usage: u.usage, recipient: u.recipient ?? 'to' })),
@@ -351,6 +419,13 @@ onMounted(async () => {
   } else if (props.embedded && props.defaults) {
     Object.assign(form.value, props.defaults)
   }
+}
+
+// Vložený formulář (modál nového klienta) hlídá modál, samostatná stránka sama.
+const unsaved = props.embedded ? null : useUnsavedGuard({
+  ready: () => formReady.value,
+  state: () => ({ form: form.value, contacts: emailContacts.value, priceLevel: priceLevelId.value,
+    advance: advanceAccounts.value, settlement: settlementAccounts.value, member: nonprofitMember.value }),
 })
 
 // Při přepnutí mezi „Klient" (/clients/new) a „Dodavatel" (/clients/new?role=vendor)
@@ -362,6 +437,12 @@ watch(() => route.query.role, (role) => {
   form.value.is_vendor = vendor
   form.value.is_customer = !vendor
 })
+
+// Drobný zákazník nesmí být v přenesené daňové povinnosti (§ 30 odst. 2 ZDPH), server
+// by kombinaci odmítl.
+function onSimplifiedOnlyToggle() {
+  if (form.value.simplified_only) form.value.reverse_charge = false
+}
 
 function sanitize(c: Client): Partial<ClientPayload> {
   return {
@@ -389,6 +470,7 @@ function sanitize(c: Client): Partial<ClientPayload> {
     is_customer: c.is_customer !== false,
     is_vendor:   c.is_vendor   === true,
     is_fuel_station: c.is_fuel_station === true,
+    simplified_only: c.simplified_only === true,
     auto_send_reminders: c.auto_send_reminders ?? true,
     payment_due_default: c.payment_due_default ?? null,
     payment_due_unit: c.payment_due_unit ?? null,
@@ -499,8 +581,34 @@ async function checkVies() {
  */
 function warnDuplicateCandidates(candidates?: ClientDuplicateMatch[]) {
   for (const c of candidates ?? []) {
-    toast.warning(t('client.duplicate_candidate_warning', { name: c.company_name }))
+    toast.warning(t(c.archived ? 'client.duplicate_candidate_warning_archived' : 'client.duplicate_candidate_warning', { name: c.company_name }))
   }
+}
+
+/** Chybný tvar čísla v řadě klienta; do opravy nejde uložit. Období se posuzuje jen u vlastního přepsání. */
+const numberingOptions = computed<NumberTemplateOptions>(() => ({ period: form.value.invoice_number_period || null }))
+const numberingInvalid = computed(() =>
+  [form.value.invoice_number_format, form.value.proforma_number_format, form.value.credit_note_number_format]
+    .some((v) => numberTemplateState(t, v).invalid))
+
+// Změna DIČ na kartě: doklady se starým DIČ se nabídnou k aktualizaci (nic se nemění samo).
+const documentDic = ref<ClientDocumentDicPreview | null>(null)
+let documentDicDone: (() => void) | null = null
+async function offerDocumentDicSync(id: number, change: Client['_dic_change']): Promise<void> {
+  if (!change?.old_dic || !change.new_dic) return
+  try {
+    const preview = await clientDocumentDicApi.preview(id, change.old_dic)
+    if (preview.documents.length === 0) return
+    documentDic.value = preview
+    await new Promise<void>(resolve => { documentDicDone = resolve })
+  } catch {
+    // Nabídka je doplněk uložení karty, její chyba uložení nevrací.
+  }
+}
+function closeDocumentDic(): void {
+  documentDic.value = null
+  documentDicDone?.()
+  documentDicDone = null
 }
 
 async function submit() {
@@ -523,6 +631,16 @@ async function submit() {
       })),
   }
   if (stockEnabled.value && priceLevelsLoaded.value) payload.price_level_id = priceLevelId.value
+  if (advanceAccountsEnabled.value && form.value.is_vendor) {
+    payload.advance_paid_account_code = advanceAccounts.value.advance_paid_account_code.trim() || null
+    payload.advance_paid_vat_account_code = advanceAccounts.value.advance_paid_vat_account_code.trim() || null
+  }
+  if (advanceAccountsEnabled.value && form.value.is_vendor) {
+    payload.payable_account_code = settlementAccounts.value.payable_account_code.trim() || null
+  }
+  if (advanceAccountsEnabled.value && form.value.is_customer) {
+    payload.receivable_account_code = settlementAccounts.value.receivable_account_code.trim() || null
+  }
   try {
     if (isEdit.value && clientId.value) {
       const updated = await clientsApi.update(clientId.value, payload)
@@ -540,7 +658,9 @@ async function submit() {
         toast.warning(t(`client.warning.${code}`))
       }
       warnDuplicateCandidates(updated._duplicate_candidates)
+      await offerDocumentDicSync(clientId.value, updated._dic_change)
       if (props.embedded) { emit('created', updated); return }
+      unsaved?.markSaved()
       router.push(`/clients/${clientId.value}`)
     } else {
       const created = await clientsApi.create(payload)
@@ -550,6 +670,7 @@ async function submit() {
       }
       warnDuplicateCandidates(created._duplicate_candidates)
       if (props.embedded) { emit('created', created); return }
+      unsaved?.markSaved()
       router.push(`/clients/${created.id}`)
     }
   } catch (e: any) {
@@ -559,6 +680,12 @@ async function submit() {
       errors.value = data.fields
       if (data.fields.email_subject_format || data.fields.email_attachment_name_format || data.fields.email_attach_isdoc) {
         emailFormatOpen.value = true
+      }
+      if (data.fields.advance_paid_account_code || data.fields.advance_paid_vat_account_code) {
+        advanceAccountsOpen.value = true
+      }
+      if (data.fields.payable_account_code || data.fields.receivable_account_code) {
+        settlementAccountsOpen.value = true
       }
       // Uložit je na patě dlouhého formuláře, chybné pole bývá nahoře mimo
       // obraz — bez odskoku uživatel vidí jen „Validace selhala" (#120).
@@ -577,7 +704,7 @@ async function submit() {
 }
 if (!props.embedded) {
   useWindowTitle(
-    () => form.value.company_name.trim() || (isEdit.value ? t('client.edit_title') : t(form.value.is_vendor && !form.value.is_customer ? 'purchase_invoice.new_vendor' : 'client.new_title')),
+    () => form.value.company_name.trim() || personName.value || (isEdit.value ? t('client.edit_title') : t(form.value.is_vendor && !form.value.is_customer ? 'purchase_invoice.new_vendor' : 'client.new_title')),
     () => [form.value.is_customer ? t('client.is_customer_label') : null, form.value.is_vendor ? t('client.is_vendor_label') : null].filter(Boolean).join(', '),
   )
 }
@@ -602,11 +729,11 @@ if (!props.embedded) {
             <div>
               <label class="block text-xs font-medium text-neutral-600 mb-1">{{ t('client.ic') }}</label>
               <div class="flex gap-2">
-                <input autocomplete="off" v-model="form.ic" maxlength="8" placeholder="12345678"
+                <input autocomplete="off" v-model="form.ic" :maxlength="isDomesticClient ? 8 : 20" :placeholder="isDomesticClient ? t('common.format_placeholder.ic') : ''"
                   @blur="checkDuplicateIc"
-                  class="min-w-0 flex-1 h-9 px-3 border border-neutral-300 rounded-md font-mono text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+                  class="min-w-0 flex-1 h-9 px-3 border border-neutral-300 rounded-md font-mono text-sm max-md:h-10 max-md:text-base focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
                 <button type="button" @click="loadFromAres" :disabled="!form.ic || aresLoading"
-                  class="shrink-0 whitespace-nowrap px-3 h-9 text-sm bg-surface border border-primary-300 text-primary-700 rounded-md hover:bg-primary-100 disabled:opacity-50">
+                  class="shrink-0 whitespace-nowrap px-3 h-9 text-sm max-md:h-10 max-md:px-4 bg-surface border border-primary-300 text-primary-700 rounded-md hover:bg-primary-100 disabled:opacity-50">
                   {{ aresLoading ? '…' : 'ARES' }}
                 </button>
               </div>
@@ -622,11 +749,11 @@ if (!props.embedded) {
               <!-- U SK klienta nese pole `dic` IČ DPH (s prefixem SK) — label dle země (#120) -->
               <label class="block text-xs font-medium text-neutral-600 mb-1">{{ isSkClient ? t('client.ic_dph') : t('client.dic') }}</label>
               <div class="flex gap-2">
-                <input autocomplete="off" v-model="form.dic" :placeholder="isSkClient ? 'SK2022638992' : 'CZ12345678'"
+                <input autocomplete="off" v-model="form.dic" :placeholder="isSkClient ? t('common.format_placeholder.ic_dph_sk') : t('common.format_placeholder.dic')"
                   @blur="checkDuplicateDic"
-                  class="min-w-0 flex-1 h-9 px-3 border border-neutral-300 rounded-md font-mono text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+                  class="min-w-0 flex-1 h-9 px-3 border border-neutral-300 rounded-md font-mono text-sm max-md:h-10 max-md:text-base focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
                 <button type="button" @click="checkVies" :disabled="!form.dic || viesLoading"
-                  class="shrink-0 whitespace-nowrap px-3 h-9 text-sm bg-surface border border-primary-300 text-primary-700 rounded-md hover:bg-primary-100 disabled:opacity-50">
+                  class="shrink-0 whitespace-nowrap px-3 h-9 text-sm max-md:h-10 max-md:px-4 bg-surface border border-primary-300 text-primary-700 rounded-md hover:bg-primary-100 disabled:opacity-50">
                   {{ viesLoading ? '…' : 'VIES' }}
                 </button>
               </div>
@@ -640,7 +767,7 @@ if (!props.embedded) {
             <!-- Národní daňové číslo (#120) — jen země z TAX_NUMBER_LABELS (SK/DE/AT/PL/HU) -->
             <div v-if="taxNumberLabel">
               <label class="block text-xs font-medium text-neutral-600 mb-1">{{ taxNumberLabel }}</label>
-              <input autocomplete="off" v-model="form.tax_number" :placeholder="isSkClient ? '2022638992' : ''"
+              <input autocomplete="off" v-model="form.tax_number" :placeholder="isSkClient ? t('common.format_placeholder.tax_number_sk') : ''"
                 class="w-full h-9 px-3 border border-neutral-300 rounded-md font-mono text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
               <p class="text-xs text-neutral-500 mt-1">{{ isSkClient ? t('client.tax_number_hint_sk') : t('client.tax_number_hint') }}</p>
             </div>
@@ -708,22 +835,34 @@ if (!props.embedded) {
           </div>
         </div>
 
+        <!-- Drobný zákazník (#310) — karta jen se jménem a kontaktem. Server ji pak pustí
+             jen na zjednodušený daňový doklad do limitu § 30 ZDPH. -->
+        <div v-if="form.is_customer" class="rounded-md border border-neutral-200 p-3" data-test="client-simplified-only">
+          <label class="flex items-center gap-2 text-sm font-medium text-neutral-700 cursor-pointer">
+            <input v-model="form.simplified_only" type="checkbox" class="rounded border-neutral-300 text-primary-600"
+              @change="onSimplifiedOnlyToggle" />
+            <span>{{ t('client.simplified_only_label') }}</span>
+          </label>
+          <p class="text-xs text-neutral-500 mt-1 ml-6 max-md:cursor-pointer" :class="simplifiedHintOpen ? '' : 'max-md:line-clamp-2'"
+            @click="simplifiedHintOpen = !simplifiedHintOpen">{{ t('client.simplified_only_hint') }}</p>
+        </div>
+
         <!-- Základní -->
         <div>
-          <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.company_name') }} *</label>
-          <input autocomplete="off" v-model="form.company_name" required
+          <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.company_name') }}{{ personName ? '' : ' *' }}</label>
+          <input autocomplete="off" v-model="form.company_name" :required="!personName" :placeholder="personName"
             class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
           <p data-field-error v-if="errors.company_name" class="text-xs text-danger-500 mt-1">{{ errors.company_name[0] }}</p>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
+        <div class="grid grid-cols-2 gap-3">
+          <div class="min-w-0">
             <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.first_name') }}</label>
             <input autocomplete="off" v-model="form.first_name" maxlength="60"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
             <p data-field-error v-if="errors.first_name" class="text-xs text-danger-500 mt-1">{{ errors.first_name[0] }}</p>
           </div>
-          <div>
+          <div class="min-w-0">
             <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.last_name') }}</label>
             <input autocomplete="off" v-model="form.last_name" maxlength="60"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
@@ -731,19 +870,20 @@ if (!props.embedded) {
           </div>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.main_email') }}</label>
+        <div class="grid grid-cols-2 gap-3">
+          <div class="min-w-0">
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.main_email') }}{{ form.simplified_only ? ' *' : '' }}</label>
             <input autocomplete="off" v-model="form.main_email" type="email"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
             <p data-field-error v-if="errors.main_email" class="text-xs text-danger-500 mt-1">{{ errors.main_email[0] }}</p>
           </div>
-          <div>
+          <div class="min-w-0">
             <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.phone') }}</label>
             <input autocomplete="off" v-model="form.phone"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
             <p data-field-error v-if="errors.phone" class="text-xs text-danger-500 mt-1">{{ errors.phone[0] }}</p>
           </div>
+          <p v-if="form.simplified_only" class="col-span-2 text-xs text-neutral-500 -mt-1">{{ t('client.simplified_only_contact_hint') }}</p>
         </div>
 
         <!-- E-mailové kontakty dle účelu (#86) — plný editor i embedded modal (faktura/new) -->
@@ -812,16 +952,17 @@ if (!props.embedded) {
           </p>
         </div>
 
+        <p v-if="nonprofitMember && !form.simplified_only" class="text-xs text-neutral-500" data-test="client-nonprofit-member-hint">{{ t('client.nonprofit_member_address_hint') }}</p>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div class="sm:col-span-2">
-            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.street') }} *</label>
-            <input autocomplete="off" v-model="form.street" required
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.street') }}{{ addressOptional ? '' : ' *' }}</label>
+            <input autocomplete="off" v-model="form.street" :required="!addressOptional"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
             <p data-field-error v-if="errors.street" class="text-xs text-danger-500 mt-1">{{ errors.street[0] }}</p>
           </div>
           <div>
-            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.zip') }} *</label>
-            <input autocomplete="off" v-model="form.zip" required maxlength="10"
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.zip') }}{{ addressOptional ? '' : ' *' }}</label>
+            <input autocomplete="off" v-model="form.zip" :required="!addressOptional" maxlength="10"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
             <p data-field-error v-if="errors.zip" class="text-xs text-danger-500 mt-1">{{ errors.zip[0] }}</p>
           </div>
@@ -829,8 +970,8 @@ if (!props.embedded) {
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.city') }} *</label>
-            <input autocomplete="off" v-model="form.city" required
+            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.city') }}{{ addressOptional ? '' : ' *' }}</label>
+            <input autocomplete="off" v-model="form.city" :required="!addressOptional"
               class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
             <p data-field-error v-if="errors.city" class="text-xs text-danger-500 mt-1">{{ errors.city[0] }}</p>
           </div>
@@ -919,8 +1060,9 @@ if (!props.embedded) {
 
         <div class="space-y-2">
           <label class="flex items-center gap-2 text-sm">
-            <input v-model="form.reverse_charge" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
-            <span>{{ t('client.reverse_charge') }}</span>
+            <input v-model="form.reverse_charge" type="checkbox" class="rounded border-neutral-300 text-primary-600"
+              :disabled="form.simplified_only" />
+            <span :class="form.simplified_only ? 'text-neutral-400' : ''">{{ t('client.reverse_charge') }}</span>
           </label>
 
           <!-- § 36a ZDPH / § 23 odst. 7 ZDP — spojená osoba. Typ vztahu se eviduje zvlášť,
@@ -1034,6 +1176,58 @@ if (!props.embedded) {
           <p class="text-xs text-neutral-500 mt-1">{{ t('client.default_expense_category_hint') }}</p>
         </div>
 
+        <!-- Účty poskytnutých záloh dodavatele (jen podvojné účetnictví) -->
+        <details v-if="form.is_vendor && advanceAccountsEnabled" class="pt-3 border-t border-neutral-100" :open="advanceAccountsOpen"
+          data-test="client-advance-accounts"
+          @toggle="advanceAccountsOpen = ($event.target as HTMLDetailsElement).open">
+          <summary class="cursor-pointer text-sm font-medium text-neutral-700">
+            {{ t('client.advance_accounts_section') }}
+          </summary>
+          <p class="text-xs text-neutral-500 mt-1 mb-3">{{ t('client.advance_accounts_hint') }}</p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label for="client-advance-paid-account" class="block text-xs font-medium text-neutral-700 mb-1">{{ t('client.advance_paid_account_code') }}</label>
+              <ChartAccountSelect v-model="advanceAccounts.advance_paid_account_code" input-id="client-advance-paid-account"
+                :accounts="advanceAccountOptions" placeholder="314" />
+              <p class="text-xs text-neutral-500 mt-1">{{ t('client.advance_paid_account_code_hint') }}</p>
+              <p data-field-error v-if="errors.advance_paid_account_code" class="text-xs text-danger-500 mt-1">{{ errors.advance_paid_account_code[0] }}</p>
+            </div>
+            <div>
+              <label for="client-advance-paid-vat-account" class="block text-xs font-medium text-neutral-700 mb-1">{{ t('client.advance_paid_vat_account_code') }}</label>
+              <ChartAccountSelect v-model="advanceAccounts.advance_paid_vat_account_code" input-id="client-advance-paid-vat-account"
+                :accounts="advanceAccountOptions" placeholder="314" />
+              <p class="text-xs text-neutral-500 mt-1">{{ t('client.advance_paid_vat_account_code_hint') }}</p>
+              <p data-field-error v-if="errors.advance_paid_vat_account_code" class="text-xs text-danger-500 mt-1">{{ errors.advance_paid_vat_account_code[0] }}</p>
+            </div>
+          </div>
+        </details>
+
+        <!-- Účet závazku a pohledávky partnera (jen podvojné účetnictví) -->
+        <details v-if="(form.is_vendor || form.is_customer) && advanceAccountsEnabled" class="pt-3 border-t border-neutral-100"
+          :open="settlementAccountsOpen" data-test="client-settlement-accounts"
+          @toggle="settlementAccountsOpen = ($event.target as HTMLDetailsElement).open">
+          <summary class="cursor-pointer text-sm font-medium text-neutral-700">
+            {{ t('client.settlement_accounts_section') }}
+          </summary>
+          <p class="text-xs text-neutral-500 mt-1 mb-3">{{ t('client.settlement_accounts_hint') }}</p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div v-if="form.is_vendor">
+              <label for="client-payable-account" class="block text-xs font-medium text-neutral-700 mb-1">{{ t('client.payable_account_code') }}</label>
+              <ChartAccountSelect v-model="settlementAccounts.payable_account_code" input-id="client-payable-account"
+                :accounts="payableAccountOptions" placeholder="321" />
+              <p class="text-xs text-neutral-500 mt-1">{{ t('client.payable_account_code_hint') }}</p>
+              <p data-field-error v-if="errors.payable_account_code" class="text-xs text-danger-500 mt-1">{{ errors.payable_account_code[0] }}</p>
+            </div>
+            <div v-if="form.is_customer">
+              <label for="client-receivable-account" class="block text-xs font-medium text-neutral-700 mb-1">{{ t('client.receivable_account_code') }}</label>
+              <ChartAccountSelect v-model="settlementAccounts.receivable_account_code" input-id="client-receivable-account"
+                :accounts="receivableAccountOptions" placeholder="311" />
+              <p class="text-xs text-neutral-500 mt-1">{{ t('client.receivable_account_code_hint') }}</p>
+              <p data-field-error v-if="errors.receivable_account_code" class="text-xs text-danger-500 mt-1">{{ errors.receivable_account_code[0] }}</p>
+            </div>
+          </div>
+        </details>
+
         <!-- Výchozí kategorie tržby (jen pro zákazníky) -->
         <div v-if="form.is_customer" class="pt-3 border-t border-neutral-100">
           <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('client.default_revenue_category') }}</label>
@@ -1122,8 +1316,7 @@ if (!props.embedded) {
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('client.invoice_number_format') }}</label>
-              <input v-model="form.invoice_number_format" type="text" maxlength="60" placeholder="{YY}{CCCC}"
-                class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+              <NumberTemplateInput v-model="form.invoice_number_format" :options="numberingOptions" placeholder="{YY}{CCCC}" input-class="h-10 px-3 rounded-md text-sm" />
               <!--
                 Počítadlo vlastní řady klienta (issue #74) — jen u už uloženého klienta:
                 endpoint míří na jeho id a na šablonu, kterou zná server.
@@ -1133,15 +1326,13 @@ if (!props.embedded) {
             </div>
             <div>
               <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('client.proforma_number_format') }}</label>
-              <input v-model="form.proforma_number_format" type="text" maxlength="60" placeholder="9{YY}{CCCC}"
-                class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+              <NumberTemplateInput v-model="form.proforma_number_format" :options="numberingOptions" placeholder="9{YY}{CCCC}" input-class="h-10 px-3 rounded-md text-sm" />
               <InvoiceCounterField v-if="clientId" type="proforma" :template="form.proforma_number_format"
                 :period="form.invoice_number_period" :client-id="clientId" />
             </div>
             <div>
               <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('client.credit_note_number_format') }}</label>
-              <input v-model="form.credit_note_number_format" type="text" maxlength="60" placeholder=""
-                class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+              <NumberTemplateInput v-model="form.credit_note_number_format" :options="numberingOptions" placeholder="" input-class="h-10 px-3 rounded-md text-sm" />
               <InvoiceCounterField v-if="clientId" type="credit_note" :template="form.credit_note_number_format"
                 :period="form.invoice_number_period" :client-id="clientId" />
             </div>
@@ -1173,11 +1364,12 @@ if (!props.embedded) {
         <button v-if="embedded" type="button" @click="emit('cancel')"
           class="px-4 h-10 border border-neutral-300 rounded-md text-neutral-700 hover:bg-surface text-sm font-medium">{{ t('common.cancel') }}</button>
         <RouterLink v-else to="/clients" class="px-4 h-10 leading-10 border border-neutral-300 rounded-md text-neutral-700 hover:bg-surface text-sm font-medium">{{ t('common.cancel') }}</RouterLink>
-        <button type="submit" :disabled="submitting"
+        <button type="submit" :disabled="submitting || numberingInvalid"
           class="px-5 h-10 bg-primary-600 hover:bg-primary-700 disabled:bg-neutral-300 text-white text-sm font-medium rounded-md">
           {{ submitting ? t('common.saving') : (isEdit ? t('common.save') : t('common.create')) }}
         </button>
       </div>
     </form>
+    <ClientDocumentDicDialog v-if="documentDic && clientId" :client-id="clientId" :preview="documentDic" @close="closeDocumentDic" />
   </div>
 </template>

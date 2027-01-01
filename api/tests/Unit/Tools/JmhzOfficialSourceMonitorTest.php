@@ -552,6 +552,20 @@ final class JmhzOfficialSourceMonitorTest extends TestCase
         new JmhzOfficialSourceMonitor($sources, static fn (): string => throw new \LogicException('Bez sítě.'));
     }
 
+    public function testProductionEportalSourceReadsCmsDocumentsAtTheCanonicalAddress(): void
+    {
+        $sources = require dirname(__DIR__, 4) . '/tools/jmhz-official-source-monitor-sources.php';
+        $index = 'https://eportal.cssz.gov.cz/sluzba-jednotne-mesicni-hlaseni-zamestnavatele';
+        $document = '/cms/documents/cd81d787-26d6-b7b9-9a92-583a392bb331/Pokyny.pdf';
+        $report = $this->monitorWith(['cssz-jmhz-eportal' => $sources['cssz-jmhz-eportal']], [
+            $index => "<a href=\"{$document}\">Pokyny</a>",
+            'https://eportal.cssz.gov.cz' . $document => '%PDF test',
+        ])->monitor($this->statePath());
+
+        self::assertSame($index, $report['sources'][0]['index_url']);
+        self::assertSame(1, $report['sources'][0]['document_count']);
+    }
+
     /**
      * Index `https://developers.mpsv.cz/jmhz/2027/` odkazuje relativně
      * (`mh/…`, `pozadavky/…`). Základní cesta končí lomítkem, takže je to
@@ -597,6 +611,33 @@ final class JmhzOfficialSourceMonitorTest extends TestCase
             $urls,
         );
         self::assertSame(4, $report['sources'][0]['document_count']);
+    }
+
+    /**
+     * Navigace stránky 2027 odkazuje na `index.html`, který portál
+     * přesměrovává na `…/`. Je to týž index, ne další stránka ke stažení.
+     */
+    public function testSitePagesSkipIndexHtmlOfTheSameDirectory(): void
+    {
+        $index = 'https://developers.mpsv.cz/jmhz/2027/';
+        $sources = [
+            'site' => [
+                'label' => 'Přehled 2027',
+                'index_url' => $index,
+                'index_format' => 'site_pages',
+                'document_hosts' => ['developers.mpsv.cz'],
+                'document_path_prefixes' => ['/jmhz/2027/'],
+                'document_extensions' => ['html'],
+            ],
+        ];
+        $responses = [
+            $index => '<a href="index.html">Úvod</a><a href="mh/mzda.html">Mzda</a>',
+            $index . 'mh/mzda.html' => 'mzda',
+        ];
+
+        $report = $this->monitorWith($sources, $responses)->monitor($this->statePath());
+
+        self::assertSame(2, $report['sources'][0]['document_count']);
     }
 
     public function testRelativeLinksResolveAgainstFileIndex(): void

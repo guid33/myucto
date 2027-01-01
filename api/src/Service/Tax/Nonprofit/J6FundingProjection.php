@@ -7,10 +7,10 @@ namespace MyInvoice\Service\Tax\Nonprofit;
 use MyInvoice\Repository\NonprofitTaxAssessmentRepository;
 use MyInvoice\Repository\NonprofitTaxPagedAssessmentRepository;
 use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6AssessmentGraphReceipt;
-use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6CurrentProviderFactory;
 use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6HistoricProviderFactory;
 use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6HistoricProviderSet;
 use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6ReadMode;
+use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6RevisionCurrency;
 
 /**
  * Jediná čtecí cesta k financování zaznamenanému v jedné revizi posouzení J6.
@@ -31,7 +31,7 @@ final readonly class J6FundingProjection
         private NonprofitTaxAssessmentRepository $legacy,
         private NonprofitTaxPagedAssessmentRepository $paged,
         private J6HistoricProviderFactory $historic,
-        private J6CurrentProviderFactory $current,
+        private J6RevisionCurrency $currency,
     ) {}
 
     /** Revize se čte ze stránkovaného grafu (řádek stránkovaného repozitáře nebo revize bez legacy JSON). */
@@ -39,6 +39,18 @@ final readonly class J6FundingProjection
     {
         return ($revision['graph_receipt'] ?? null) instanceof J6AssessmentGraphReceipt
             || NonprofitDppoAssessmentSource::pagedOnly($revision);
+    }
+
+    /**
+     * Manifest výsledku stránkované revize z její vazby (graph receipt v DB): id a kořenový otisk. Klíč mezipaměti
+     * ověřeného čtení výsledku ({@see J6HistoryProjectionCache}).
+     *
+     * @return array{manifest_id:int, root_hash:string}
+     */
+    public function resultIdentity(array $revision): array
+    {
+        $binding = $this->paged->binding($this->pagedRow($revision));
+        return ['manifest_id' => $binding->manifestIds()['result'], 'root_hash' => $binding->rootHashes['result']];
     }
 
     /** Řádek stránkovaného repozitáře s ověřitelným grafem k revizi. */
@@ -50,14 +62,31 @@ final readonly class J6FundingProjection
         return $row;
     }
 
-    /** Stránkovaná revize je potvrzená a odpovídá dnešním účetním podkladům období. */
-    public function pagedCurrent(array $revision, bool $lock): bool
+    /**
+     * Postavení poplatníka, se kterým revizi spočítal kalkulátor (`profile` souhrnu výsledku:
+     * legacy `result`, stránkovaná účtenka grafu). Ruční metoda vrací `documented`, revize bez
+     * uloženého postavení null.
+     */
+    public function profile(array $revision): ?string
+    {
+        if (self::isPaged($revision)) {
+            $profile = $this->pagedRow($revision)['graph_receipt']->summary['profile'] ?? null;
+        } else {
+            $result = array_key_exists('result', $revision) ? $revision['result'] : $this->legacy->find($revision['supplier_id'], $revision['id'])['result'];
+            $profile = $result['profile'] ?? null;
+        }
+        return is_string($profile) ? $profile : null;
+    }
+
+    /**
+     * Stránkovaná revize je potvrzená a odpovídá dnešním účetním podkladům období i dřívějších let, ze kterých čerpá
+     * ({@see J6RevisionCurrency}). `$memo` sdílí volající, který ověřuje víc revizí najednou.
+     */
+    public function pagedCurrent(array $revision, bool $lock, array &$memo = []): bool
     {
         $row = $this->pagedRow($revision);
-        $graph = $row['graph_receipt'];
-        if ($row['status'] !== 'confirmed' || $graph->ruleset !== NonprofitTaxRules::VERSION) return false;
-        $fingerprint = $this->current->fingerprint($row['supplier_id'], $row['period_id'], $lock);
-        return $fingerprint->findingCount === 0 && hash_equals($fingerprint->inputHash, $graph->snapshotInputHash);
+        return $row['status'] === 'confirmed' && $row['graph_receipt']->ruleset === NonprofitTaxRules::VERSION
+            && $this->currency->current($row, $lock, $memo);
     }
 
     /**

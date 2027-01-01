@@ -7,8 +7,10 @@ namespace MyInvoice\Service\Mail;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\SupplierPaymentQrSettingsRepository;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Service\Invoice\InvoiceRetention;
 use MyInvoice\Service\Invoice\InvoicePaidState;
 use MyInvoice\Service\Invoice\InvoicePublicLinkService;
+use MyInvoice\Service\Invoice\InvoiceTexts;
 use MyInvoice\Service\Pdf\InvoicePdfRenderer;
 use MyInvoice\Service\Qr\PaymentQrDueDate;
 use MyInvoice\Service\Qr\QrPaymentGenerator;
@@ -53,7 +55,8 @@ final class InvoiceEmailVarsBuilder
         }
 
         return [
-            'invoice'        => $invoice,
+            // Interní texty (#389, #522) nejdou ani do vlastních e-mailových šablon firmy.
+            'invoice'        => InvoiceTexts::withoutInternal($invoice),
             'client_name'    => $invoice['client_company_name'] ?? '',
             // Upomínka po částečné úhradě (#89) chce jen zbývající dluh. Je-li faktura
             // "paid" (InvoicePaymentService::TOLERANCE), zůstatek do 0,05 Kč se nezobrazuje.
@@ -66,6 +69,7 @@ final class InvoiceEmailVarsBuilder
             'is_test'        => false,
             'is_paid'        => $isPaid,
             'payment_method' => (string) ($invoice['payment_method'] ?? 'bank_transfer'),
+            'payment_gateway_name' => \MyInvoice\Support\PaymentMethods::gatewayName($invoice),
         ];
     }
 
@@ -125,7 +129,8 @@ final class InvoiceEmailVarsBuilder
             'intro'          => $intro,
             'intro_prefix'   => $intro_prefix,
             'intro_plain'    => $intro_plain,
-            'invoice'        => $invoice,
+            // Interní texty (#389, #522) nejdou ani do vlastních e-mailových šablon firmy.
+            'invoice'        => InvoiceTexts::withoutInternal($invoice),
             'client_name'    => $invoice['client_company_name'] ?? '',
             'amount_to_pay'  => $amount,
             // Zaplacená faktura ukazuje „Uhrazeno" se zaplacenou částkou, ne „K úhradě 0,00".
@@ -138,9 +143,12 @@ final class InvoiceEmailVarsBuilder
             'supplier'       => $this->loadSupplierFooter($invoice),
             'is_paid'        => $isPaid,
             'payment_method' => (string) ($invoice['payment_method'] ?? 'bank_transfer'),
+            'payment_gateway_name' => \MyInvoice\Support\PaymentMethods::gatewayName($invoice),
             // Vyúčtování s výsledkem k vyplacení: šablona místo „K úhradě" tiskne
             // „K vrácení" s kladnou částkou (stejné pravidlo jako PDF).
             'refund_amount'  => InvoicePdfRenderer::refundInvoiceAmount($invoice),
+            // Nulová faktura: „není co platit" místo „uhrazeno v hotovosti" (stejně jako PDF).
+            'nothing_to_pay' => InvoicePaidState::nothingToPay($invoice),
             // Trvalý odkaz na web fakturu do e-mailu; token vzniká lazy při
             // prvním odeslání. Null pro draft (test e-mail), bez app.url a při
             // vypnuté web faktuře (InvoicePublicLinkFeature).
@@ -175,6 +183,11 @@ final class InvoiceEmailVarsBuilder
     {
         // QR na zbývající částku — po částečné úhradě (#89) se platí jen zbytek.
         $remaining = round((float) ($invoice['amount_to_pay'] ?? 0) - (float) ($invoice['paid_total'] ?? 0), 2);
+        // Pozastávka (migrace 2409): jen splatná část, stejně jako QR v PDF.
+        $hasRetention = InvoiceRetention::has($invoice);
+        if ($hasRetention) {
+            $remaining = InvoiceRetention::payableNow($invoice);
+        }
         if (VariableSymbolNormalizer::forInvoicePayment($invoice) === '') return null;
         if ($remaining <= 0) return null;
         if (InvoicePaidState::isEffectivelyPaid($invoice)) return null;
@@ -205,7 +218,11 @@ final class InvoiceEmailVarsBuilder
             VariableSymbolNormalizer::forInvoicePayment($invoice),
             $bank,
             (string) ($supplierName ?: 'MyÚčto.cz'),
-            PaymentQrDueDate::parse($invoice['due_date'] ?? null),
+            PaymentQrDueDate::parse($hasRetention ? InvoiceRetention::payableDueDate($invoice) : ($invoice['due_date'] ?? null)),
+            message: QrPaymentGenerator::invoiceMessage(
+                VariableSymbolNormalizer::forInvoicePayment($invoice),
+                $invoice['language'] ?? null,
+            ),
             includeDueDate: (bool) ($qrSettings[SupplierPaymentQrSettingsRepository::INVOICE_FIELD] ?? false),
         );
     }

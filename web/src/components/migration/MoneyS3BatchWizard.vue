@@ -39,6 +39,8 @@ const uploading = ref(false)
 const filingBusy = ref(false)
 
 const fromYear = ref<'auto' | 'all'>('auto')
+const toYear = ref<'auto' | number>('auto')
+const openingOnlyNext = ref(false)
 const existing = ref<'skip' | 'update'>('skip')
 const closeHistory = ref(true)
 const disposalYearTax = ref<'half' | 'none'>('half')
@@ -62,6 +64,15 @@ let disposed = false
 const readyUploads = computed(() => uploads.value.filter(isBatchUploadReady))
 const pendingUploads = computed(() => uploads.value.filter(u => !isBatchUploadReady(u)))
 const selectedTokens = computed(() => readyUploads.value.filter(u => selected.value.has(u.token)).map(u => u.token))
+/** Účetní roky vybraných záloh (volba „Převést do roku"). */
+const selectedYears = computed(() => {
+  const years = new Set<number>()
+  for (const u of readyUploads.value) {
+    if (!selected.value.has(u.token)) continue
+    for (const y of u.agenda.years ?? []) if (typeof y.fiscal_year === 'number') years.add(y.fiscal_year)
+  }
+  return [...years].sort((a, b) => a - b)
+})
 const selectedNew = computed(() => readyUploads.value.filter(u => selected.value.has(u.token) && u.company.access === 'none').length)
 const jobRunning = computed(() => job.value?.status === 'queued' || job.value?.status === 'running')
 const percent = computed(() => job.value?.total_items ? Math.min(100, Math.round((job.value.processed / job.value.total_items) * 100)) : null)
@@ -86,7 +97,7 @@ async function refresh(): Promise<void> {
     currentGroupId.value = data.current_group_id
     // Nově připravené zálohy se do dávky rovnou vyberou; zálohy bez přístupu ne.
     for (const u of data.items) {
-      if (isBatchUploadReady(u) && !known.has(u.token) && u.company.access !== 'forbidden' && u.company.access !== 'ambiguous') selected.value.add(u.token)
+      if (isBatchUploadReady(u) && !known.has(u.token) && u.company.access !== 'forbidden' && u.company.access !== 'ambiguous' && u.company.access !== 'no_rights') selected.value.add(u.token)
     }
   } catch (error: any) {
     toast.error(errorMessage(error, t('money_s3.batch.load_failed')))
@@ -203,6 +214,8 @@ async function start(mode: 'dry_run' | 'import'): Promise<void> {
     filing_ids: filings.value.map(f => f.id),
     mode,
     from_year: fromYear.value,
+    to_year: toYear.value,
+    opening_only_next: openingOnlyNext.value,
     existing: existing.value,
     close_history: closeHistory.value,
     disposal_year_tax: disposalYearTax.value,
@@ -265,6 +278,7 @@ async function showBatch(item: BatchJob): Promise<void> {
 
 function companyLabel(u: BatchUploadReady): string {
   if (u.company.access === 'ok') return t('money_s3.batch.company_existing', { name: u.company.name ?? '' })
+  if (u.company.access === 'no_rights') return t('money_s3.batch.company_no_rights', { name: u.company.name ?? '' })
   if (u.company.access === 'forbidden') return t('money_s3.batch.company_forbidden')
   if (u.company.access === 'ambiguous') return t('money_s3.batch.company_ambiguous')
   return canCreateCompanies.value ? t('money_s3.batch.company_new') : t('money_s3.batch.company_new_forbidden')
@@ -280,6 +294,14 @@ function statusClass(status: string): string {
   if (status === 'completed_with_warnings') return 'bg-warning-50 text-warning-700'
   if (status === 'failed') return 'bg-danger-50 text-danger-600'
   return 'bg-neutral-100 text-neutral-600'
+}
+
+function accessDeniedText(item: BatchItem): string | null {
+  const denied = item.summary?.access_denied
+  if (!denied) return null
+  return denied.code === 'create_forbidden'
+    ? t('money_s3.batch.access_denied_create')
+    : t('money_s3.batch.access_denied_target', { rights: denied.rights.join(', ') })
 }
 
 function itemName(item: BatchItem): string {
@@ -361,7 +383,9 @@ onBeforeUnmount(() => {
               <td class="px-3 py-2 whitespace-nowrap">{{ u.agenda.years.map(y => y.fiscal_year).filter(Boolean).join(', ') }}</td>
               <td class="px-3 py-2 whitespace-nowrap">{{ u.suggested_from_year ?? t('money_s3.batch.all_years') }}</td>
               <td class="px-3 py-2">
-                <span class="rounded-full px-2 py-0.5 text-xs" :class="u.company.access === 'ok' ? 'bg-primary-50 text-primary-700' : u.company.access === 'none' ? 'bg-success-50 text-success-600' : 'bg-danger-50 text-danger-600'">{{ companyLabel(u) }}</span>
+                <span class="rounded-full px-2 py-0.5 text-xs" :class="u.company.access === 'ok' ? 'bg-primary-50 text-primary-700' : u.company.access === 'none' ? 'bg-success-50 text-success-600' : u.company.access === 'no_rights' ? 'bg-warning-50 text-warning-700' : 'bg-danger-50 text-danger-600'"
+                  :title="u.company.access === 'no_rights' ? t('money_s3.batch.company_no_rights_hint') : undefined" :data-testid="`batch-company-${u.token}`">{{ companyLabel(u) }}</span>
+                <p v-if="u.company.access === 'no_rights'" class="mt-1 max-w-xs text-xs text-neutral-500">{{ t('money_s3.batch.company_no_rights_hint') }}</p>
               </td>
               <td class="px-3 py-2 text-right">
                 <button type="button" class="rounded p-1.5 text-neutral-400 hover:bg-danger-50 hover:text-danger-600" :title="t('money_s3.batch.remove')" :aria-label="t('money_s3.batch.remove')" @click="removeUpload(u.token)">
@@ -418,6 +442,13 @@ onBeforeUnmount(() => {
           </select>
           <span class="mt-1 block text-xs font-normal text-neutral-500">{{ t('money_s3.batch.from_year_hint') }}</span>
         </label>
+        <label class="block text-sm font-medium">{{ t('money_s3.to_year') }}
+          <select v-model="toYear" class="mt-1 h-10 w-full rounded-md border border-neutral-300 px-3 text-sm" data-testid="batch-to-year">
+            <option value="auto">{{ t('money_s3.batch.to_year_auto') }}</option>
+            <option v-for="y in selectedYears" :key="y" :value="y">{{ y }}</option>
+          </select>
+          <span class="mt-1 block text-xs font-normal text-neutral-500">{{ t('money_s3.batch.to_year_hint') }}</span>
+        </label>
         <label class="block text-sm font-medium">{{ t('money_s3.batch.existing') }}
           <select v-model="existing" class="mt-1 h-10 w-full rounded-md border border-neutral-300 px-3 text-sm" data-testid="batch-existing">
             <option value="skip">{{ t('money_s3.batch.existing_skip') }}</option>
@@ -445,6 +476,10 @@ onBeforeUnmount(() => {
         <label class="flex cursor-pointer items-start gap-3">
           <input v-model="closeHistory" type="checkbox" class="mt-1 rounded border-neutral-300 text-primary-600" />
           <span class="text-sm"><span class="font-medium">{{ t('money_s3.close_history') }}</span><br /><span class="text-neutral-500">{{ t('money_s3.close_history_hint') }}</span></span>
+        </label>
+        <label class="flex cursor-pointer items-start gap-3">
+          <input v-model="openingOnlyNext" type="checkbox" class="mt-1 rounded border-neutral-300 text-primary-600" data-testid="batch-opening-only-next" />
+          <span class="text-sm"><span class="font-medium">{{ t('money_s3.opening_only_next') }}</span><br /><span class="text-neutral-500">{{ t('money_s3.opening_only_next_hint') }}</span></span>
         </label>
         <label class="flex cursor-pointer items-start gap-3">
           <input v-model="relatedParties" type="checkbox" class="mt-1 rounded border-neutral-300 text-primary-600" />
@@ -497,7 +532,7 @@ onBeforeUnmount(() => {
                 <td class="px-3 py-2"><span class="font-medium">{{ itemName(item) }}</span><br /><span class="text-xs text-neutral-500">{{ item.agenda_ico }}<template v-if="item.target_supplier_id"> · #{{ item.target_supplier_id }}</template></span></td>
                 <td class="px-3 py-2 whitespace-nowrap">{{ item.company_action ? t(`money_s3.batch.action.${item.company_action}`) : '—' }}</td>
                 <td class="px-3 py-2 whitespace-nowrap">{{ item.company_action === 'skipped' || item.status === 'queued' ? '—' : (item.from_year ?? t('money_s3.batch.all_years')) }}</td>
-                <td class="px-3 py-2"><span class="whitespace-nowrap rounded-full px-2 py-0.5 text-xs" :class="statusClass(item.status)">{{ t(`money_s3.batch.item_status.${item.status}`) }}</span></td>
+                <td class="px-3 py-2"><span class="whitespace-nowrap rounded-full px-2 py-0.5 text-xs" :class="statusClass(item.status)" :data-testid="`batch-item-status-${item.id}`">{{ item.summary?.access_denied ? t('money_s3.batch.access_denied') : t(`money_s3.batch.item_status.${item.status}`) }}</span></td>
                 <td class="px-3 py-2 whitespace-nowrap">
                   <template v-if="criteriaOf(item)">
                     <span v-for="k in (['K1', 'K2', 'K3', 'K4'] as const)" :key="k" class="mr-1 inline-block rounded px-1.5 py-0.5 text-xs" :class="criteriaClass(criteriaOf(item)?.[k])">{{ k }}</span>
@@ -519,7 +554,8 @@ onBeforeUnmount(() => {
               <tr v-if="item.error || item.summary?.notices?.length || item.summary?.note">
                 <td></td>
                 <td colspan="7" class="px-3 pb-3 text-xs">
-                  <p v-if="item.error" class="text-danger-600">{{ item.error }}</p>
+                  <p v-if="accessDeniedText(item)" class="text-danger-600" :data-testid="`batch-item-denied-${item.id}`">{{ accessDeniedText(item) }}</p>
+                  <p v-else-if="item.error" class="text-danger-600">{{ item.error }}</p>
                   <p v-if="item.summary?.note" class="text-neutral-500">{{ item.summary.note }}</p>
                   <ul v-if="item.summary?.notices?.length" class="list-disc pl-4 text-warning-700">
                     <li v-for="(n, i) in item.summary.notices" :key="i">{{ n }}</li>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { RouteLocationRaw } from 'vue-router'
+import { useRoute, type RouteLocationRaw } from 'vue-router'
 import {
   payrollApi,
   type PayrollCapabilitiesResponse,
@@ -14,7 +14,9 @@ import { useToast } from '@/composables/useToast'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import { btnFilled, btnOutline, ICONS } from '@/components/ui/buttonStyles'
 import { formatPeriod } from '@/composables/useFormat'
-import { localPayrollPeriod, payrollWorkingPeriod } from '@/pages/payroll/payrollComponentsUi'
+import { localPayrollPeriod, payrollQueryPeriod } from '@/pages/payroll/payrollComponentsUi'
+import { resetPayrollStartPeriodCache, startAwarePayrollPeriod } from '@/router/payrollStartPeriodGuard'
+import { addMonthsIso } from '@/utils/date'
 import PayrollEmployeeCards from '@/pages/payroll/PayrollEmployeeCards.vue'
 import PayrollGuide from '@/pages/payroll/PayrollGuide.vue'
 import PayrollSetupGuide from '@/pages/payroll/PayrollSetupGuide.vue'
@@ -27,6 +29,7 @@ import PayrollOperationalHealthPanel from '@/pages/payroll/PayrollOperationalHea
 import PayrollYearClosePanel from '@/pages/payroll/PayrollYearClosePanel.vue'
 
 const { t } = useI18n()
+const route = useRoute()
 const auth = useAuthStore()
 const toast = useToast()
 const loading = ref(true)
@@ -40,15 +43,38 @@ const loadFailed = ref(false)
 const licenseRequired = ref<{ message: string; buyUrl: string } | null>(null)
 const saving = ref(false)
 const capabilities = ref<PayrollCapabilitiesResponse | null>(null)
-const currentPeriod = payrollWorkingPeriod()
+const calendarPeriod = localPayrollPeriod()
+const annualSettlementYear = Number(calendarPeriod.slice(0, 4)) - 1
+const annualSettlementSeason = Number(calendarPeriod.slice(5, 7)) <= 3
 const startPeriod = ref(localPayrollPeriod())
-const currentRun = ref<PayrollRun | null>(null)
+const editingStart = ref(false)
+const newStartPeriod = ref('')
+const monthRuns = ref<PayrollRun[] | null>(null)
+const monthStatusLoading = ref(true)
 const setupCheck = ref<PayrollSetupCheck | null>(null)
 const guide = ref<InstanceType<typeof PayrollGuide> | null>(null)
 
+const MIN_START_PERIOD = '2024-01'
 const state = computed(() => capabilities.value?.state ?? null)
+const currentPeriod = computed(() => capabilities.value?.periods?.first_open
+  ?? startAwarePayrollPeriod(state.value?.start_period ?? null))
+// V lednu se ještě zpracovává prosinec, vyúčtovává se ale už právě skončený rok.
+const taxStatementInitialYear = computed(() =>
+  Math.max(Number(currentPeriod.value.slice(0, 4)), new Date().getFullYear()))
 const canConfigure = computed(() => auth.canWrite('payroll.settings'))
 const isEnabled = computed(() => state.value?.status !== 'disabled')
+const latestEarlierStart = computed(() => {
+  const module = state.value
+  return module?.status === 'active' && module.start_period
+    ? addMonthsIso(`${module.start_period}-01`, -1).slice(0, 7)
+    : undefined
+})
+const canEditStart = computed(() => canConfigure.value && (
+  state.value?.status === 'setup'
+  || (capabilities.value?.onboarding?.can_move_start_earlier === true
+    && latestEarlierStart.value !== undefined && latestEarlierStart.value >= MIN_START_PERIOD)
+))
+const canSaveStart = computed(() => !saving.value && canEditStart.value && isValidStartChange(newStartPeriod.value))
 const availableFeatures = computed(() =>
   capabilities.value?.support_matrix.features.filter(feature => feature.available) ?? [],
 )
@@ -102,30 +128,6 @@ function blockerLink(item: PayrollSetupCheckItem): RouteLocationRaw {
  */
 const actions = computed<ActionItem[]>(() => [
   {
-    key: 'quick-inputs',
-    label: t('payroll.dashboard.month.quick_inputs'),
-    icon: 'coin',
-    tier: 'primary',
-    variant: 'primary',
-    to: { name: 'payroll-quick-inputs' },
-  },
-  {
-    key: 'runs',
-    label: t('payroll.dashboard.month.runs'),
-    icon: 'cycle',
-    tier: 'secondary',
-    variant: 'primary',
-    to: { name: 'payroll-runs' },
-  },
-  {
-    key: 'people',
-    label: t('payroll.dashboard.month.people'),
-    icon: 'user',
-    tier: 'secondary',
-    variant: 'neutral',
-    to: { name: 'payroll-people' },
-  },
-  {
     key: 'guide',
     label: t('payroll.guide.reopen'),
     icon: 'help',
@@ -142,6 +144,16 @@ const actions = computed<ActionItem[]>(() => [
     show: canConfigure.value,
     to: { name: 'payroll-settings' },
   },
+  {
+    key: 'change-start',
+    label: t('payroll.activation.change_start'),
+    icon: 'calendar',
+    tier: 'overflow',
+    variant: 'neutral',
+    show: canEditStart.value,
+    disabled: saving.value,
+    run: openStartChange,
+  },
   // Zrušení rozdělaného nastavení není nic, k čemu by měl být uživatel vyzýván
   // — patří mezi pokročilé akce v „…", ne vedle hlavních tlačítek. Ve stavu
   // `active` mizí úplně: aktivovaný modul už vypnout nejde.
@@ -157,8 +169,16 @@ const actions = computed<ActionItem[]>(() => [
   },
 ])
 
+const runStatuses = computed(() => [...new Set((monthRuns.value ?? []).map(run => run.status))])
+const runStatusText = computed(() => {
+  if (monthStatusLoading.value) return t('common.loading')
+  if (monthRuns.value === null) return t('payroll.dashboard.month.run_unknown')
+  if (runStatuses.value.length === 0) return t('payroll.dashboard.month.run_missing')
+  if (runStatuses.value.length > 1) return t('payroll.dashboard.month.runs_mixed')
+  return t('payroll.dashboard.month.run_status', { status: t(`payroll.runs.status.${runStatuses.value[0]}`) })
+})
 const runStatusClass = computed(() => {
-  const status = currentRun.value?.status
+  const status = runStatuses.value.length === 1 ? runStatuses.value[0] : undefined
   if (status === undefined) return 'bg-neutral-100 text-neutral-600'
   if (status === 'closed' || status === 'paid') return 'bg-success-50 text-success-700'
   if (status === 'cancelled' || status === 'correction_pending') return 'bg-warning-50 text-warning-700'
@@ -197,11 +217,14 @@ async function load() {
 }
 
 async function loadMonthStatus() {
+  resetPayrollStartPeriodCache()
+  monthStatusLoading.value = true
   const [runs, setup] = await Promise.all([
-    payrollApi.runs(currentPeriod).catch(() => [] as PayrollRun[]),
-    payrollApi.payrollSetupCheck(`${currentPeriod}-01`).catch(() => null),
+    payrollApi.runs(currentPeriod.value).catch(() => null),
+    payrollApi.payrollSetupCheck(`${currentPeriod.value}-01`).catch(() => null),
   ])
-  currentRun.value = runs.length > 0 ? runs[runs.length - 1] : null
+  monthRuns.value = runs
+  monthStatusLoading.value = false
   setupCheck.value = setup
 }
 
@@ -264,6 +287,44 @@ async function disableSetup() {
   }
 }
 
+function isValidStartChange(period: string): boolean {
+  return payrollQueryPeriod({ period }, '') !== ''
+    && period >= MIN_START_PERIOD && period !== state.value?.start_period
+    && (latestEarlierStart.value === undefined || period <= latestEarlierStart.value)
+}
+
+function openStartChange(period = latestEarlierStart.value ?? state.value?.start_period ?? startPeriod.value) {
+  if (!canEditStart.value || saving.value) return
+  newStartPeriod.value = period
+  editingStart.value = true
+}
+
+async function saveStartChange() {
+  if (!state.value || !canSaveStart.value) return
+  saving.value = true
+  try {
+    const updated = await payrollApi.setActivation({
+      enabled: true,
+      start_period: newStartPeriod.value,
+      row_version: state.value.row_version,
+    })
+    if (capabilities.value) capabilities.value.state = updated
+    startPeriod.value = newStartPeriod.value
+    editingStart.value = false
+    toast.success(t('payroll.activation.change_start_saved'))
+    void loadMonthStatus()
+  } catch (error: any) {
+    if (error?.response?.data?.error?.code === 'row_version_conflict') {
+      toast.warning(t('payroll.activation.conflict'))
+      await load()
+    } else {
+      toast.error(error?.response?.data?.error?.message || t('payroll.activation.failed'))
+    }
+  } finally {
+    saving.value = false
+  }
+}
+
 async function restoreSetup(period: string) {
   if (!state.value) return
   saving.value = true
@@ -289,6 +350,11 @@ async function restoreSetup(period: string) {
   }
 }
 
+watch([() => route.query.change_start, canEditStart], ([target, allowed]) => {
+  if (!allowed || route.name !== 'payroll-dashboard' || typeof target !== 'string' || !isValidStartChange(target)) return
+  openStartChange(target)
+})
+
 onMounted(load)
 </script>
 
@@ -308,6 +374,10 @@ onMounted(load)
           >
             {{ t(`payroll.status.${state.status}`) }}
           </span>
+          <RouterLink v-if="state && isEnabled" :to="{ name: 'payroll-month-guide', query: { period: currentPeriod } }" :class="btnFilled('primary')" data-test="monthly-workspace-guide">
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.calendar" /></svg>
+            {{ t('payroll.month_guide.open_guide') }}
+          </RouterLink>
           <ActionBar v-if="state && isEnabled" :actions="actions" />
         </div>
       </div>
@@ -376,7 +446,7 @@ onMounted(load)
               <input
                 v-model="startPeriod"
                 type="month"
-                min="2024-01"
+                :min="MIN_START_PERIOD"
                 class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900"
               >
             </label>
@@ -399,6 +469,51 @@ onMounted(load)
       </section>
 
       <div v-else class="space-y-6">
+        <section
+          v-if="editingStart && canEditStart"
+          class="rounded-xl border border-payroll-500/30 bg-payroll-50 p-4 sm:p-6"
+          data-test="change-start"
+        >
+          <div class="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
+            <div class="max-w-2xl">
+              <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll.activation.change_start_title') }}</h2>
+              <p class="mt-1 text-sm text-neutral-600">
+                {{ t(latestEarlierStart ? 'payroll.activation.change_start_description_earlier' : 'payroll.activation.change_start_description') }}
+              </p>
+              <p class="mt-2 text-sm text-warning-700">{{ t('payroll.activation.change_start_openings') }}</p>
+            </div>
+            <div class="flex flex-wrap items-end gap-3">
+              <label class="block">
+                <span class="mb-1 block text-xs font-medium text-neutral-600">
+                  {{ t('payroll.activation.start_period') }}
+                </span>
+                <input
+                  v-model="newStartPeriod"
+                  type="month"
+                  :min="MIN_START_PERIOD"
+                  :max="latestEarlierStart"
+                  class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900"
+                  data-test="change-start-period"
+                >
+              </label>
+              <button
+                :class="btnFilled('primary')"
+                class="whitespace-nowrap"
+                :disabled="!canSaveStart"
+                data-test="change-start-save"
+                @click="saveStartChange"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.check" /></svg>
+                {{ saving ? t('common.saving') : t('payroll.activation.change_start_save') }}
+              </button>
+              <button :class="btnOutline('neutral')" class="whitespace-nowrap" :disabled="saving" @click="editingStart = false">
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
+                {{ t('common.cancel') }}
+              </button>
+            </div>
+          </div>
+        </section>
+
         <section
           v-if="setupBlockers.length > 0"
           class="rounded-xl border border-warning-500/40 bg-warning-50 p-4 sm:p-6"
@@ -450,8 +565,6 @@ onMounted(load)
         <PayrollAwaitingReceiptsCallout />
         <PayrollDeadlinesPanel />
 
-        <PayrollOperationalHealthPanel />
-
         <section
           class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6"
           data-test="monthly-workspace"
@@ -459,9 +572,7 @@ onMounted(load)
           <div class="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll.dashboard.month.title') }}</h2>
-              <p class="mt-1 text-sm text-neutral-500">
-                {{ t('payroll.dashboard.month.description', { period: currentPeriod }) }}
-              </p>
+              <p class="mt-1 text-sm text-neutral-600">{{ formatPeriod(currentPeriod) }}</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <span
@@ -469,58 +580,58 @@ onMounted(load)
                 :class="runStatusClass"
                 data-test="run-status"
               >
-                {{ currentRun
-                  ? t('payroll.dashboard.month.run_status', { status: t(`payroll.runs.status.${currentRun.status}`) })
-                  : t('payroll.dashboard.month.run_missing') }}
+                {{ runStatusText }}
               </span>
-              <span class="rounded-full bg-payroll-50 px-2.5 py-1 text-xs font-medium text-payroll-700">
-                {{ formatPeriod(currentPeriod) }}
-              </span>
+              <RouterLink
+                v-if="annualSettlementSeason && auth.canRead('payroll.documents')"
+                :to="{ name: 'payroll-annual-settlement', query: { year: String(annualSettlementYear) } }"
+                :class="btnOutline('neutral')"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.doc" /></svg>
+                {{ t('nav.payroll_annual_settlement') }}
+              </RouterLink>
             </div>
           </div>
-          <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
+          <div class="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">
             <RouterLink
-              :to="{ name: 'payroll-quick-inputs' }"
-              class="group rounded-lg border border-payroll-500/40 bg-payroll-50 p-4 transition hover:border-payroll-500 hover:shadow-sm"
+              :to="{ name: 'payroll-quick-inputs', query: { period: currentPeriod } }"
+              class="flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium hover:border-payroll-500/60 hover:bg-payroll-50"
             >
               <svg class="h-5 w-5 text-payroll-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.coin" /></svg>
-              <h3 class="mt-3 font-semibold text-neutral-900">{{ t('payroll.dashboard.month.quick_inputs') }}</h3>
-              <p class="mt-1 text-xs text-neutral-600">{{ t('payroll.dashboard.month.quick_inputs_hint') }}</p>
+              <span>{{ t('payroll.dashboard.month.quick_inputs') }}</span>
             </RouterLink>
             <RouterLink
-              :to="{ name: 'payroll-runs' }"
-              class="group rounded-lg border border-neutral-200 p-4 transition hover:border-payroll-500/60 hover:bg-payroll-50 hover:shadow-sm"
+              :to="{ name: 'payroll-runs', query: { period: currentPeriod } }"
+              class="flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium hover:border-payroll-500/60 hover:bg-payroll-50"
             >
               <svg class="h-5 w-5 text-payroll-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.cycle" /></svg>
-              <h3 class="mt-3 font-semibold text-neutral-900">{{ t('payroll.dashboard.month.runs') }}</h3>
-              <p class="mt-1 text-xs text-neutral-600">{{ t('payroll.dashboard.month.runs_hint') }}</p>
+              <span>{{ t('payroll.dashboard.month.runs') }}</span>
             </RouterLink>
             <RouterLink
               :to="{ name: 'payroll-people' }"
-              class="group rounded-lg border border-neutral-200 p-4 transition hover:border-payroll-500/60 hover:bg-payroll-50 hover:shadow-sm"
+              class="flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium hover:border-payroll-500/60 hover:bg-payroll-50"
             >
               <svg class="h-5 w-5 text-payroll-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.user" /></svg>
-              <h3 class="mt-3 font-semibold text-neutral-900">{{ t('payroll.dashboard.month.people') }}</h3>
-              <p class="mt-1 text-xs text-neutral-600">{{ t('payroll.dashboard.month.people_hint') }}</p>
+              <span>{{ t('payroll.dashboard.month.people') }}</span>
             </RouterLink>
             <RouterLink
-              :to="{ name: 'payroll-payments' }"
-              class="group rounded-lg border border-neutral-200 p-4 transition hover:border-payroll-500/60 hover:bg-payroll-50 hover:shadow-sm"
+              :to="{ name: 'payroll-payments', query: { period: currentPeriod } }"
+              class="flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium hover:border-payroll-500/60 hover:bg-payroll-50"
             >
               <svg class="h-5 w-5 text-payroll-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.checkCircle" /></svg>
-              <h3 class="mt-3 font-semibold text-neutral-900">{{ t('payroll.dashboard.month.payments') }}</h3>
-              <p class="mt-1 text-xs text-neutral-600">{{ t('payroll.dashboard.month.payments_hint') }}</p>
+              <span>{{ t('payroll.dashboard.month.payments') }}</span>
             </RouterLink>
             <RouterLink
-              :to="{ name: 'payroll-documents' }"
-              class="group rounded-lg border border-neutral-200 p-4 transition hover:border-payroll-500/60 hover:bg-payroll-50 hover:shadow-sm"
+              :to="{ name: 'payroll-documents', query: { period: currentPeriod } }"
+              class="flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium hover:border-payroll-500/60 hover:bg-payroll-50"
             >
               <svg class="h-5 w-5 text-payroll-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.doc" /></svg>
-              <h3 class="mt-3 font-semibold text-neutral-900">{{ t('payroll.dashboard.month.documents') }}</h3>
-              <p class="mt-1 text-xs text-neutral-600">{{ t('payroll.dashboard.month.documents_hint') }}</p>
+              <span>{{ t('payroll.dashboard.month.documents') }}</span>
             </RouterLink>
           </div>
         </section>
+
+        <PayrollOperationalHealthPanel />
 
         <PayrollYearClosePanel :initial-year="Number(currentPeriod.slice(0, 4))" />
 
@@ -528,7 +639,7 @@ onMounted(load)
 
         <PayrollDimensionCostReportPanel :initial-year="Number(currentPeriod.slice(0, 4))" />
 
-        <PayrollTaxStatementPanel :initial-year="Number(currentPeriod.slice(0, 4))" />
+        <PayrollTaxStatementPanel :initial-year="taxStatementInitialYear" />
 
         <PayrollEmployeeCards :period="currentPeriod" />
       </div>

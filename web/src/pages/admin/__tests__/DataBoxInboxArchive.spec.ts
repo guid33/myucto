@@ -32,7 +32,7 @@ vi.mock('vue-router', async (importOriginal) => ({
   useRouter: () => ({ replace: vi.fn() }),
 }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'cs' }, t: (key: string) => key }) }))
-vi.mock('@/composables/useFormat', () => ({ formatUtcDateTime: (value: string) => value }))
+vi.mock('@/composables/useFormat', () => ({ formatDateTime: (value: string) => value, formatUtcDateTime: (value: string) => value }))
 vi.mock('@/api/errors', () => ({ apiErrorMessage: (error: unknown) => String(error) }))
 vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ success: m.toastSuccess, error: m.toastError }),
@@ -40,6 +40,7 @@ vi.mock('@/composables/useToast', () => ({
 vi.mock('@/stores/supplier', () => ({
   useSupplierStore: () => ({ currentSupplier: { company_name: 'Testovací firma' } }),
 }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => true }) }))
 
 import DataBox from '../DataBox.vue'
 

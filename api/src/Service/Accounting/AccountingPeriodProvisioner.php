@@ -10,7 +10,7 @@ use MyInvoice\Service\ActivityLogger;
 use PDO;
 
 /**
- * JEDINÉ veřejné pravidlo „pro tohle datum chybí účetní období → založ ho otevřené".
+ * Automatické otevření chybějícího období při účtování, importu a správě účetnictví.
  *
  * PROČ TO EXISTUJE
  * ------------------------------------------------------------------------------
@@ -20,8 +20,8 @@ use PDO;
  * ale účetnictví má aktivované od 1. 1. 2026 — a všechno starší je slepá ulička.
  * Totéž se stane na přelomu roku, kdy se zapomene otevřít nový rok.
  *
- * Pravidlo je proto na JEDNOM veřejně volatelném místě (AGENTS.md: „SSOT musí jít
- * ZAVOLAT"), aby si ho import ani účtování nekopírovaly jako privátní helper.
+ * Import může doplnit historická období. Při účtování rozhoduje o doplnění řady
+ * společná kontrola {@see AccountingPeriodRepository::assertCanAutomaticallyOpenForPosting}.
  *
  * CO SE SMÍ A CO NE
  * ------------------------------------------------------------------------------
@@ -47,7 +47,7 @@ use PDO;
  *
  * ODLIŠNOST OD {@see AccountingPeriodRepository::ensureOpenPeriodFor}
  * ------------------------------------------------------------------------------
- * `ensureOpenPeriodFor` zakládá kalendářní rok BEZ kontroly režimu firmy a používá ho
+ * `ensureOpenPeriodFor` zakládá období bez kontroly režimu firmy a používá ho
  * aktivační backfill (CashBackfill/DocumentBackfill/OpeningBalanceService). Ten běží
  * DŘÍV, než se firmě přepne `accounting_mode` na `double_entry` (viz konec
  * {@see \MyInvoice\Service\Accounting\Activation\BackfillService::run}), takže by
@@ -84,6 +84,7 @@ final class AccountingPeriodProvisioner
      * `open`. `null` znamená „nesmí se založit" (jiný účetní režim, nesmyslný rok,
      * překryv s existující řadou); volající pak hlásí `no_accounting_period`.
      *
+     * @throws PostingException při účtování do chybějícího období před řadou nebo uvnitř ní
      * @param self::REASON_* $reason proč se období zakládá (auditní stopa)
      * @return array<string,mixed>|null
      */
@@ -91,12 +92,18 @@ final class AccountingPeriodProvisioner
     {
         // Existující období se NIKDY nemění — vrací se i uzavřené, o zápisu do něj
         // rozhoduje volající (§35 ZoÚ).
-        $existing = $this->periods->findForDate($supplierId, $date);
+        $forPosting = $reason === self::REASON_POSTING;
+        $existing = $forPosting && $this->db->pdo()->inTransaction()
+            ? $this->periods->findForDateForUpdate($supplierId, $date)
+            : $this->periods->findForDate($supplierId, $date);
         if ($existing !== null) {
             return $existing;
         }
         if (!$this->hasActiveDoubleEntry($supplierId)) {
             return null;
+        }
+        if ($forPosting) {
+            $this->periods->assertCanAutomaticallyOpenForPosting($supplierId, $date);
         }
         $bounds = $this->boundsForDate($supplierId, $date);
         if ($bounds === null) {
@@ -176,15 +183,35 @@ final class AccountingPeriodProvisioner
         for ($i = 0; $i < 100 && $cursor <= $to; $i++) {
             $period = $this->ensureOpenPeriodForDate($supplierId, $cursor, $reason, $userId);
             if ($period === null) {
-                // Tenhle rok se založit nedá — přeskoč na další kalendářní rok, ať
-                // jedna díra nezastaví zbytek dávky.
-                $cursor = (string) ((int) substr($cursor, 0, 4) + 1) . substr($cursor, 4);
+                // Tohle období se založit nedá, jedna díra ale nesmí zastavit zbytek dávky.
+                $cursor = $this->afterMissingPeriod($supplierId, $cursor);
                 continue;
             }
             $out[] = $period;
             $cursor = (new \DateTimeImmutable((string) $period['ends_on']))->modify('+1 day')->format('Y-m-d');
         }
         return $out;
+    }
+
+    /**
+     * První den za obdobím, které pro `$date` založit nejde: začátek nejbližšího existujícího
+     * období, které do něj zasahuje, jinak den po jeho konci. Posun o kalendářní rok by při
+     * konci rozsahu uvnitř dalšího období to další období vynechal.
+     */
+    private function afterMissingPeriod(int $supplierId, string $date): string
+    {
+        ['calendar' => $calendar, 'periods' => $periods] = $this->periods->fiscalCalendarSnapshot($supplierId);
+        $next = max(
+            (new \DateTimeImmutable($calendar->periodEnd($calendar->fiscalYearOfDate($date))))->modify('+1 day')->format('Y-m-d'),
+            (new \DateTimeImmutable($date))->modify('+1 day')->format('Y-m-d'),
+        );
+        foreach ($periods as $period) {
+            $startsOn = (string) $period['starts_on'];
+            if ($startsOn > $date && $startsOn < $next) {
+                return $startsOn;
+            }
+        }
+        return $next;
     }
 
     /**
@@ -198,7 +225,7 @@ final class AccountingPeriodProvisioner
     {
         $calendar = $this->periods->fiscalCalendar($supplierId);
         $fiscalYear = $calendar->fiscalYearOfDate($date);
-        if ($fiscalYear < self::MIN_FISCAL_YEAR || $fiscalYear > self::MAX_FISCAL_YEAR) {
+        if (!FiscalPeriodKey::isValid($fiscalYear, self::MIN_FISCAL_YEAR, self::MAX_FISCAL_YEAR)) {
             return null;
         }
         return [
@@ -213,7 +240,7 @@ final class AccountingPeriodProvisioner
      * samostatný přepínač („Vést účetnictví") — vypnutá nadstavba znamená, že
      * uživatel deník nechce, takže mu ho automat nezaloží ani nepřímo.
      */
-    private function hasActiveDoubleEntry(int $supplierId): bool
+    public function hasActiveDoubleEntry(int $supplierId): bool
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT 1 FROM supplier

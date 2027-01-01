@@ -6,8 +6,10 @@ namespace MyInvoice\Tests\Unit\Payroll\Document;
 
 use MyInvoice\Service\Payroll\Document\PayrollFrozenMonthFacts;
 use MyInvoice\Service\Payroll\Document\PayslipDocumentData;
+use MyInvoice\Service\Payroll\Document\PayslipLine;
 use MyInvoice\Service\Payroll\Document\PayslipPdfRenderer;
 use MyInvoice\Service\Payroll\Document\PayslipSupplement;
+use MyInvoice\Service\Payroll\IncomeTax\SeparateTaxBaseRegime;
 use MyInvoice\Tests\Fixtures\Payroll\SyntheticPayslipFixture;
 use PHPUnit\Framework\TestCase;
 
@@ -58,6 +60,23 @@ final class PayslipSupplementTest extends TestCase
         self::assertStringContainsString('Stravenkový paušál', $html);
     }
 
+    public function testSeparateTaxLineShowsTheBaseItWasCalculatedFrom(): void
+    {
+        $result = self::resultPerson();
+        $result['statutory']['income_tax']['withholding_base_minor_units'] = 900_000;
+        $base = get_object_vars(SyntheticPayslipFixture::document());
+        $html = (new PayslipPdfRenderer())->renderHtml(new PayslipDocumentData(...[
+            ...$base,
+            'otherDeductionLines' => [new PayslipLine(SeparateTaxBaseRegime::forTaxYear(2027)->payslipTaxLabel(), 135_000)],
+            'netMinorUnits' => $base['netMinorUnits'] + 8_000 - 135_000,
+            'supplement' => PayslipSupplement::fromFrozen(self::inputPerson(), $result, null),
+        ]));
+
+        self::assertStringContainsString('Samostatný základ daně', $html);
+        self::assertStringContainsString('9 000,00', $html);
+        self::assertStringContainsString('1 350,00', $html);
+    }
+
     public function testComponentGroupsFollowCodeAndKind(): void
     {
         self::assertSame('vacation_pay', PayrollFrozenMonthFacts::group('NAHRADA_MZDY_DOVOLENA', 'compensation'));
@@ -68,6 +87,19 @@ final class PayslipSupplementTest extends TestCase
         self::assertSame('meal_allowance', PayrollFrozenMonthFacts::group('PRISPEVEK_STRAVOVANI', 'benefit_meal'));
         self::assertSame('reimbursements', PayrollFrozenMonthFacts::group('NAHRADA_VYDAJU_PREVZATA', 'other'));
         self::assertSame('other', PayrollFrozenMonthFacts::group('NEPENEZNI_PRIJEM', 'non_cash'));
+    }
+
+    public function testWageSheetGroupsAchievedOvertimeWithItsPremium(): void
+    {
+        $input = self::inputPerson();
+        $input['employments'][0]['inputs'][] = ['id' => 14, 'component' => ['code' => 'MZDA_DOSAZENA_PRESCAS', 'name' => 'Dosažená mzda za přesčas', 'component_kind' => 'hourly_wage']];
+        $input['employments'][0]['inputs'][] = ['id' => 15, 'component' => ['code' => 'PRIPLATEK_PRESCAS', 'name' => 'Příplatek za přesčas', 'component_kind' => 'premium']];
+        $result = self::resultPerson();
+        $result['employments'][0]['inputs'][] = ['input_id' => 14, 'totals' => ['source_amount_minor' => 16800]];
+        $result['employments'][0]['inputs'][] = ['input_id' => 15, 'totals' => ['source_amount_minor' => 4200]];
+        $totals = PayrollFrozenMonthFacts::fromFrozen($input, $result)->groupTotals();
+        self::assertSame(21000, $totals['overtime_pay']);
+        self::assertSame(2407300, $totals['base_wage']);
     }
 
     public function testMissingAttendanceStaysUnknownNotZero(): void

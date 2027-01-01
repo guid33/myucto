@@ -49,10 +49,19 @@ final class OAuthTokenClient
             'redirect_uri' => $redirectUri] + ($codeVerifier !== null ? ['code_verifier' => $codeVerifier] : []));
     }
 
-    public function refresh(OAuthProviderConfig $config, #[\SensitiveParameter] string $refreshToken): OAuthTokenSet
+    public function refresh(OAuthProviderConfig $config, #[\SensitiveParameter] string $refreshToken, ?string $scope = null): OAuthTokenSet
     {
         self::assertToken($refreshToken);
-        return $this->tokens($config, 'token_refresh', ['refresh_token' => $refreshToken, 'grant_type' => 'refresh_token']);
+        return $this->tokens($config, 'token_refresh', ['refresh_token' => $refreshToken, 'grant_type' => 'refresh_token']
+            + ($scope === null ? [] : ['scope' => $scope]));
+    }
+
+    public function clientCredentials(OAuthProviderConfig $config): OAuthTokenSet
+    {
+        return $this->tokens($config, 'client_credentials', [
+            'grant_type' => 'client_credentials',
+            'scope' => $config->scope,
+        ]);
     }
 
     public function requestDeviceCode(OAuthProviderConfig $config, ?string $codeChallenge): OAuthDeviceAuthorization

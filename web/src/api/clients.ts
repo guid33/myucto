@@ -73,6 +73,10 @@ export interface Client {
   is_vendor?: boolean
   /** Dodavatel je benzínka — pro automatické rozpoznávání tankování v knize jízd. */
   is_fuel_station?: boolean
+  /** Drobný zákazník bez adresy (#310): jen zjednodušené daňové doklady (§ 30 ZDPH). */
+  simplified_only?: boolean
+  /** Kontakt je členem spolku: adresa není povinná (stačí jméno, doporučený e-mail nebo telefon). Vrací jen detail kontaktu. */
+  is_nonprofit_member?: boolean
   auto_send_reminders: boolean
   payment_due_default?: number | null
   payment_due_unit?: 'days' | 'month' | null
@@ -86,6 +90,16 @@ export interface Client {
   note?: string | null
   default_expense_category_id?: number | null
   default_revenue_category_id?: number | null
+  /** Účet poskytnutých záloh dodavatele (analytika 314); null = předkontace firmy. */
+  advance_paid_account_code?: string | null
+  /** Účet 314, ze kterého DDKP k záloze dodavatele čerpá daň; null = předkontace firmy. */
+  advance_paid_vat_account_code?: string | null
+  /** Účet závazku přijatých dokladů dodavatele (např. 321.200); null = předkontace dokladu. */
+  payable_account_code?: string | null
+  /** Účet pohledávky vydaných dokladů odběratele (např. 311.200); null = předkontace dokladu. */
+  receivable_account_code?: string | null
+  /** Závazek, který se u dokladů dodavatele použije: karta, jinak účet firmy pro zahraniční dodavatele. */
+  effective_payable_account_code?: string | null
   // Vrací UpdateClientAction: počet faktur, do kterých byla doplněna nově nastavená
   // výchozí kategorie nákladu/tržby (pro toast po uložení klienta).
   expense_category_backfilled?: number
@@ -102,6 +116,8 @@ export interface Client {
   /** Samostatný ISDOC v e-mailu; null = zdědit nastavení dodavatele. */
   email_attach_isdoc?: boolean | null
   archived_at?: string | null
+  /** Karta, do které byla tato karta sloučena (zdroj sloučení je archivovaný). */
+  merged_into_client_id?: number | null
   active_projects_count?: number
   invoices_count?: number
   purchase_invoices_count?: number
@@ -133,6 +149,8 @@ export interface Client {
   _warnings?: string[]
   /** Jen v odpovědi POST/PUT, jen když existuje — jiná karta se stejným IČO/DIČ po normalizaci (FR 2, 2026-08-06). */
   _duplicate_candidates?: ClientDuplicateMatch[]
+  /** Jen v odpovědi PUT, když se změnilo DIČ: nabídka aktualizace DIČ na dokladech. */
+  _dic_change?: { old_dic: string; new_dic: string | null }
 }
 
 /** Jiná karta tenanta se stejným normalizovaným IČO nebo DIČ (FR 2, vendor bugreport 2026-08-06). */
@@ -140,13 +158,50 @@ export interface ClientDuplicateMatch {
   id: number
   company_name: string
   match_field: 'ic' | 'dic'
+  /** Shoda s archivovanou kartou (nová karta vedle archivované). */
+  archived?: boolean
 }
 
 /** Skupina karet se shodným IČO/DIČ po normalizaci — report v přehledu dodavatelů (FR 2). */
 export interface ClientDuplicateGroup {
   key_type: 'ic' | 'dic'
   key_value: string
-  clients: Array<{ id: number; company_name: string; ic: string | null; dic: string | null }>
+  clients: Array<{ id: number; company_name: string; ic: string | null; dic: string | null; archived?: boolean }>
+}
+
+export interface ClientMergeCard {
+  id: number
+  company_name: string
+  ic: string | null
+  dic: string | null
+  archived: boolean
+}
+
+export interface ClientMergeReference {
+  table: string
+  column: string
+  rows: number
+  merged: number
+  discarded: number
+  mode: 'move' | 'block' | 'keep' | 'custom'
+}
+
+export interface ClientMergeIssue {
+  code: string
+  message: string
+  params?: Record<string, string | number>
+}
+
+/** Náhled sloučení karty `source` do karty `target` (nic nemění). */
+export interface ClientMergePlan {
+  source: ClientMergeCard
+  target: ClientMergeCard
+  references: ClientMergeReference[]
+  total: number
+  fill: Record<string, string | number | null>
+  conflicts: ClientMergeIssue[]
+  warnings: ClientMergeIssue[]
+  can_merge: boolean
 }
 
 export interface ProjectSummary {
@@ -269,6 +324,8 @@ export interface ClientPayload {
   is_vendor?: boolean
   /** Dodavatel je benzínka — pro automatické rozpoznávání tankování v knize jízd. */
   is_fuel_station?: boolean
+  /** Drobný zákazník bez adresy (#310): jen zjednodušené daňové doklady (§ 30 ZDPH). */
+  simplified_only?: boolean
   auto_send_reminders: boolean
   payment_due_default?: number | null
   payment_due_unit?: 'days' | 'month' | null
@@ -280,6 +337,12 @@ export interface ClientPayload {
   note?: string | null
   default_expense_category_id?: number | null
   default_revenue_category_id?: number | null
+  /** Posílá se JEN v podvojném účetnictví s právem zápisu do účetnictví; bez klíče se účet nemění. */
+  advance_paid_account_code?: string | null
+  advance_paid_vat_account_code?: string | null
+  /** Stejně jako účty záloh: jen s právem zápisu do účetnictví, bez klíče se účet nemění. */
+  payable_account_code?: string | null
+  receivable_account_code?: string | null
   invoice_number_format?: string | null
   proforma_number_format?: string | null
   credit_note_number_format?: string | null
@@ -334,15 +397,25 @@ export const clientsApi = {
   get: (id: number) => api.get<Client>(`/clients/${id}`).then((r) => r.data),
 
   /** Report existujících duplicitních karet (stejné IČO/DIČ po normalizaci) — FR 2. */
-  duplicates: () =>
-    api.get<{ groups: ClientDuplicateGroup[]; count: number }>('/clients/duplicates').then((r) => r.data),
+  duplicates: (includeArchived = false) =>
+    api.get<{ groups: ClientDuplicateGroup[]; count: number }>('/clients/duplicates', {
+      params: includeArchived ? { include_archived: 1 } : undefined,
+    }).then((r) => r.data),
+
+  /** Náhled sloučení duplicitní karty `sourceId` do karty `targetId`, která zůstává. */
+  mergePreview: (targetId: number, sourceId: number) =>
+    api.get<ClientMergePlan>(`/clients/${targetId}/merge-preview`, { params: { source_id: sourceId } }).then((r) => r.data),
+
+  merge: (targetId: number, sourceId: number) =>
+    api.post<{ ok: boolean; target_id: number; source_id: number; total: number }>(`/clients/${targetId}/merge`, { source_id: sourceId }).then((r) => r.data),
 
   /** Online ověření plátcovství DPH dodavatele (ARES dle IČO / VIES dle DIČ); uloží na klienta. */
   getVatStatus: (id: number) =>
     api.get<VatStatusResult>(`/clients/${id}/vat-status`).then((r) => r.data),
 
   create: (payload: ClientPayload) => api.post<Client>('/clients', payload).then((r) => r.data),
-  update: (id: number, payload: ClientPayload) =>
+  /** Částečný payload je platný: chybějící klíč server ponechá beze změny (#113). */
+  update: (id: number, payload: Partial<ClientPayload>) =>
     api.put<Client>(`/clients/${id}`, payload).then((r) => r.data),
 
   archive:   (id: number) => api.post(`/clients/${id}/archive`),

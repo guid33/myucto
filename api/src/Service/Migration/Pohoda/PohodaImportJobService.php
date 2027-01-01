@@ -14,6 +14,7 @@ use MyInvoice\Service\Migration\Pohoda\Payroll\PohodaPayrollPeriodRange;
 use MyInvoice\Service\Migration\Shared\AbstractImportJobService;
 use MyInvoice\Service\Migration\Shared\ChunkedUploadStore;
 use MyInvoice\Service\Migration\Shared\ImportWorkerMemory;
+use MyInvoice\Service\Payroll\Migration\PayrollMigrationModuleSetup;
 
 /**
  * Převod z POHODY na pozadí (`import_jobs.source = pohoda_import`, migrace 1844).
@@ -75,6 +76,7 @@ final class PohodaImportJobService extends AbstractImportJobService
      */
     public const MODE_DESCRIBE = 'describe';
     private const DESCRIBE_STEP = 'Připravuji náhled exportu';
+    private const FX_STEP = 'Doplňuji kurzy ČNB';
 
     public function __construct(
         ImportJobRepository $jobs,
@@ -131,7 +133,8 @@ final class PohodaImportJobService extends AbstractImportJobService
             if ($agendas === []) {
                 throw new PohodaException('no_agenda', 'Rozbalený export neobsahuje žádnou agendu. Nahrajte export znovu.');
             }
-            $meta['agendas'] = $agendas;
+            $this->jobs->updateProgress($jobId, ['current_step' => self::FX_STEP]);
+            $meta['agendas'] = $this->prepareFxRates(PohodaUploads::exportDir($supplierId, $token), $agendas);
             PohodaUploads::writeMeta($supplierId, $token, $meta);
             $this->jobs->updateProgress($jobId, ['total_items' => count($agendas), 'processed' => count($agendas), 'current_step' => 'Hotovo']);
             $this->jobs->appendLog($jobId, 'Náhled exportu z POHODY připraven (' . count($agendas) . ' agend).');
@@ -150,6 +153,32 @@ final class PohodaImportJobService extends AbstractImportJobService
         return PohodaUploads::store();
     }
 
+    /**
+     * Příprava kurzů ČNB pro agendy s účetnictvím: chybějící roky stáhne z ČNB a výsledek
+     * uloží k agendě do `meta.json` (`fx_rates`). Náhled pak chybějící kurz hlásí jako
+     * blokující chybu, převod je před spuštěním zkusí doplnit znovu. Chyba přípravy kurzů
+     * náhled neshodí: agenda zůstane bez `fx_rates` a převod kurzy doplní sám.
+     *
+     * @param list<array<string,mixed>> $agendas přehled agend ({@see PohodaExport::overview()})
+     * @return list<array<string,mixed>>
+     */
+    private function prepareFxRates(string $root, array $agendas): array
+    {
+        foreach ($agendas as &$agenda) {
+            if (!(bool) ($agenda['has_accounting'] ?? false) || !is_array($agenda['counts'] ?? null)) {
+                continue;
+            }
+            try {
+                $agenda['fx_rates'] = $this->importer->prepareFxRates(
+                    PohodaExport::open($root . DIRECTORY_SEPARATOR . $agenda['dir']), $agenda['counts']);
+            } catch (\Throwable $e) {
+                error_log(sprintf('POHODA: příprava kurzů ČNB agendy %s selhala: %s', (string) $agenda['dir'], (string) $e));
+            }
+        }
+        unset($agenda);
+        return $agendas;
+    }
+
     protected function extractUpload(string $part, int $supplierId, string $token): mixed
     {
         $root = PohodaUploads::exportDir($supplierId, $token);
@@ -163,6 +192,7 @@ final class PohodaImportJobService extends AbstractImportJobService
         if ($agendas === []) {
             throw new PohodaException('no_agenda', 'ZIP neobsahuje export agendy z POHODY (složku IČO_rok s účetním deníkem). Nahrajte ZIP, který vytvořil exportní nástroj.');
         }
+        $agendas = $this->prepareFxRates((string) $extracted, $agendas);
         return [
             'meta' => ['agendas' => $agendas],
             'activity' => ['agendas' => array_map(static fn (array $a): string => $a['ico'] . '/' . $a['year'], $agendas)],
@@ -184,6 +214,10 @@ final class PohodaImportJobService extends AbstractImportJobService
         $dryRun = ($params['mode'] ?? '') !== 'import';
         // Mzdy jsou vlastní akce průvodce (i pro export, ve kterém jsou jen mzdy).
         $payroll = ($params['kind'] ?? '') === 'payroll';
+        if ($payroll && !$this->payroll->isAvailable()) {
+            $this->jobs->markFailed($jobId, PayrollMigrationModuleSetup::DISABLED_MESSAGE);
+            return;
+        }
         $ico = (string) ($params['ico'] ?? '');
         $lock = null;
         $purge = false;
@@ -196,7 +230,7 @@ final class PohodaImportJobService extends AbstractImportJobService
             $plan = self::plan($meta, $ico, ImportYears::fromParams($params), $payroll, $supplierId, $token,
                 $payroll ? null : self::companyYears($meta, $ico, $this->importer->companyCalendar($supplierId), $supplierId, $token));
             $planYears = array_column($plan, 'year');
-            $steps = $payroll ? PohodaPayrollImporter::stepKeys() : PohodaImporter::stepKeys();
+            $steps = $payroll ? PohodaPayrollImporter::stepKeys() : self::accountingSteps($meta, $ico, $planYears, $supplierId, $token);
             if ($payroll) {
                 // Začátek vedení mezd firmě bez začátku nastaví úloha až za poslední měsíc
                 // posledního vybraného roku. Začátek, který firma neměla před úlohou, nastavila
@@ -216,6 +250,7 @@ final class PohodaImportJobService extends AbstractImportJobService
             // Export se po převodu smaže, jen když z něj nic nezbývá: prošly všechny agendy
             // firmy a žádná nemá druhou část (účetnictví / mzdy).
             $purge = !$dryRun && ($status === 'completed' || $status === 'completed_with_warnings')
+                && array_all($plan, static fn (array $item): bool => $item['skip'] === [])
                 && self::nothingLeft($meta, $ico, $planYears, $payroll);
         } catch (\Throwable $e) {
             $this->jobs->markFailed($jobId, $this->failureMessage($e, sprintf('převod exportu %s firmy %d selhal', $token, $supplierId), static::RUN_FAILED));
@@ -249,6 +284,7 @@ final class PohodaImportJobService extends AbstractImportJobService
                 $mode = ($params['mode'] ?? '') === 'import' ? 'import' : 'dry_run';
                 $dryRun = $mode === 'dry_run';
                 $payroll = ($params['kind'] ?? '') === 'payroll';
+                $relink = self::relinkOnly($params);
                 $year = $item['year'];
                 $agenda = self::agenda($meta, (string) ($params['ico'] ?? ''), $year);
                 if ($agenda === null) {
@@ -272,7 +308,7 @@ final class PohodaImportJobService extends AbstractImportJobService
                 $included = array_values(array_diff($item['later'], $item['skip']));
                 return [
                     'run_id' => $runId,
-                    'log' => ($dryRun ? 'Zkouška nanečisto' : 'Ostrý převod') . ($payroll ? ' mezd' : ' agendy')
+                    'log' => ($dryRun ? 'Zkouška nanečisto' : 'Ostrý převod') . ($relink ? ' opravného převodu vazeb' : '') . ($payroll ? ' mezd' : ' agendy')
                         . " IČO {$agenda['ico']}, rok {$agenda['year']}"
                         . ($included !== [] ? ' (včetně dokladů roku ' . implode(', ', $included) . ')' : '')
                         . ($item['skip'] !== [] ? ', bez dokladů nevybraného roku ' . implode(', ', $item['skip']) : '') . '.',
@@ -284,12 +320,28 @@ final class PohodaImportJobService extends AbstractImportJobService
                             isset($params['job_last_period']) ? (string) $params['job_last_period'] : null,
                             PohodaPayrollPeriodRange::fromParams($params))
                         : $this->importer->run($supplierId, $userId, $export, $dryRun, $runId, $progress, $cancel, $item['skip'], (bool) ($params['accept_differences'] ?? false),
-                            self::stockFor($meta, (string) ($params['ico'] ?? ''), $year, $params['stock'] ?? null)),
+                            $relink ? null : self::stockFor($meta, (string) ($params['ico'] ?? ''), $year, $params['stock'] ?? null),
+                            relinkOnly: $relink,
+                            payroll: !$relink && $agenda['has_payroll'] ? $agenda['payroll'] : null,
+                            selectedYears: PohodaImporter::isTaxEvidenceAgenda($export) ? null : $included,
+                            fxCounts: is_array($agenda['counts'] ?? null) ? $agenda['counts'] : null),
                     'journal' => static fn (array $byStep): array => $payroll
                         ? ['entries' => $byStep[PohodaPayrollImporter::STEP_MONTHS]['counts']['months'] ?? 0, 'existing' => $byStep[PohodaPayrollImporter::STEP_MONTHS]['counts']['existing'] ?? 0]
                         : $byStep['journal']['counts'] ?? [],
                 ];
             });
+    }
+
+    /**
+     * Opravný převod vazeb už převedené firmy (`params.relink_only`, {@see PohodaContext::$relinkOnly}):
+     * zápisy zadané v MyÚčtu zůstanou, nové doklady se nepřidají, doplní se vazby. Týká se
+     * jen účetnictví; mzdy ani sklad opravný převod nepřevádí.
+     *
+     * @param array<string,mixed> $params
+     */
+    public static function relinkOnly(array $params): bool
+    {
+        return ($params['kind'] ?? 'accounting') !== 'payroll' && ($params['relink_only'] ?? false) === true;
     }
 
     /**
@@ -362,7 +414,7 @@ final class PohodaImportJobService extends AbstractImportJobService
      */
     public static function companyYears(array $meta, string $ico, FiscalCalendar $calendar, int $supplierId, string $token): ?array
     {
-        if ($calendar->isCalendar()) {
+        if ($calendar->isAlwaysCalendar()) {
             return null;
         }
         $out = [];
@@ -448,6 +500,28 @@ final class PohodaImportJobService extends AbstractImportJobService
     }
 
     /**
+     * Kroky převodu účetnictví pro průběh úlohy: agenda vedená v daňové evidenci má vlastní
+     * kroky ({@see PohodaImporter::stepKeys()}). Rozhoduje první převáděná agenda.
+     *
+     * @param array<string,mixed> $meta
+     * @param list<int> $planYears
+     * @return list<string>
+     */
+    private static function accountingSteps(array $meta, string $ico, array $planYears, int $supplierId, string $token): array
+    {
+        $agenda = $planYears !== [] ? self::agenda($meta, $ico, $planYears[0]) : null;
+        if ($agenda === null || !$agenda['has_accounting']) {
+            return PohodaImporter::stepKeys();
+        }
+        try {
+            $export = PohodaExport::open(PohodaUploads::exportDir($supplierId, $token) . DIRECTORY_SEPARATOR . $agenda['dir']);
+        } catch (PohodaException) {
+            return PohodaImporter::stepKeys();
+        }
+        return PohodaImporter::stepKeys(PohodaImporter::isTaxEvidenceAgenda($export));
+    }
+
+    /**
      * Roky po roce agendy z přehledu exportu; přehled nahraný před výběrem roků je nemá,
      * pak se čtou z deníku agendy.
      *
@@ -459,7 +533,8 @@ final class PohodaImportJobService extends AbstractImportJobService
         if ($agenda['later_years'] !== null) {
             return $agenda['later_years'];
         }
-        return ChartJournalImporter::laterYears(PohodaExport::open(PohodaUploads::exportDir($supplierId, $token) . DIRECTORY_SEPARATOR . $agenda['dir']));
+        $export = PohodaExport::open(PohodaUploads::exportDir($supplierId, $token) . DIRECTORY_SEPARATOR . $agenda['dir']);
+        return PohodaImporter::isTaxEvidenceAgenda($export) ? [] : $export->counts()['later_years'];
     }
 
     /**
@@ -487,7 +562,7 @@ final class PohodaImportJobService extends AbstractImportJobService
      * Agenda zvoleného roku z přehledu nahraného exportu.
      *
      * @param array<string,mixed> $meta
-     * @return array{dir:string,ico:string,year:int,has_accounting:bool,has_payroll:bool,later_years:?list<int>}|null
+     * @return array{dir:string,ico:string,year:int,has_accounting:bool,has_payroll:bool,later_years:?list<int>,payroll:?array<string,mixed>}|null
      */
     public static function agenda(array $meta, string $ico, int $year): ?array
     {
@@ -503,6 +578,7 @@ final class PohodaImportJobService extends AbstractImportJobService
                     'has_payroll' => (bool) ($a['has_payroll'] ?? false),
                     // Přehled nahraný před výběrem roků je nemá ({@see laterYears()}).
                     'later_years' => is_array($later) ? array_values(array_map('intval', $later)) : null,
+                    'payroll' => is_array($a['payroll'] ?? null) ? $a['payroll'] : null,
                 ];
             }
         }

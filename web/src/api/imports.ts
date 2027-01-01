@@ -9,12 +9,21 @@ export type ImportKind = 'auto' | 'issued' | 'purchase'
  */
 export type PurchaseImportStatus = 'received' | 'draft'
 
+/**
+ * Režim převzetí VYDANÝCH dokladů: `auto` doklad dorovná (dopočet daně, odběratel
+ * podle IČO), `strict` ho převezme přesně podle souboru a neshody nahlásí ve varováních.
+ * Server bez parametru použije `auto`; rozhraní importu posílá režim vždy.
+ */
+export type IssuedImportMode = 'auto' | 'strict'
+
 export interface ImportResultRow {
   file: string
   status: 'created' | 'skipped' | 'failed'
   /** Doklad už v systému byl — status zůstává 'created' (v systému je), ale nevznikl teď. */
   duplicate?: boolean
   reason?: string
+  /** Strojový důvod vyčlenění; `payroll_posting` = zaúčtování mezd z PAMICY, ne faktury. */
+  code?: string
   kind?: 'issued' | 'purchase' | null   // backend dispatch route (auto → konkrétní)
   invoice_id?: number          // pro issued
   purchase_invoice_id?: number  // pro purchase
@@ -145,6 +154,7 @@ export async function startImportJob(
   kind: ImportKind = 'auto',
   purchaseStatus: PurchaseImportStatus = 'received',
   onUploaded?: (done: number, total: number) => void,
+  issuedMode: IssuedImportMode = 'auto',
 ): Promise<StartedImportJob> {
   if (files.length > IMPORT_JOB_MAX_FILES) throw new RangeError('import_too_many_files')
   const chunks: File[][] = []
@@ -167,7 +177,7 @@ export async function startImportJob(
   for (const [i, chunk] of chunks.entries()) {
     const fd = new FormData()
     for (const f of chunk) fd.append('files[]', f, f.name)
-    const params = new URLSearchParams({ kind, purchase_status: purchaseStatus, file_count: String(chunk.length) })
+    const params = new URLSearchParams({ kind, purchase_status: purchaseStatus, mode: issuedMode, file_count: String(chunk.length) })
     if (token) params.set('upload', token)
     const last = i === chunks.length - 1
     if (!last) params.set('stage', '1')

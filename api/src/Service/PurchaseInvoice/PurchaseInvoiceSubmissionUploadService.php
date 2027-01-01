@@ -7,6 +7,7 @@ namespace MyInvoice\Service\PurchaseInvoice;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\DocumentRequestRepository;
 use MyInvoice\Repository\PurchaseInvoiceSubmissionRepository;
+use MyInvoice\Repository\PurchaseManagedIntakeRepository;
 use MyInvoice\Service\Document\DocumentException;
 use MyInvoice\Service\Document\DocumentIngestService;
 use MyInvoice\Service\Document\DocumentStorage;
@@ -17,7 +18,7 @@ use Psr\Http\Message\UploadedFileInterface;
 /** Uloží originál do DMS a založí nad ním účetně neutrální staging podání. */
 final class PurchaseInvoiceSubmissionUploadService
 {
-    private const ALLOWED_EXTENSIONS = ['pdf', 'jpg', 'jpeg', 'png', 'isdoc', 'xml', 'isdocx'];
+    public const ALLOWED_EXTENSIONS = ['pdf', 'jpg', 'jpeg', 'png', 'isdoc', 'xml', 'isdocx'];
     private const KIND_HINTS = ['invoice', 'receipt', 'credit_note', 'advance', 'tax_document', 'other'];
 
     public function __construct(
@@ -26,6 +27,7 @@ final class PurchaseInvoiceSubmissionUploadService
         private readonly DocumentIngestService $ingest,
         private readonly PurchaseInvoiceSubmissionRepository $submissions,
         private readonly DocumentRequestRepository $requests,
+        private readonly PurchaseManagedIntakeRepository $intake,
     ) {}
 
     /**
@@ -40,6 +42,7 @@ final class PurchaseInvoiceSubmissionUploadService
         ?string $kindHint = null,
         ?int $bankTransactionId = null,
         ?int $supersedesSubmissionId = null,
+        ?string $deliveryRef = null,
     ): array {
         if ($file->getError() !== UPLOAD_ERR_OK) {
             throw new PurchaseInvoiceSubmissionException('upload_failed', 'Nahrání souboru selhalo.', 400);
@@ -56,6 +59,7 @@ final class PurchaseInvoiceSubmissionUploadService
             static function (string $tmp) use ($file): void {
                 $file->moveTo($tmp);
             },
+            deliveryRef: $deliveryRef,
         );
     }
 
@@ -75,6 +79,8 @@ final class PurchaseInvoiceSubmissionUploadService
         ?string $note = null,
         ?string $kindHint = null,
         ?int $bankTransactionId = null,
+        ?\DateTimeImmutable $receivedAt = null,
+        ?string $deliveryRef = null,
     ): array {
         return $this->ingest(
             basename(str_replace('\\', '/', trim($originalName))),
@@ -90,6 +96,8 @@ final class PurchaseInvoiceSubmissionUploadService
                     throw new \RuntimeException('Obsah přílohy se nepodařilo zapsat do dočasného souboru.');
                 }
             },
+            $receivedAt,
+            $deliveryRef,
         );
     }
 
@@ -107,6 +115,8 @@ final class PurchaseInvoiceSubmissionUploadService
         ?int $bankTransactionId,
         ?int $supersedesSubmissionId,
         callable $writer,
+        ?\DateTimeImmutable $receivedAt = null,
+        ?string $deliveryRef = null,
     ): array {
         if ($originalName === '') {
             throw new PurchaseInvoiceSubmissionException('no_filename', 'Soubor nemá platný název.', 400);
@@ -119,7 +129,7 @@ final class PurchaseInvoiceSubmissionUploadService
                 415,
             );
         }
-        if (!in_array($via, ['portal', 'document_request', 'staff', 'email'], true)) {
+        if (!in_array($via, ['portal', 'document_request', 'staff', 'email', 'cloud', 'folder'], true)) {
             throw new \InvalidArgumentException('Neplatný zdroj podání.');
         }
         $kindHint = $kindHint !== null && in_array($kindHint, self::KIND_HINTS, true) ? $kindHint : null;
@@ -131,7 +141,7 @@ final class PurchaseInvoiceSubmissionUploadService
             $old = $this->submissions->find($supersedesSubmissionId, $supplierId);
             if ($old === null
                 || !in_array((string) $old['status'], ['needs_information', 'rejected'], true)
-                || !empty($old['purchase_invoice_id'])
+                || !empty($old['purchase_invoice_id']) || !empty($old['split_parent_id'])
                 || (int) ($old['replacement_submission_id'] ?? 0) > 0) {
                 throw new PurchaseInvoiceSubmissionException(
                     'invalid_replacement',
@@ -174,6 +184,8 @@ final class PurchaseInvoiceSubmissionUploadService
         }
 
         try {
+            $managed = $this->intake->enabled($supplierId);
+            $reference = $managed ? ($deliveryRef ?? bin2hex(random_bytes(16))) : '';
             $this->validateMagic($tmp, $extension);
             $sha256 = hash_file('sha256', $tmp);
             if (!is_string($sha256)) {
@@ -189,6 +201,9 @@ final class PurchaseInvoiceSubmissionUploadService
                         409,
                     );
                 }
+                if ($managed) {
+                    $this->intake->record($supplierId, (int) $existing['id'], $via, $reference, $originalName, true, $receivedAt);
+                }
                 return ['submission' => $existing, 'duplicate' => true];
             }
 
@@ -199,7 +214,7 @@ final class PurchaseInvoiceSubmissionUploadService
                 $folderId = $this->ingest->ensureFolderPath(
                     $supplierId,
                     null,
-                    SubmissionFolder::segments(new \DateTimeImmutable()),
+                    SubmissionFolder::segments($receivedAt ?? new \DateTimeImmutable()),
                     $userId,
                 );
                 $ingested = $this->ingest->ingestOriginalTemp(
@@ -230,6 +245,9 @@ final class PurchaseInvoiceSubmissionUploadService
                         $supplierId,
                     );
                 }
+                if ($managed) {
+                    $this->intake->record($supplierId, $id, $via, $reference, $originalName, false, $receivedAt);
+                }
                 if ($ownTransaction) $pdo->commit();
             } catch (PDOException $e) {
                 if ($ownTransaction && $pdo->inTransaction()) $pdo->rollBack();
@@ -246,7 +264,12 @@ final class PurchaseInvoiceSubmissionUploadService
                         }
                     }
                     $existing = $this->submissions->findByHash($supplierId, $sha256);
-                    if ($existing !== null) return ['submission' => $existing, 'duplicate' => true];
+                    if ($existing !== null) {
+                        if ($managed) {
+                            $this->intake->record($supplierId, (int) $existing['id'], $via, $reference, $originalName, true, $receivedAt);
+                        }
+                        return ['submission' => $existing, 'duplicate' => true];
+                    }
                 }
                 throw $e;
             } catch (\Throwable $e) {

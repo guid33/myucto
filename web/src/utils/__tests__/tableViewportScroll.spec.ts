@@ -8,6 +8,7 @@ let resizeTargets: Set<Element>
 const disposals: (() => void)[] = []
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   queue = new Map()
   nextFrame = 0
   resizeTargets = new Set()
@@ -16,7 +17,7 @@ beforeEach(() => {
     return nextFrame
   })
   vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { queue.delete(id) })
-  vi.spyOn(window, 'ResizeObserver').mockImplementation(class {
+  vi.stubGlobal('ResizeObserver', class {
     constructor(callback: ResizeObserverCallback) { resizeCallback = callback }
     observe(target: Element) { resizeTargets.add(target) }
     unobserve(target: Element) { resizeTargets.delete(target) }
@@ -31,6 +32,8 @@ afterEach(() => {
   disposals.splice(0).forEach(dispose => dispose())
   document.body.replaceChildren()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
 function metric(element: HTMLElement, name: string, value: number) {
@@ -73,7 +76,7 @@ function flush() {
 }
 
 async function mutations() {
-  await new Promise(resolve => setTimeout(resolve, 150))
+  await vi.advanceTimersByTimeAsync(150)
   flush()
 }
 
@@ -485,7 +488,7 @@ describe('viewport table scroll controller', () => {
     expect(queue.size).toBe(0)
     expect(css).not.toHaveBeenCalled()
     table()
-    await new Promise(resolve => setTimeout(resolve, 0))
+    await vi.advanceTimersByTimeAsync(0)
     state.controller.destroy()
     await mutations()
     expect(css).not.toHaveBeenCalled()

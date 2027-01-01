@@ -10,6 +10,7 @@ export const MANUAL_CHAPTERS: ManualChapterRule[] = [
   [/^\/imports\/pamica(?:\/|$)/, '108_Prechod_z_PAMICA'],
   [/^\/imports\/premier(?:\/|$)/, '109_Prechod_z_PREMIER'],
   [/^\/imports\/abra-flexi(?:\/|$)/, '110_Prechod_z_ABRA_Flexi'],
+  [/^\/imports\/checks(?:\/|$)/, '126_Kontrola_dat_po_prevodu'],
   [/^\/imports\/stereo-nx(?:\/|$)/, '21_Importy'],
   [/^\/imports(?:\/|$)/, '21_Importy'],
   [/^\/accounting\/setup-assistant(?:\/|$)/, '65_Sablony'],
@@ -26,12 +27,14 @@ export const MANUAL_CHAPTERS: ManualChapterRule[] = [
   [/^\/invoices\/new(?:\/|$)/, '15_Faktura_editor'],
   [/^\/invoices\/\d+(?:\/|$)/, '16_Faktura_PDF'],
   [/^\/invoices(?:\/|$)/, '14_Faktury'],
+  [/^\/sales-quotes(?:\/|$)/, '124_Nabidky'],
   [/^\/recurring(?:\/|$)/, '17_Pravidelne_fakturace'],
   [/^\/clients(?:\/|$)/, '18_Klienti'],
   [/^\/projects(?:\/|$)/, '19_Zakazky'],
   [/^\/bank(?:\/|$)/, '29_Banka'],
   [/^\/gopay(?:\/|$)/, '33_GoPay'],
   [/^\/accounting\/cash(?:\/|$)/, '32_Pokladna'],
+  [/^\/pos(?:\/|$)/, '32_Pokladna'],
   [/^\/other-items(?:\/|$)/, '52_Ucetni_denik'],
   [/^\/documents(?:\/|$)|^\/document-requests(?:\/|$)/, '34_Dokumenty'],
   [/^\/logbook(?:\/|$)/, '36_Kniha_jizd'],
@@ -39,8 +42,9 @@ export const MANUAL_CHAPTERS: ManualChapterRule[] = [
   [/^\/eshop\/shoptet(?:\/|$)/, '39_Shoptet'],
   [/^\/eshop(?:\/|$)/, '38_Eshop'],
   [/^\/reports\/dph-book(?:\/|$)/, '42_Kniha_DPH'],
+  [/^\/reports\/vat-by-dimension(?:\/|$)/, '42_Kniha_DPH'],
   [/^\/reports\/shv(?:\/|$)/, '44_Souhrnne_hlaseni'],
-  [/^\/reports\/oss(?:\/|$)/, '45_OSS'],
+  [/^\/reports\/oss(?:-threshold)?(?:\/|$)/, '45_OSS'],
   [/^\/reports\/income-tax(?:\/|$)/, '43_Dan_z_prijmu'],
   [/^\/accounting\/nonprofit-dppo(?:\/|$)/, '43_Dan_z_prijmu'],
   // Oznámení podle § 38da a § 38e je popsané v kapitole o dani z příjmů,
@@ -60,9 +64,11 @@ export const MANUAL_CHAPTERS: ManualChapterRule[] = [
   [/^\/accounting\/statement-mapping(?:\/|$)/, '57_Rozvaha'],
   [/^\/dimension-stats(?:\/|$)|^\/accounting\/dimension-profit(?:\/|$)|^\/company\/dimensions(?:\/|$)/, '114_Dimenze'],
   [/^\/purchase-approvals(?:\/|$)/, '114_Dimenze'],
+  [/^\/purchase\/procurement(?:\/|$)/, '127_Flow_dokladu'],
   [/^\/accounting\/income-statement-by-function(?:\/|$)/, '59_Vysledovka_ucelova'],
   [/^\/accounting\/income-statement(?:\/|$)/, '58_Vysledovka_druhova'],
   [/^\/accounting\/saldo(?:\/|$)/, '60_Saldokonto'],
+  [/^\/accounting\/unsettled-advances(?:\/|$)/, '60_Saldokonto'],
   [/^\/accounting\/document-completeness(?:\/|$)/, '61_Uplnost_dokladu'],
   [/^\/accounting\/monthly-check(?:\/|$)/, '62_Mesicni_kontrola'],
   [/^\/accounting\/monthly-report(?:\/|$)/, '63_Mesicni_report'],
@@ -78,9 +84,13 @@ export const MANUAL_CHAPTERS: ManualChapterRule[] = [
   [/^\/reports\/related-parties(?:\/|$)/, '71_Propojene_osoby'],
   [/^\/accounting\/nonprofit-capital(?:\/|$)/, '119_Investicni_zdroje_a_fondy'],
   [/^\/accounting\/nonprofit-funding(?:\/|$)/, '117_Granty_a_ucelove_dary'],
+  [/^\/accounting\/nonprofit-membership(?:\/|$)/, '120_Clenove_a_clenske_prispevky'],
   [/^\/accounting\/periods(?:\/|$)/, '72_Uzaverka'],
+  [/^\/accounting\/ai-assistant(?:\/|$)/, '123_AI_asistent'],
   [/^\/accounting\/journal(?:\/|$)/, '52_Ucetni_denik'],
   [/^\/accounting\/internal-documents(?:\/|$)/, '52_Ucetni_denik'],
+  [/^\/accounting\/accruals(?:\/|$)/, '125_Casove_rozliseni'],
+  [/^\/accounting\/(?:journal-rebook|posting-backfill)(?:\/|$)/, '52_Ucetni_denik'],
   [/^\/accounting(?:\/|$)|^\/utilities(?:\/|$)/, '73_Ucetni_nastroje'],
   [/^\/tax-evidence(?:\/|$)/, '74_Danova_evidence'],
   [/^\/admin\/suppliers(?:\/|$)/, '95_Multi_supplier'],
@@ -125,4 +135,22 @@ export function manualChapter(path: string): string | undefined {
  */
 export function manualChapterPath(path: string, tab: unknown): string {
   return typeof tab === 'string' && /^[a-z_]+$/.test(tab) ? `${path}/${tab}` : path
+}
+
+const MANUAL_SUBSECTIONS: Record<string, string> = {
+  '/admin/integrations/webhooks': '103_API#103927-odchozi-webhooky',
+  '/reports/oss-threshold': '45_OSS#45103-sledovani-prahu-v-aplikaci',
+}
+
+export function manualHelpHref(path: string, tab: unknown, canonicalBaseUrl?: string | null): string {
+  const context = manualChapterPath(path.replace(/\/$/, '') || '/', tab)
+  const chapter = MANUAL_SUBSECTIONS[context] ?? manualChapter(context)
+  const href = chapter ? `/manual?ch=${chapter}` : '/manual'
+  if (!canonicalBaseUrl) return href
+
+  try {
+    return `${new URL(canonicalBaseUrl).origin}${href}`
+  } catch {
+    return href
+  }
 }

@@ -2,9 +2,13 @@
 import { computed, inject, onMounted, ref, watch } from 'vue'
 import { routeLocationKey, routerKey } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import EpoXmlCheck from '@/components/reports/EpoXmlCheck.vue'
+import { dataBoxApi } from '@/api/dataBox'
+import { navigateFullPage } from '@/workspace/fullPageNavigation'
 import { apiErrorMessage } from '@/api/errors'
 import {
   epoSubmissionsApi,
+  PRINTABLE_SUBMISSION_FORMS,
   TAX_ISDS_FORMS,
   type ArtifactUploadResult,
   type EpoArtifact,
@@ -25,12 +29,14 @@ import {
   type VatPaymentInstruction,
 } from '@/api/epoSubmissions'
 import TaxIsdsSendDialog from '@/components/submission/TaxIsdsSendDialog.vue'
+import ExternalVatFilingDialog from '@/components/submission/ExternalVatFilingDialog.vue'
 import { authApi } from '@/api/auth'
 import { getCredential, isWebAuthnAvailable } from '@/security/webauthn'
 import { useToast } from '@/composables/useToast'
+import { useWindowRefresh } from '@/composables/useWindowRefresh'
 import { useAuthStore } from '@/stores/auth'
 import { useSupplierStore } from '@/stores/supplier'
-import { hasUnresolvedProductionDirectAttempt } from '@/utils/epoAttemptState'
+import { EPO_XML_UPLOAD_URL, INCOME_TAX_FORMS, hasUnresolvedProductionDirectAttempt } from '@/utils/epoAttemptState'
 import {
   canOfferHandoffLink,
   loadEpoHandoffLinks,
@@ -47,6 +53,9 @@ import {
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
+import SsoStepUpOption from '@/components/security/SsoStepUpOption.vue'
+import { takeSsoStepUpReturn } from '@/security/oidc'
+import { useSsoEnforcement } from '@/composables/useSsoEnforcement'
 
 // `tax` je stránka Daně → Podání, `payroll` záložka mzdových vyúčtování pod Mzdami.
 // Archiv je jeden a odesílá se touž cestou; liší se jen tím, co obrazovka ukazuje.
@@ -62,15 +71,45 @@ const supplier = useSupplierStore()
 // Vložený mzdový archiv má vlastní kontext; query patří jen samostatné daňové stránce.
 const route = inject(routeLocationKey, null)
 const router = inject(routerKey, null)
+const SSO_SCOPE = 'tax-submissions'
+let ssoReturn = takeSsoStepUpReturn('epo.certificate', SSO_SCOPE)
+const ssoTarget = ref(ssoReturn?.detail.match(/^recovery:isds_not_sent:\d+:\d+:\d+:\d+:(\d+)$/)?.[1])
+watch(() => route?.query.submission_id, () => { ssoTarget.value = undefined })
 const targetSubmissionId = computed<number | null>(() => {
   if (props.embedded || props.scope !== 'tax') return null
-  const value = route?.query.submission_id
+  const value = ssoTarget.value ?? route?.query.submission_id
   if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return null
   const id = Number(value)
   return Number.isSafeInteger(id) ? id : null
 })
 
+/**
+ * Zápis podání mimo MyÚčto. Proklik z kontroly přiznání k dani z příjmů nese
+ * `record_external=1` a rozsah chybějících období, formulář se otevře předvyplněný.
+ */
+const externalOpen = ref(false)
+const externalPrefill = computed(() => {
+  const q = route?.query ?? {}
+  const month = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}$/.test(v) ? v : undefined
+  return {
+    periodicity: q.periodicity === 'quarterly' ? 'quarterly' as const : q.periodicity === 'monthly' ? 'monthly' as const : undefined,
+    from: month(q.from),
+    to: month(q.to),
+  }
+})
+watch(() => route?.query.record_external, value => {
+  if (value === '1' && !props.embedded && props.scope === 'tax') externalOpen.value = true
+}, { immediate: true })
+function closeExternal() {
+  externalOpen.value = false
+  if (!route || !router || route.query.record_external === undefined) return
+  const query = { ...route.query }
+  for (const key of ['record_external', 'periodicity', 'from', 'to']) delete query[key]
+  void router.replace({ query })
+}
+
 function showAllSubmissions() {
+  ssoTarget.value = undefined
   if (!route || !router) return
   const query = { ...route.query }
   delete query.submission_id
@@ -125,8 +164,17 @@ const submitSupersedeConfirmed = ref(false)
 const submitPassword = ref('')
 const submitTotpCode = ref('')
 const recoveryModalOpen = ref(false)
-const recoveryMode = ref<'confirmation' | 'not_submitted' | 'state_password'>('confirmation')
+const recoveryMode = ref<'confirmation' | 'not_submitted' | 'isds_not_sent' | 'state_password'>('confirmation')
 const recoveryAttemptId = ref<number | null>(null)
+type RecoveryDispatch = TaxIsdsDispatch & { supplierId: number; userId: number; submissionId: number }
+const recoveryDispatch = ref<RecoveryDispatch | null>(null)
+const recoverySsoContext = computed(() => {
+  const dispatch = recoveryDispatch.value
+  return recoveryMode.value === 'isds_not_sent' && dispatch
+    ? `${SSO_SCOPE}:${isdsRecoveryDetail(dispatch)}`
+    : `${SSO_SCOPE}:recovery:${recoveryMode.value}:${expandedId.value}`
+})
+const recoveryResolves = computed(() => recoveryMode.value === 'not_submitted' || recoveryMode.value === 'isds_not_sent')
 const recoveryFile = ref<File | null>(null)
 const recoveryNote = ref('')
 const recoveryVerified = ref(false)
@@ -153,9 +201,19 @@ const hasPasskey = computed(() =>
   || (auth.user?.passkey_count ?? 0) > 0,
 )
 const hasTotp = computed(() => auth.user?.totp_enabled === true)
+const ssoEnforcement = useSsoEnforcement()
+const { strong: ssoOnly, passwordAllowed, localFactorsAllowed } = ssoEnforcement
+
+// Ověření přes Microsoft vede přes přesměrování; kontext říká, který ze tří
+// dialogů se po návratu otevře. Proof pak jde stejným polem jako passkey proof.
+const ssoProof = ref('')
+function ssoVerified(token: string): boolean {
+  return token !== '' && token === ssoProof.value
+}
 
 async function verifyEpoPasskey(target: 'step' | 'submit' | 'recovery') {
   if (!passkeySupported) return
+  const dispatch = recoveryDispatch.value
   passkeyBusy.value = target
   try {
     const flow = await authApi.passkeyStepUpOptions('epo.certificate')
@@ -163,7 +221,7 @@ async function verifyEpoPasskey(target: 'step' | 'submit' | 'recovery') {
     const proof = await authApi.passkeyStepUpVerify(flow.flow_token, 'epo.certificate', credential)
     if (target === 'step') stepPasskeyToken.value = proof
     else if (target === 'submit') submitPasskeyToken.value = proof
-    else recoveryPasskeyToken.value = proof
+    else if (recoveryModalOpen.value && dispatch === recoveryDispatch.value) recoveryPasskeyToken.value = proof
   } catch (e: any) {
     toast.error(apiErrorMessage(e, t('reports.submissions.step_up_passkey_failed')))
   } finally {
@@ -172,27 +230,27 @@ async function verifyEpoPasskey(target: 'step' | 'submit' | 'recovery') {
 }
 
 function stepProof() {
-  return {
+  return ssoEnforcement.reauthProof('epo.certificate', {
     password: stepPassword.value || undefined,
     totp_code: stepTotpCode.value.trim() || undefined,
     step_up_token: stepPasskeyToken.value || undefined,
-  }
+  })
 }
 
 function submitProof() {
-  return {
+  return ssoEnforcement.reauthProof('epo.certificate', {
     password: submitPassword.value || undefined,
     totp_code: submitTotpCode.value.trim() || undefined,
     step_up_token: submitPasskeyToken.value || undefined,
-  }
+  })
 }
 
 function recoveryProof() {
-  return {
+  return ssoEnforcement.reauthProof('epo.certificate', {
     password: recoveryPassword.value || undefined,
     totp_code: recoveryTotpCode.value.trim() || undefined,
     step_up_token: recoveryPasskeyToken.value || undefined,
-  }
+  })
 }
 
 /**
@@ -200,6 +258,10 @@ function recoveryProof() {
  * heslo (+ TOTP, má-li ho účet zapnuté).
  */
 function stepUpReady(password: string, totpCode: string, passkeyToken: string): boolean {
+  // Vynucené přihlášení přes organizaci: heslo se nepoužívá. Silný poskytovatel
+  // potvrzuje jen vlastním ověřením, jinak passkey nebo TOTP kód.
+  if (ssoOnly.value) return ssoVerified(passkeyToken)
+  if (!passwordAllowed.value) return passkeyToken !== '' || (hasTotp.value && /^\d{6}$/.test(totpCode.trim()))
   if (passkeyToken !== '') return true
   if (password === '') return false
   return !hasTotp.value || /^\d{6}$/.test(totpCode.trim())
@@ -235,8 +297,12 @@ const isdsInboxLoading = ref(false)
 const isdsInboxError = ref('')
 const isdsAttachBusy = ref<number | null>(null)
 
+// Rozsah archivu připravených podání: klient, nebo interní role s `reports.submissions`
+// bez agendy výkazů (RequestAuthorization::usesClientTaxSubmissionScope).
+const clientScope = computed(() => auth.isClientRole || (!auth.canRead('reports') && auth.canRead('reports.submissions')))
 const canWrite = computed(() => auth.canWrite('reports.submit'))
-const canManage = computed(() => !auth.isClientRole && (auth.canWrite('reports.submissions.manage') || canWrite.value))
+const canDownloadTaxXml = computed(() => clientScope.value || auth.canRead('reports.export'))
+const canManage = computed(() => !clientScope.value && (auth.canWrite('reports.submissions.manage') || canWrite.value))
 const canDelete = computed(() => canManage.value && auth.canWrite('reports.export'))
 const selected = computed(() => items.value.find(item => item.id === expandedId.value) ?? null)
 const submitEnvironment = computed<'production' | 'test' | null>(() => {
@@ -248,7 +314,11 @@ const enabledCredentials = computed(() =>
   credentials.value.filter(credential => credential.enabled_for_supplier && credential.valid_now),
 )
 const credentialStepUpMissing = computed(() => {
+  if (ssoOnly.value) return ssoVerified(stepPasskeyToken.value) ? '' : t('sso.step_up_enforced_required')
   if (stepPasskeyToken.value) return ''
+  if (!passwordAllowed.value) {
+    return hasTotp.value && /^\d{6}$/.test(stepTotpCode.value.trim()) ? '' : t('sso.step_up_local_factor_required')
+  }
   if (!stepPassword.value) return t('reports.submissions.step_up_password_missing')
   if (hasTotp.value && !/^\d{6}$/.test(stepTotpCode.value.trim())) {
     return t('reports.submissions.step_up_totp_missing')
@@ -531,6 +601,11 @@ function lastPassedDirectTestAt(item: TaxSubmission): number | null {
  * `attemptId` pro nahrávané artefakty), ale jako odkaz už se netváří.
  */
 function pendingHandoffLink(item: TaxSubmission): CachedEpoHandoffLink | null {
+  if (isdsDispatchActive(item) || ['submitted', 'accepted'].includes(item.status)) return null
+  if (INCOME_TAX_FORMS.includes(item.form_code) && (
+    isdsProvenReturn(item)
+    || item.validation_status !== 'passed' || hasUnresolvedProductionDirectAttempt(item.attempts)
+  )) return null
   const link = handoffLinks.value[item.id]
   return canOfferHandoffLink(link, item.xml_sha256) ? link! : null
 }
@@ -547,6 +622,8 @@ function isMossOssForm(item: TaxSubmission): boolean {
   return item.form_code === 'ossei1'
 }
 
+const isdsResumeBusy = ref(false)
+
 /** Stavy zprávy datové schránky, při kterých backend odmítne EPO (`isds_dispatch_active`). */
 const ISDS_ACTIVE_STATES = ['ready', 'sending', 'send_uncertain', 'sent', 'delivered']
 /** Zpráva už odešla nebo odchází — nové odeslání datovkou se nenabízí. */
@@ -558,14 +635,13 @@ function isdsDispatch(item: TaxSubmission): TaxIsdsDispatch | null {
 
 function isdsDispatchActive(item: TaxSubmission): boolean {
   const dispatch = isdsDispatch(item)
-  return dispatch !== null && ISDS_ACTIVE_STATES.includes(dispatch.dispatch_state)
+  return dispatch !== null && (ISDS_ACTIVE_STATES.includes(dispatch.dispatch_state) || isdsProvenReturn(item))
 }
 
-/** Rozpracované EPO: živý odkaz na portál nebo nedořešené přímé podání. */
-function hasEpoAttemptActive(item: TaxSubmission): boolean {
-  return hasActiveAttempt(item)
-    || !!pendingHandoffLink(item)
-    || hasUnresolvedProductionDirectAttempt(item.attempts)
+/** Přiznání k dani z příjmů s dodatečně doloženým odesláním backend podruhé odmítne (`already_submitted`). */
+function isdsProvenReturn(item: TaxSubmission): boolean {
+  const dispatch = isdsDispatch(item)
+  return dispatch !== null && INCOME_TAX_FORMS.includes(item.form_code) && (isdsProven(dispatch) || dispatch.sent_at_required === true)
 }
 
 function canSendIsds(item: TaxSubmission): boolean {
@@ -575,8 +651,10 @@ function canSendIsds(item: TaxSubmission): boolean {
     && TAX_ISDS_FORMS.has(item.form_code)
     && item.validation_status === 'passed'
     && !['submitted', 'accepted'].includes(item.status)
-    && !hasEpoAttemptActive(item)
+    && !hasUnresolvedProductionDirectAttempt(item.attempts)
+    && !item.attempts.some(a => a.epo_environment === 'production' && a.status === 'confirmed')
     && (dispatch === null || !ISDS_IN_FLIGHT_STATES.includes(dispatch.dispatch_state))
+    && !isdsProvenReturn(item)
 }
 
 function isdsSendLabel(item: TaxSubmission): string {
@@ -585,27 +663,50 @@ function isdsSendLabel(item: TaxSubmission): string {
     : t('reports.submissions.isds.send')
 }
 
+/** Uzavřená zpráva s číslem: odeslání se doložilo až dodatečně, stav fronty už změnit nejde. */
+function isdsProven(dispatch: TaxIsdsDispatch): boolean {
+  return ['failed', 'cancelled'].includes(dispatch.dispatch_state) && !!dispatch.external_message_id
+}
+
 function isdsStateLabel(dispatch: TaxIsdsDispatch): string {
   if (dispatch.dispatch_state === 'sent' && dispatch.external_message_id) {
     return t('reports.submissions.isds.state_sent_id', { id: dispatch.external_message_id })
   }
+  if (isdsProven(dispatch)) return t('reports.submissions.isds.state_proven', { id: dispatch.external_message_id })
   return t(`reports.submissions.isds.state_${dispatch.dispatch_state}`)
 }
 
-function isdsStateClass(state: string): string {
-  if (['sent', 'delivered'].includes(state)) return 'bg-success-50 text-success-700 border-success-500/30'
+function isdsStateClass(dispatch: TaxIsdsDispatch): string {
+  const state = dispatch.dispatch_state
+  if (['sent', 'delivered'].includes(state) || isdsProven(dispatch)) return 'bg-success-50 text-success-700 border-success-500/30'
   if (state === 'failed') return 'bg-danger-50 text-danger-600 border-danger-500/30'
   if (['ready', 'sending', 'send_uncertain'].includes(state)) return 'bg-warning-50 text-warning-700 border-warning-500/30'
   return 'bg-neutral-100 text-neutral-600 border-neutral-200'
 }
 
 function isdsOutboxLink(dispatch: TaxIsdsDispatch): string {
-  return `/admin/databox?tab=outbox&outbox=${dispatch.id}`
+  const income = selected.value && INCOME_TAX_FORMS.includes(selected.value.form_code)
+  return `/admin/databox?tab=outbox&outbox=${dispatch.id}${income ? '&income_tax=1' : ''}`
 }
 
 function openIsdsDialog(item: TaxSubmission) {
   if (!canSendIsds(item)) return
   isdsDialogFor.value = item
+}
+
+/** Vrátí uživatele ke zprávě, která v datové schránce čeká na schválení. */
+async function resumeIsdsApproval(item: TaxSubmission) {
+  const dispatch = isdsDispatch(item)
+  if (!dispatch?.gateway_resumable || isdsResumeBusy.value) return
+  isdsResumeBusy.value = true
+  try {
+    navigateFullPage((await dataBoxApi.gatewayStartTax(dispatch.id)).redirect_url)
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+    await load(false)
+  } finally {
+    isdsResumeBusy.value = false
+  }
 }
 
 async function onIsdsSent() {
@@ -686,7 +787,7 @@ async function loadVatPayment(item: TaxSubmission) {
 
 watch(expandedId, () => {
   const item = selected.value
-  if (item && !auth.isClientRole && isdsDispatch(item)) void loadIsdsInbox(item)
+  if (item && !clientScope.value && isdsDispatch(item)) void loadIsdsInbox(item)
   if (item) void loadVatPayment(item)
   else vatPayment.value = null
 })
@@ -739,11 +840,17 @@ function canDirectTest(item: TaxSubmission): boolean {
 }
 
 function canResolveDirectAttempt(attempt: EpoAttempt | null): boolean {
-  if (auth.isClientRole || !canWrite.value) return false
+  if (clientScope.value || !canWrite.value) return false
   if (!attempt || attempt.channel !== 'epo_direct' || attempt.refresh_available) return false
   if (attempt.status === 'uncertain') return true
   if (attempt.status !== 'submitting') return false
   return new Date(attempt.updated_at).getTime() + 15 * 60_000 <= Date.now()
+}
+
+/** Datovou zprávu s neznámým výsledkem smí uzavřít jen interní role, stejně jako pokus EPO. Kterou, určuje server. */
+function canResolveIsdsDispatch(item: TaxSubmission): boolean {
+  return !clientScope.value && canWrite.value
+    && !isdsProvenReturn(item) && isdsDispatch(item)?.not_sent_resolvable === true
 }
 
 /**
@@ -772,7 +879,9 @@ function directSubmitDisabledReason(item: TaxSubmission): string | undefined {
       return t('reports.submissions.direct_reason_no_credential')
     }
     if (item.validation_status !== 'passed') return t('reports.submissions.direct_reason_validation')
-    return t('reports.submissions.direct_reason_already_submitted')
+    return INCOME_TAX_FORMS.includes(item.form_code)
+      ? t('reports.submissions.direct_reason_already_submitted_income_tax')
+      : t('reports.submissions.direct_reason_already_submitted')
   }
   if (hasUnresolvedDirectAttempt(item)) {
     return t('reports.submissions.direct_reason_unresolved')
@@ -859,6 +968,18 @@ function receipt(item: TaxSubmission): EpoReceiptSummary | null {
     }
   }
   return null
+}
+
+function isPrintableForm(item: TaxSubmission): boolean {
+  return (PRINTABLE_SUBMISSION_FORMS as readonly string[]).includes(item.form_code)
+}
+
+/** Text panelu „Doklad o podání": stav i důvod počítá backend (receipt_evidence). */
+function filingProofText(item: TaxSubmission): string {
+  const evidence = item.receipt_evidence
+  if (!evidence) return ''
+  if (evidence.available) return t('reports.submissions.filing_proof_available')
+  return evidence.reason ? t(`reports.submissions.filing_proof_${evidence.reason}`) : ''
 }
 
 /**
@@ -1016,18 +1137,48 @@ async function createHandoff(item: TaxSubmission) {
   }
 }
 
-function openPendingHandoff(item: TaxSubmission) {
-  if (!canWrite.value) return
-  const link = handoffLinks.value[item.id]
-  if (!link) return
-  if (!canOfferHandoffLink(link, item.xml_sha256)) {
-    // Buď uplynulo okno platnosti, nebo se podklad mezitím přepočítal. Záznam
-    // necháváme kvůli attemptId pro nahrávané artefakty, ale odkaz už nenabízíme.
+async function openPendingHandoff(item: TaxSubmission) {
+  if (!canWrite.value || handoffBusy.value.has(item.id) || isdsProvenReturn(item)) return
+  const link = pendingHandoffLink(item)
+  if (!link) {
     toast.warning(t('reports.submissions.handoff_stale_hint'))
     return
   }
-  window.open(link.url, '_blank', 'noopener,noreferrer')
-  markHandoffConsumed(item.id)
+  if (!INCOME_TAX_FORMS.includes(item.form_code)) {
+    window.open(link.url, '_blank', 'noopener,noreferrer')
+    markHandoffConsumed(item.id)
+    return
+  }
+  const scope = handoffCacheScope()
+  if (!scope) return
+  const popup = window.open('', '_blank')
+  if (popup) popup.opener = null
+  handoffBusy.value = new Set(handoffBusy.value).add(item.id)
+  try {
+    const result = await epoSubmissionsApi.checkHandoff(item.id, link.attemptId)
+    const current = items.value.find(row => row.id === item.id)
+    const currentLink = current && pendingHandoffLink(current)
+    if (result.ready !== true || !canWrite.value || scope.userId !== auth.user?.id || scope.supplierId !== supplier.currentSupplierId
+      || currentLink?.attemptId !== link.attemptId || currentLink.url !== link.url) {
+      popup?.close()
+      toast.warning(t('reports.submissions.handoff_stale_hint'))
+      return
+    }
+    if (!popup || popup.closed) {
+      toast.warning(t('reports.submissions.popup_blocked'))
+      return
+    }
+    popup.location.replace(link.url)
+    markHandoffConsumed(item.id)
+  } catch (e) {
+    popup?.close()
+    toast.error(apiErrorMessage(e))
+    await load(false)
+  } finally {
+    const next = new Set(handoffBusy.value)
+    next.delete(item.id)
+    handoffBusy.value = next
+  }
 }
 
 /**
@@ -1173,7 +1324,7 @@ async function uploadOwnCredential() {
   credentialBusy.value = true
   try {
     const credential = await epoSubmissionsApi.uploadCredential(
-      credentialFile.value, credentialLabel.value, credentialPfxPassword.value, stepProof(),
+      credentialFile.value, credentialLabel.value, credentialPfxPassword.value, await stepProof(),
     )
     credentialFile.value = null
     credentialLabel.value = ''
@@ -1212,7 +1363,7 @@ function requireCredentialStepUp(): boolean {
 }
 
 async function toggleCredential(credential: EpoSigningCredential) {
-  if (credentialBusy.value) return
+  if (auth.crossSupplierCopyDisabled || credentialBusy.value) return
   if (credential.enabled_for_supplier && credential.linked_supplier_profiles_count > 0) {
     toast.error(t('reports.submissions.credential_used_by_company_profiles'))
     return
@@ -1223,7 +1374,7 @@ async function toggleCredential(credential: EpoSigningCredential) {
     const result = await epoSubmissionsApi.setCredentialSupplier(
       credential.id,
       !credential.enabled_for_supplier,
-      stepProof(),
+      await stepProof(),
     )
     credentials.value = result.credentials
     resetCredentialSecrets()
@@ -1239,7 +1390,7 @@ async function toggleCredential(credential: EpoSigningCredential) {
 }
 
 async function deleteCredential(credential: EpoSigningCredential) {
-  if (auth.isClientRole || !canWrite.value) return
+  if (clientScope.value || !canWrite.value) return
   if (credential.linked_profiles_count > 0) {
     toast.error(t('reports.submissions.credential_used_by_profiles'))
     return
@@ -1250,7 +1401,7 @@ async function deleteCredential(credential: EpoSigningCredential) {
   try {
     await epoSubmissionsApi.deleteCredential(
       credential.id,
-      stepProof(),
+      await stepProof(),
     )
     resetCredentialSecrets()
     await loadCredentials()
@@ -1281,7 +1432,7 @@ async function testDirect() {
     const result = await epoSubmissionsApi.testDirect(
       item.id,
       selectedCredentialId.value,
-      submitProof(),
+      await submitProof(),
     )
     directMessages.value = { ...directMessages.value, [item.id]: result.messages }
     submitModalOpen.value = false
@@ -1327,7 +1478,7 @@ async function submitDirect() {
     const result = await epoSubmissionsApi.submitDirect(
       item.id,
       submitAttemptId.value,
-      submitProof(),
+      await submitProof(),
       submitBlockingHandoff.value !== null && submitSupersedeConfirmed.value,
     )
     submitModalOpen.value = false
@@ -1422,13 +1573,95 @@ function openRecoveryModal(item: TaxSubmission, mode: 'confirmation' | 'not_subm
   recoveryModalOpen.value = true
 }
 
+function recoverySnapshot(item: TaxSubmission | null): RecoveryDispatch | null {
+  const scope = handoffCacheScope()
+  const dispatch = item && isdsDispatch(item)
+  if (!scope || !dispatch || !item || !canResolveIsdsDispatch(item)) return null
+  return { ...dispatch, ...scope, submissionId: item.id }
+}
+
+function isdsRecoveryDetail(dispatch: RecoveryDispatch) {
+  return `recovery:isds_not_sent:${dispatch.supplierId}:${dispatch.userId}:${dispatch.id}:${dispatch.row_version}:${dispatch.submissionId}`
+}
+
+function sameRecovery(dispatch: RecoveryDispatch): boolean {
+  const current = recoverySnapshot(selected.value)
+  return recoveryModalOpen.value && dispatch === recoveryDispatch.value
+    && current !== null && isdsRecoveryDetail(current) === isdsRecoveryDetail(dispatch)
+}
+
+function openIsdsResolution(item: TaxSubmission) {
+  const dispatch = recoverySnapshot(item)
+  if (!dispatch) return
+  expandedId.value = item.id
+  recoveryMode.value = 'isds_not_sent'
+  recoveryAttemptId.value = null
+  recoveryDispatch.value = dispatch
+  recoveryFile.value = null
+  recoveryNote.value = ''
+  recoveryVerified.value = false
+  recoveryPassword.value = ''
+  recoveryTotpCode.value = ''
+  recoveryPasskeyToken.value = ''
+  recoveryModalOpen.value = true
+}
+
+watch(recoveryModalOpen, open => {
+  if (open || !recoveryDispatch.value) return
+  recoveryDispatch.value = null
+  recoveryNote.value = ''
+  recoveryVerified.value = false
+  recoveryPassword.value = ''
+  recoveryTotpCode.value = ''
+  if (ssoVerified(recoveryPasskeyToken.value)) ssoProof.value = ''
+  recoveryPasskeyToken.value = ''
+}, { flush: 'sync' })
+
+function ensureCurrentRecovery(dispatch: RecoveryDispatch): boolean {
+  if (sameRecovery(dispatch)) return true
+  if (dispatch === recoveryDispatch.value) {
+    recoveryModalOpen.value = false
+    toast.warning(t('reports.submissions.isds.not_sent_changed'))
+  }
+  return false
+}
+
+watch(() => recoverySnapshot(selected.value), () => {
+  if (recoveryDispatch.value) ensureCurrentRecovery(recoveryDispatch.value)
+})
+
 function onRecoveryFile(event: Event) {
   recoveryFile.value = (event.target as HTMLInputElement).files?.[0] ?? null
 }
 
+async function confirmIsdsNotSent() {
+  const dispatch = recoveryDispatch.value
+  if (!dispatch || !ensureCurrentRecovery(dispatch) || !recoveryVerified.value
+    || !recoveryNote.value.trim() || !recoveryStepUpReady.value) return
+  const note = recoveryNote.value
+  directBusy.value = true
+  try {
+    const proof = await recoveryProof()
+    if (!ensureCurrentRecovery(dispatch)) return
+    await epoSubmissionsApi.resolveIsdsNotSent(dispatch.submissionId, dispatch, note, proof)
+    toast.success(t('reports.submissions.isds.not_sent_done'))
+  } catch (e) {
+    toast.error(apiErrorMessage(e))
+  } finally {
+    if (recoveryDispatch.value === dispatch) recoveryModalOpen.value = false
+    await load(false)
+    directBusy.value = false
+  }
+}
+
 async function confirmRecovery() {
   const item = selected.value
-  if (!item || recoveryAttemptId.value === null || directBusy.value) return
+  if (!item || directBusy.value) return
+  if (recoveryMode.value === 'isds_not_sent') {
+    await confirmIsdsNotSent()
+    return
+  }
+  if (recoveryAttemptId.value === null) return
   if (recoveryMode.value === 'not_submitted' && !canResolveDirectAttempt(latestDirectAttempt(item))) return
   directBusy.value = true
   try {
@@ -1436,7 +1669,7 @@ async function confirmRecovery() {
       const result = await epoSubmissionsApi.revealStatePassword(
         item.id,
         recoveryAttemptId.value,
-        recoveryProof(),
+        await recoveryProof(),
       )
       revealedPassword.value = { ...revealedPassword.value, [item.id]: result.state_password }
       recoveryModalOpen.value = false
@@ -1451,7 +1684,7 @@ async function confirmRecovery() {
         item.id,
         recoveryAttemptId.value,
         recoveryFile.value,
-        recoveryProof(),
+        await recoveryProof(),
       )
       toast.success(t('reports.submissions.confirmation_recovered'))
     } else {
@@ -1459,7 +1692,7 @@ async function confirmRecovery() {
         item.id,
         recoveryAttemptId.value,
         recoveryNote.value,
-        recoveryProof(),
+        await recoveryProof(),
       )
       toast.success(t('reports.submissions.attempt_released'))
     }
@@ -1591,7 +1824,7 @@ async function saveSettings() {
 }
 
 async function loadEpoEnvironment() {
-  if (auth.isClientRole && !canWrite.value) return
+  if (clientScope.value && !canWrite.value) return
   try {
     const settings = await epoSubmissionsApi.settings()
     epoEnvironment.value = settings.epo_environment
@@ -1636,6 +1869,7 @@ const submissionActions = computed<ActionItem[]>(() => {
       tier: 'primary',
       variant: 'warning',
       show: canWrite.value && !!pendingHandoffLink(s),
+      disabled: handoffBusy.value.has(s.id),
       run: () => openPendingHandoff(s),
     },
     {
@@ -1659,11 +1893,21 @@ const submissionActions = computed<ActionItem[]>(() => {
       run: () => openIsdsDialog(s),
     },
     {
+      key: 'isds_resume',
+      label: t('reports.submissions.isds.resume'),
+      icon: 'inbox',
+      tier: 'primary',
+      variant: 'primary',
+      show: canWrite.value && isdsDispatch(s)?.gateway_resumable === true && isdsDispatch(s)?.gateway_user_id === auth.user?.id,
+      disabled: isdsResumeBusy.value,
+      run: () => resumeIsdsApproval(s),
+    },
+    {
       key: 'isds_outbox',
       label: t('reports.submissions.isds.open_outbox'),
       icon: 'link',
       tier: 'overflow',
-      show: !auth.isClientRole && isdsDispatch(s) !== null,
+      show: !clientScope.value && isdsDispatch(s) !== null,
       to: isdsDispatch(s) ? isdsOutboxLink(isdsDispatch(s)!) : undefined,
     },
     {
@@ -1677,10 +1921,20 @@ const submissionActions = computed<ActionItem[]>(() => {
       run: () => openTestModal(s),
     },
     {
+      // PDF podaného výkazu z uloženého XML včetně údajů o doručení.
+      key: 'download_pdf',
+      label: t('reports.submissions.download_pdf'),
+      icon: 'doc',
+      tier: 'secondary',
+      show: isPrintableForm(s),
+      href: epoSubmissionsApi.pdfUrl(s.id),
+    },
+    {
       key: 'download_xml',
       label: t('reports.submissions.download_xml'),
       icon: 'download',
       tier: 'secondary',
+      show: !INCOME_TAX_FORMS.includes(s.form_code),
       href: epoSubmissionsApi.xmlUrl(s.id),
     },
     {
@@ -1690,7 +1944,7 @@ const submissionActions = computed<ActionItem[]>(() => {
       icon: 'table',
       tier: 'secondary',
       variant: 'neutral',
-      show: !auth.isClientRole && auth.canRead('reports') && s.form_code === 'dphkh1' && ['submitted', 'accepted'].includes(s.status),
+      show: !clientScope.value && auth.canRead('reports') && s.form_code === 'dphkh1' && ['submitted', 'accepted'].includes(s.status),
       to: { name: 'reports-submissions-kh-evidence', params: { id: s.id } },
     },
     {
@@ -1736,6 +1990,16 @@ const submissionActions = computed<ActionItem[]>(() => {
       run: () => openRecoveryModal(s, 'not_submitted'),
     },
     {
+      key: 'isds_not_sent',
+      label: t('reports.submissions.isds.not_sent'),
+      icon: 'x',
+      tier: 'overflow',
+      variant: 'danger',
+      show: canResolveIsdsDispatch(s),
+      disabled: directBusy.value,
+      run: () => openIsdsResolution(s),
+    },
+    {
       key: 'delete',
       label: t('common.delete'),
       icon: 'trash',
@@ -1749,10 +2013,62 @@ const submissionActions = computed<ActionItem[]>(() => {
   ]
 })
 
+/** Návrat z ověření přes Microsoft: znovu otevře dialog, ze kterého uživatel odešel. */
+async function resumeSsoStepUp(returned: { token: string; detail: string }) {
+  const [dialog, ...rest] = returned.detail.split(':')
+  const itemId = Number(rest[rest.length - 1])
+  const item = items.value.find(candidate => candidate.id === itemId) ?? null
+  if (dialog === 'credential') {
+    await openCredentialModal()
+    stepPasskeyToken.value = returned.token
+  } else if ((dialog === 'test' || dialog === 'submit') && item) {
+    if (dialog === 'test') openTestModal(item)
+    else openSubmitModal(item)
+    if (!submitModalOpen.value) return
+    submitPasskeyToken.value = returned.token
+  } else if (dialog === 'recovery' && rest[0] === 'isds_not_sent') {
+    const dispatch = recoverySnapshot(item)
+    if (!item || !dispatch || returned.detail !== isdsRecoveryDetail(dispatch)) {
+      toast.warning(t('reports.submissions.isds.not_sent_changed'))
+      return
+    }
+    openIsdsResolution(item)
+    recoveryPasskeyToken.value = returned.token
+  } else if (dialog === 'recovery' && item) {
+    const mode = rest[0]
+    if (mode === 'state_password') openStatePassword(item)
+    else if (mode === 'confirmation' || mode === 'not_submitted') openRecoveryModal(item, mode)
+    if (!recoveryModalOpen.value) return
+    recoveryPasskeyToken.value = returned.token
+  } else {
+    return
+  }
+  ssoProof.value = returned.token
+  toast.info(t('sso.step_up_done'))
+}
+
 onMounted(async () => {
   restoreHandoffLinks()
   await Promise.all([load(), loadCredentials(), loadEpoEnvironment()])
+  if (ssoReturn) await resumeSsoStepUp(ssoReturn)
+  ssoReturn = null
 })
+
+/*
+ * Doručenku k podání odeslanému datovkou stahuje Datová schránka při načtení
+ * schránky, tedy v jiném okně nebo záložce. Bez tiché obnovy tu zůstával stav
+ * „odesláno, bez doručenky", dokud se stránka nenačetla znovu.
+ */
+async function refreshSilently() {
+  await load(false)
+  const item = selected.value
+  if (item && !clientScope.value && isdsDispatch(item)) await loadIsdsInbox(item)
+}
+
+useWindowRefresh(refreshSilently, () => !loading.value
+  && !uploadBusy.value && !manualBusy.value && !manualOpen.value && !directBusy.value
+  && !credentialBusy.value && !settingsSaving.value && !isdsReceiptBusy.value
+  && isdsAttachBusy.value === null && isdsDialogFor.value === null)
 </script>
 
 <template>
@@ -1764,9 +2080,9 @@ onMounted(async () => {
         </h2>
         <h1 v-else class="text-2xl font-semibold">{{ t('reports.submissions.title') }}</h1>
         <p class="text-sm text-neutral-500 mt-1 max-w-3xl">
-          {{ t(scope === 'payroll' ? 'reports.submissions.payroll_subtitle' : auth.isClientRole ? 'reports.submissions.client_subtitle' : 'reports.submissions.subtitle') }}
+          {{ t(scope === 'payroll' ? 'reports.submissions.payroll_subtitle' : clientScope ? 'reports.submissions.client_subtitle' : 'reports.submissions.subtitle') }}
         </p>
-        <p v-if="canWrite || !auth.isClientRole" class="text-sm text-neutral-500 mt-2 max-w-3xl">{{ t('reports.submissions.channels_hint') }}</p>
+        <p v-if="canWrite || !clientScope" class="text-sm text-neutral-500 mt-2 max-w-3xl">{{ t('reports.submissions.channels_hint') }}</p>
       </div>
       <div class="flex flex-wrap gap-2">
         <button v-if="canWrite" type="button" :class="btnOutline('primary')" @click="openCredentialModal">
@@ -1774,6 +2090,13 @@ onMounted(async () => {
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2Zm10-10V7a4 4 0 0 0-8 0v4"/>
           </svg>
           {{ t('reports.submissions.certificates') }}
+        </button>
+        <button v-if="canWrite && !clientScope && scope === 'tax'" type="button" :class="btnOutline('success')" class="whitespace-nowrap"
+          data-test="record-external-filing" @click="externalOpen = true">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" />
+          </svg>
+          {{ t('reports.submissions.external.open') }}
         </button>
         <button v-if="canManage" type="button" :class="btnOutline('neutral')" @click="openSettings">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -1789,6 +2112,8 @@ onMounted(async () => {
         </button>
       </div>
     </div>
+
+    <EpoXmlCheck v-if="!clientScope && scope === 'tax'" />
 
     <div
       v-if="epoEnvironment === 'test'"
@@ -1815,7 +2140,7 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div v-if="canWrite || !auth.isClientRole" class="rounded-lg border border-primary-500/25 bg-primary-50 p-4 flex gap-3">
+    <div v-if="canWrite || !clientScope" class="rounded-lg border border-primary-500/25 bg-primary-50 p-4 flex gap-3">
       <svg class="w-5 h-5 text-primary-600 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/>
       </svg>
@@ -1864,15 +2189,16 @@ onMounted(async () => {
       <template v-else>
         <input v-model="search" type="search"
           class="h-9 min-w-56 flex-1 rounded-md border border-neutral-300 bg-surface px-3 text-sm"
-          :placeholder="t('reports.submissions.search_placeholder')">
-        <select v-model="statusFilter" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm">
+          :placeholder="t('reports.submissions.search_placeholder')"
+          :aria-label="t('reports.submissions.search_placeholder')">
+        <select v-model="statusFilter" :aria-label="t('reports.submissions.filter_status_label')" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm">
           <option value="all">{{ t('reports.submissions.filter_all_statuses') }}</option>
           <option value="downloaded">{{ lifecycleLabel('downloaded') }}</option>
           <option value="submitted">{{ lifecycleLabel('submitted') }}</option>
           <option value="accepted">{{ lifecycleLabel('accepted') }}</option>
           <option value="rejected">{{ lifecycleLabel('rejected') }}</option>
         </select>
-        <select v-model="formFilter" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm">
+        <select v-model="formFilter" :aria-label="t('reports.submissions.filter_form_label')" class="h-9 rounded-md border border-neutral-300 bg-surface px-3 text-sm">
           <option value="all">{{ t('reports.submissions.filter_all_forms') }}</option>
           <option v-for="option in formOptions" :key="option.code" :value="option.code">{{ option.label }}</option>
         </select>
@@ -1936,7 +2262,7 @@ onMounted(async () => {
                   {{ lifecycleLabel('awaiting_confirmation') }}
                 </div>
                 <div v-if="isdsDispatch(item)" class="mt-1" :data-test="`isds-state-${item.id}`">
-                  <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', isdsStateClass(isdsDispatch(item)!.dispatch_state)]"
+                  <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', isdsStateClass(isdsDispatch(item)!)]"
                     :title="isdsDispatch(item)!.last_error_message ?? undefined">
                     {{ t('reports.submissions.isds.badge_prefix') }} · {{ isdsStateLabel(isdsDispatch(item)!) }}
                   </span>
@@ -1953,6 +2279,14 @@ onMounted(async () => {
               </td>
               <td class="px-4 py-3">
                 <div class="flex flex-wrap justify-end gap-2" @click.stop>
+                  <a v-if="canDownloadTaxXml && INCOME_TAX_FORMS.includes(item.form_code)"
+                    :href="epoSubmissionsApi.xmlUrl(item.id)" :class="btnOutlineSm('neutral')"
+                    :title="t('reports.submissions.download_xml')" :data-test="`income-tax-xml-${item.id}`">
+                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                      <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download"/>
+                    </svg>
+                    XML
+                  </a>
                   <button v-if="canSendIsds(item)" type="button" class="whitespace-nowrap"
                     :class="isdsDispatch(item)?.dispatch_state === 'ready' ? btnFilledSm('primary') : btnOutlineSm('primary')"
                     :data-test="`isds-send-${item.id}`" @click="openIsdsDialog(item)">
@@ -1961,7 +2295,7 @@ onMounted(async () => {
                     </svg>
                     {{ isdsSendLabel(item) }}
                   </button>
-                  <button v-if="canWrite && pendingHandoffLink(item)" type="button" :class="btnFilledSm('warning')" @click="openPendingHandoff(item)">
+                  <button v-if="canWrite && pendingHandoffLink(item)" type="button" :class="btnFilledSm('warning')" :disabled="handoffBusy.has(item.id)" @click="openPendingHandoff(item)">
                     <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                       <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.send"/>
                     </svg>
@@ -2014,7 +2348,7 @@ onMounted(async () => {
             <span class="text-xs text-neutral-500">{{ item.artifacts.length }} {{ t('reports.submissions.files') }}</span>
           </div>
           <div v-if="isdsDispatch(item)" class="mt-2">
-            <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', isdsStateClass(isdsDispatch(item)!.dispatch_state)]">
+            <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', isdsStateClass(isdsDispatch(item)!)]">
               {{ t('reports.submissions.isds.badge_prefix') }} · {{ isdsStateLabel(isdsDispatch(item)!) }}
             </span>
           </div>
@@ -2045,6 +2379,21 @@ onMounted(async () => {
             </ul>
           </div>
 
+          <div v-if="canDownloadTaxXml && INCOME_TAX_FORMS.includes(selected.form_code)" class="rounded-lg border border-neutral-200 bg-neutral-50 p-3 space-y-2">
+            <div class="flex flex-wrap gap-2">
+              <a data-test="income-tax-xml" :href="epoSubmissionsApi.xmlUrl(selected.id)" :class="btnOutlineSm('primary')">
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download"/>
+                </svg>
+                {{ t('reports.submissions.download_xml') }}
+              </a>
+              <a data-test="income-tax-portal" :href="EPO_XML_UPLOAD_URL" target="_blank" rel="noopener noreferrer" :class="btnOutlineSm('neutral')">
+                {{ t('reports.submissions.xml_portal') }}
+              </a>
+            </div>
+            <p class="text-xs text-neutral-600">{{ t('reports.submissions.xml_portal_hint') }}</p>
+          </div>
+
           <div
             v-if="isMossOssForm(selected)"
             class="rounded-lg border border-warning-500/30 bg-warning-50 p-3 flex flex-wrap items-start justify-between gap-3"
@@ -2063,7 +2412,7 @@ onMounted(async () => {
 
           <!-- U MOSS/OSS písemností panel nesvítí vůbec: sliboval by cestu, kterou
                portál odmítne, a přitom hned nad ním stojí opačné sdělení. -->
-          <div v-if="!isMossOssForm(selected) && (canWrite || !auth.isClientRole)" class="rounded-lg border border-primary-500/25 bg-primary-50/60 p-4">
+          <div v-if="!isMossOssForm(selected) && (canWrite || !clientScope)" class="rounded-lg border border-primary-500/25 bg-primary-50/60 p-4">
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 class="font-medium text-sm text-primary-900">{{ t('reports.submissions.direct_panel_title') }}</h3>
@@ -2131,16 +2480,14 @@ onMounted(async () => {
               <div class="font-medium text-warning-800 text-sm">{{ t('reports.submissions.handoff_ready') }}</div>
               <div class="text-xs text-warning-700 mt-1">{{ t('reports.submissions.handoff_window') }}</div>
             </div>
-            <button type="button" :class="btnFilled('warning')" @click="openPendingHandoff(selected)">
+            <button type="button" :class="btnFilled('warning')" :disabled="handoffBusy.has(selected.id)" @click="openPendingHandoff(selected)">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                 <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.send"/>
               </svg>
               {{ t('reports.submissions.continue_epo') }}
             </button>
           </div>
-          <!-- Okno platnosti uplynulo, nebo se podklad přepočítal. Odkaz už nenabízíme —
-               místo toho nabídneme vytvoření nového, což je levné a vždycky funguje. -->
-          <div v-else-if="handoffLinks[selected.id]" class="rounded-lg border border-neutral-200 bg-neutral-50 p-3 flex flex-wrap items-center justify-between gap-3">
+          <div v-else-if="handoffLinks[selected.id] && !isdsProvenReturn(selected)" class="rounded-lg border border-neutral-200 bg-neutral-50 p-3 flex flex-wrap items-center justify-between gap-3">
             <div>
               <div class="font-medium text-neutral-800 text-sm">{{ t('reports.submissions.handoff_stale_title') }}</div>
               <div class="text-xs text-neutral-600 mt-1">{{ t('reports.submissions.handoff_stale_hint') }}</div>
@@ -2159,7 +2506,7 @@ onMounted(async () => {
                 <h3 class="font-medium text-sm">{{ t('reports.submissions.isds.detail_title') }}</h3>
                 <p class="text-xs text-neutral-500 mt-1">{{ t('reports.submissions.isds.receipt_note') }}</p>
               </div>
-              <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', isdsStateClass(isdsDispatch(selected)!.dispatch_state)]">
+              <span :class="['inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', isdsStateClass(isdsDispatch(selected)!)]">
                 {{ isdsStateLabel(isdsDispatch(selected)!) }}
               </span>
             </div>
@@ -2201,16 +2548,24 @@ onMounted(async () => {
               </div>
             </dl>
             <div
-              v-if="isdsDispatch(selected)!.last_error_message"
+              v-if="isdsDispatch(selected)!.sent_at_required"
+              class="mt-3 rounded border border-warning-500/30 bg-warning-50 px-3 py-2 text-xs text-warning-800"
+              data-test="isds-missing-time"
+            >
+              {{ t(clientScope ? 'reports.submissions.isds.sent_at_missing_client' : 'reports.submissions.isds.sent_at_missing') }}
+            </div>
+            <div
+              v-else-if="isdsDispatch(selected)!.last_error_message && !isdsProvenReturn(selected)"
               class="mt-3 rounded border border-danger-500/30 bg-danger-50 px-3 py-2 text-xs text-danger-700"
             >
               {{ isdsDispatch(selected)!.last_error_message }}
             </div>
             <div
-              v-if="isdsDispatch(selected)!.dispatch_state === 'send_uncertain'"
+              v-if="isdsDispatch(selected)!.dispatch_state === 'send_uncertain' && !isdsDispatch(selected)!.sent_at_required"
               class="mt-3 rounded border border-warning-500/30 bg-warning-50 px-3 py-2 text-xs text-warning-800"
             >
               {{ t('reports.submissions.isds.uncertain_hint') }}
+              <template v-if="canResolveIsdsDispatch(selected)">{{ t('reports.submissions.isds.uncertain_hint_archive') }}</template>
             </div>
 
             <div class="mt-3 flex flex-wrap gap-2">
@@ -2239,7 +2594,7 @@ onMounted(async () => {
                   {{ isdsReceiptBusy ? t('common.loading') : t('reports.submissions.isds.upload_receipt') }}
                 </button>
               </template>
-              <RouterLink v-if="!auth.isClientRole" :to="isdsOutboxLink(isdsDispatch(selected)!)" class="whitespace-nowrap" :class="btnOutlineSm('neutral')">
+              <RouterLink v-if="!clientScope" :to="isdsOutboxLink(isdsDispatch(selected)!)" class="whitespace-nowrap" :class="btnOutlineSm('neutral')">
                 <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                   <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.link"/>
                 </svg>
@@ -2247,7 +2602,7 @@ onMounted(async () => {
               </RouterLink>
             </div>
 
-            <div v-if="!auth.isClientRole" class="mt-4 border-t border-neutral-100 pt-3">
+            <div v-if="!clientScope" class="mt-4 border-t border-neutral-100 pt-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <h4 class="font-medium text-sm">{{ t('reports.submissions.isds.inbox_title') }}</h4>
                 <button type="button" class="whitespace-nowrap" :class="btnOutlineSm('neutral')" :disabled="isdsInboxLoading" @click="loadIsdsInbox(selected)">
@@ -2319,6 +2674,15 @@ onMounted(async () => {
                 <div class="text-xs text-neutral-500 mt-1">{{ uploadProgress }} %</div>
               </div>
             </button>
+          </div>
+
+          <div
+            v-if="selected.receipt_evidence"
+            :class="['rounded-lg border p-3 text-xs', selected.receipt_evidence.available ? 'border-success-500/30 bg-success-50 text-success-800' : 'border-warning-500/30 bg-warning-50 text-warning-800']"
+            data-testid="filing-proof"
+          >
+            <div class="font-medium text-sm">{{ t('reports.submissions.filing_proof_title') }}</div>
+            <p class="mt-1">{{ filingProofText(selected) }}</p>
           </div>
 
           <div>
@@ -2484,7 +2848,7 @@ onMounted(async () => {
 
             <!-- Heslo pro dotaz na stav: bez něj se na Daňovém portálu nedá stáhnout opis.
                  Odhaluje se vědomě, přes step-up a se záznamem v auditu. -->
-            <div v-if="(canWrite || !auth.isClientRole) && statePasswordAttemptId(selected)" class="mt-3 border-t border-neutral-100 pt-3">
+            <div v-if="(canWrite || !clientScope) && statePasswordAttemptId(selected)" class="mt-3 border-t border-neutral-100 pt-3">
               <div class="text-xs text-neutral-500">{{ t('reports.submissions.state_password') }}</div>
               <div class="mt-1 flex items-center gap-2">
                 <code v-if="revealedPassword[selected.id]" class="rounded bg-neutral-50 px-2 py-1 text-xs tracking-wider">{{ revealedPassword[selected.id] }}</code>
@@ -2644,10 +3008,13 @@ onMounted(async () => {
       </div>
     </div>
 
+    <ExternalVatFilingDialog v-if="externalOpen && canWrite && !clientScope" v-bind="externalPrefill"
+      @close="closeExternal" @recorded="load()" />
     <TaxIsdsSendDialog
       v-if="canWrite && isdsDialogFor"
       :submission-id="isdsDialogFor.id"
-      :client-mode="auth.isClientRole"
+      :epo-preview="hasActiveAttempt(isdsDialogFor) || !!pendingHandoffLink(isdsDialogFor)"
+      :client-mode="clientScope"
       :title="`${formCodeLabel(isdsDialogFor.form_code)} · ${periodLabel(isdsDialogFor)}`"
       @close="isdsDialogFor = null"
       @changed="load(false)"
@@ -2674,7 +3041,7 @@ onMounted(async () => {
           </div>
 
           <div class="grid sm:grid-cols-2 gap-3 rounded-lg border border-neutral-200 p-4">
-            <div v-if="hasPasskey" class="sm:col-span-2 flex flex-wrap items-center gap-3">
+            <div v-if="localFactorsAllowed && hasPasskey && !ssoVerified(stepPasskeyToken)" class="sm:col-span-2 flex flex-wrap items-center gap-3">
               <div v-if="stepPasskeyToken" class="text-sm font-medium text-success-600">
                 ✓ {{ t('reports.submissions.step_up_passkey_verified') }}
               </div>
@@ -2686,23 +3053,27 @@ onMounted(async () => {
                   </svg>
                   {{ passkeyBusy === 'step' ? t('auth.passkey_verifying') : t('reports.submissions.step_up_verify_passkey') }}
                 </button>
-                <span class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
+                <span v-if="passwordAllowed" class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
               </template>
               <p v-else class="text-xs text-warning-700">{{ t('reports.submissions.step_up_passkey_unsupported') }}</p>
             </div>
+            <SsoStepUpOption v-if="ssoVerified(stepPasskeyToken) || !stepPasskeyToken" class="sm:col-span-2"
+              operation="epo.certificate" :context="`${SSO_SCOPE}:credential`"
+              :verified="ssoVerified(stepPasskeyToken)" :disabled="credentialBusy || passkeyBusy !== ''"
+              @verified="(proof: string) => { stepPasskeyToken = proof; ssoProof = proof }" />
             <template v-if="!stepPasskeyToken">
-              <label class="text-xs text-neutral-600">
+              <label v-if="passwordAllowed" class="text-xs text-neutral-600">
                 {{ t('reports.submissions.current_password') }}
                 <input v-model="stepPassword" type="password" autocomplete="current-password"
                   class="mt-1 w-full h-9 rounded-md border border-neutral-300 bg-surface px-2 text-sm">
               </label>
-              <label class="text-xs text-neutral-600">
+              <label v-if="passwordAllowed || (localFactorsAllowed && hasTotp)" class="text-xs text-neutral-600">
                 {{ t('reports.submissions.totp_optional') }}
                 <input v-model="stepTotpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6"
                   class="mt-1 w-full h-9 rounded-md border border-neutral-300 bg-surface px-2 text-sm">
               </label>
             </template>
-            <p class="sm:col-span-2 text-xs text-neutral-500">{{ t('reports.submissions.step_up_hint') }}</p>
+            <p v-if="passwordAllowed" class="sm:col-span-2 text-xs text-neutral-500">{{ t('reports.submissions.step_up_hint') }}</p>
             <p v-if="credentialStepUpMissing" class="sm:col-span-2 text-xs text-warning-700">
               {{ credentialStepUpMissing }}
             </p>
@@ -2753,12 +3124,12 @@ onMounted(async () => {
                   {{ t('reports.submissions.ik_mpsv_warning') }}
                 </div>
                 <div class="mt-3 flex flex-wrap gap-2">
-                  <button type="button" :class="btnOutlineSm(credential.enabled_for_supplier ? 'warning' : 'success')"
+                  <button v-if="!auth.crossSupplierCopyDisabled" type="button" :class="btnOutlineSm(credential.enabled_for_supplier ? 'warning' : 'success')"
                     :disabled="credentialBusy || (credential.enabled_for_supplier && credential.linked_supplier_profiles_count > 0)"
                     @click="toggleCredential(credential)">
                     {{ credential.enabled_for_supplier ? t('reports.submissions.disable_for_company') : t('reports.submissions.enable_for_company') }}
                   </button>
-                  <button v-if="!auth.isClientRole" type="button" :class="btnOutlineSm('danger')" :disabled="credentialBusy || credential.linked_profiles_count > 0" @click="deleteCredential(credential)">
+                  <button v-if="!clientScope" type="button" :class="btnOutlineSm('danger')" :disabled="credentialBusy || credential.linked_profiles_count > 0" @click="deleteCredential(credential)">
                     {{ t('common.delete') }}
                   </button>
                 </div>
@@ -2766,7 +3137,7 @@ onMounted(async () => {
             </div>
           </div>
 
-          <form v-if="auth.isClientRole" class="border-t border-neutral-200 pt-5 space-y-3" @submit.prevent="uploadOwnCredential">
+          <form v-if="clientScope" class="border-t border-neutral-200 pt-5 space-y-3" @submit.prevent="uploadOwnCredential">
             <h3 class="font-medium text-sm">{{ t('reports.submissions.own_certificate_title') }}</h3>
             <p class="text-xs text-neutral-500">{{ t('reports.submissions.own_certificate_hint') }}</p>
             <label class="block text-sm">
@@ -2803,11 +3174,11 @@ onMounted(async () => {
     </div>
 
     <div v-if="recoveryModalOpen" class="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" @click.self="recoveryModalOpen = false">
-      <div class="w-full max-w-lg rounded-xl bg-surface shadow-xl border border-neutral-200">
+      <div class="max-h-[90dvh] overflow-y-auto w-full max-w-lg rounded-xl bg-surface shadow-xl border border-neutral-200">
         <div class="px-5 py-4 border-b border-neutral-200 flex items-center justify-between">
           <div>
             <h2 class="font-semibold">
-              {{ t(recoveryMode === 'confirmation' ? 'reports.submissions.recover_confirmation_title' : 'reports.submissions.resolve_not_submitted_title') }}
+              {{ t(recoveryMode === 'confirmation' ? 'reports.submissions.recover_confirmation_title' : recoveryMode === 'isds_not_sent' ? 'reports.submissions.isds.not_sent_title' : 'reports.submissions.resolve_not_submitted_title') }}
             </h2>
             <p class="text-xs text-neutral-500 mt-1">
               {{ t(
@@ -2815,7 +3186,9 @@ onMounted(async () => {
                   ? 'reports.submissions.recover_confirmation_hint'
                   : recoveryMode === 'state_password'
                     ? 'reports.submissions.state_password_hint'
-                    : 'reports.submissions.resolve_not_submitted_hint'
+                    : recoveryMode === 'isds_not_sent'
+                      ? 'reports.submissions.isds.not_sent_hint'
+                      : 'reports.submissions.resolve_not_submitted_hint'
               ) }}
             </p>
           </div>
@@ -2826,27 +3199,37 @@ onMounted(async () => {
           </button>
         </div>
         <div class="p-5 space-y-4">
+          <div v-if="recoveryDispatch" data-test="isds-recovery-identity" class="rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-sm break-words">
+            <div class="font-medium">#{{ recoveryDispatch.id }} · {{ recoveryDispatch.subject }}</div>
+            <div>{{ recoveryDispatch.recipient_name }} · {{ recoveryDispatch.recipient_box_id }}</div>
+            <div v-if="recoveryDispatch.correlation_reference" class="font-mono">{{ recoveryDispatch.correlation_reference }}</div>
+            <div class="text-xs text-neutral-600 mt-1">
+              {{ t(recoveryDispatch.confirmed_at ? 'reports.submissions.isds.attempt_time' : 'reports.submissions.isds.created_time', {
+                time: formatDate(recoveryDispatch.confirmed_at ?? recoveryDispatch.created_at),
+              }) }}
+            </div>
+          </div>
           <div v-if="recoveryMode === 'state_password'" class="rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-600">
             {{ t('reports.submissions.state_password_reveal_note') }}
           </div>
-          <div v-else-if="recoveryMode === 'not_submitted'" class="rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700">
-            {{ t('reports.submissions.resolve_not_submitted_warning') }}
+          <div v-else-if="recoveryResolves" class="rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700">
+            {{ t(recoveryMode === 'isds_not_sent' ? 'reports.submissions.isds.not_sent_warning' : 'reports.submissions.resolve_not_submitted_warning') }}
           </div>
           <label v-if="recoveryMode === 'confirmation'" class="block text-sm">
             {{ t('reports.submissions.confirmation_file') }}
             <input type="file" accept=".p7s,.p7m" class="mt-2 block w-full text-sm" @change="onRecoveryFile">
           </label>
-          <template v-else-if="recoveryMode === 'not_submitted'">
+          <template v-else-if="recoveryResolves">
             <label class="block text-sm">
-              {{ t('reports.submissions.resolution_note') }}
-              <textarea v-model="recoveryNote" rows="3" maxlength="500" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2"/>
+              {{ t(recoveryMode === 'isds_not_sent' ? 'reports.submissions.isds.not_sent_note' : 'reports.submissions.resolution_note') }}
+              <textarea v-model="recoveryNote" rows="3" :maxlength="recoveryMode === 'isds_not_sent' ? 400 : 500" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2"/>
             </label>
             <label class="flex items-start gap-2 text-sm">
               <input v-model="recoveryVerified" type="checkbox" class="mt-0.5">
-              <span>{{ t('reports.submissions.resolve_not_submitted_check') }}</span>
+              <span>{{ t(recoveryMode === 'isds_not_sent' ? 'reports.submissions.isds.not_sent_check' : 'reports.submissions.resolve_not_submitted_check') }}</span>
             </label>
           </template>
-          <div v-if="hasPasskey" class="flex flex-wrap items-center gap-3">
+          <div v-if="localFactorsAllowed && hasPasskey && !ssoVerified(recoveryPasskeyToken)" class="flex flex-wrap items-center gap-3">
             <div v-if="recoveryPasskeyToken" class="text-sm font-medium text-success-600">
               ✓ {{ t('reports.submissions.step_up_passkey_verified') }}
             </div>
@@ -2858,16 +3241,20 @@ onMounted(async () => {
                 </svg>
                 {{ passkeyBusy === 'recovery' ? t('auth.passkey_verifying') : t('reports.submissions.step_up_verify_passkey') }}
               </button>
-              <span class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
+              <span v-if="passwordAllowed" class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
             </template>
             <p v-else class="text-sm text-warning-700">{{ t('reports.submissions.step_up_passkey_unsupported') }}</p>
           </div>
+          <SsoStepUpOption v-if="ssoVerified(recoveryPasskeyToken) || !recoveryPasskeyToken"
+            operation="epo.certificate" :context="recoverySsoContext"
+            :verified="ssoVerified(recoveryPasskeyToken)" :disabled="directBusy || passkeyBusy !== ''"
+            @verified="(proof: string) => { recoveryPasskeyToken = proof; ssoProof = proof }" />
           <template v-if="!recoveryPasskeyToken">
-            <label class="block text-sm">
+            <label v-if="passwordAllowed" class="block text-sm">
               {{ t('reports.submissions.current_password') }}
               <input v-model="recoveryPassword" type="password" autocomplete="current-password" class="mt-1 w-full h-10 rounded-md border border-neutral-300 bg-surface px-3">
             </label>
-            <label class="block text-sm">
+            <label v-if="passwordAllowed || (localFactorsAllowed && hasTotp)" class="block text-sm">
               {{ t('reports.submissions.totp_optional') }}
               <input v-model="recoveryTotpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="mt-1 w-full h-10 rounded-md border border-neutral-300 bg-surface px-3">
             </label>
@@ -2878,7 +3265,7 @@ onMounted(async () => {
           <button
             type="button"
             :class="btnFilled(recoveryMode === 'confirmation' ? 'warning' : recoveryMode === 'state_password' ? 'primary' : 'danger')"
-            :disabled="directBusy || !recoveryStepUpReady || (recoveryMode === 'confirmation' ? !recoveryFile : recoveryMode === 'not_submitted' ? (!recoveryVerified || recoveryNote.trim().length < 10) : false)"
+            :disabled="directBusy || !recoveryStepUpReady || (recoveryMode === 'confirmation' ? !recoveryFile : recoveryResolves ? (!recoveryVerified || !recoveryNote.trim()) : false)"
             @click="confirmRecovery"
           >
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -2889,7 +3276,9 @@ onMounted(async () => {
                 ? 'reports.submissions.verify_confirmation'
                 : recoveryMode === 'state_password'
                   ? 'reports.submissions.state_password_reveal'
-                  : 'reports.submissions.release_attempt'
+                  : recoveryMode === 'isds_not_sent'
+                    ? 'reports.submissions.isds.not_sent_confirm'
+                    : 'reports.submissions.release_attempt'
             ) }}
           </button>
         </div>
@@ -2951,7 +3340,7 @@ onMounted(async () => {
           <div v-else class="rounded-lg border border-primary-500/30 bg-primary-50 p-3 text-sm text-primary-800">
             {{ t('reports.submissions.direct_test_signature_warning') }}
           </div>
-          <div v-if="hasPasskey" class="flex flex-wrap items-center gap-3">
+          <div v-if="localFactorsAllowed && hasPasskey && !ssoVerified(submitPasskeyToken)" class="flex flex-wrap items-center gap-3">
             <div v-if="submitPasskeyToken" class="text-sm font-medium text-success-600">
               ✓ {{ t('reports.submissions.step_up_passkey_verified') }}
             </div>
@@ -2963,17 +3352,21 @@ onMounted(async () => {
                 </svg>
                 {{ passkeyBusy === 'submit' ? t('auth.passkey_verifying') : t('reports.submissions.step_up_verify_passkey') }}
               </button>
-              <span class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
+              <span v-if="passwordAllowed" class="text-xs text-neutral-500">{{ t('reports.submissions.step_up_or_password') }}</span>
             </template>
             <p v-else class="text-sm text-warning-700">{{ t('reports.submissions.step_up_passkey_unsupported') }}</p>
           </div>
+          <SsoStepUpOption v-if="ssoVerified(submitPasskeyToken) || !submitPasskeyToken"
+            operation="epo.certificate" :context="`${SSO_SCOPE}:${submitMode}:${expandedId}`"
+            :verified="ssoVerified(submitPasskeyToken)" :disabled="directBusy || passkeyBusy !== ''"
+            @verified="(proof: string) => { submitPasskeyToken = proof; ssoProof = proof }" />
           <template v-if="!submitPasskeyToken">
-            <label class="block text-sm">
+            <label v-if="passwordAllowed" class="block text-sm">
               {{ t('reports.submissions.current_password') }}
               <input v-model="submitPassword" type="password" autocomplete="current-password"
                 class="mt-1 w-full h-10 rounded-md border border-neutral-300 bg-surface px-3">
             </label>
-            <label class="block text-sm">
+            <label v-if="passwordAllowed || (localFactorsAllowed && hasTotp)" class="block text-sm">
               {{ t('reports.submissions.totp_optional') }}
               <input v-model="submitTotpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6"
                 class="mt-1 w-full h-10 rounded-md border border-neutral-300 bg-surface px-3">

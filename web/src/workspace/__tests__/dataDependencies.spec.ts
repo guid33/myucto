@@ -15,6 +15,15 @@ function routePaths(routes: RouteRecordRaw[], prefix = ''): string[] {
 }
 
 describe('závislosti dat mezi okny', () => {
+  it('zachová rozpracované formuláře způsobu A a automatické obnovování běžných sestav', () => {
+    expect(windowDataProfile('/stock/reports').mode).toBe('auto')
+    for (const tab of ['reconciliation', 'tax', 'fulfillment', 'review']) {
+      const path = '/stock/reports?accounting_tab=' + tab
+      expect(windowDataProfile(path).mode).toBe('manual')
+      expect(affected(path, '/stock/fulfillment/cases')).toBe(true)
+    }
+  })
+
   it('úprava faktury dotkne seznamu, detailu, deníku, klienta, banky a přehledů', () => {
     for (const route of ['/invoices', '/invoices?year=2026', '/invoices/5', '/accounting/journal', '/accounting/saldo',
       '/accounting/trial-balance', '/clients/3', '/bank/2', '/stats', '/']) {
@@ -30,6 +39,13 @@ describe('závislosti dat mezi okny', () => {
     }
   })
 
+  it('uložení dat podpisu obnoví přípravu běhu i zákonnou evidenci osoby', () => {
+    const mutation = '/payroll/statutory-evidence/declaration-signature-dates'
+    expect(affected('/payroll/runs?period=2027-01', mutation)).toBe(true)
+    expect(affected('/payroll/people?person=8&panel=statutory_evidence', mutation)).toBe(true)
+    expect(affected('/payroll/submissions/jmhz?period=2027-01', mutation)).toBe(true)
+  })
+
   it('nesouvisející agenda okno neobnoví', () => {
     expect(affected('/payroll/people', '/invoices/5')).toBe(false)
     expect(affected('/invoices', '/logbook/trips/1')).toBe(false)
@@ -38,7 +54,8 @@ describe('závislosti dat mezi okny', () => {
 
   it('výpočty a nastavení uživatele nic nezmění', () => {
     for (const api of ['/invoices/bulk-oss/preview', '/accounting/bank-posting-suggestions/bulk-preview', '/clients/lookup-ares',
-      '/accounting/bank-posting-rules/dry-run', '/stock/items/quote', '/auth/login', '/user/preferences', '/license/tier/quote']) {
+      '/payroll/taxpayer-declarations/preview', '/payroll/taxpayer-declarations/pdf', '/payroll/taxpayer-declarations/zip',
+      '/accounting/bank-posting-rules/dry-run', '/stock/items/quote', '/stock/reports/valuation-jobs', '/stock/reports/value-trend-jobs', '/stock/reports/value-trend-jobs/7/cancel', '/auth/login', '/user/preferences', '/license/tier/quote']) {
       expect(changedAreas(api), api).toEqual([])
       expect(affected('/', api), api).toBe(false)
     }
@@ -64,6 +81,47 @@ describe('závislosti dat mezi okny', () => {
     for (const path of ['/', '/invoices', '/invoices/5', '/purchase-invoices', '/accounting/journal', '/accounting/balance-sheet', '/bank']) {
       expect(windowDataProfile(path).mode, path).toBe('auto')
     }
+  })
+
+  it('šablony účtování mají vlastní ručně obnovovanou stránku a změny obnoví i zakázky', () => {
+    expect(windowDataProfile('/admin/work-report-billing-templates')).toEqual({ reads: ['projects'], mode: 'manual' })
+    expect(affected('/admin/work-report-billing-templates', '/work-report-billing-templates/7')).toBe(true)
+    expect(affected('/projects', '/work-report-billing-templates/7')).toBe(true)
+    expect(affected('/payroll/people', '/work-report-billing-templates/7')).toBe(false)
+  })
+
+  it('obnoví přehled čerpání nabídky po změně faktury nebo úhrady', () => {
+    expect(affected('/sales-quotes/42', '/invoices/5/issue')).toBe(true)
+    expect(affected('/sales-quotes', '/bank-transactions/4/match')).toBe(true)
+    expect(affected('/sales-quotes', '/sales-quotes/42/state')).toBe(true)
+    expect(affected('/clients/12', '/sales-quotes/42/state')).toBe(true)
+    expect(affected('/clients', '/sales-quotes/42/state')).toBe(false)
+    expect(affected('/invoices', '/sales-quotes/42/state')).toBe(false)
+    expect(affected('/invoices', '/sales-quotes/42/invoice')).toBe(true)
+    expect(windowDataProfile('/sales-quotes/42').mode).toBe('manual')
+  })
+
+  it('daňový profil a nastavení firmy obnoví stránky, které z nich počítají', () => {
+    for (const route of ['/tax-evidence/tax-estimate', '/tax-evidence/cash-journal', '/reports/income-tax', '/tax']) {
+      expect(affected(route, '/tax/profile'), route).toBe(true)
+      expect(affected(route, '/suppliers/3'), route).toBe(true)
+      expect(affected(route, '/settings/supplier'), route).toBe(true)
+    }
+    expect(affected('/accounting/periods/4/closing-package', '/tax-return/po/2025/inputs')).toBe(true)
+    expect(affected('/accounting/nonprofit-dppo', '/tax-return/po/2025/inputs')).toBe(true)
+    expect(affected('/payroll/submissions', '/reports/submissions/7/mark-sent')).toBe(true)
+    expect(affected('/bank', '/settings/supplier')).toBe(true)
+    expect(affected('/tax-evidence/receivables-payables', '/tax/profile')).toBe(false)
+  })
+
+  it('stránka se obnoví i po zápisu vlastních dat, která API vede pod jinou agendou', () => {
+    expect(affected('/tax-evidence/expense-rules', '/accounting/expense-rules/3')).toBe(true)
+    expect(affected('/tax-evidence/bank-rules', '/tax-evidence/bank-rules/3')).toBe(true)
+    expect(affected('/admin/price-list', '/price-list-items/3')).toBe(true)
+    expect(affected('/admin/price-list/3', '/price-list-items/3')).toBe(true)
+    expect(affected('/admin/approvals', '/admin/approvals/3')).toBe(true)
+    expect(affected('/eet/settings', '/eet/devices/3')).toBe(true)
+    expect(affected('/company/dimensions', '/accounting/dimensions/3')).toBe(true)
   })
 
   it('každá route aplikace je v mapě zařazená', () => {

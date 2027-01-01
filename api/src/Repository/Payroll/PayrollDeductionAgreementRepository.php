@@ -294,7 +294,7 @@ final class PayrollDeductionAgreementRepository
             if ($status->isTerminal()) {
                 throw new \DomainException(
                     'Ukončenou ani zrušenou dohodu nelze měnit přímo. '
-                    . 'Vraťte ji nejdřív krokem „Znovu otevřít“ — vrátí se do '
+                    . 'Vraťte ji nejdřív krokem „Znovu otevřít“; vrátí se do '
                     . 'pozastaveného stavu, kde ji lze opravit, a teprve pak ji obnovte.',
                 );
             }
@@ -308,7 +308,7 @@ final class PayrollDeductionAgreementRepository
                     || $terms->validFrom !== (string) $current['valid_from'])
             ) {
                 throw new \DomainException(
-                    'Dohoda už byla použita ve schválené mzdě — titul srážky ani '
+                    'Dohoda už byla použita ve schválené mzdě; titul srážky ani '
                     . 'začátek účinnosti už měnit nelze.',
                 );
             }
@@ -320,7 +320,7 @@ final class PayrollDeductionAgreementRepository
             // dohody bez něj se řadí až za všechny exekuce.
             if ($withheld > 0 && $terms->deliveredOn !== $currentDeliveredOn) {
                 throw new \DomainException(
-                    'Dohoda už byla použita ve schválené mzdě — den doručení '
+                    'Dohoda už byla použita ve schválené mzdě; den doručení '
                     . 'plátci mzdy už měnit nelze.',
                 );
             }
@@ -427,7 +427,7 @@ final class PayrollDeductionAgreementRepository
                     || $this->ledgerCount($supplierId, $id) > 0)
             ) {
                 throw new \DomainException(
-                    'Dohodu s historií srážek nelze zrušit — lze ji jen ukončit.',
+                    'Dohodu s historií srážek nelze zrušit; lze ji jen ukončit.',
                 );
             }
 
@@ -646,9 +646,11 @@ final class PayrollDeductionAgreementRepository
         $row['creditor_is_employer'] = ($row['creditor_is_employer'] ?? null) === null
             ? null
             : (bool) (int) $row['creditor_is_employer'];
-        $row['remaining_limit_minor'] = $row['total_limit_minor'] === null
-            ? null
-            : max(0, $row['total_limit_minor'] - $row['withheld_total_minor'] - $row['taken_over_withheld_minor']);
+        $row['remaining_limit_minor'] = DeductionAgreementTerms::remainingLimitMinor(
+            $row['total_limit_minor'],
+            $row['withheld_total_minor'],
+            $row['taken_over_withheld_minor'],
+        );
         $row['enters_payroll_run'] = DeductionAgreementStatus::from(
             (string) $row['status'],
         )->entersPayrollRun();

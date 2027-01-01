@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollAnnualSettlementAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -30,7 +29,7 @@ final class PayrollAnnualSettlementActionTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         if ($container === null) {
             throw new \RuntimeException('Aplikační kontejner není dostupný.');
         }
@@ -107,6 +106,48 @@ final class PayrollAnnualSettlementActionTest extends TestCase
         $body = json_decode((string) $response->getBody(), true);
         self::assertIsArray($body);
         self::assertSame('2026-06', substr((string) ($body['payroll_start_period'] ?? ''), 0, 7));
+    }
+
+    /**
+     * Odkaz z kontroly před během zúží seznam na osoby hlášení (`employees`).
+     * Neplatný výčet je validační chyba, ne chyba databáze.
+     */
+    public function testListNarrowsToEmployeesFromLinkAndRejectsInvalidList(): void
+    {
+        $list = function (string $employees): Response {
+            $request = (new ServerRequestFactory())
+                ->createServerRequest('GET', '/api/payroll/annual-settlements/2025')
+                ->withQueryParams(['employees' => $employees])
+                ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
+                ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => 'accountant'])
+                ->withAttribute(AuthMiddleware::ATTR_METHOD, 'session')
+                ->withAttribute('auth.effective_role', new EffectiveRole(
+                    1,
+                    'Syntetická mzdová role',
+                    'staff',
+                    true,
+                    ['payroll.documents' => AccessLevel::WRITE->value, 'payroll' => AccessLevel::WRITE->value],
+                ));
+
+            return $this->action->list($request, new Response(), ['year' => '2025']);
+        };
+
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_employees
+                (supplier_id, full_name, taxpayer_type, is_active)
+             VALUES (?, "Syntetická jiná osoba", "employee", 1)',
+        )->execute([$this->supplierId]);
+        self::assertSame(2, $this->body($list(''))['total']);
+
+        $response = $list((string) $this->employeeId);
+        self::assertSame(200, $response->getStatusCode());
+        $body = $this->body($response);
+        self::assertSame([$this->employeeId], $body['employees']);
+        self::assertSame([$this->employeeId], array_map('intval', array_column($body['items'], 'employee_id')));
+
+        foreach (['abc', '1,,2', '0', '-1', implode(',', range(1, 1001))] as $invalid) {
+            self::assertSame(422, $list($invalid)->getStatusCode(), $invalid);
+        }
     }
 
     public function testRejectsCaregiverListBeyondDatabasePositionLimit(): void
@@ -188,6 +229,47 @@ final class PayrollAnnualSettlementActionTest extends TestCase
             'Rozdělaná evidence, datum dopíšu z papíru.',
             $saved['note'] ?? null,
         );
+    }
+
+    /** § 38k odst. 7: dodatečné prohlášení se uloží i neúplné a starší klient ho nesmaže. */
+    public function testLateDeclarationRoundTripsAndSurvivesARequestWithoutIt(): void
+    {
+        $base = [
+            'request_status' => 'requested',
+            'prior_employers' => 'unknown',
+            'filing_obligation' => 'unknown',
+            'annual_claims' => 'unknown',
+        ];
+        $args = ['year' => '2026', 'employeeId' => (string) $this->employeeId];
+        $fields = [
+            'late_declaration_signed_on' => '2027-02-10',
+            'late_declaration_months_mask' => 'AANNNNNNNNNN',
+            'late_declaration_evidence_reference' => null,
+        ];
+
+        $saved = $this->action->saveRequest($this->saveRequestFor([...$base, ...$fields]), new Response(), $args);
+        self::assertSame(200, $saved->getStatusCode());
+        self::assertSame($fields, array_intersect_key($this->body($saved)['request'], $fields));
+
+        $kept = $this->action->saveRequest($this->saveRequestFor($base), new Response(), $args);
+        self::assertSame($fields, array_intersect_key($this->body($kept)['request'], $fields));
+
+        $cleared = $this->action->saveRequest(
+            $this->saveRequestFor([...$base, ...array_fill_keys(array_keys($fields), null)]),
+            new Response(),
+            $args,
+        );
+        self::assertSame(
+            array_fill_keys(array_keys($fields), null),
+            array_intersect_key($this->body($cleared)['request'], $fields),
+        );
+
+        $invalid = $this->action->saveRequest(
+            $this->saveRequestFor([...$base, 'late_declaration_months_mask' => 'A']),
+            new Response(),
+            $args,
+        );
+        self::assertSame(422, $invalid->getStatusCode());
     }
 
     /** Totéž pro doklady předchozích plátců (§ 38ch odst. 3). */
@@ -431,6 +513,29 @@ final class PayrollAnnualSettlementActionTest extends TestCase
                 $this->saveRequestFor($body),
                 new Response(),
                 ['year' => '2026'],
+            );
+            self::assertSame(422, $response->getStatusCode());
+        }
+    }
+
+    public function testCancelNeedsApprovalPermissionAndReason(): void
+    {
+        $args = ['year' => '2026', 'employeeId' => (string) $this->employeeId];
+        $request = $this->saveRequestFor(['outcome_id' => 1, 'reason' => 'Chybné potvrzení']);
+        self::assertSame(403, $this->action->cancel($request, new Response(), $args)->getStatusCode());
+
+        $approver = $request->withAttribute('auth.effective_role', new EffectiveRole(
+            1,
+            'Syntetická mzdová role',
+            'staff',
+            true,
+            ['payroll.documents' => AccessLevel::WRITE->value, 'payroll.approve' => AccessLevel::WRITE->value],
+        ));
+        foreach (['', '   ', str_repeat('x', 501)] as $reason) {
+            $response = $this->action->cancel(
+                $approver->withParsedBody(['outcome_id' => 1, 'reason' => $reason]),
+                new Response(),
+                $args,
             );
             self::assertSame(422, $response->getStatusCode());
         }

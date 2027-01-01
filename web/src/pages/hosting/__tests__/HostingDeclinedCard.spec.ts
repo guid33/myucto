@@ -9,9 +9,10 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { cs, i18nMessages } from '../../../../tests/locales'
+import { cs, en, i18nMessages } from '../../../../tests/locales'
 import { buildPreviewStatus, stopPreview } from '@/api/instancePreview'
 
 const PAY_URL = 'https://myucto.cz/platba?t=abc123'
@@ -24,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   upgradeQuote: vi.fn(),
   upgrade: vi.fn(),
   refresh: vi.fn(),
+  waitForCheckout: vi.fn(),
 }))
 
 const auth = vi.hoisted(() => ({ isSuperadmin: true, refresh: vi.fn() }))
@@ -41,7 +43,7 @@ vi.mock('@/api/license', async (importOriginal) => {
 
 const Hosting = (await import('../Hosting.vue')).default
 
-async function mountHosting(path = '/hosting') {
+async function mountHosting(path = '/hosting', locale: 'cs' | 'en' = 'cs') {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -52,23 +54,24 @@ async function mountHosting(path = '/hosting') {
   await router.push(path)
   await router.isReady()
 
-  const i18n = createI18n({ legacy: false, locale: 'cs', messages: { cs: i18nMessages.cs } })
-  const wrapper = mount(Hosting, { global: { plugins: [router, i18n] } })
+  const i18n = createI18n({ legacy: false, locale, messages: i18nMessages })
+  const wrapper = mount(Hosting, { global: { plugins: [router, i18n, createPinia()] } })
   await flushPromises()
 
   return wrapper
 }
 
 /** Odmítnutí, jak ho vrací axios — chyba je v `response.data.error`. */
-function declined(payUrl: string | null): unknown {
+function declined(payUrl: string | null, orderId?: string): unknown {
   return {
     response: {
       data: {
         error: {
           code: 'charge_failed',
           message: 'Platbu se nepodařilo strhnout z uložené karty. Doplatek zaplatíte '
-            + 'jinou kartou přes odkaz níž — poslali jsme ho i e-mailem.',
+            + 'jinou kartou přes odkaz níže. Poslali jsme ho i e-mailem.',
           ...(payUrl === null ? {} : { pay_url: payUrl }),
+          ...(orderId === undefined ? {} : { order_id: orderId }),
         },
       },
     },
@@ -125,8 +128,35 @@ async function orderStorage(wrapper: Awaited<ReturnType<typeof mountHosting>>) {
 }
 
 describe('Hosting — neproběhlá platba doplatku', () => {
+  it('obnoví vyčerpanou kvótu, když hosting mezitím potvrdí 7 GB', async () => {
+    const initial = previewStatus('storage_100')
+    const instance = initial.instance!
+    const pending = {
+      ...initial,
+      instance: { ...instance, storage: { ...instance.storage, quota_bytes: 2 * 1024 ** 3, quota_gb_ordered: 7, change_pending: true } },
+    }
+    const confirmed = {
+      ...pending,
+      instance: { ...instance, storage: { ...pending.instance.storage, quota_bytes: 7 * 1024 ** 3, change_pending: false, blocks_writes: false, percent: 32 } },
+    }
+    mocks.status.mockResolvedValueOnce(pending).mockResolvedValueOnce(confirmed)
+    let resolve!: (value: unknown) => void
+    const promise = new Promise<unknown>((done) => { resolve = done })
+    mocks.refresh.mockReturnValueOnce(promise)
+
+    const wrapper = await mountHosting()
+    expect(wrapper.find('[data-hosting-storage-pending]').exists()).toBe(true)
+    expect(mocks.refresh).toHaveBeenCalledTimes(1)
+    resolve({ refreshed: true })
+    await flushPromises()
+
+    expect(wrapper.find('[data-hosting-storage-pending]').exists()).toBe(false)
+    expect(auth.refresh).toHaveBeenCalledTimes(1)
+  })
+
   it('u rozšíření místa nabídne zaplacení jinou kartou', async () => {
-    mocks.storageUpgrade.mockRejectedValue(declined(PAY_URL))
+    mocks.storageUpgrade.mockRejectedValue(declined(PAY_URL, '42'))
+    mocks.waitForCheckout.mockResolvedValue({ applied: false })
     const wrapper = await mountHosting()
 
     await orderStorage(wrapper)
@@ -136,6 +166,33 @@ describe('Hosting — neproběhlá platba doplatku', () => {
     const link = error.get('[data-hosting-pay-again] a')
     expect(link.attributes('href')).toBe(PAY_URL)
     expect(link.text()).toContain(cs.hosting.pay_again)
+    expect(mocks.waitForCheckout).toHaveBeenCalledWith('42')
+  })
+
+  it('po doplacení čeká na potvrzenou kvótu i při výpadku načtení stavu', async () => {
+    const initial = previewStatus('manual_key')
+    const instance = initial.instance!
+    const confirmed = {
+      ...initial,
+      instance: { ...instance, storage: { ...instance.storage, quota_gb_ordered: 22, quota_bytes: 22 * 1024 ** 3, change_pending: false } },
+    }
+    mocks.status.mockResolvedValueOnce(initial).mockRejectedValueOnce(new Error('offline')).mockResolvedValue(confirmed)
+    mocks.storageUpgrade.mockRejectedValue(declined(PAY_URL, '42'))
+    mocks.waitForCheckout.mockResolvedValue({ applied: true })
+    let resolve!: (value: unknown) => void
+    const promise = new Promise<unknown>((done) => { resolve = done })
+    mocks.refresh.mockReturnValueOnce(promise)
+
+    const wrapper = await mountHosting()
+    await orderStorage(wrapper)
+
+    expect(wrapper.text()).not.toContain('Rozšířeno')
+    expect(mocks.refresh).toHaveBeenCalledTimes(1)
+    resolve({ refreshed: true })
+    await flushPromises()
+    expect(mocks.status).toHaveBeenCalledWith(expect.any(AbortSignal))
+    expect(wrapper.get('[data-hosting-storage-done]').text()).toBe(cs.hosting.storage_done.replace('{gb}', '22'))
+    expect(wrapper.find('[data-hosting-storage-pending]').exists()).toBe(false)
   })
 
   it('bez odkazu ze serveru žádné tlačítko nevymýšlí', async () => {
@@ -250,5 +307,119 @@ describe('Hosting — neúspěšná kontrola licence', () => {
     const wrapper = await mountHosting()
 
     expect(wrapper.find('[data-hosting-check-failed]').exists()).toBe(false)
+  })
+})
+
+it.each([
+  { locale: 'cs', label: 'Jednorázové roční předplatné', date: '22. 12. 2027', method: 'převodem nebo QR kódem přes GoPay' },
+  { locale: 'en', label: 'One-time annual subscription', date: '12/22/2027', method: 'bank transfer or QR code through GoPay' },
+] as const)('Hosting ukáže jednorázové roční předplatné, datum a další úhradu ($locale)', async ({ locale, label, date, method }) => {
+  mocks.status.mockResolvedValue({
+    ...previewStatus('manual_key'),
+    subscription: {
+      state: 'cancelled',
+      period: 'year',
+      one_time_annual: true,
+      auto_renew: false,
+      next_charge_at: null,
+      cancelled_at: null,
+      valid_until: new Date(2027, 11, 22, 12).getTime() / 1000,
+    },
+  })
+
+  const wrapper = await mountHosting('/hosting', locale)
+
+  const billing = wrapper.get('[data-hosting-row="billing"]').text()
+  expect(billing).toContain(label)
+  expect(billing).toContain(date)
+  expect(billing).toContain(method)
+  expect(billing).not.toContain((locale === 'cs' ? cs : en).license.renewal_off)
+})
+
+describe('Hosting: doplatek placený na bráně', () => {
+  const failure = (code: string) => ({
+    response: { data: { error: { code, message: 'Zaplaťte na bráně.', pay_url: PAY_URL, order_id: '77' } } },
+  })
+  const cancelled = () => {
+    const status = previewStatus('manual_key')
+    return { ...status, subscription: { ...status.subscription!, state: 'cancelled' as const } }
+  }
+  const tab = { opener: {} as unknown, closed: false, location: { replace: vi.fn() }, close: vi.fn() }
+
+  async function orderUsers(wrapper: Awaited<ReturnType<typeof mountHosting>>) {
+    await wrapper.get('[data-hosting-users-order] input').setValue('5')
+    await wrapper.get('[data-hosting-users-quote]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-hosting-users-buy]').trigger('click')
+    await flushPromises()
+  }
+
+  beforeEach(() => {
+    tab.location.replace.mockClear()
+    tab.close.mockClear()
+    vi.stubGlobal('open', vi.fn(() => tab))
+    mocks.status.mockResolvedValue(cancelled())
+  })
+
+  it('otevře bránu a po zaplacení potvrdí navýšení uživatelů', async () => {
+    let paid!: (value: unknown) => void
+    mocks.waitForCheckout.mockReturnValue(new Promise(done => { paid = done }))
+    mocks.upgrade.mockRejectedValue(failure('card_payment_required'))
+    const wrapper = await mountHosting()
+    await orderUsers(wrapper)
+
+    expect(tab.location.replace).toHaveBeenCalledWith(PAY_URL)
+    expect(mocks.waitForCheckout).toHaveBeenCalledWith('77')
+    expect(wrapper.find('[data-hosting-pay-again]').exists()).toBe(true)
+
+    paid({ applied: true })
+    await flushPromises()
+    expect(wrapper.find('[data-hosting-pay-again]').exists()).toBe(false)
+    expect(wrapper.get('[data-hosting-users-order]').text()).toContain(cs.license.upgrade_success.replace('{n}', '5'))
+  })
+
+  it('jinou rozdělanou platbu samo neotevírá, jen na ni odkáže', async () => {
+    mocks.waitForCheckout.mockReturnValue(new Promise(() => {}))
+    mocks.upgrade.mockRejectedValue(failure('previous_payment_open'))
+    const wrapper = await mountHosting()
+    await orderUsers(wrapper)
+
+    expect(tab.location.replace).not.toHaveBeenCalled()
+    expect(tab.close).toHaveBeenCalled()
+    const link = wrapper.get('[data-hosting-pay-again] a')
+    expect(link.attributes('href')).toBe(PAY_URL)
+    expect(link.text()).toContain(cs.license.previous_payment_cta)
+  })
+
+  it('s uloženou kartou žádné okno neotevírá', async () => {
+    mocks.status.mockResolvedValue(previewStatus('manual_key'))
+    mocks.waitForCheckout.mockReturnValue(new Promise(() => {}))
+    mocks.upgrade.mockRejectedValue(failure('charge_failed'))
+    const wrapper = await mountHosting()
+    await orderUsers(wrapper)
+
+    expect(window.open).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-hosting-pay-again] a').attributes('href')).toBe(PAY_URL)
+  })
+})
+
+describe('Hosting: doplatek stržený z uložené karty', () => {
+  it('po dokoupení uživatelů zůstane oddíl na místě a potvrdí nový rozsah', async () => {
+    const initial = previewStatus('manual_key')
+    const { instance: _instance, company: _company, development: _development, ...licenseOnly } = initial
+    mocks.status.mockResolvedValueOnce(initial).mockRejectedValue(new Error('offline'))
+    mocks.upgrade.mockResolvedValue({
+      new_users: 5, amount_charged: 430, scheduled: false, pending: false, order_id: '77',
+      state: { ...licenseOnly, users_licensed: 5 },
+    })
+    const wrapper = await mountHosting()
+    await wrapper.get('[data-hosting-users-order] input').setValue('5')
+    await wrapper.get('[data-hosting-users-quote]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-hosting-users-buy]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-hosting-users-order]').text()).toContain(cs.license.upgrade_success.replace('{n}', '5'))
+    expect(wrapper.get('[data-hosting-row="users"]').text()).toContain('/ 5')
   })
 })

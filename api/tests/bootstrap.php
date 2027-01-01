@@ -28,6 +28,10 @@ require __DIR__ . '/../vendor/autoload.php';
 // naopak nevadí. Regenerace: průnik `createMock|createStub|createPartialMock|
 // createConfiguredMock|getMockBuilder` v `tests/` s `final class` v `src/`.
 \DG\BypassFinals::allowPaths([
+    '*/api/src/Infrastructure/Database/ReadOnlySnapshot.php',
+    '*/api/src/Service/Http/OutboundUrlGuard.php',
+    '*/api/src/Service/ActivityLogHashChain.php',
+    '*/api/src/Service/Nonprofit/Membership/MembershipContactErasure.php',
     '*/api/src/Repository/BankEmailNoticeRepository.php',
     '*/api/src/Service/Bank/EmailNotice/Parser/BankEmailNoticeParserRepository.php',
     '*/api/src/Service/Migration/Myucto/MyuctoExportReader.php',
@@ -44,6 +48,8 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Repository/Payroll/PayrollEmploymentRepository.php',
     '*/api/src/Service/Tenant/PublicTenantGuard.php',
     '*/api/src/Service/WorkReport/WorkReportLinkService.php',
+    '*/api/src/Service/Tax/Nonprofit/Authoritative/J6CurrentProviderFactory.php',
+    '*/api/src/Service/Tax/Return/TaxReturnService.php',
     '*/api/src/Repository/RecurringTemplateRepository.php',
     '*/api/src/Service/Invoice/RecurringInvoiceGenerator.php',
     '*/api/src/Service/Invoice/RecurringPriceListService.php',
@@ -72,13 +78,17 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Security/CrossSupplierAuthorization.php',
     '*/api/src/Service/Bank/Connector/CsasApiClient.php',
     '*/api/src/Service/Bank/Connector/CsasCredentialVault.php',
+    '*/api/src/Service/Bank/Connector/CsasSiblingAccountLinker.php',
     '*/api/src/Service/Bank/Connector/KbPlusApiClient.php',
+    '*/api/src/Service/Bank/Connector/KbPlusAccountLinker.php',
+    '*/api/src/Service/Bank/Connector/BankBroker.php',
     '*/api/src/Service/Bank/Connector/KbPlusCredentialVault.php',
     '*/api/src/Service/Bank/Connector/KbPlusRegistrationClient.php',
     '*/api/src/Service/Bank/Connector/KbPlusRegistrationService.php',
     '*/api/src/Repository/BankPaymentOrderSubmissionRepository.php',
     '*/api/src/Repository/PaymentOrderRepository.php',
     '*/api/src/Repository/AccountingModeRepository.php',
+    '*/api/src/Service/Accounting/EntryForm/EntryFormService.php',
     '*/api/src/Repository/ClosingRepository.php',
     '*/api/src/Repository/EmailProfileRepository.php',
     '*/api/src/Repository/EmailTemplateRepository.php',
@@ -126,6 +136,7 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Service/Auth/LoginSessionIssuer.php',
     '*/api/src/Service/Auth/MfaOfferService.php',
     '*/api/src/Service/Auth/MfaPolicyService.php',
+    '*/api/src/Service/Auth/MfaRecoveryCodeNotifier.php',
     '*/api/src/Service/Auth/MfaRecoveryCodeService.php',
     '*/api/src/Service/Auth/MfaStepUpProofStore.php',
     '*/api/src/Service/Auth/MfaProtectedOperationService.php',
@@ -154,12 +165,15 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Service/Currency/CnbExchangeRateClient.php',
     '*/api/src/Service/Epo/EpoConfirmationPartsArchiver.php',
     '*/api/src/Service/Epo/TaxSubmissionDocumentService.php',
+    '*/api/src/Service/Epo/EpoSigningCredentialService.php',
+    '*/api/src/Service/Epo/EpoStepUpService.php',
     '*/api/src/Service/Currency/ExchangeRateApplier.php',
     '*/api/src/Service/Document/DocumentStorage.php',
     '*/api/src/Service/Currency/FixedExchangeRateService.php',
     '*/api/src/Service/Export/MergedInvoicePdfExporter.php',
     '*/api/src/Service/Export/PohodaXmlExporter.php',
     '*/api/src/Service/Import/AiPdfExtractor.php',
+    '*/api/src/Service/Import/AiPdfBundleBoundaryDetector.php',
     '*/api/src/Service/Import/ClientResolver.php',
     '*/api/src/Service/Import/InvoiceExtractionRouter.php',
     '*/api/src/Service/Import/InvoiceImportService.php',
@@ -177,7 +191,10 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Service/License/LicenseService.php',
     '*/api/src/Service/License/LicenseConsistency.php',
     '*/api/src/Service/Mail/Mailer.php',
+    '*/api/src/Service/Mail/SupplierEmailContext.php',
+    '*/api/src/Service/Mail/SentMailImapAppender.php',
     '*/api/src/Service/Payroll/Document/Delivery/PayrollDeliveryRecipientResolver.php',
+    '*/api/src/Service/Payroll/Document/Delivery/PayrollSecureDeliveryPolicy.php',
     '*/api/src/Service/Payroll/Document/PayrollDocumentDeliveryLedgerService.php',
     '*/api/src/Service/Payroll/Document/PayrollDocumentStorage.php',
     '*/api/src/Service/Oss/OssLedgerService.php',
@@ -225,6 +242,7 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Repository/Payroll/PayrollSubmissionRepository.php',
     '*/api/src/Repository/Payroll/PayrollSubmissionTransportAttemptRepository.php',
     '*/api/src/Repository/Submission/SubmissionChannelCredentialRepository.php',
+    '*/api/src/Repository/Submission/IsdsGatewaySessionRepository.php',
     '*/api/src/Service/ActivityLogger.php',
     '*/api/src/Service/Payroll/PayrollModuleAccess.php',
     '*/api/src/Service/Payroll/Submission/HealthInsurance/HealthInsuranceIsdsSubmissionService.php',
@@ -254,6 +272,7 @@ require __DIR__ . '/../vendor/autoload.php';
     '*/api/src/Repository/AccountingPeriodRepository.php',
     '*/api/src/Service/Accounting/Card/CardClearingRegime.php',
     '*/api/src/Service/Accounting/Vat/VatClearingService.php',
+    '*/api/src/Service/Report/VatCrossCheckService.php',
     '*/api/src/Repository/TaxSubmissionRepository.php',
     '*/api/src/Repository/AccountingSupplierSettingsRepository.php',
     '*/api/src/Service/Validation/XmlSchemaValidator.php',
@@ -360,6 +379,8 @@ if (is_string($__parallelPrefix) && $__parallelPrefix !== '') {
         putenv('MYINVOICE_DB_NAME=' . $__chosenDb);
         $_ENV['MYINVOICE_DB_NAME'] = $__chosenDb;
         $_SERVER['MYINVOICE_DB_NAME'] = $__chosenDb;
+    } elseif (ini_get('memory_limit') === '1G') {
+        ini_set('memory_limit', '2G');
     }
 }
 unset($__parallelPrefix, $__testToken);

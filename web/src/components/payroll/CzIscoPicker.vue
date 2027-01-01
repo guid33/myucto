@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import { payrollApi, type PayrollCzIscoOption } from '@/api/payroll'
+import { isCalendarIsoDate } from '@/utils/date'
 
 /**
  * Našeptávač kódu CZ-ISCO (klasifikace zaměstnání ČSÚ).
@@ -25,10 +26,14 @@ const props = withDefaults(defineProps<{
   disabled?: boolean
   required?: boolean
   limit?: number
+  effectiveOn?: string | null
+  /** Nabídne jen pětimístné kategorie: jiný kód registrace ČSSZ nepřijme. */
+  categoriesOnly?: boolean
 }>(), {
   disabled: false,
   required: false,
   limit: 20,
+  categoriesOnly: false,
 })
 
 const emit = defineEmits<{
@@ -49,6 +54,11 @@ const manualCode = ref('')
 // Odpovědi můžou dorazit v jiném pořadí, než odešly (uživatel píše dál).
 // Bez tokenu by pomalejší starší odpověď přepsala novější výsledek.
 let requestToken = 0
+let labelRequestToken = 0
+const effectiveOn = computed(() => {
+  const date = props.effectiveOn ?? ''
+  return isCalendarIsoDate(date) ? date : undefined
+})
 
 function toOption(item: PayrollCzIscoOption): Option {
   return {
@@ -74,9 +84,12 @@ async function onSearch(rawQuery: string): Promise<void> {
   failed.value = false
   loading.value = true
   try {
-    const result = await payrollApi.searchCzIsco(query, props.limit)
+    const result = await payrollApi.searchCzIsco(query, props.categoriesOnly ? 50 : props.limit, effectiveOn.value)
     if (token !== requestToken) return
-    options.value = result.items.map(toOption)
+    options.value = result.items
+      .filter(item => !props.categoriesOnly || item.level === 5)
+      .slice(0, props.limit)
+      .map(toOption)
   } catch {
     if (token !== requestToken) return
     options.value = []
@@ -88,6 +101,7 @@ async function onSearch(rawQuery: string): Promise<void> {
 
 /** Doplní popisek k už uloženému kódu, aby v poli nesvítilo jen holé číslo. */
 async function resolveLabel(code: string | null): Promise<void> {
+  const token = ++labelRequestToken
   if (code === null || code === '') {
     selectedOption.value = null
     manualCode.value = ''
@@ -97,7 +111,8 @@ async function resolveLabel(code: string | null): Promise<void> {
   selectedOption.value = { value: code, label: code }
   if (code.length < MIN_QUERY_LENGTH) return
   try {
-    const result = await payrollApi.searchCzIsco(code, 5)
+    const result = await payrollApi.searchCzIsco(code, 5, effectiveOn.value)
+    if (token !== labelRequestToken) return
     const hit = result.items.find(item => item.code === code)
     selectedOption.value = hit
       ? toOption(hit)
@@ -105,12 +120,14 @@ async function resolveLabel(code: string | null): Promise<void> {
       // (server historickou hodnotu toleruje), ale uživatel to má vidět.
       : { value: code, label: code, secondary: t('payroll.people.cz_isco.unknown_code') }
   } catch {
+    if (token !== labelRequestToken) return
     // Selhání dotazu nesmí uživateli sebrat hodnotu, kterou má uloženou.
     selectedOption.value = { value: code, label: code }
   }
 }
 
 function onChange(value: string | number | null): void {
+  ++labelRequestToken
   const code = value === null || value === '' ? null : String(value)
   selectedOption.value = code === null
     ? null
@@ -120,6 +137,7 @@ function onChange(value: string | number | null): void {
 }
 
 function commitManualCode(): void {
+  ++labelRequestToken
   const code = manualCode.value.trim()
   emit('update:modelValue', code === '' ? null : code)
   selectedOption.value = code === '' ? null : { value: code, label: code }
@@ -143,6 +161,13 @@ const emptyStateLabel = computed(() => {
 onMounted(() => { void resolveLabel(props.modelValue) })
 watch(() => props.modelValue, value => {
   if (value !== (selectedOption.value?.value ?? null)) void resolveLabel(value)
+})
+watch(effectiveOn, () => {
+  ++requestToken
+  options.value = []
+  failed.value = false
+  loading.value = false
+  void resolveLabel(props.modelValue)
 })
 </script>
 

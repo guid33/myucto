@@ -181,6 +181,37 @@ td.meta-value.mono { font-family: 'geistmono', monospace; }
 .spacer-4 { font-size: 12pt; line-height: 1; }
 .spacer-5 { font-size: 15pt; line-height: 1; }
 
+/* ─── KOMPAKTNÍ HLAVIČKA (volba firmy invoice_pdf_compact_header) ───
+   Označení a číslo dokladu na jednom řádku, menší strany a údaje dokladu. Prvky uvnitř
+   buněk nesou třídu `hc` (mPDF v buňce selektor potomka nepoužije). Jen velikosti
+   a odsazení: barvy a plochy zůstávají ze základních pravidel (a černobílé varianty). */
+table.head-compact { margin-bottom: 2mm; }
+.head-compact td { vertical-align: middle; padding-bottom: 1.2mm; }
+td.logo-compact { padding-right: 4mm; }
+/* Název vedle loga a označení se smí zalomit, jinak by mPDF při dlouhém řádku zmenšilo celou tabulku. */
+.head-compact td.logo-name { font-size: 10pt; padding-right: 4mm; white-space: normal; width: 50mm; }
+td.number-compact { text-align: right; white-space: nowrap; padding-left: 3mm; }
+.doc-type.hc { font-size: 12pt; margin-bottom: 0; }
+.parent-ref.hc { font-size: 8.5pt; margin-top: 0; }
+.varsymbol-big.hc { font-size: 15pt; letter-spacing: 0; }
+.isdoc-badge.hc { margin-top: 0; font-size: 6.5pt; }
+table.parties-compact { margin-bottom: 2mm; }
+.parties-compact td { padding: 1.6mm 3mm; font-size: 8pt; line-height: 1.25; }
+h2.hc {
+    margin: 0;
+    font-size: 7pt;
+    text-transform: uppercase;
+    letter-spacing: 0.8pt;
+    font-weight: bold;
+}
+.spacer-3.hc { font-size: 1pt; }
+.spacer-4.hc { font-size: 1pt; }
+.party-name.hc { font-size: 9.5pt; margin-bottom: 0.3mm; line-height: 1.2; }
+.ic-dic.hc { font-size: 7.5pt; margin-top: 0; line-height: 1.3; }
+table.meta-grid-compact { margin-bottom: 2mm; font-size: 8pt; }
+.meta-grid-compact td { padding: 0.3mm 2mm; line-height: 1.15; }
+.meta-grid-compact td.meta-label { width: 24mm; font-size: 7pt; }
+
 /* ─── POLOŽKY ─── */
 table.items {
     width: 100%;
@@ -217,6 +248,12 @@ table.items-ld th { font-size: 7pt; letter-spacing: 0; padding-left: 1.5mm; padd
 table.items-ld td { padding-left: 1.5mm; padding-right: 1.5mm; }
 table.items-ld td.num { font-size: 8pt; }
 table.items-ld th.vat { font-size: 7pt; }
+/* EAN nebo cena za jednotku s DPH (volby firmy, migrace 2480): o sloupec víc, proto stejně
+   užší odsazení a menší písmo jako u rozpisu slevy. */
+table.items-dense th { font-size: 7pt; letter-spacing: 0; padding-left: 1.5mm; padding-right: 1.5mm; }
+table.items-dense td { padding-left: 1.5mm; padding-right: 1.5mm; }
+table.items-dense td.num { font-size: 8pt; }
+table.items-dense th.vat { font-size: 7pt; }
 /* Kompaktní řádky položek (volba firmy invoice_pdf_compact_items): víc řádků na stranu
    u mnohopoložkových faktur. Jen odsazení, písmo a mezery, barvy zůstávají ze základních
    pravidel (a černobílá varianta je tak pokrývá beze změny). */
@@ -227,8 +264,17 @@ table.items-compact td { padding: 0.6mm 1.5mm; line-height: 1.2; }
    u řádku vyšší specificita, jinak by vyhrálo `table.items-ld td.num` (mPDF). */
 table.items-compact td.num { font-size: 7.5pt; }
 table.items-ld.items-compact td.num { font-size: 7.5pt; }
+table.items-dense.items-compact td.num { font-size: 7.5pt; }
 table.items-compact .vat { font-size: 7.5pt; }
 table.items-compact th.vat { font-size: 7pt; }
+/* Kód položky (volba firmy invoice_pdf_show_item_code) o půl bodu menší jako čísla,
+   v kompaktních řádcích se tak na řádek vejde kód zhruba do 14 znaků. */
+table.items-compact td.item-code { font-size: 7.5pt; }
+/* EAN (volba firmy invoice_pdf_show_ean): třináct číslic písmem čísel, aby se vešly
+   do sloupce bez zalomení i v kompaktních řádcích. S kódem je pod ním ve stejné buňce
+   (písmo tam nese inline styl, mPDF třídu u span v buňce nepoužije). */
+table.items td.item-ean { font-family: 'geistmono', monospace; font-size: 7.5pt; white-space: nowrap; }
+table.items-compact td.item-ean { font-size: 7pt; }
 
 /* ─── SUMACE ─── */
 .totals {
@@ -273,6 +319,8 @@ table.totals-table tr.grand td {
 table.totals-table tr.grand td.tot-label { color: #FFFFFF; }
 table.totals-table tr.advance td { color: #5A5470; }
 table.totals-table tr.advance td.tot-label { font-style: italic; }
+/* Pozastávka: splatnost menším písmem pod popiskem, ať se řádek nerozlévá do čísla. */
+table.totals-table tr.retention span.retention-due { font-size: 8pt; font-weight: normal; }
 table.totals-table tr.to-pay td {
     border-top: 1pt solid #3B2D83;
     background: #F4F2F8;
@@ -406,6 +454,39 @@ table.czk-recap tr.grand td {
     line-height: 1.6;
 }
 
+/* ─── Recyklační příspěvky celkem (§ 73 z. 542/2020 Sb.) ─── */
+table.recycling-fees {
+    width: 60%;
+    margin-left: auto;
+    margin-top: 3mm;
+    margin-bottom: 3mm;
+    border-collapse: collapse;
+    font-size: 8.5pt;
+}
+table.recycling-fees td {
+    padding: 1mm 3mm;
+    background: #F7F6FA;
+}
+table.recycling-fees td.recycling-fees-title {
+    font-size: 9pt;
+    font-weight: bold;
+    color: #3B2D83;
+    border-bottom: 0.5pt solid #C9C0E9;
+}
+table.recycling-fees td.rf-label { color: #403B52; }
+.rf-category { color: #5A5470; }
+table.recycling-fees td.rf-qty { text-align: right; width: 18mm; }
+table.recycling-fees td.rf-num {
+    text-align: right;
+    font-family: 'geistmono', monospace;
+    width: 28mm;
+}
+table.recycling-fees tr.rf-total td {
+    border-top: 0.5pt solid #D2CCDF;
+    font-weight: bold;
+}
+table.recycling-fees td.rf-note { color: #5A5470; font-size: 7.5pt; }
+
 /* Notes a poznámky */
 .note {
     margin: 4mm 0;
@@ -476,6 +557,40 @@ table.czk-recap tr.grand td {
     font-size: 8.5pt;
 }
 
+/* Evidence tržby EET (údaje jako účtenka pro zákazníka), drobně na konci dokladu. */
+.eet-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 3mm 0 0 0;
+}
+.eet-title {
+    font-size: 8pt;
+    font-weight: 700;
+    color: #403B52;
+    padding: 0 0 0.8mm 0;
+    border-bottom: 0.4pt solid #E0DAF0;
+}
+.eet-playground {
+    font-weight: 400;
+    color: #8B6420;
+}
+.eet-label {
+    font-size: 7.5pt;
+    color: #8681A0;
+    padding: 0.6mm 2mm 0 0;
+    white-space: nowrap;
+}
+.eet-value {
+    font-size: 7.5pt;
+    color: #403B52;
+    padding: 0.6mm 4mm 0 0;
+}
+.eet-pending {
+    font-size: 7.5pt;
+    color: #8681A0;
+    padding: 0.6mm 0 0 0;
+}
+
 /* Footer — podpis dodavatele + zápis v OR */
 .footer {
     margin-top: 9mm;
@@ -511,8 +626,10 @@ table.czk-recap tr.grand td {
 /* Číslo účtu, IBAN, BIC a banka na patě každé stránky (volba invoice_pdf_bank_in_footer). */
 .page-bank {
     text-align: center;
-    font-size: 8pt;
-    color: #5A5470;
+    font-size: 8.5pt;
+    /* Údaje k platbě musí být čitelné: tučně a tmavě, ne šedivě jako attribution. */
+    font-weight: bold;
+    color: #2E2940;
     font-family: 'montserrat', 'DejaVu Sans', sans-serif;
     margin-bottom: 1mm;
 }

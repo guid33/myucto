@@ -53,8 +53,10 @@ Hromadný export je samostatná stránka `Daně → Hromadný export`. Retenčn�
 **Jak poznáte, že je hotovo:** Úloha je dokončená a v historii je ZIP ke stažení.
 
 > [!WARNING]
-> Chybějící zdrojové PDF nebo chyba rendereru se objeví v chybě úlohy. Export nepovažujte za úplný jen proto,
-> že ZIP existuje. Aktivní může být jen jeden export firmy. Smazání historie odstraní i výsledný soubor.
+> Chyba jednotlivého PDF nebo ISDOC nemusí zastavit celý export. I stav
+> **Hotovo** může obsahovat přeskočené soubory: projděte log úlohy a `README.txt`
+> v ZIPu. Chybějící originál přijaté faktury se nejprve nahrazuje rekonstrukcí.
+> Aktivní může být jen jeden export firmy. Smazání historie odstraní i výsledný soubor.
 
 ## 73.4 Krok za krokem: střediska
 
@@ -82,6 +84,13 @@ Předkontace jsou efektivní mapa systémových účetních operací na výchoz�
 3. Změňte **MD účet** nebo **Dal účet** (aspoň jedna strana musí být vyplněná; každý kód musí existovat a být aktivní v osnově firmy).
 4. Klikněte na **Uložit**. Vznikne firemní předkontace (sloupec **Původ**: **Firemní**), výchozí globální pravidlo se nemění.
 
+**Haléřové vyrovnání faktur a pokladních úhrad** nastavíte ve dvou pravidlech.
+U **Zaokrouhlení - náklad** vyberte aktivní účet třídy 5 na MD (běžně 548).
+U **Zaokrouhlení - výnos** vyberte aktivní účet třídy 6 na Dal (běžně 648).
+Nastavení platí pro danou firmu při dalším zaúčtování vydané i přijaté faktury
+a při dorovnání nákupu v pokladně. Již zaúčtované zápisy se tím nezmění.
+Banka a platební karty mají vlastní pravidla.
+
 **Doplnění podle analytik:** tlačítkem **Doplnit podle osnovy** posunete kontace ze syntetik na analytiky firmy
 (postup viz [Šablony a pravidla](65_Sablony.md)).
 
@@ -103,7 +112,7 @@ Firma může zvolit **denní kurz ČNB** podle rozhodného dne, **pevný měsí�
 
 1. Otevřete `Nástroje → Účetní nastavení` a záložku **Kurzový režim**.
 2. V části **Režim přepočtu cizích měn** zvolte **Denní kurz ČNB**, **Pevný měsíční**, nebo **Pevný roční**. Aplikace ohlásí **Režim uložen**.
-3. U pevného režimu v části **Pevné kurzy** zadejte **Měnu**, **Rok**, u měsíčního i **Měsíc**, a **Kurz (CZK)**. Tlačítkem **Dotáhnout z ČNB (1. den období)** předvyplníte kurz ČNB k prvnímu dni období, můžete ho před uložením změnit.
+3. U pevného režimu v části **Pevné kurzy** zadejte **Měnu**, u měsíčního **Rok** a **Měsíc**, u ročního **Účetní období**, a **Kurz (CZK)**. Tlačítkem **Dotáhnout z ČNB (1. den období)** předvyplníte kurz ČNB k prvnímu dni období, můžete ho před uložením změnit.
 4. Klikněte na **Přidat**.
 
 **Jak poznáte, že je hotovo:** Kurz je v seznamu pevných kurzů (zdroj **Ruční** nebo **ČNB**) a nový doklad v dané
@@ -112,6 +121,10 @@ měně se přepočte tímto kurzem.
 > [!WARNING]
 > Přepnutí režimu platí jen do budoucna: už zaúčtované doklady si drží zafixovaný kurz na hlavičce. Chybí-li
 > pro měnu a období pevný kurz, vznik dokladu skončí chybou. Aplikace potichu nepřejde na denní kurz.
+
+Roční kurz platí po celé účetní období a stanoví se k jeho prvnímu dni, u hospodářského roku od července tedy k 1. 7.
+Má-li firma s hospodářským rokem starší roční kurzy uložené podle kalendářních let, aplikace je dál používá a nahoře ukáže
+výběr **Od období**. Od zvoleného období se kurz řídí účetním obdobím, uložené doklady a zaúčtované zápisy se nezmění.
 
 ## 73.7 Krok za krokem: repo sazba ČNB
 
@@ -132,7 +145,8 @@ nemaže. Uplynulá lhůta znamená konec povinnosti záznamy uchovávat, ne poky
 **Zadržení skartace při kontrole nebo sporu (§ 32 zákona o účetnictví):**
 
 1. Otevřete `Nástroje → Retenční lhůty`.
-2. Klikněte na **Zadržet skartaci**, nebo u konkrétního roku na **Zadržet rok**.
+2. Klikněte na **Zadržet skartaci**, nebo u konkrétního roku na **Zadržet rok**. Rok je rok konce účetního období;
+   u hospodářského a prodlouženého roku stránka pod rokem ukazuje, od kdy do kdy období trvá.
 3. Vyplňte č. j. nebo popis řízení (například daňová kontrola FÚ) a potvrďte.
 4. Po skončení řízení zadržení uvolněte tlačítkem **Uvolnit** (po uvolnění už nic nebude bránit skartaci záznamů).
 
@@ -367,7 +381,8 @@ auditu s vypočteným datem uchování. Běžný uživatel ochranu obejít nemů
 
 Probíhající daňová kontrola nebo spor se eviduje jako **zadržení** podle § 32 zákona o účetnictví. Zadržení
 může platit pro období nebo celou firmu a uchovává důvod a spisovou značku. Aktivní zadržení blokuje smazání
-i po uplynutí běžné lhůty. Uvolnění je ruční a auditované; historický záznam nezmizí.
+i po uplynutí běžné lhůty. Zadržení období platí pro celé účetní období, i když začalo v předchozím kalendářním
+roce: kryje přiznání za toto období i výkazy DPH z jeho měsíců. Uvolnění je ruční a auditované; historický záznam nezmizí.
 
 ## 73.12 Související kapitoly
 

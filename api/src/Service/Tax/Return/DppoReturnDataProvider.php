@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Tax\Return;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Service\Accounting\AccountingPeriodStatus;
 use MyInvoice\Service\Accounting\Assets\DepreciationPostingService;
 use MyInvoice\Service\Accounting\Assets\DisposalResiduals;
 use MyInvoice\Service\Accounting\Closing\ClosingService;
 use MyInvoice\Service\Accounting\Closing\ClosingSourceId;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 
 /**
  * Podklady pro DPPO přiznání ({@see DppoReturnCalculator}) z účetního deníku firmy
@@ -20,7 +22,8 @@ use MyInvoice\Service\Accounting\Closing\ClosingSourceId;
  * Zdroje (podvojné účetnictví, posted zápisy období):
  *   - VH před zdaněním  = Σ výnosy (6xx) − Σ náklady (5xx mimo 59x)
  *   - nedaňové náklady   = Σ nákladů na účtech tax_deductibility='non_deductible' (§25)
- *   - rozdíl odpisů      = depreciation_entries kind tax vs accounting za fiscal_year
+ *   - rozdíl odpisů      = odpisy karet majetku za fiscal_year, účetní tak, jak jsou v knihách
+ *                          ({@see BookedAccountingDepreciation}, i převzaté z deníku původního programu)
  *   - můstek ZC          = rozdíl účetní a daňové ZC prodaného/likvidovaného majetku
  *   - prodané podíly     = převis 561P nad 661 (§24/2/w, {@see SecuritiesSaleCostLimit})
  *
@@ -38,6 +41,12 @@ final class DppoReturnDataProvider
         '528' => 'taxReturn.suggest_528',
     ];
 
+    /**
+     * Nehmotný majetek pořízený od tohoto dne zákon neodpisuje (zrušení § 32a zákonem
+     * č. 609/2020 Sb.); výdajem jsou jeho účetní odpisy podle § 24 odst. 2 písm. v) ZDP.
+     */
+    public const INTANGIBLE_24V_FROM = '2021-01-01';
+
     public function __construct(
         private readonly Connection $db,
         private readonly AccountingPeriodRepository $periods,
@@ -45,7 +54,7 @@ final class DppoReturnDataProvider
         // Volitelná (autowired v produkci) — zdroj náhledů závěrkových operací pro projekci VH.
         // V unit testech nad SQLite se nepředává (null → projekce se přeskočí, ostatní podklady jedou).
         private readonly ?ClosingService $closing = null,
-        // § 23/3/a/12 — volitelná ze stejného důvodu: bez ní se návrh jen přeskočí
+        // § 23/3/a/11 — volitelná ze stejného důvodu: bez ní se návrh jen přeskočí
         // a ostatní podklady dojedou (unit testy nad SQLite ledger tabulku nemají).
         private readonly ?UnpaidLiabilityService $unpaidLiabilities = null,
         // § 23/7 — volitelná ze stejného důvodu jako předchozí dvě.
@@ -56,6 +65,8 @@ final class DppoReturnDataProvider
         // Nezaúčtované odpisy roku do projekce uzávěrky — volitelná ze stejného důvodu jako $closing.
         private readonly ?DepreciationPostingService $depreciationPreview = null,
         private readonly ?\MyInvoice\Service\Tax\Nonprofit\NonprofitDppoDataProvider $nonprofit = null,
+        // Zálohy nezapočtené na daň období (§ 38a odst. 1 ZDP), volitelná ze stejného důvodu.
+        private readonly ?PaidTaxAdvances $paidAdvances = null,
     ) {}
 
     /**
@@ -64,16 +75,17 @@ final class DppoReturnDataProvider
      *   chybí-li/je-li neplatný, použije se výchozí (první v `bank_accounts`)
      * @return array{
      *   period: array{id:int,starts_on:string,ends_on:string}|null,
-     *   vh: float, non_deductible_costs: float,
+     *   vh: float, non_deductible_costs: float, non_deductible_provision_release?: float,
      *   depreciation: array{tax:float,accounting:float},
-     *   depreciation_by_group: array{tangible:array<int,float>,intangible:float,unclassified:float},
+     *   depreciation_by_group: array{tangible:array<int,float>,intangible:float,intangible_from_2021:float,solar_30b:float,unclassified:float},
      *   related_party_country_flag: 'N'|'T'|'Z'|'A',
      *   related_party_appendix: list<array{name:string,country_iso2:string,ic:?string,issued_total:float,received_total:float}>,
      *   bank_account: array{account_number:?string,bank_code:?string,bank_name:?string,iban:?string}|null,
      *   bank_accounts: list<array{id:int,account_number:?string,bank_code:?string,bank_name:?string,iban:?string,is_default:int}>,
      *   disposal_nondeductible_residual: float,
      *   disposal_tax_increase: float, disposal_tax_decrease: float,
-     *   disposal_decrease_groups: array<string,float>,
+     *   non_deductible_groups: array<int|string,float>,
+     *   disposal_decrease_groups: array<string,float>, disposal_increase_groups: array<string,float>,
      *   disposals: list<array<string,mixed>>,
      *   securities_cost_excess: float,
      *   securities_sale: array<string,mixed>,
@@ -83,25 +95,35 @@ final class DppoReturnDataProvider
      *   warnings: list<string>
      * }
      */
-    public function gather(int $supplierId, int $year, array $inputs = []): array
+    public function gather(int $supplierId, int $year, array $inputs = [], ?\MyInvoice\Service\Tax\Nonprofit\NonprofitDppoInputProblems $problems = null, array $keepNegativeLines = []): array
     {
         $decree = (new AccountingDecreeService($this->db))->assertDppoSupported($supplierId, $year);
         $warnings = [];
         $bankAccounts = $this->bankAccounts($supplierId);
         $bankAccount = $this->pickBankAccount($bankAccounts, $inputs['bank_account_id'] ?? null, $warnings);
+        $advanceWarnings = $this->paidAdvances?->warnings($supplierId, 'po', $year) ?? [];
+        array_push($warnings, ...$advanceWarnings);
         if ($decree === '504') {
             if ($this->nonprofit === null) throw new TaxReturnException('nonprofit_dppo_provider_required', 'Výpočet504 vyžaduje úplný nativní zdroj podkladů.', 422);
-            return $this->nonprofit->gather($supplierId, $year, $inputs) + ['bank_accounts'=>$bankAccounts,'bank_account'=>$bankAccount];
+            $gathered = $this->nonprofit->gather($supplierId, $year, $inputs, problems: $problems, keepNegativeLines: $keepNegativeLines);
+            $gathered['warnings'] = [...(array) ($gathered['warnings'] ?? []), ...$advanceWarnings];
+            return $gathered + ['bank_accounts'=>$bankAccounts,'bank_account'=>$bankAccount,'legal_form'=>LossDeductionEligibility::legalForm($this->db->pdo(), $supplierId)];
         }
         $period = $this->periods->findByYear($supplierId, $year);
+        // Osobní společnost (v.o.s., k.s.): část základu daně se daní u společníků ({@see PartnershipTaxShare}).
+        $partnership = PartnershipTaxShare::forSupplier($this->db->pdo(), $supplierId);
         if ($period === null) {
             return [
                 'accounting_decree' => $decree,
+                'partnership' => $partnership,
+                'legal_form' => LossDeductionEligibility::legalForm($this->db->pdo(), $supplierId),
                 'period' => null,
                 'vh' => 0.0,
                 'non_deductible_costs' => 0.0,
+                'non_deductible_groups' => [],
                 'depreciation' => ['tax' => 0.0, 'accounting' => 0.0],
-                'depreciation_by_group' => ['tangible' => [], 'intangible' => 0.0, 'unclassified' => 0.0],
+                'depreciation_by_group' => ['tangible' => [], 'intangible' => 0.0, 'intangible_from_2021' => 0.0, 'solar_30b' => 0.0, 'unclassified' => 0.0],
+                'depreciation_warnings' => [],
                 'related_party_country_flag' => 'N',
                 'related_party_appendix' => [],
                 'bank_account' => $bankAccount,
@@ -110,14 +132,15 @@ final class DppoReturnDataProvider
                 'disposal_tax_increase' => 0.0,
                 'disposal_tax_decrease' => 0.0,
                 'disposal_decrease_groups' => [],
+                'disposal_increase_groups' => [],
                 'disposals' => [],
                 'securities_cost_excess' => 0.0,
                 'securities_sale' => SecuritiesSaleCostLimit::empty(),
-                'closing_projection' => (new ClosingProjectionCalculator())->project(0.0, []),
+                'closing_projection' => (new ClosingProjectionCalculator())->project(0.0, []) + ['warnings' => []],
                 'legal_provisions' => LegalProvisionLedgerService::empty(),
                 'suggestions' => ['addbacks' => [], 'deductions' => []],
                 'warnings' => array_merge($warnings, [
-                    'Pro rok ' . $year . ' neexistuje účetní období — podklady z deníku nejsou k dispozici. Zkontrolujte, že je zapnuté podvojné účetnictví a účetní období založené.',
+                    'Pro rok ' . FiscalPeriodKey::label($year) . ' neexistuje účetní období — podklady z deníku nejsou k dispozici. Zkontrolujte, že je zapnuté podvojné účetnictví a účetní období založené.',
                 ]),
             ];
         }
@@ -126,12 +149,21 @@ final class DppoReturnDataProvider
         $endsOn = (string) $period['ends_on'];
 
         $vh = $this->profitBeforeTax($supplierId, $startsOn, $endsOn);
-        $nonDeductible = $this->nonDeductibleCosts($supplierId, $startsOn, $endsOn);
-        $dep = $this->depreciation($supplierId, $year);
-        $depByGroup = $this->depreciationByGroup($supplierId, $year);
+        // Rozpuštění účetních rezerv a OP nad jejich tvorbou nesnižuje ř. 40, jde na ř. 112.
+        $provisionReleases = $this->nonDeductibleCostsService->provisionReleasesByGroup($supplierId, $startsOn, $endsOn);
+        $provisionRelease = round(array_sum($provisionReleases), 2);
+        $nonDeductibleGroups = $this->nonDeductibleCostsService->byGroup($supplierId, $startsOn, $endsOn);
+        foreach ($provisionReleases as $group => $release) {
+            $nonDeductibleGroups[$group] = round(($nonDeductibleGroups[$group] ?? 0.0) + $release, 2);
+        }
+        $nonDeductible = round(array_sum($nonDeductibleGroups), 2);
+        $booked = (new BookedAccountingDepreciation($this->db))->forPeriod($supplierId, $year, $startsOn, $endsOn);
+        $dep = $this->depreciation($supplierId, $year, $booked);
+        $depWarnings = BookedAccountingDepreciation::warnings($booked);
+        $depByGroup = $this->depreciationByGroup($supplierId, $year, $booked['tax_taken_over_by_group']);
         $relatedPartyFlag = $this->relatedPartyCountryFlag($supplierId, $startsOn, $endsOn);
         $relatedPartyAppendix = $this->relatedPartyAppendix($supplierId, $startsOn, $endsOn);
-        [$disposalIncrease, $disposalDecrease, $disposals, $disposalWarnings, $disposalDecreaseGroups] = $this->disposalResiduals($supplierId, $startsOn, $endsOn);
+        [$disposalIncrease, $disposalDecrease, $disposals, $disposalWarnings, $disposalDecreaseGroups, $disposalIncreaseGroups] = $this->disposalResiduals($supplierId, $startsOn, $endsOn);
         $securities = (new SecuritiesSaleCostLimit($this->db))->forPeriod($supplierId, $startsOn, $endsOn);
         [$securitiesSuggestion, $securitiesWarnings] = $this->securitiesSaleReview($securities);
         $projection = $this->closingProjection($supplierId, $period, $vh);
@@ -144,7 +176,7 @@ final class DppoReturnDataProvider
         $suggestions = [
             'addbacks' => array_merge($this->addbackSuggestions($supplierId, $startsOn, $endsOn), $securitiesSuggestion),
             'deductions' => $this->deductionSuggestions($supplierId, $startsOn, $endsOn),
-            // § 23/3/a/12 — dluhy po 30 měsících. Systém je NEPŘIPOČÍTÁVÁ sám: bod 12 má
+            // § 23/3/a/11 — dluhy po 30 měsících. Systém je NEPŘIPOČÍTÁVÁ sám: bod 11 má
             // výjimky, které z účetních dat rozpoznat nelze (nedaňový titul, insolvence,
             // sankce, úvěry). Automatika by nadhodnotila základ — stejná chyba jako
             // dnešní podhodnocení, jen opačným směrem.
@@ -159,6 +191,8 @@ final class DppoReturnDataProvider
 
         return [
             'accounting_decree' => $decree,
+            'partnership' => $partnership,
+            'legal_form' => LossDeductionEligibility::legalForm($this->db->pdo(), $supplierId),
             'period' => [
                 'id' => (int) $period['id'],
                 'starts_on' => $startsOn,
@@ -171,8 +205,14 @@ final class DppoReturnDataProvider
             ],
             'vh' => $vh,
             'non_deductible_costs' => $nonDeductible,
+            // Rozpad ř. 40 podle účtových skupin pro tabulku A přílohy č. 1 ({@see DppoNonDeductibleTable}).
+            'non_deductible_groups' => $nonDeductibleGroups,
+            'non_deductible_provision_release' => $provisionRelease,
+            'stock_recovery_items' => $this->nonDeductibleCostsService->stockRecoveryAdjustments($supplierId, $startsOn, $endsOn),
             'depreciation' => $dep,
             'depreciation_by_group' => $depByGroup,
+            // Upozornění k rozdílu odpisů zvlášť (jsou i ve `warnings`) pro odhad do konce roku.
+            'depreciation_warnings' => $depWarnings,
             'related_party_country_flag' => $relatedPartyFlag,
             'related_party_appendix' => $relatedPartyAppendix,
             'bank_account' => $bankAccount,
@@ -181,6 +221,7 @@ final class DppoReturnDataProvider
             'disposal_tax_increase' => $disposalIncrease,
             'disposal_tax_decrease' => $disposalDecrease,
             'disposal_decrease_groups' => $disposalDecreaseGroups,
+            'disposal_increase_groups' => $disposalIncreaseGroups,
             'disposals' => $disposals,
             // § 24 odst. 2 písm. w) — převis nabývací ceny prodaných podílů nad příjmy
             // z prodeje, automaticky na ř. 40 ({@see SecuritiesSaleCostLimit}).
@@ -189,7 +230,7 @@ final class DppoReturnDataProvider
             'closing_projection' => $projection,
             'legal_provisions' => $legalProvisions,
             'suggestions' => $suggestions,
-            'warnings' => array_merge($warnings, $disposalWarnings, $securitiesWarnings),
+            'warnings' => array_merge($warnings, $depWarnings, $disposalWarnings, $securitiesWarnings),
         ];
     }
 
@@ -209,64 +250,79 @@ final class DppoReturnDataProvider
     {
         $calc = new ClosingProjectionCalculator();
         if ($this->closing === null) {
-            return $calc->project($vhPosted, []);
+            return $calc->project($vhPosted, []) + ['warnings' => []];
         }
         $periodId = (int) $period['id'];
         $endsOn = (string) $period['ends_on'];
         $sources = [];
+        $warnings = [];
+        // Každý náhled izolovaně: chyba jednoho kroku (např. chybí kontace) nesmí shodit náhled,
+        // ale nesmí ani tiše zmizet z projektovaného VH a daně. Vynechaný krok se zaloguje
+        // a vrátí v `warnings`, aby náhled hlásil neúplnou projekci.
+        $read = static function (string $source, callable $preview) use (&$warnings, $supplierId): void {
+            try {
+                $preview();
+            } catch (\Throwable $e) {
+                if (TransactionFailure::aborted($e)) {
+                    throw $e;
+                }
+                error_log(sprintf('DPPO projekce uzávěrky (firma %d): krok %s vynechán: %s: %s', $supplierId, $source, $e::class, $e->getMessage()));
+                $warnings[] = ['source' => $source, 'reason' => property_exists($e, 'errorCode') && trim($e->getMessage()) !== ''
+                    ? mb_substr(trim($e->getMessage()), 0, 300)
+                    : 'Náhled kroku selhal, podrobnosti jsou v logu serveru.'];
+            }
+        };
         // Odpisy a zásoby jen v neuzavřeném roce: uzavřený rok je má zaúčtované (nebo krok
         // vědomě přeskočený) a jeho náhled se nesmí měnit.
         $open = !AccountingPeriodStatus::isClosed((string) ($period['status'] ?? ''));
-        try {
-            if ($open && $this->depreciationPreview !== null) {
+        if ($open && $this->depreciationPreview !== null) {
+            $read('depreciation', function () use (&$sources, $supplierId, $period): void {
                 $sources['depreciation'] = $this->depreciationPreview->previewYear($supplierId, (int) $period['fiscal_year']);
-            }
-        } catch (\Throwable) {
+            });
         }
-        try {
-            // Zásoby způsobem B: jen dokud není uzávěrkový slot zaúčtovaný (pak je ve vh_posted).
-            $stock = $open ? $this->closing->stockValuationProjection($supplierId, $periodId) : null;
-            if ($stock !== null && $stock['applicable'] && !$stock['posted']) {
-                $sources['stock'] = $stock;
-            }
-        } catch (\Throwable) {
+        if ($open) {
+            $read('stock', function () use (&$sources, $supplierId, $periodId): void {
+                // Zásoby způsobem B: jen dokud není uzávěrkový slot zaúčtovaný (pak je ve vh_posted).
+                $stock = $this->closing->stockValuationProjection($supplierId, $periodId);
+                if ($stock['applicable'] && !$stock['posted']) {
+                    $sources['stock'] = $stock;
+                }
+            });
         }
-        // Každý náhled izolovaně — chyba jednoho kroku (např. chybí kontace) nesmí shodit náhled.
-        try {
+        $read('small_asset', function () use (&$sources, $supplierId, $periodId): void {
             $sources['small_asset'] = $this->closing->smallAssetAccrualPreview($supplierId, $periodId);
-        } catch (\Throwable) {
-        }
-        try {
+        });
+        $read('prepaid', function () use (&$sources, $supplierId, $periodId): void {
             $sources['prepaid'] = $this->closing->prepaidExpenseAccrualPreview($supplierId, $periodId);
-        } catch (\Throwable) {
-        }
-        try {
+        });
+        $read('deferred_revenue', function () use (&$sources, $supplierId, $periodId): void {
             $sources['deferred_revenue'] = $this->closing->deferredRevenueAccrualPreview($supplierId, $periodId);
-        } catch (\Throwable) {
-        }
-        try {
+        });
+        $read('fx', function () use (&$sources, $supplierId, $periodId, $endsOn): void {
             // fx jen když ještě NENÍ zaúčtováno k rozvahovému dni (jinak už je ve vh_posted).
             if (!$this->hasPostedFxRevaluation($supplierId, $endsOn)) {
                 $sources['fx'] = $this->closing->fxPreview($supplierId, $periodId);
             }
-        } catch (\Throwable) {
-        }
-        try {
+        });
+        $read('provisions', function () use (&$sources, $supplierId, $periodId): void {
             $sources['provisions'] = $this->closing->provisionsPreview($supplierId, $periodId);
-        } catch (\Throwable) {
-        }
-        try {
+        });
+        $read('estimates', function () use (&$sources, $supplierId, $periodId): void {
             $sources['estimates'] = $this->closing->estimatesSuggest($supplierId, $periodId);
-        } catch (\Throwable) {
+        });
+        // Agenda Časové rozlišení: jen v neuzavřeném roce, uzavřený má rozpuštění v deníku.
+        if ($open) {
+            $read('accrual_agenda', function () use (&$sources, $supplierId, $periodId): void {
+                $sources['accrual_agenda'] = $this->closing->accrualAgendaProjection($supplierId, $periodId);
+            });
         }
-        try {
+        $read('prior_release', function () use (&$sources, $supplierId, $periodId): void {
             $rel = $this->closing->priorDeferralReleaseProjection($supplierId, $periodId);
             if (($rel['applicable'] ?? false) === true) {
                 $sources['prior_release'] = $rel;
             }
-        } catch (\Throwable) {
-        }
-        return $calc->project($vhPosted, $sources);
+        });
+        return $calc->project($vhPosted, $sources) + ['warnings' => $warnings];
     }
 
     /** Je k rozvahovému dni zaúčtované přecenění kurzových rozdílů (aby se fx neprojektovalo dvakrát)? */
@@ -295,9 +351,12 @@ final class DppoReturnDataProvider
         $prefixes = array_keys(self::LIKELY_NONDEDUCTIBLE);
         $likeSql = implode(' OR ', array_fill(0, count($prefixes), 'a.account_code LIKE ?'));
         $params = array_merge([$supplierId, $startsOn, $endsOn, ClosingSourceId::STOCK_SLOT_BASE], array_map(static fn (string $p): string => $p . '%', $prefixes));
+        $stockScope = $this->nonDeductibleCostsService->excludeStockAddbackSuggestions();
+        $stockOffset = $this->nonDeductibleCostsService->stockAddbackSuggestionOffset();
         $stmt = $this->db->pdo()->prepare(
-            "WITH RECURSIVE " . JournalTaxOrigin::cte($supplierId) . " SELECT a.account_code, a.name, a.tax_deductibility,
-                    COALESCE(SUM(CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END), 0) AS turnover
+            "WITH RECURSIVE " . JournalTaxOrigin::cte($supplierId) . ", per_entry AS (
+                SELECT a.account_code,a.name,a.tax_deductibility,
+                    SUM(CASE WHEN l.side='debit' THEN l.signed_amount ELSE -l.signed_amount END) - ($stockOffset) AS turnover
                FROM journal_entry_lines l
                JOIN journal_entries e   ON e.id = l.entry_id
                " . JournalTaxOrigin::join() . "
@@ -306,9 +365,10 @@ final class DppoReturnDataProvider
                 AND e.entry_date BETWEEN ? AND ?
                 AND " . JournalTaxOrigin::includedSql() . "
                 AND a.account_type = 'expense'
-                AND (" . $likeSql . ")
-              GROUP BY a.account_code, a.name, a.tax_deductibility
-              ORDER BY turnover DESC"
+                AND (" . $likeSql . "){$stockScope}
+              GROUP BY e.id,e.supplier_id,e.source_type,e.reversed_by,a.account_code,a.name,a.tax_deductibility
+            ) SELECT account_code,name,tax_deductibility,SUM(turnover) AS turnover FROM per_entry
+                GROUP BY account_code,name,tax_deductibility ORDER BY turnover DESC"
         );
         $stmt->execute($params);
         $groups = [];
@@ -384,7 +444,7 @@ final class DppoReturnDataProvider
      * @return list<array{key:string,account_code:string,amount:float,hint_key:string}>
      */
     /**
-     * FEATURE — návrh připočtení neuhrazených dluhů po 30 měsících (§ 23/3/a/12) a jejich
+     * FEATURE — návrh připočtení neuhrazených dluhů po 30 měsících (§ 23/3/a/11) a jejich
      * snížení po úhradě (§ 23/3/c/6). Bez služby (unit testy bez ledger tabulky) vrací
      * prázdný návrh, aby ostatní podklady dojely.
      *
@@ -493,71 +553,88 @@ final class DppoReturnDataProvider
      */
     private function profitBeforeTax(int $supplierId, string $startsOn, string $endsOn): float
     {
-        $stmt = $this->db->pdo()->prepare(
-            "WITH RECURSIVE " . JournalTaxOrigin::cte($supplierId) . " SELECT COALESCE(SUM(CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END), 0) AS vh
-               FROM journal_entry_lines l
-               JOIN journal_entries e   ON e.id = l.entry_id
-               " . JournalTaxOrigin::join() . "
-               JOIN chart_of_accounts a ON a.id = l.account_id
-              WHERE l.supplier_id = ? AND e.posted_at IS NOT NULL
-                AND e.entry_date BETWEEN ? AND ?
-                AND " . JournalTaxOrigin::includedSql() . "
-                AND a.account_type IN ('revenue','expense')
-                AND a.account_code NOT LIKE '59%'"
-        );
-        $stmt->execute([$supplierId, $startsOn, $endsOn, ClosingSourceId::STOCK_SLOT_BASE]);
-        return round((float) $stmt->fetchColumn(), 2);
+        return (new DppoBooksFingerprint($this->db))->profitBeforeTax($supplierId, $startsOn, $endsOn);
     }
 
     /**
-     * Σ nákladů na účtech s tax_deductibility='non_deductible' (§25 ZDP). Vylučuje
-     * uzávěrkové zápisy (jinak by převod nákladů na 710 sumu vynuloval) i 59x (daň
-     * z příjmů je z VH vyloučena, přidávat ji do ř.40 by ji do základu započetlo dvakrát).
-     */
-    private function nonDeductibleCosts(int $supplierId, string $startsOn, string $endsOn): float
-    {
-        return $this->nonDeductibleCostsService->sum($supplierId, $startsOn, $endsOn);
-    }
-
-    /**
-     * Uplatněné DAŇOVÉ odpisy za rok rozpadlé podle přílohy č. 1 II. oddílu, tabulka B:
-     * hmotný majetek po odpisové skupině (assets.tax_group 1-6, karty §26-33) a nehmotný
-     * majetek zvlášť (assets.kind='intangible', §32a). `unclassified` = daňové odpisy
-     * hmotného majetku bez vyplněné odpisové skupiny na kartě — do tabulky B se promítnout
-     * nedají, builder z toho udělá varování místo tichého vynechání.
+     * Uplatněné DAŇOVÉ odpisy za rok rozpadlé podle přílohy č. 1 II. oddílu, tabulka B
+     * (řádek karty určuje {@see tableBRow()}). `unclassified` = daňové odpisy hmotného
+     * majetku bez odpisové skupiny na kartě — do tabulky B se promítnout nedají, builder
+     * z toho udělá varování místo tichého vynechání.
      *
-     * @return array{tangible: array<int,float>, intangible: float, unclassified: float}
+     * @param array{tangible:array<int,float>,intangible:float,intangible_from_2021?:float,solar_30b?:float,unclassified:float} $takenOver daňové
+     *   odpisy převzatých měsíců karet „daňový = účetní" ({@see BookedAccountingDepreciation})
+     * @return array{tangible: array<int,float>, intangible: float, intangible_from_2021: float, solar_30b: float, unclassified: float}
      */
-    private function depreciationByGroup(int $supplierId, int $fiscalYear): array
+    private function depreciationByGroup(int $supplierId, int $fiscalYear, array $takenOver): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT a.kind, a.tax_group, COALESCE(SUM(de.amount), 0) AS total
+            'SELECT a.kind, a.tax_group, a.tax_method, a.is_solar_30b, a.acquisition_date, a.put_into_use_date,
+                    COALESCE(SUM(de.amount), 0) AS total
                FROM depreciation_entries de
                JOIN assets a ON a.id = de.asset_id
               WHERE de.supplier_id = ? AND de.kind = \'tax\' AND de.fiscal_year = ?
-              GROUP BY a.kind, a.tax_group'
+              GROUP BY a.id, a.kind, a.tax_group, a.tax_method, a.is_solar_30b, a.acquisition_date, a.put_into_use_date'
         );
         $stmt->execute([$supplierId, $fiscalYear]);
-        $tangible = [];
-        $intangible = 0.0;
-        $unclassified = 0.0;
+        $out = [
+            'tangible' => $takenOver['tangible'],
+            'intangible' => (float) $takenOver['intangible'],
+            'intangible_from_2021' => (float) ($takenOver['intangible_from_2021'] ?? 0.0),
+            'solar_30b' => (float) ($takenOver['solar_30b'] ?? 0.0),
+            'unclassified' => (float) $takenOver['unclassified'],
+        ];
         foreach ($stmt->fetchAll() as $row) {
             $amount = round((float) $row['total'], 2);
-            if ($amount === 0.0) {
-                continue;
-            }
-            if ((string) $row['kind'] === 'intangible') {
-                $intangible = round($intangible + $amount, 2);
-                continue;
-            }
-            $group = $row['tax_group'] !== null ? (int) $row['tax_group'] : null;
-            if ($group !== null && $group >= 1 && $group <= 6) {
-                $tangible[$group] = round(($tangible[$group] ?? 0.0) + $amount, 2);
-            } else {
-                $unclassified = round($unclassified + $amount, 2);
+            if ($amount !== 0.0) {
+                self::addToTableB($out, $row, $amount);
             }
         }
-        return ['tangible' => $tangible, 'intangible' => $intangible, 'unclassified' => $unclassified];
+        return $out;
+    }
+
+    /**
+     * Řádek tabulky B přílohy č. 1 II. oddílu DPPO, na který patří daňový odpis karty
+     * (pokyny k tiskopisu, „K tabulce B"):
+     *   - hmotný majetek na řádku své odpisové skupiny 1–6 (`int`), včetně mimořádných
+     *     odpisů § 30a (skupina 1 nebo 2; karta bez skupiny je ve 2. skupině, kam patří
+     *     bezemisní silniční vozidla);
+     *   - fotovoltaika odpisovaná podle § 30b na ř. 9 (`solar_30b`);
+     *   - nehmotný majetek pořízený před rokem 2021 na ř. 10 (§ 32a, `intangible`), od roku
+     *     2021 na ř. 12 (účetní odpisy podle § 24/2/v, `intangible_from_2021`);
+     *   - hmotný majetek bez skupiny `unclassified`.
+     * Jediné místo pravidla pro odpisy z řádků odpisů i z převzatých měsíců karet.
+     *
+     * @param array<string,mixed> $card kind, tax_group, tax_method, is_solar_30b, acquisition_date, put_into_use_date
+     */
+    public static function tableBRow(array $card): int|string
+    {
+        if ((string) ($card['kind'] ?? '') === 'intangible') {
+            $acquired = (string) ($card['acquisition_date'] ?? $card['put_into_use_date'] ?? '');
+            return $acquired !== '' && $acquired >= self::INTANGIBLE_24V_FROM ? 'intangible_from_2021' : 'intangible';
+        }
+        if (!empty($card['is_solar_30b'])) {
+            return 'solar_30b';
+        }
+        $group = ($card['tax_group'] ?? null) !== null ? (int) $card['tax_group'] : null;
+        if ($group === null && (string) ($card['tax_method'] ?? '') === 'extraordinary') {
+            $group = 2;
+        }
+        return $group !== null && $group >= 1 && $group <= 6 ? $group : 'unclassified';
+    }
+
+    /**
+     * @param array{tangible:array<int,float>,intangible:float,intangible_from_2021:float,solar_30b:float,unclassified:float} $byGroup
+     * @param array<string,mixed> $card
+     */
+    public static function addToTableB(array &$byGroup, array $card, float $amount): void
+    {
+        $row = self::tableBRow($card);
+        if (is_int($row)) {
+            $byGroup['tangible'][$row] = round(($byGroup['tangible'][$row] ?? 0.0) + $amount, 2);
+            return;
+        }
+        $byGroup[$row] = round(($byGroup[$row] ?? 0.0) + $amount, 2);
     }
 
     /**
@@ -731,24 +808,26 @@ final class DppoReturnDataProvider
         return $accounts[0];
     }
 
-    /** @return array{tax:float,accounting:float} */
-    private function depreciation(int $supplierId, int $fiscalYear): array
+    /**
+     * Daňové odpisy roku z karet majetku (řádky `depreciation_entries` a u karet „daňový =
+     * účetní" převzaté měsíce roku), účetní odpisy karet tak, jak jsou v knihách, i převzaté
+     * z deníku původního programu ({@see BookedAccountingDepreciation}).
+     *
+     * @param array{total:float,tax_taken_over:float} $booked
+     * @return array{tax:float,accounting:float}
+     */
+    private function depreciation(int $supplierId, int $fiscalYear, array $booked): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT kind, COALESCE(SUM(amount), 0) AS total
+            "SELECT COALESCE(SUM(amount), 0)
                FROM depreciation_entries
-              WHERE supplier_id = ? AND fiscal_year = ?
-              GROUP BY kind'
+              WHERE supplier_id = ? AND fiscal_year = ? AND kind = 'tax'"
         );
         $stmt->execute([$supplierId, $fiscalYear]);
-        $sums = ['tax' => 0.0, 'accounting' => 0.0];
-        foreach ($stmt->fetchAll() as $row) {
-            $kind = (string) $row['kind'];
-            if (isset($sums[$kind])) {
-                $sums[$kind] = round((float) $row['total'], 2);
-            }
-        }
-        return $sums;
+        return [
+            'tax' => round((float) $stmt->fetchColumn() + $booked['tax_taken_over'], 2),
+            'accounting' => $booked['total'],
+        ];
     }
 
     /**
@@ -763,9 +842,10 @@ final class DppoReturnDataProvider
      * a můstek se u ní nedopočítá (varování, ne fiktivní odpočet).
      *
      * Pátý prvek rozděluje snížení (ř. 160) podle účtové skupiny nákladu vyřazení —
-     * zvláštní příloha k ř. 160 ho podle pokynů vyžaduje.
+     * zvláštní příloha k ř. 160 ho podle pokynů vyžaduje. Šestý stejně rozděluje zvýšení
+     * (ř. 40) pro tabulku A.
      *
-     * @return array{0:float,1:float,2:list<array<string,mixed>>,3:list<string>,4:array<string,float>}
+     * @return array{0:float,1:float,2:list<array<string,mixed>>,3:list<string>,4:array<string,float>,5:array<string,float>}
      */
     private function disposalResiduals(int $supplierId, string $startsOn, string $endsOn): array
     {
@@ -774,6 +854,7 @@ final class DppoReturnDataProvider
         $increase = 0.0;
         $decrease = 0.0;
         $decreaseGroups = [];
+        $increaseGroups = [];
         $disposals = [];
         $warnings = $residuals['warnings'];
         $hasLimited = false;
@@ -789,6 +870,9 @@ final class DppoReturnDataProvider
                 $taxDecrease = max(0.0, round($taxResidual - $bookResidual, 2));
                 $increase += $taxIncrease;
                 $decrease += $taxDecrease;
+                if ($taxIncrease > 0.0) {
+                    $increaseGroups[$row['expense_group']] = round(($increaseGroups[$row['expense_group']] ?? 0.0) + $taxIncrease, 2);
+                }
                 if ($taxDecrease > 0.0) {
                     $decreaseGroups[$row['expense_group']] = round(($decreaseGroups[$row['expense_group']] ?? 0.0) + $taxDecrease, 2);
                 }
@@ -820,6 +904,6 @@ final class DppoReturnDataProvider
                 . '(nebo při živelní pohromě dle §24/2/l ZDP) uplatněte ruční snižující položkou §23.';
         }
 
-        return [round($increase, 2), round($decrease, 2), $disposals, $warnings, $decreaseGroups];
+        return [round($increase, 2), round($decrease, 2), $disposals, $warnings, $decreaseGroups, $increaseGroups];
     }
 }

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting\Reports;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
+use MyInvoice\Support\Sql\PurchaseCostSql;
 use PDO;
 
 /**
@@ -193,8 +195,8 @@ final class ProjectProfitService
     {
         $isVatPayer = $this->isVatPayer($supplierId);
         $amount = static fn (string $alias): string => $isVatPayer
-            ? "{$alias}.total_without_vat * COALESCE({$alias}.exchange_rate, 1)"
-            : "{$alias}.total_with_vat * COALESCE({$alias}.exchange_rate, 1)";
+            ? IssuedCzkAmounts::netSql($alias, "{$alias}.total_without_vat * COALESCE({$alias}.exchange_rate, 1)")
+            : IssuedCzkAmounts::grossSql($alias, "{$alias}.total_with_vat * COALESCE({$alias}.exchange_rate, 1)");
 
         $out = [];
         $add = static function (array $rows, string $bucket) use (&$out): void {
@@ -220,15 +222,19 @@ final class ProjectProfitService
         $add($stmt->fetchAll(PDO::FETCH_ASSOC), 'revenue');
 
         // Náklad — přijaté faktury. Zálohové doklady se vynechávají: konečná faktura
-        // je vyúčtuje, takže by se náklad akce započítal dvakrát.
+        // je vyúčtuje, takže by se náklad akce započítal dvakrát. Daňový doklad k platbě
+        // (DDKP) nákladem není nikdy, náklad nese konečná faktura bez odpočtu zálohy
+        // ({@see PurchaseCostSql}), stejně jako v ostatních přehledech nákladů.
         [$dateWhere, $dateParams] = self::dateClause('COALESCE(pi.tax_date, pi.issue_date)', $from, $to);
         $projWhere = $projectId !== null ? ' AND pi.project_id = ?' : '';
+        $cost = PurchaseCostSql::cost('pi', $isVatPayer) . " * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1)";
         $stmt = $this->db->pdo()->prepare(
-            'SELECT pi.project_id, SUM(' . $amount('pi') . ') AS total
-               FROM purchase_invoices pi
+            'SELECT pi.project_id, SUM(' . $cost . ') AS total
+               FROM purchase_invoices pi' . PurchaseCostSql::deductionJoin('pi', $supplierId) . '
+          LEFT JOIN currencies cur ON cur.id = pi.currency_id
               WHERE pi.supplier_id = ? AND pi.project_id IS NOT NULL
                 AND pi.status <> \'cancelled\'
-                AND pi.document_kind <> \'advance\''
+                AND pi.document_kind NOT IN (\'advance\', \'tax_document\')'
             . $projWhere . $dateWhere . ' GROUP BY pi.project_id'
         );
         $stmt->execute(array_merge([$supplierId], $projectId !== null ? [$projectId] : [], $dateParams));
@@ -236,10 +242,11 @@ final class ProjectProfitService
 
         // Pokladna — jen přímý prodej/nákup. Úhrady faktur a převody hotovosti do
         // hospodářského výsledku akce nepatří (fakturu už započetla větev výš).
+        // `total_amount` je v Kč i u valutové pokladny, kurzem se nenásobí.
         [$dateWhere, $dateParams] = self::dateClause('COALESCE(cd.tax_date, cd.issue_date)', $from, $to);
         $projWhere = $projectId !== null ? ' AND cd.project_id = ?' : '';
         $stmt = $this->db->pdo()->prepare(
-            'SELECT cd.project_id, cd.purpose, SUM(cd.total_amount * COALESCE(cd.fx_rate, 1)) AS total
+            'SELECT cd.project_id, cd.purpose, SUM(cd.total_amount) AS total
                FROM cash_documents cd
               WHERE cd.supplier_id = ? AND cd.project_id IS NOT NULL
                 AND cd.status = \'posted\'
@@ -316,6 +323,7 @@ final class ProjectProfitService
         $stmt = $pdo->prepare(
             'SELECT i.id, i.varsymbol AS number, COALESCE(i.tax_date, i.issue_date) AS doc_date,
                     i.total_without_vat, i.total_with_vat, i.exchange_rate, i.status, i.booked_at,
+                    i.import_total_without_vat_czk, i.import_total_with_vat_czk,
                     cur.code AS currency, c.company_name AS partner_name
                FROM invoices i
                JOIN currencies cur ON cur.id = i.currency_id
@@ -330,7 +338,7 @@ final class ProjectProfitService
 
         [$dateWhere, $dateParams] = self::dateClause('COALESCE(pi.tax_date, pi.issue_date)', $from, $to);
         $stmt = $pdo->prepare(
-            'SELECT pi.id, pi.vendor_invoice_number AS number, COALESCE(pi.tax_date, pi.issue_date) AS doc_date,
+            'SELECT pi.id, COALESCE(NULLIF(pi.varsymbol, \'\'), pi.vendor_invoice_number) AS number, COALESCE(pi.tax_date, pi.issue_date) AS doc_date,
                     pi.total_without_vat, pi.total_with_vat, pi.exchange_rate, pi.status, pi.booked_at,
                     cur.code AS currency, c.company_name AS partner_name
                FROM purchase_invoices pi
@@ -347,7 +355,7 @@ final class ProjectProfitService
         [$dateWhere, $dateParams] = self::dateClause('COALESCE(cd.tax_date, cd.issue_date)', $from, $to);
         $stmt = $pdo->prepare(
             'SELECT cd.id, cd.doc_number AS number, COALESCE(cd.tax_date, cd.issue_date) AS doc_date,
-                    cd.total_amount, cd.fx_rate, cd.currency_code AS currency, cd.status,
+                    cd.total_amount, cd.amount_foreign, cd.currency_code AS currency, cd.status,
                     cd.doc_type, cd.purpose, cd.partner_name, cd.description
                FROM cash_documents cd
               WHERE cd.supplier_id = ? AND cd.project_id = ? AND cd.status <> \'reversed\''
@@ -363,8 +371,8 @@ final class ProjectProfitService
                 'doc_date'     => $r['doc_date'],
                 'partner_name' => $r['partner_name'],
                 'currency'     => $r['currency'],
-                'amount'       => round((float) $r['total_amount'], 2),
-                'amount_czk'   => round((float) $r['total_amount'] * (float) ($r['fx_rate'] ?: 1), 2),
+                'amount'       => round((float) ($r['amount_foreign'] ?? $r['total_amount']), 2),
+                'amount_czk'   => round((float) $r['total_amount'], 2),
                 'status'       => $r['status'],
                 'booked'       => $r['status'] === 'posted',
             ];
@@ -394,7 +402,9 @@ final class ProjectProfitService
             'partner_name' => $r['partner_name'],
             'currency'     => $r['currency'],
             'amount'       => round((float) $r['total_with_vat'], 2),
-            'amount_czk'   => round($base * $rate, 2),
+            'amount_czk'   => $kind === 'invoice'
+                ? ($isVatPayer ? IssuedCzkAmounts::net($r, $rate) : IssuedCzkAmounts::gross($r, $rate))
+                : round($base * $rate, 2),
             'status'       => $r['status'],
             'booked'       => $r['booked_at'] !== null,
         ];

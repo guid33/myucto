@@ -11,7 +11,10 @@ Kapitolu otevřete, když:
 - jste zavedli novou nákladovou analytiku nebo změnili účtový rozvrh,
 - potřebujete porovnat celkový výsledek s druhovou výsledovkou.
 
-Cesta: `Účetnictví → Výsledovka - účelová`. Výkaz je dostupný jen pro podvojné účetnictví.
+Cesta: `Účetnictví → Výsledovka - účelová`. Výkaz je dostupný pro podvojné účetnictví v **rámci 500**. V rámci 504
+účelová výsledovka není podporovaná (`statement_purpose_unsupported`);
+použijte [druhovou výsledovku](58_Vysledovka_druhova.md) s hlavní
+a hospodářskou činností.
 
 ## 59.2 Než začnete
 
@@ -36,11 +39,12 @@ Cesta: `Účetnictví → Výsledovka - účelová`. Výkaz je dostupný jen pro
 ## 59.4 Krok za krokem: sestavení a export výkazu
 
 1. Otevřete `Účetnictví → Výsledovka - účelová`.
-2. Vpravo nahoře vyberte fiskální rok a klikněte na **Načíst**. Výkaz se sestaví k dřívějšímu z posledního dne období a dneška, rozsah se zvolí automaticky podle kategorie účetní jednotky.
+2. Vpravo nahoře vyberte fiskální rok a klikněte na **Načíst**. Výkaz se u uzavřeného období sestaví k jeho poslednímu dni, u otevřeného k dřívějšímu z posledního dne období a dneška, rozsah se zvolí automaticky podle kategorie účetní jednotky.
 3. Zkontrolujte sloupce **Běžné období** a **Minulé období**.
-4. Pro průběžný výkaz klientovi můžete vedle výběru roku zaškrtnout **Průběžné časové rozlišení**; pravidla jsou stejná jako u druhové výsledovky ([§ 58.7.7](58_Vysledovka_druhova.md#5877-prubezne-casove-rozliseni)).
-5. Klikněte na **Export PDF** nebo **Export XLSX**. Export jde jen u sestaveného, úplně namapovaného výkazu.
-6. Chcete-li výsledek ověřit, porovnejte ho s [druhovou výsledovkou](58_Vysledovka_druhova.md). Celkový výsledek hospodaření musí být shodný, liší se jen členění provozních nákladů.
+4. Pro průběžný výkaz klientovi můžete vedle výběru roku zaškrtnout **Průběžné časové rozlišení a odpisy**; pravidla jsou stejná jako u druhové výsledovky ([§ 58.7.7](58_Vysledovka_druhova.md#5877-prubezne-casove-rozliseni-a-odpisy)). Firma se skladem účtovaným způsobem B tam má i **Průběžné ocenění zásob** ([§ 58.7.8](58_Vysledovka_druhova.md#5878-prubezne-oceneni-zasob)).
+5. V otevřeném roce je pod výkazem blok **Odhad do konce roku (nezaúčtováno)** s odhadem výsledku hospodaření a daně z příjmů ([§ 59.6.5](#5965-odhad-do-konce-roku-nezauctovano)).
+6. Klikněte na **Export PDF** nebo **Export XLSX**. Export jde jen u sestaveného, úplně namapovaného výkazu.
+7. Chcete-li výsledek ověřit, porovnejte ho s [druhovou výsledovkou](58_Vysledovka_druhova.md). Celkový výsledek hospodaření musí být shodný, liší se jen členění provozních nákladů.
 
 **Jak poznáte, že je hotovo:** Výkaz je sestavený, PDF a XLSX se stáhly a výsledek za období odpovídá druhové výsledovce.
 
@@ -54,6 +58,7 @@ Cesta: `Účetnictví → Výsledovka - účelová`. Výkaz je dostupný jen pro
 |---|---|---|
 | **Výkaz zatím nelze sestavit** | Nákladový účet s obratem nemá přiřazenou funkci | Přiřaďte funkci všem účtům v seznamu ([§ 59.3](#593-krok-za-krokem-prirazeni-nakladovych-uctu-k-funkcim)). |
 | Export PDF nebo XLSX nic nestáhne | Zpřístupní se až po úspěšném sestavení úplně namapovaného výkazu | Dokončete mapu funkcí. |
+| **Výkaz nezahrnuje pozdější zápisy.** | Výkaz je sestavený před koncem období a deník obsahuje zaúčtované zápisy s pozdějším datem | Klikněte na **Zobrazit k** a konci období. |
 | Rozdíl proti druhové výsledovce v celkovém výsledku | Obě varianty mají mít shodný výsledek | Zkontrolujte [Obratovou předvahu](56_Obratova_predvaha.md) a mapování výkazů. |
 | Nemohu změnit přiřazení | Chybí právo zápisu do účetnictví | Požádejte správce rolí. |
 | Nový nákladový účet se po zavedení analytiky vrátil do seznamu | Mapa pokrývá jen existující prefixy | Přiřaďte funkci nové analytice. |
@@ -140,19 +145,36 @@ liší se jen členěním provozních nákladů.
 ### 59.6.4 Rozsah, zobrazení a export
 
 Aktuální stránka nabízí výběr období. Datum sestavení ponechává prázdné, takže
-backend použije dřívější z posledního dne období a dneška; rozsah ponechává na
-**Automaticky** podle kategorie účetní jednotky. API podporuje i výslovné
-datum a plný/malý/mikro rozsah stejně jako druhový výkaz. Malý i mikro rozsah
-zobrazí nejvyšší úroveň.
+backend použije u uzavřeného období jeho poslední den, u otevřeného dřívější
+z posledního dne období a dneška. Má-li deník zaúčtované zápisy s pozdějším
+datem, nabídne hláška nad výkazem **Zobrazit k** konci období. Rozsah můžete určit automaticky podle kategorie účetní jednotky nebo vybrat ručně. Malý i mikro rozsah zobrazí nejvyšší úroveň.
+
+Když nelze kategorii určit kvůli nesouladu čistého obratu, zobrazí se po úspěšném sestavení plný náhled s upozorněním. Pro export zvolte rozsah ručně nebo [opravte výběr výnosů v obou členěních](58_Vysledovka_druhova.md#585-krok-za-krokem-vyber-radku-pro-cisty-obrat).
 
 Obrazovka ukazuje částky v Kč a běžné/minulé období. PDF a XLSX se zpřístupní
 až po úspěšném sestavení úplně namapovaného výkazu a přebírají stejné
-backendové datum a automatický rozsah jako zobrazení.
+datum a zvolený rozsah jako zobrazení.
 
 > [!TIP]
 > Při změně účtového rozvrhu nebo zavedení nové nákladové analytiky znovu
 > zkontrolujte seznam nepřiřazených účtů. Mapa je rozhodnutí účetní jednotky,
 > nikoli automatický odhad systému.
+
+### 59.6.5 Odhad do konce roku (nezaúčtováno)
+
+Pod sestaveným výkazem je stejný blok **Odhad do konce roku (nezaúčtováno)**
+jako u druhové výsledovky po účtech, se štítkem **Odhad, nezaúčtováno**. Nic
+z něj není v účetnictví: skládá zaúčtovaný výsledek k datu výkazu, zápisy
+zaúčtované po něm do konce období, nezaúčtované operace uzávěrky a odpisy
+podle plánu, odhad daně z příjmů a výsledek po zdanění. Řádky, zdroje
+a pravidla popisuje [§ 58.7.6.1](58_Vysledovka_druhova.md#58761-odhad-do-konce-roku-nezauctovano).
+Účelové členění na odhadu nic nemění, výsledek hospodaření je stejný jako
+u druhové výsledovky.
+
+Blok se ukáže jen u právnické osoby v roce, který není uzavřený a nemá
+zaúčtovanou daň z příjmů (591), a uživateli s právem na přiznání k dani
+z příjmů. **Export PDF** ho v takovém roce přidá pod výkaz se stejným
+označením (částky v celých tisících Kč jako výkaz); XLSX ho nemá.
 
 ## 59.7 Související kapitoly
 

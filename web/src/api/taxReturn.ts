@@ -16,6 +16,10 @@ export interface TaxReturnAmendment {
   new_tax: number
   last_known_tax: number
   tax_difference: number
+  /** Jen DPPO: změna daňové ztráty (IV. oddíl ř. 4 až 6). */
+  new_loss?: number
+  last_known_loss?: number
+  loss_difference?: number
   d_zjist: string
   reason: string
   warnings?: string[]
@@ -95,7 +99,26 @@ export interface AvailableVariant {
   submission_status: string | null
 }
 
+/** Uložený vstup přiznání 504, který zneplatnila pozdější změna jinde (`computed` je bez něj), nebo důvod, proč nejde sestavit příloha ztrát (`removal` je null). */
+export interface InvalidReturnInput {
+  kind: 'reduction' | 'donations' | 'loss_carryforward' | 'adjustment' | 'documented_line' | 'manual_items' | 'loss_register' | 'loss_period'
+  /** Pořadí úpravy nebo ID zdrojového řádku; u ostatních druhů prázdné. */
+  id: string
+  code: string
+  message: string
+  amount: number | null
+  limit: number | null
+  value: unknown
+  /** Částečné tělo `inputs`, které odstraní právě tuto hodnotu; null = opravuje se jinde (evidence ztrát). */
+  removal: Record<string, unknown> | null
+  /** Zápis nebo majetek, kterého se úprava či doložený řádek týká; null = neurčeno. */
+  source?: { document: string | null; date: string | null; account: string | null; asset: string | null } | null
+}
+
 export interface TaxReturnState {
+  /** Výpočet je předběžný kvůli položkám `invalid_inputs`. */
+  preliminary?: boolean
+  invalid_inputs?: InvalidReturnInput[]
   nonprofit_filing_proof_hash?: string
   return: {
     year: number
@@ -104,7 +127,8 @@ export interface TaxReturnState {
     variant_seq: number
     status: 'draft' | 'final'
     row_version: number
-    inputs: Record<string, unknown>
+    /** `inherited_from` = nové opravné nebo dodatečné převzalo údaje z uvedeného přiznání a nikdo je zatím neuložil. */
+    inputs: Record<string, unknown> & { inherited_from?: { variant: TaxReturnVariant; variant_seq: number } }
     last_submission_id: number | null
     updated_at: string | null
   }
@@ -113,13 +137,33 @@ export interface TaxReturnState {
   variant_seq: number
   available_variants: AvailableVariant[]
   last_known_tax_suggested: number | null
+  /** Poslední známá daňová ztráta DPPO (IV. oddíl ř. 4); u DPFO a bez předchozího přiznání null. */
+  last_known_loss_suggested?: number | null
+  /** Finalizované DPPO: odpovídá účetnictví období stavu při finalizaci? null = nelze posoudit. */
+  books_current?: boolean | null
+  /** Proč: otisk účetnictví, u přiznání bez otisku porovnání uloženého VH s VH z knih.
+   *  vh_differs_tax_same = VH se liší, zaokrouhlený základ i daň ale zůstávají. */
+  books_current_reason?: 'fingerprint_match' | 'fingerprint_mismatch' | 'vh_match' | 'vh_differs_tax_same' | 'vh_differs_tax_changed' | 'not_assessable' | null
+  /** U přiznání bez otisku: VH uložený v přiznání, VH z aktuálních knih a rozdíl. */
+  books_vh?: { stored: number; current: number; difference: number } | null
   computed: {
     lines: TaxReturnLine[]
     tax?: number
     balance_due?: number
     next_advances?: { regime: string; count: number; amount: number; total: number; note: string; filing_deadline?: string }
-    summary?: Record<string, number>
+    summary?: Record<string, number> & {
+      /** Osobní společnost: v.o.s. rozděluje celý základ společníkům, k.s. část komplementářům (ř. 201). */
+      partnership?: 'vos' | 'ks' | null
+    }
     amendment?: TaxReturnAmendment
+    /** Tabulka A přílohy č. 1 II. oddílu DPPO (rozpis ř. 40). */
+    table_a?: Array<{ name: string; amount: number }>
+    /** Tabulka I přílohy č. 1 II. oddílu DPPO (zápočet zahraniční daně). */
+    foreign_tax_credit?: {
+      full: number
+      unused: number
+      states: Array<{ country: string; tax: number; net: number; credit: number | null }>
+    }
     projection?: TaxReturnProjection | null
     warnings?: string[]
   }
@@ -189,14 +233,43 @@ export interface AdvanceOverrideInput {
   source?: 'fu_decision' | 'manual'
 }
 
+/** Rok, jehož předpisy se po změně rozhodnutí nepřepočítaly; zůstaly v původní výši. */
+export interface AdvanceRebuildFailure {
+  year: number
+  code: string
+  message: string
+}
+
+/** Výsledek přepočtu předpisů po změně nebo smazání rozhodnutí. */
+export interface AdvanceRebuildResult {
+  recalculated_years: number[]
+  failed_years: AdvanceRebuildFailure[]
+}
+
+/** Výsledek potvrzení nebo zrušení úhrady; `totals` jsou započtené zaplacené zálohy. */
+export interface AdvancePaymentResult {
+  schedules: AdvanceSchedule[]
+  totals: Record<AdvanceKind, number>
+  applied: AdvanceKind[]
+  skipped_existing: AdvanceKind[]
+  conflict: boolean
+  return_prefilled: boolean
+}
+
 // #46 — globální přehled: rozhodnutí FÚ napříč roky + předpis placení záloh napříč roky.
 export interface AdvanceOverridesOverview {
   overrides: AdvanceOverride[]
   schedules: AdvanceSchedule[]
 }
 
+/** Počet vygenerovaných předpisů podle druhu zálohy. */
+export type AdvanceGeneratedCounts = Record<AdvanceKind, number>
+
 export interface AdvanceMatchResult {
+  /** Jen platby nově spárované tímto voláním. */
   matched: number
+  /** Platby s nesouhlasící částkou, které server jen navrhuje; předpis zůstal nezaplacený. */
+  suggested: number
   /** Součty ze spárovaných bankovních plateb — návrh, ne nutně to, co je v přiznání. */
   totals: { tax: number; social: number; health: number }
   details: Array<{
@@ -209,10 +282,12 @@ export interface AdvanceMatchResult {
     transaction_id: number
     /** Nebyla nalezena transakce se shodnou částkou — spárováno jen dle VS a data (ověřit). */
     amount_mismatch: boolean
+    /** Jen návrh, platba se nespárovala. */
+    suggested: boolean
   }>
   /** Druhy, kde se návrh skutečně zapsal do přiznání (pole bylo prázdné). */
   applied: AdvanceKind[]
-  /** Druhy, kde v přiznání už byla ruční nenulová hodnota — NEpřepsáno, jen návrh v `totals`. */
+  /** Druhy se zaplacenou zálohou, která se nezapsala: v přiznání je ruční hodnota, nebo přiznání není rozpracované. */
   skipped_existing: AdvanceKind[]
   conflict: boolean
   return_prefilled: boolean
@@ -233,6 +308,9 @@ export interface ReconcileAmendment {
   kc_dppiv1: number | null
   kc_dppiv2: number | null
   kc_dppiv3: number | null
+  kc_dppiv4: number | null
+  kc_dppiv5: number | null
+  kc_dppiv6: number | null
   d_zjist: string
 }
 
@@ -265,6 +343,8 @@ export interface ReconcileResult {
   amendment: ReconcileAmendment
   extra: Record<string, ReconcileExtraLine>
   diff: ReconcileDiff
+  /** Tabulka B přílohy č. 1 II. oddílu (odpisy), řádky = čísla řádků tabulky. */
+  table_b?: ReconcileDiff
   warnings: string[]
   variant: TaxReturnVariant
   variant_seq: number
@@ -289,11 +369,24 @@ export interface FiledImportResult {
   input_mismatches: number
   notices: string[]
   blocked: string | null
+  /** Přiznání, u kterých je nejdřív potřeba převzetí zrušit, od nejnovějšího. */
+  conflicts?: FiledImportConflict[]
   status?: 'created' | 'replaced' | 'kept'
+}
+
+export interface FiledImportConflict {
+  year: number
+  variant: TaxReturnVariant
+  variant_seq: number
+  status: 'draft' | 'final'
+  row_version: number
+  /** Vstupy přiznání pocházejí z převzatého podání. */
+  filed: boolean
 }
 
 export interface InsuranceSummary {
   year: number
+  cssz_xml_available: boolean
   tax_base_7: number
   is_secondary: boolean
   social: InsuranceBranch
@@ -318,15 +411,80 @@ function vsQuery(variant?: TaxReturnVariant, seq?: number): string {
   return s ? `?${s}` : ''
 }
 
+/** Řádek karty Daňové ztráty (§ 34 ZDP). */
+export interface TaxLossRow {
+  origin_year: number
+  amount: number
+  applied: number
+  remaining: number
+  expires_year: number
+  applicable: boolean
+  /** Ručně zaevidovaná ztráta (bez přiznání v MyÚčtu) jde upravit a smazat. */
+  editable?: boolean
+  starts_on?: string | null
+  ends_on?: string | null
+  applied_opening?: number
+  applied_opening_year?: number | null
+}
+
+export interface TaxLossCard {
+  losses: TaxLossRow[]
+  available_total: number
+  suggested: number
+  carry_years: number
+}
+
+/** Ruční zaevidování ztráty z let před MyÚčtem (údaje z podaných přiznání). */
+export interface OpeningLossInput {
+  amount: number
+  applied_before: number
+  applied_until_year: number | null
+  starts_on: string | null
+  ends_on: string | null
+  reason: string
+}
+
 export const taxReturnApi = {
+  changeStatementPdf: (year: number, variant: TaxReturnVariant, seq: number, version: number, file: File | null) => {
+    const fd = new FormData()
+    fd.append('mode', file ? 'upload' : 'automatic')
+    fd.append('row_version', String(version))
+    if (file) fd.append('file', file, file.name)
+    return api.post<TaxReturnState>(`/tax-return/po/${year}/statement-pdf${vsQuery(variant, seq)}`, fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }).then(r => r.data)
+  },
+
+  statementPdfUrl: (year: number, variant: TaxReturnVariant, seq: number) => {
+    const params = new URLSearchParams(vsQuery(variant, seq))
+    supplierParam(params)
+    return `/api/tax-return/po/${year}/statement-pdf?${params.toString()}`
+  },
+
+  saveOpeningLoss: (type: TaxpayerType, year: number, originYear: number, body: OpeningLossInput) =>
+    api.put<{ tax_losses: TaxLossCard }>(`/tax-return/${type}/${year}/losses/${originYear}`, body).then(r => r.data.tax_losses),
+
+  deleteOpeningLoss: (type: TaxpayerType, year: number, originYear: number) =>
+    api.delete<{ tax_losses: TaxLossCard }>(`/tax-return/${type}/${year}/losses/${originYear}`).then(r => r.data.tax_losses),
+
   get: (type: TaxpayerType, year: number, variant?: TaxReturnVariant, seq?: number) =>
     api.get<TaxReturnState>(`/tax-return/${type}/${year}${vsQuery(variant, seq)}`).then(r => r.data),
+
+  deleteDraft: (type: TaxpayerType, year: number, rowVersion: number, variant: TaxReturnVariant, seq?: number) => {
+    const params = new URLSearchParams(vsQuery(variant, seq))
+    params.set('row_version', String(rowVersion))
+    return api.delete(`/tax-return/${type}/${year}?${params}`)
+  },
 
   saveInputs: (type: TaxpayerType, year: number, inputs: Record<string, unknown>, rowVersion: number, variant?: TaxReturnVariant, seq?: number) =>
     api.put<TaxReturnState>(`/tax-return/${type}/${year}/inputs${vsQuery(variant, seq)}`, { inputs, row_version: rowVersion }).then(r => r.data),
 
   finalize: (type: TaxpayerType, year: number, rowVersion: number, variant?: TaxReturnVariant, seq?: number, nonprofitFilingProofHash?: string) =>
     api.post<TaxReturnState>(`/tax-return/${type}/${year}/finalize${vsQuery(variant, seq)}`, { row_version: rowVersion, ...(nonprofitFilingProofHash ? { nonprofit_filing_proof_hash: nonprofitFilingProofHash } : {}) }).then(r => r.data),
+
+  // Předfinalizační kontrola znovu (po návratu na stránku se mohly změnit karty majetku a deník).
+  prefinalizeCheck: (type: TaxpayerType, year: number, variant?: TaxReturnVariant, seq?: number) =>
+    api.get<PreFinalizeCheckResult>(`/tax-return/${type}/${year}/prefinalize-check${vsQuery(variant, seq)}`).then(r => r.data),
 
   reopen: (type: TaxpayerType, year: number, rowVersion: number, variant?: TaxReturnVariant, seq?: number) =>
     api.post<TaxReturnState>(`/tax-return/${type}/${year}/reopen${vsQuery(variant, seq)}`, { row_version: rowVersion }).then(r => r.data),
@@ -382,14 +540,14 @@ export const taxReturnApi = {
     api.get<{ year: number; schedules: AdvanceSchedule[] }>(`/tax-return/${type}/${year}/advances`).then(r => r.data),
 
   generateAdvances: (type: TaxpayerType, year: number) =>
-    api.post<Record<string, number>>(`/tax-return/${type}/${year}/advances/generate`, {}).then(r => r.data),
+    api.post<AdvanceGeneratedCounts>(`/tax-return/${type}/${year}/advances/generate`, {}).then(r => r.data),
 
   matchAdvances: (type: TaxpayerType, year: number) =>
     api.post<AdvanceMatchResult>(`/tax-return/${type}/${year}/advances/match`, {}).then(r => r.data),
 
   // #42 — vygenerovat předpisy PRO tento rok (z draftu min. roku / z rozhodnutí FÚ).
   generateAdvancesForPeriod: (type: TaxpayerType, year: number) =>
-    api.post<Record<string, number>>(`/tax-return/${type}/${year}/advances/generate-period`, {}).then(r => r.data),
+    api.post<AdvanceGeneratedCounts>(`/tax-return/${type}/${year}/advances/generate-period`, {}).then(r => r.data),
 
   // #46 — rozhodnutí FÚ s rozsahem OD-DO: id-based CRUD napříč roky (globální tabulka).
   // (Starší per-rok varianta `advances/override` byla odstraněna — nahrazena id-based CRUD.)
@@ -398,15 +556,15 @@ export const taxReturnApi = {
     api.get<AdvanceOverridesOverview>(`/tax-return/${type}/${year}/advances/overrides`).then(r => r.data),
 
   createAdvanceOverride: (type: TaxpayerType, year: number, body: AdvanceOverrideInput) =>
-    api.post<AdvanceOverridesOverview & { override: AdvanceOverride }>(
+    api.post<AdvanceOverridesOverview & AdvanceRebuildResult & { override: AdvanceOverride }>(
       `/tax-return/${type}/${year}/advances/overrides`, body).then(r => r.data),
 
   updateAdvanceOverrideEntry: (type: TaxpayerType, year: number, id: number, body: AdvanceOverrideInput) =>
-    api.put<AdvanceOverridesOverview & { override: AdvanceOverride }>(
+    api.put<AdvanceOverridesOverview & AdvanceRebuildResult & { override: AdvanceOverride }>(
       `/tax-return/${type}/${year}/advances/overrides/${id}`, body).then(r => r.data),
 
   deleteAdvanceOverrideEntry: (type: TaxpayerType, year: number, id: number) =>
-    api.delete<AdvanceOverridesOverview & { deleted: boolean }>(
+    api.delete<AdvanceOverridesOverview & AdvanceRebuildResult & { deleted: boolean }>(
       `/tax-return/${type}/${year}/advances/overrides/${id}`).then(r => r.data),
 
   // #43 bod 3 — ruční úprava výše a potvrzení úhrad.
@@ -414,11 +572,11 @@ export const taxReturnApi = {
     api.post<{ schedules: AdvanceSchedule[] }>(`/tax-return/${type}/${year}/advances/${scheduleId}/amount`, { amount }).then(r => r.data),
 
   confirmAdvance: (type: TaxpayerType, year: number, scheduleId: number, amount?: number, paidOn?: string) =>
-    api.post<{ schedules: AdvanceSchedule[]; return_prefilled: boolean }>(
+    api.post<AdvancePaymentResult>(
       `/tax-return/${type}/${year}/advances/${scheduleId}/confirm`, { amount, paid_on: paidOn }).then(r => r.data),
 
   unconfirmAdvance: (type: TaxpayerType, year: number, scheduleId: number) =>
-    api.post<{ schedules: AdvanceSchedule[] }>(`/tax-return/${type}/${year}/advances/${scheduleId}/unconfirm`, {}).then(r => r.data),
+    api.post<AdvancePaymentResult>(`/tax-return/${type}/${year}/advances/${scheduleId}/unconfirm`, {}).then(r => r.data),
 
   confirmAllAdvances: (type: TaxpayerType, year: number, kind?: AdvanceKind) =>
     api.post<{ schedules: AdvanceSchedule[]; confirmed: number; return_prefilled: boolean }>(
@@ -445,11 +603,17 @@ export const taxReturnApi = {
     }).then(r => r.data)
   },
 
-  filedImport: (year: number, file: File, variant?: TaxReturnVariant, seq?: number) => {
+  filedImport: (year: number, file: File, variant: TaxReturnVariant, seq: number | undefined, rowVersion: number) => {
     const fd = new FormData()
     fd.append('file', file, file.name)
+    fd.append('row_version', String(rowVersion))
     return api.post<FiledImportResult>(`/tax-return/po/${year}/filed-import${vsQuery(variant, seq)}`, fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
     }).then(r => r.data)
   },
+
+  // Zrušení převzetí: vyčistí převzaté vstupy a jejich zápisy v evidenci ztrát.
+  cancelFiledImport: (year: number, variant: TaxReturnVariant, seq: number | undefined, rowVersion: number) =>
+    api.post<{ year: number; variant: TaxReturnVariant; variant_seq: number; row_version: number }>(
+      `/tax-return/po/${year}/filed-import/cancel${vsQuery(variant, seq)}`, { row_version: rowVersion }).then(r => r.data),
 }

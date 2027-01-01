@@ -237,13 +237,15 @@ final class PayrollRetentionCatalog
                 'payroll_inputs',
                 'payroll_run_employments',
                 'payroll_run_persons',
+                'payroll_run_exclusions',
                 // Odložení vztahu z řádného hlášení visí na revizi běhu (ne na
                 // řádku osoby), takže lhůtu běhu musí nést samo.
                 'payroll_jmhz_deferrals',
                 'payroll_net_results',
                 'payroll_annual_settlement_outcomes',
             ],
-            'employment_tables' => [],
+            'employment_tables' => ['payroll_termination_floor_proofs', 'payroll_standby_floor_proofs', 'payroll_hourly_wage_claims', 'payroll_hourly_wage_materializations',
+                'payroll_hourly_time_entitlements', 'payroll_hourly_time_entitlement_revisions', 'payroll_hourly_included_consumption'],
             'note' => 'Povinnost VÉST mzdový list plyne z § 38j zákona č. 586/1992 Sb.; '
                 . 'lhůtu pro jeho uschování stanoví až předpis o sociálním zabezpečení, '
                 . 'a to pro účely důchodového pojištění. Je to nejdelší lhůta v celé '
@@ -334,7 +336,7 @@ final class PayrollRetentionCatalog
                 . 'podle § 37 odst. 1 zákona č. 582/1991 Sb. nedá k ničemu přiřadit. '
                 . 'Idempotenční zámek nad evidencí JMHZ vlastní lhůtu nemá, ale vazba na '
                 . 'vzniklý snapshot je nullovatelná — viz tatáž úvaha u stejnopisů '
-                . 'evidenčních listů. Autoritativní profil REGZEC A1 nese také údaje '
+                . 'evidenčních listů. Podklad přihlášky REGZEC A1 nese také údaje '
                 . 'potřebné pro důchodové pojištění a neměnnou vazbu na zaměstnance a '
                 . 'pracovní vztah, proto bezpečně sdílí delší 45letou lhůtu této kategorie.',
         ],
@@ -570,6 +572,8 @@ final class PayrollRetentionCatalog
                 'payroll_overtime_consents',
                 'payroll_jmhz_work_month_revisions',
                 'payroll_time_month_import_summaries',
+                'payroll_time_month_manual_summaries',
+                'payroll_hourly_evidence_revisions',
             ],
             'note' => 'Zmrazená revize pracovního měsíce pro JMHZ patří sem, a ne pod '
                 . 'evidenci pro důchodové pojištění: nese fond pracovní doby, evidenční dny '

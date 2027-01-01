@@ -9,6 +9,9 @@ vozidlo, lokalita, obchodní případ nebo vlastní typ. Každý doklad i každ�
 deníku může nést hodnotu každého typu (nejvýš jednu za typ) a sestavy pak ukážou
 výnosy a náklady po hodnotách.
 
+Číslo dokladu se přiděluje z číselné řady podle druhu dokladu a nastavení firmy.
+Možnosti samostatných řad popisuje [návod k číselným řadám](95_Multi_supplier.md#956-krok-za-krokem-cislovani-faktur).
+
 Dimenze lze doplnit nebo změnit i u zaúčtovaného dokladu, dokud nejsou uzavřené
 účetní knihy. V uzavřeném, zkontrolovaném nebo schváleném období se nemění ani
 hodnoty dimenzí, jejich rozpady a podíly, ani zakázka či středisko na řádcích.
@@ -17,7 +20,9 @@ v průvodci uzávěrkou. Samotný zámek data v otevřeném období změnu analy
 
 Při uzavření knih a otevření nového roku se členění rozvahových zůstatků přenáší včetně kombinací dimenzí
 a procentních rozpadů. Počáteční stavy tak zachovávají zůstatky jednotlivých středisek a projektů,
-i když je celý účet v součtu nulový. Podrobnosti jsou v [Uzávěrce](72_Uzaverka.md#7252-krok-10-otevreni-noveho-roku).
+i když je celý účet v součtu nulový. Má-li nový rok už převzatou rozvahu bez dimenzí (převod z jiného systému),
+krok ji převezme po účtech a členění zůstatků do nového roku nepřenese. Podrobnosti jsou
+v [Uzávěrce](72_Uzaverka.md#7252-krok-11-otevreni-noveho-roku).
 
 ## 114.1 Kdy to potřebujete
 
@@ -38,6 +43,7 @@ Kapitolu otevřete, když:
 | jednou při zavedení | Zapnout dimenze a založit typy a hodnoty | `Firma → Nastavení`, box **Dimenze**; `Firma → Dimenze` |
 | při práci s doklady | Vybrat dimenze na faktuře, pokladním dokladu, bankovním pohybu | detail a editor dokladu, panel **Dimenze** |
 | při nové firmě nebo zakázce | Nastavit výchozí dimenze klienta a zakázky | formulář klienta a zakázky, sekce **Výchozí dimenze** |
+| při zavedení bankovního účtu | Nastavit výchozí dimenze účtu pro úroky a poplatky | `Peníze → Bankovní účty`, záložka **Kontace účtů**, sloupec **Výchozí dimenze** |
 | při schvalování nákupu | Rozhodnout o dokladu čekajícím na schválení | `Nákup → Ke schválení` |
 | po skončení období | Zkontrolovat, kterým řádkům dimenze chybí | `Firma → Dimenze`, záložka **Pravidla**, **Zkontrolovat deník** |
 | měsíčně nebo ročně | Zobrazit výsledky po dimenzi | `Grafy → Dimenze`, `Účetnictví → Výkazy po dimenzi` |
@@ -52,9 +58,12 @@ Kapitolu otevřete, když:
    číst účetnictví, měnit je smí uživatel s právem zápisu do účetnictví. Zapnutí
    dimenzí patří k nastavení firmy, skupinu firem spravuje správce firmy.
    Výchozí dimenze klienta a zakázky smí měnit ten, kdo smí upravovat klienta,
-   resp. zakázku. Schvalování řídí oprávnění **Schvalovat přijaté doklady**.
-3. **Podvojné účetnictví** pro sestavy v menu **Grafy → Dimenze** a pro většinu
-   účetních funkcí (účtotvorná dimenze, pravidla, účty produktů).
+   resp. zakázku. Výchozí dimenze bankovního účtu smí měnit uživatel s právem
+   zápisu do účetnictví. Schvalování řídí oprávnění **Schvalovat přijaté doklady**.
+3. **Režim evidence.** Sestavy v **Grafy → Dimenze** fungují v podvojném účetnictví
+   i daňové evidenci; v daňové evidenci vycházejí z peněžního deníku. Podvojné
+   účetnictví vyžadují účtotvorné dimenze a účty produktů. Pravidla dimenzí
+   lze použít i v daňové evidenci s maskami tříd 5 a 6.
 
 ## 114.3 Krok za krokem: zapnout dimenze a založit typy
 
@@ -85,6 +94,10 @@ se objeví na dokladech.
    hodnotách: hledání „Morava“ najde i hodnotu Brno, která pod Moravou leží.
 4. Uložte. Změna se promítne i do již zaúčtovaných řádků deníku.
 
+U přijaté faktury s více nákladovými účty se dimenze položek promítají na
+řádky jejich účtů. Změnou hlavičky se aktualizují řádky, které hodnotu dědí.
+Při přeúčtování se stejnými řádky se zachová jejich rozdělení mezi dimenze.
+
 **Bankovní pohyb:**
 
 1. V detailu bankovního výpisu otevřete u pohybu nabídku **…** a zvolte **Dimenze** (nebo klikněte na štítky dimenzí pod protistranou).
@@ -96,10 +109,47 @@ se objeví na dokladech.
 1. Rozbalte zápis v účetním deníku.
 2. Klikněte na **Upravit dimenze** a uložte hodnoty.
 
+**Více vydaných faktur najednou:**
+
+1. Otevřete `Prodej → Vydané faktury` a zaškrtněte doklady. Mohou to být koncepty
+   i vystavené a zaúčtované faktury.
+2. V liště hromadných akcí klikněte na **Nastavit dimenze (N)**.
+3. U každého typu zvolte **Ponechat**, **Nastavit** (a vyberte hodnotu) nebo **Odebrat**.
+4. Klikněte na **Uložit dimenze**.
+
+Změna se týká dimenzí celého dokladu, dimenze položek zůstávají. Položka s vlastní
+hodnotou stejného typu si ji ponechá. Každý doklad se uloží stejně jako z panelu
+**Dimenze** na detailu, takže se změna promítne i do zaúčtovaných řádků deníku.
+Doklad, u kterého změna neprojde (uzavřené účetní období, rozdělení řádku nebo jiný
+analytický účet v zamčeném období), se přeskočí. Souhrn ukáže počet upravených,
+nezměněných a přeskočených dokladů a u každého přeskočeného důvod. Přeskočené doklady
+zůstanou vybrané. Najednou lze upravit nejvýše 500 dokladů. Akci vidí uživatel s právem
+zápisu do účetnictví.
+
 **Jak poznáte, že je hotovo:** doklad nebo pohyb ukazuje dimenze jako štítky a sestavy po dimenzi je zahrnují.
 
 > [!WARNING]
 > U zápisu z dokladu platí doklad. Další změna dimenzí dokladu ruční úpravu řádků přepíše.
+
+**Faktura převzatá z jiného účetního programu:** původní program ji mohl zaúčtovat
+i několika zápisy (například každou položku zvlášť). Dimenze dokladu se promítnou
+do všech. Řádky mohou nést i dimenze, které na dokladu nevidíte (třeba činnost
+nebo jiné středisko než v hlavičce). Změna dokladu přepíše na řádcích jen ty typy,
+které na něm právě změníte nebo odeberete; ostatní převzaté hodnoty zůstanou. Typ, který
+na řádku chybí, se při změně doplní z dokladu nebo z pravidla podle účtu. Nedoplní se jen
+tam, kde jeden řádek patří více položkám s různými hodnotami; ty rozdělí až přeúčtování.
+S vyměněným střediskem odejde i činnost, která z něj byla odvozená, a s vyměněnou činností
+druh činnosti a daňový režim, které k ní patřily, pokud je s novou hodnotou nenese položka dokladu.
+Hromadná změna **Doplnit jen prázdné údaje** převzatou hodnotu řádku nepřepíše. Leží-li
+některý ze zápisů, kterých se změna týká, v uzavřeném období, dimenze dokladu
+uložit nejde.
+
+Když aplikace vyzve k přeúčtování, sestaví zápis znovu z dokladu a převzaté dimenze
+přenese na odpovídající řádky. Dimenze zadané na dokladu mají přitom přednost, takže
+nahradí i odlišnou hodnotu řádku. Sloučí-li se přitom řádky s různými hodnotami, sloučený
+řádek hodnotu nedostane, protože ji nelze jednoznačně určit; doplňte ji v deníku přes
+**Upravit dimenze**. Stejně postupujte u dimenze, která určuje analytický účet, pokud
+není zadaná na dokladu. Tamtéž sjednotíte řádky, které mají jinou hodnotu než hlavička.
 
 ## 114.5 Krok za krokem: nastavit výchozí dimenze klienta a zakázky
 
@@ -124,6 +174,8 @@ Výchozí dimenze se pak předvyplní na novém dokladu. Pravidla jsou v
 **Jak poznáte, že je hotovo:** typ s rozpadem ukazuje víc hodnot a sestavy rozdělují částku poměrem.
 
 ## 114.7 Krok za krokem: nastavit schvalování přijatých dokladů
+
+Tento postup popisuje samostatné schvalování podle dimenzí. Pro kombinaci vlastníků, dalších schvalovatelů a dokladů bez dimenzí použijte [Flow dokladů](127_Flow_dokladu.md).
 
 1. Otevřete `Firma → Dimenze` a vyberte typ (typicky Středisko).
 2. V hlavičce typu zapněte přepínač **Schvalování dokladů**.
@@ -162,9 +214,18 @@ Podrobnosti v [§ 114.11.10](#1141110-pravidla-dimenzi-podle-uctu).
 
 1. Otevřete `Účetnictví → Výkazy po dimenzi`.
 2. Vyberte typ dimenze a období, přepněte záložku (**Výsledovka**, **Peněžní tok**).
-3. Tlačítkem **Export XLSX** stáhnete aktivní záložku, výsledovku také jako PDF.
+3. Ve výsledovce od prvního dne otevřeného účetního období můžete zaškrtnout **Zahrnout odhad do konce roku**, viz [Odhad do konce roku po dimenzi](#odhad-do-konce-roku-po-dimenzi).
+4. Tlačítkem **Export XLSX** stáhnete aktivní záložku, výsledovku také jako PDF.
 
-**Filtr ve výkazech:** **Výsledovka**, **Rozvaha**, **Obratová předvaha** a **Hlavní kniha** mají filtr na dimenzi (typ, hodnota, volitelně včetně podřízených).
+**Filtr ve výkazech:** **Výsledovka**, **Rozvaha**, **Obratová předvaha** a **Hlavní kniha** mají filtr na dimenzi (typ, hodnota, volitelně včetně podřízených). Tlačítkem **Přidat dimenzi** zkombinujete víc dimenzí, například projekt a středisko.
+
+**DPH po dimenzích:**
+
+1. Otevřete `Daně → DPH podle dimenze`, zvolte období (měsíc nebo čtvrtletí) a typ dimenze.
+2. Řádky ukazují DPH na výstupu, nárok na odpočet a výsledek po hodnotách a řádek **Bez dimenze**; kontrolní řádek **Rozdíl** proti evidenci DPH musí být nulový.
+3. Kliknutím na hodnotu otevřete Knihu DPH filtrovanou na tuto hodnotu. Postup a pravidla jsou v [kapitole Kniha DPH](42_Kniha_DPH.md#427-krok-za-krokem-sestava-dph-podle-dimenze).
+
+**Filtr v seznamech dokladů:** seznamy vydaných a přijatých faktur mají filtr **Dimenze**. Doklad vyhovuje, když hodnotu nese na hlavičce, na položce nebo v rozpadu, viz [§ 114.11.14](#1141114-sestavy).
 
 **Jak poznáte, že je hotovo:** vidíte výnosy, náklady a zisk po hodnotách a řádek **Celkem**.
 
@@ -181,8 +242,10 @@ Podrobnosti v [§ 114.11.10](#1141110-pravidla-dimenzi-podle-uctu).
 | Doklad v cizí měně se vždy schvaluje | Doklad nemá kurz, nejde ocenit a limit se neuplatní | Doplňte kurz |
 | Odkaz ke schválení nefunguje | Platí 14 dní a jen pro jedno rozhodnutí, nová připomínka vydá nový odkaz | Použijte nejnovější e-mail nebo `Nákup → Ke schválení` |
 | Zaúčtování skončilo chybou s názvem účtu produktu | Účet produktu zmizel z rozvrhu nebo se deaktivoval | Opravte účet na kartě produktu nebo ho znovu aktivujte |
+| Změna dimenzí stornovaného dokladu je odmítnutá | Zápis nebo protizápis leží v uzavřeném období, protizápis neodpovídá zápisu, nebo by změna vyžadovala přeúčtování | Hláška uvádí čísla zápisů. U neshody protizápisu a u rozdělení řádků upravte dimenze na řádcích obou zápisů v účetním deníku, uzavřené období nejdřív znovu otevřete. Účtotvorná dimenze, která by změnila účet, u stornovaného dokladu změnit nejde |
 | Změna dimenze v uzavřeném období je odmítnutá | Dimenzované závěrkové a počáteční zůstatky musí navazovat | Nejprve znovu otevřete účetní knihy v průvodci uzávěrkou; ochrana platí i pro řádky deníku a podíly rozpadů |
 | Rozvaha po dimenzi nesedí | Hodnotu nenesou obě strany zápisů, například úhrada v bance bez projektu | Doplňte dimenzi na bankovní pohyb |
+| Výkaz 504 nebo zaúčtování hlásí chybějící Činnost | Firma nemá systémové dimenze nebo řádek Činnost nemá | Založte systémové dimenze a u středisek nastavte **Činnost (Rámec 504)**, viz [Založení systémových dimenzí](#zalozeni-systemovych-dimenzi-a-cinnost-odvozena-ze-strediska) |
 
 ## 114.11 Podrobnosti a pravidla
 
@@ -326,16 +389,60 @@ hned, pokud neleží v uzavřeném období. V uzavřeném období se změna odm�
 - Změna dimenzí už zaúčtovaného dokladu se promítne do jeho řádků deníku. Řádky
   se přitom nedělí: když by rozdělení bylo potřeba (položky nově nesou různé
   hodnoty), aplikace upozorní, že doklad je potřeba **přeúčtovat**.
+- Dvojici zápisu, kterou přeúčtoval opravný zápis (přeúčtování dvojice v uzavřeném
+  nebo podaném období), změna dimenzí dokladu promítne i do opravného zápisu:
+  do zrcadla dvojice i do nové dvojice, takže se původní dvojice po dimenzi
+  vynuluje a nová nese dimenze dokladu. Stejně se promítne do dalších oprav
+  a do storna opravného zápisu i protizápisu. Leží-li opravný zápis v uzavřeném
+  období, neodpovídá-li dvojici (ručně upravený), nebo by účtotvorná dimenze na
+  řádku nové dvojice změnila analytický účet, uložení se odmítne celé a hláška
+  uvede čísla zápisů.
+- Opravný zápis, který nese starší hodnotu dokladu, dorovná i uložení dokladu beze
+  změny. Uložení to nikdy nezablokuje: zápis v uzavřeném období, ručně upravený
+  zápis a hodnota, kterou jste upravili v deníku nebo o které rozhodl jiný modul,
+  zůstanou, jak jsou.
+- Změna zakázky zaúčtovaného dokladu se do protizápisu a opravných zápisů promítne
+  taky; řádek, kterému jste v deníku dali jinou zakázku, si ji nechá.
+- Stornovaný doklad (vydaná a přijatá faktura, pokladní doklad, ostatní pohledávka
+  či závazek) nemá živý zápis. Změna jeho dimenzí se promítne do stornovaného
+  zápisu i do jeho protizápisu stejnými pravidly jako u živého zápisu, takže se
+  pár po dimenzi dál vynuluje. Platí to i pro převzatý doklad účtovaný po řádcích,
+  který má zápisů víc. Typ, který doklad neurčuje (například převzatý
+  z jiného programu), na řádcích páru zůstane. Řádek, který nejde přiřadit jedné
+  položce, dostane jen hodnoty společné všem položkám svého účtu; ve kterých se
+  položky liší, ty mu zůstanou, jak byly. I prázdné: nedoplní je hlavička dokladu,
+  výchozí hodnota pravidla ani činnost odvozená ze střediska. Povinná dimenze, která
+  na řádku chyběla už před uložením (například činnost podle vyhlášky 504), změně
+  jiného typu nebrání a vrácení hromadné akce ji nechá prázdnou. Odebrat z řádku
+  povinnou systémovou dimenzi, kterou má, nejde; dimenzi povinnou podle pravidla firmy
+  neodebere hromadná akce ani úprava v deníku. Řádky položek, které měly dosud stejné dimenze, se rozliší
+  podle částky. Nemá-li změněná položka na zápisu svůj
+  řádek (například jste ho v deníku přesunuli na jinou zakázku), uložení se
+  odmítne: srovnejte nejdřív řádky obou zápisů v deníku. Leží-li kterýkoli zápis páru
+  v uzavřeném období, neodpovídá-li protizápis zápisu (ručně upravené storno),
+  nebo by změna vyžadovala přeúčtování, uložení se odmítne celé a doklad se
+  nezmění; dimenze pak upravte přímo na řádcích obou zápisů v účetním deníku
+  (kromě účtotvorné dimenze, která by na řádku změnila účet, tu odmítne i deník).
+  U přeúčtovaného dokladu se mění jen jeho živý zápis, starší stornovaný pár
+  zůstává beze změny. Doklad, jehož zápis se jen stornoval a čeká na nové
+  zaúčtování (například bankovní pohyb nebo karta majetku po stornu zápisu
+  v deníku), dostane nové dimenze až novým zápisem. Dvojici, kterou před stornem
+  dokladu přeúčtoval opravný zápis, protizápis nenese: její řádky se na zápisu
+  mění jako u živého dokladu. Dimenzi, kterou
+  jste v deníku ručně upravili na jednom nebo obou zápisech páru, změní uložení
+  dokladu jen tehdy, když mění stejný typ na stejném řádku zápisu.
 
 U řádků zápisu lze dimenze upravit i ručně v rozbaleném zápisu deníku tlačítkem
-**Upravit dimenze**. U zápisu z dokladu platí doklad: další změna dimenzí dokladu
-ruční úpravu řádků přepíše.
+**Upravit dimenze**. U živého zápisu z dokladu platí doklad: další změna dimenzí dokladu
+ruční úpravu řádků přepíše. Na zápisech stornovaného dokladu a na opravných zápisech
+ji přepíše jen změna stejného typu.
 
 ### 114.11.4 Účetní deník
 
 Účetní deník má ve filtrech výběr dimenze: typ, hodnotu a volbu **včetně
 podřízených**. Deník pak ukáže celé zápisy, u kterých aspoň jeden řádek nese
-vybranou hodnotu (nebo hodnotu pod ní). U Střediska se počítají i řádky, které
+vybranou hodnotu (nebo hodnotu pod ní). Při výběru víc dimenzí (tlačítko
+**Přidat dimenzi**) musí všechny vybrané dimenze nést tentýž řádek zápisu. U Střediska se počítají i řádky, které
 nesou jen kód navázaného střediska, stejně jako v sestavách. Filtr se ukládá do
 adresy stránky i do uložených pohledů a platí i pro export deníku do PDF a XLSX.
 
@@ -376,6 +483,83 @@ vytěžení, opakované faktury, automatizace): typ, pro který doklad hodnotu n
 dostane výchozí hodnotu zakázky, jinak klienta. Dimenze uvedená na dokladu
 vždy vyhrává. U pokladního dokladu platí výchozí dimenze jeho zakázky a pak
 dimenze placené faktury, u bankovního pohybu dimenze spárované faktury.
+
+**Výchozí dimenze bankovního účtu.** Vlastní bankovní účet může mít výchozí
+dimenze (jen podvojné účetnictví). Nastavují se v `Peníze → Bankovní účty`
+na záložce **Kontace účtů**, ve sloupci **Výchozí dimenze** tlačítkem **Upravit**,
+a ukládají se spolu s ostatními změnami tlačítkem **Uložit**. Hodí se pro pohyby,
+které nehradí žádný doklad, například úroky, srážkovou daň a poplatky: bez nich
+by pohyb neměl odkud hodnotu vzít a povinná dimenze z pravidla by zaúčtování
+zastavila.
+
+Výchozí dimenze účtu se doplní jen na tyto řádky zápisu pohybu:
+
+- **řádek banky**, tedy analytiku 221 účtu, na kterém pohyb je (u kreditní
+  karty její úvěrový účet 231),
+- **protiúčet pohybu, který nehradí žádný doklad**, například úrok, poplatek
+  nebo srážkovou daň.
+
+Řádky saldokonta hrazených dokladů (311, 321, 314, 324 a další u úhrady faktury,
+zálohy nebo ostatní pohledávky a závazku) dimenzi účtu nedostanou, nesou jen
+dimenze dokladu. Stejně tak peněžní účty a peníze na cestě (211, 221, 261 a účet
+z kontace převodu mezi vlastními účty): u převodu mezi dvěma vlastními účty
+s různými výchozími dimenzemi dostane dimenzi každého účtu jen jeho řádek banky
+a 261 zůstane bez ní. Saldokonto i 261 se tak po dimenzi vyrovnají.
+
+Na každém řádku se typ po typu bere první hodnota z tohoto pořadí:
+
+1. dimenze zadaná u pohybu (panel **Dimenze**),
+2. dimenze hrazených dokladů (faktury, ostatní pohledávky a závazky) včetně
+   jejich výchozích hodnot,
+3. dimenze pravidla účtování bankovních pohybů, podle kterého se pohyb zaúčtoval
+   (viz níže),
+4. výchozí hodnota z pravidla dimenzí podle účtu řádku (pravidlo pro 568
+   je na řádku 568 konkrétnější než bankovní účet),
+5. výchozí dimenze bankovního účtu, na kterém pohyb je.
+
+Typ, který mají všechny hrazené doklady, ale s různými hodnotami, rozdělí
+zaúčtování po řádcích a na řádku banky jako rozpad. Dimenze pravidla ani výchozí
+dimenze účtu ho nepřepíšou.
+
+**Dimenze v pravidle účtování bankovních pohybů.** Pravidlo účtování
+([§ 29.13.14](29_Banka.md#291314-pravidla-uctovani-opakovanych-plateb)) může nést
+hodnoty dimenzí, například zakázku pro platby jedné protistrany. Nastavují se
+v editoru pravidla v části **Dimenze pravidla**. K pohybu se zapíšou až při
+schválení návrhu nebo při automatickém zaúčtování podle pravidla, a to jen typům,
+které pohyb nemá zadané ručně. Návrh sám k pohybu nic nezapíše, takže zamítnutý
+návrh na pohybu žádnou dimenzi z pravidla nenechá. Zapsané hodnoty vidíte v panelu
+**Dimenze** u pohybu. Jsou záznamem stavu v okamžiku zaúčtování: pozdější změna
+pravidla je nezmění, odúčtování pohybu je odebere. Když hodnotu v panelu změníte,
+platí jako ruční dimenze pohybu.
+
+Dimenze pravidla se doplní na stejné řádky jako výchozí dimenze bankovního účtu:
+na řádek banky a u pohybu, který nehradí žádný doklad, na protiúčet. Saldokonto
+hrazených dokladů ani peníze na cestě je nedostanou. Zapíšou se i tehdy, když
+při schválení návrhu změníte účty. Uzavřenou hodnotu dimenze pravidlo k pohybu
+nezapíše.
+
+Pravidlo lze omezit na **vlastní bankovní účet**. Hodí se, když se stejný druh
+pohybu (úrok, poplatek) objevuje na více účtech a každý účet patří jinému
+středisku. Stačí-li jedna hodnota pro všechny pohyby účtu bez ohledu na druh,
+použijte raději výchozí dimenze bankovního účtu. Pravidlo omezené na účet, který
+vypnete v poli **Aktivní**, přestane platit; výjimkou je úvěrový účet kreditní karty,
+jehož pohyby se účtují i po archivaci.
+
+Pravidlo v režimu **Automaticky**, kterému chybí povinná dimenze a nedoplní ji
+ani jedna vrstva, pohyb nezaúčtuje a vytvoří návrh v **Automatice** se stavem
+**Vyžaduje zásah**. Doplňte dimenzi u pohybu nebo v pravidle a návrh schvalte.
+
+Účet vypnutý v poli **Aktivní** své výchozí dimenze u nově účtovaných pohybů
+nepoužije, stejně jako se na jeho analytiku pohyby nepřesměrují. Pohyby, které
+na něm už jsou zaúčtované, si dimenzi účtu ponechají i po deaktivaci. Nastavit
+je lze i úvěrovému účtu kreditní karty; ten je používá i po archivaci na stránce
+Kreditní karty, stejně jako se jeho pohyby dál účtují na 231.
+
+Změna výchozích dimenzí účtu se do už zaúčtovaného pohybu promítne, až když se
+jeho dimenze znovu orazítkují. To se stane při uložení dimenzí pohybu nebo
+hrazeného dokladu, při novém spárování nebo opakovaném importu výpisu, při
+převodu pohybů na kreditní kartu a při přiřazení nebo odpojení úhrady ostatní
+pohledávky či závazku. Přerazítkují se jen pohyby v otevřených obdobích.
 
 Změna výchozích dimenzí už zaúčtované doklady nemění. Projeví se u dokladů
 zaúčtovaných později a u dokladu, jehož dimenze na detailu znovu uložíte.
@@ -488,8 +672,12 @@ Změna dimenzí karty se promítne do jejích už zaúčtovaných zápisů majet
 změnila zápis uzavřeného období, odmítne se celé uložení karty. Přepíší se jen typy, které
 karta určuje: dimenze jiného typu zadaná ručně na řádku zápisu (například projekt
 u odpisu) zůstane. Totéž platí pro ostatní pohledávky a závazky a pro zápočty.
-Drobný majetek dimenze nese z přijaté faktury nákupu; časové rozlišení drobného
-majetku v uzávěrce je souhrnný zápis za období a dimenze nemá.
+Drobný majetek dimenze nese z přijaté faktury nákupu. Časové rozlišení drobného majetku
+v uzávěrce dělí řádek 501 podle dimenzí zápisu dokladu, ze kterého náklad pochází
+([§ 72](72_Uzaverka.md)); karta bez vazby na doklad zůstává mimo vyhlášku 504/2002 Sb.
+na řádku bez dimenzí, u vyhlášky 504/2002 Sb. ji krok odmítne (při poměrném rozlišení a u paušálu, který se dělí podle karet; u paušálu z faktur rozpisu 501
+rozhodují faktury rozpisu). Řádek jde z analytiky účtu 501, na které náklad
+v zápisu dokladu leží; účtotvorná dimenze ho dodatečně nepřesměruje.
 
 ### 114.11.9 Produkt a kategorie
 
@@ -513,10 +701,9 @@ odmítne.
 #### Účet položky vydané faktury
 
 Vydaná faktura i šablona pravidelné fakturace mají u položek volitelný
-**účet položky**. V editoru faktury se pole otevře malou šipkou na konci řádku
-položky (samo se otevře, když už položka účet má), v šabloně pravidelné fakturace
-odkazem **Účty položek** nad položkami. Prázdné pole znamená účet
-produktu, jeho kategorie, pravidlo výnosů, jinak předkontaci dokladu.
+**účet položky**. Pole otevře malá šipka na konci řádku položky (sama se otevře,
+když už položka účet má). Prázdné pole znamená účet produktu, jeho kategorie,
+pravidlo výnosů, jinak předkontaci dokladu.
 
 Na rozdíl od produktu a kategorie (jen třída 6) smí položka nést i rozvahový nebo
 nákladový účet, například přefakturaci na 315 nebo 378. Nepovolené jsou jen
@@ -595,7 +782,15 @@ hodnotu určí pravidlo s delší předponou a vynucení to nejpřísnější.
 
 Pravidla platí pro zaúčtování vystavených a přijatých faktur, pokladních dokladů,
 bankovních pohybů a ručních zápisů. Automatické zápisy (uzávěrka, otevření účtů,
-odpisy, mzdy, přeúčtování DPH, kurzové rozdíly) pravidla neblokují. Při ruční
+odpisy, mzdy, přeúčtování DPH, kurzové rozdíly) pravidla neblokují. Výchozí hodnotu
+pravidla dostanou navíc poplatky a dobropisy poplatků GoPay, uzavření platby kartou
+bez dokladu, nezdaněná část cestovní náhrady vypořádané pokladnou, mzdový předpis
+a zákonné pojištění odpovědnosti zaměstnavatele. U mezd má přednost dimenze z mzdové
+karty a z ní odvozená činnost, pravidlo doplní jen typ, který řádek nemá. Tyto zápisy
+před pravidly přebírají i dimenze svého kontextu: GoPay výchozí dimenze bankovního
+účtu, na který chodí výplaty (jen náklady a výnosy), uzavření platby kartou dimenze
+pohybu a výchozí dimenze účtu výpisu, cestovní náhrada mzdové dimenze pracovního
+vztahu navázané na dimenze firmy. Při ruční
 úpravě dimenzí řádků v deníku nejde povinnou dimenzi z řádku odebrat.
 
 Firma bez pravidel účtuje stejně jako dřív.
@@ -678,7 +873,8 @@ Při zaúčtování:
 - Mapa platí podle data účetního případu. Rozvahové účty se nemapují nikdy, DPH
   ani kontrolní hlášení se nemění.
 - Náhled kontace před zaúčtováním ukáže, kam se syntetika přesune.
-- Časové rozlišení (381, 384) odkládá a rozpouští náklad i výnos z týchž analytik.
+- Časové rozlišení (381, 384) odkládá a rozpouští náklad i výnos z týchž analytik
+  a se stejnými dimenzemi, které nese řádek dokladu (viz [§ 72.4.4](72_Uzaverka.md#7244-kroky-4-a-5-dohadne-polozky-a-casove-rozliseni)).
 
 Změna dimenze u zaúčtovaného dokladu, která by přesunula řádek na jinou
 analytiku, se do deníku tiše nepromítne: řádek si ponechá dosavadní dimenzi
@@ -691,10 +887,56 @@ zůstaly na syntetice s mapou, typicky doklad bez střediska.
 
 ### 114.11.13 Mzdy
 
-Mzdy mají vlastní číselník středisek, zakázek a činností (Mzdy → Nastavení →
-Dimenze). Mzdovou dimenzi lze navázat na hodnotu firemní dimenze, takže jedno
-středisko platí pro faktury i mzdy. Vazba smí mířit jen na hodnotu firmy nebo
-její skupiny firem.
+Mzdy mají vlastní číselník středisek, zakázek a činností (Mzdy → Nastavení
+mezd → Dimenze). Mzdovou dimenzi lze navázat na hodnotu firemní dimenze, takže
+jedno středisko platí pro faktury i mzdy. Vazba smí mířit jen na hodnotu firmy
+nebo její skupiny firem a jen na odpovídající druh firemní dimenze:
+
+<!-- cols: 30 70 -->
+| Mzdová dimenze | Smí se navázat na |
+|---|---|
+| Středisko | hodnotu firemní dimenze druhu Středisko |
+| Zakázka | hodnotu firemní dimenze druhu Projekt |
+| Činnost | hodnotu jiného druhu než Středisko a Projekt (např. systémová Činnost) |
+
+Vazbu jiného druhu editor ani API neuloží. Starší vazbu jiného druhu úprava
+názvu nebo platnosti nezmění; kontrola před mzdovým během ji ukáže jako
+varování.
+
+#### Mzdy na zakázky krok za krokem
+
+Zakázka se do mzdového zápisu dostane jen přes řetěz mzdová dimenze → firemní
+dimenze → zakázka. Mzdová dimenze Zakázka bez vazby nese jen svůj kód
+v mzdových sestavách; v deníku po ní nezůstane nic a Ekonomika zakázky mzdy
+neuvidí.
+
+1. V `Zakázky` založte zakázku (nebo použijte existující).
+2. V `Firma → Dimenze` u typu druhu **Projekt** založte hodnotu a ve vazbě
+   hodnoty vyberte tuto zakázku ([§ 114.11.2](#114112-typy-a-hodnoty)).
+3. V `Mzdy → Nastavení mezd → Dimenze` klikněte na **Přidat dimenzi** a v poli
+   **Firemní dimenze** vyberte hodnotu z kroku 2. Typ se předvyplní na Zakázka,
+   název a kód podle hodnoty. U existující mzdové zakázky vazbu doplňte úpravou.
+4. Na kartě pracovního vztahu v `Mzdy → Zaměstnanci` přiřaďte vztahu mzdovou
+   zakázku, případně rozpad mezi více zakázek (např. 50 / 50).
+5. Zahajte mzdový běh. Kontrola před během hlásí mzdové dimenze vztahů běhu,
+   které vazbu na firemní dimenzi nemají nebo ji mají na jiný druh, s odkazem
+   na `Mzdy → Nastavení mezd → Dimenze`. Varování běh nezastaví; vazba se
+   zmrazí do vstupů běhu, takže doplněná až po schválení se do zápisu dostane
+   jen opravnou revizí.
+6. Po zaúčtování nesou nákladové řádky 521 a 524 vztahu firemní dimenzi
+   i zakázku. V podvojném účetnictví počítá Ekonomika zakázky z deníku, takže
+   v ní mzdový náklad uvidíte; v daňové evidenci sčítá jen doklady a mzdy
+   v ní nejsou.
+
+**Jak poznáte, že je hotovo:** v účetním deníku mají řádky 521 mzdového
+předpisu vyplněnou zakázku a v detailu zakázky je v Ekonomice zakázky mzdový
+náklad. Editor mzdové dimenze typu Zakázka bez vazby pod polem **Firemní
+dimenze** upozorní, že se zakázka do mzdového zápisu nepropíše.
+
+Firma bez zapnutých firemních dimenzí žádné takové varování nedostane; mzdy
+účtuje s textovým střediskem jako dosud.
+
+#### Zaúčtování
 
 Při zaúčtování schváleného mzdového běhu:
 
@@ -706,7 +948,11 @@ Při zaúčtování schváleného mzdového běhu:
   Haléř, který po dělení zbude, dostane podíl s největším zbytkem, součet tedy
   vždy sedí na haléř.
 - Závazky (331, 336, 342 a další) se na střediska nedělí. Dluží se jako celek.
-- Do deníku se neúčtuje po zaměstnancích. Mzdový předpis zůstává jeden za firmu.
+- Mzdový předpis zůstává jeden za firmu. Řádky jsou souhrnné za účet, stranu
+  a dimenze, pokud firma v `Mzdy → Nastavení mezd → Automatické účtování`
+  nezvolí u **Mzdový předpis** možnost **Po zaměstnancích**. Pak má každý
+  zaměstnanec vlastní řádky s osobním číslem a pojistné zaměstnavatele se
+  rozdělí na jeho pracovní vztahy.
 - Textový kód střediska se na řádky zapisuje dál, sestavy po středisku proto
   fungují i bez vazby.
 
@@ -744,10 +990,39 @@ středisko A a 40 % B se do výsledovky střediska A započte šedesáti procent
 Kontrolní vazby předvahy na celý deník proto s filtrem nemusí sedět. Export do
 PDF i XLSX nese v hlavičce řádek **Dimenze** s vybranou hodnotou.
 
+Tlačítkem **Přidat dimenzi** přidáte do filtru další řádek s typem a hodnotou,
+nejvýše deset hodnot z nejvýše čtyř různých typů dimenzí. Hodnoty různých typů musí platit zároveň na témže řádku deníku:
+filtr Projekt = akce a Středisko = dotace ukáže jen náklady akce hrazené
+z dotace, ne ostatní náklady akce ani jiné náklady dotace. U dvou hodnot
+stejného typu stačí kterákoli z nich (projekt A nebo B). Volba **včetně
+podřízených** platí pro všechny vybrané hodnoty. Řádek s rozpadem se započte
+součinem dílů: náklad rozdělený 60 % na akci a celý z dotace dá 60 %, rozpad
+50 % na akci a 50 % z dotace dá čtvrtinu, zaokrouhlenou na haléře. Proto
+u řádků s rozpadem v obou dimenzích nemusí součet přes všechny kombinace
+hodnot sedět na haléř. Výkazy po dimenzi a peněžní tok po dimenzi pracují dál
+s jedním typem a jednou hodnotou.
+
 Rozvaha po dimenzi dává smysl u projektu nebo zakázky, jejíž doklady nesou
 hodnotu na všech řádcích (dimenze z hlavičky dokladu). Vyrovnaná je jen tehdy,
 když hodnotu nesou obě strany zápisů. Úhrada faktury projektu v bance bez
 projektu nechá pohledávku projektu v rozvaze otevřenou.
+
+#### Filtr na dimenzi v seznamech faktur a v evidenci DPH
+
+Seznamy **vydaných** a **přijatých faktur** mají filtr **Dimenze** se stejným
+výběrem hodnot (tlačítko **Přidat dimenzi**, volba **včetně podřízených**).
+Doklad vyhovuje, když hodnotu nese na hlavičce, na některé položce nebo
+v rozpadu hlavičky či položky. Doklad rozdělený mezi víc hodnot se proto
+ukáže u každé z nich celý. Filtr je součástí uložených filtrů, knihy faktur
+(export seznamu) i hromadných akcí nad filtrem.
+
+**Kniha DPH**, soupisy oddílů kontrolního hlášení a sestava **DPH podle
+dimenze** (`Daně`) dělí DPH dokladu po položkách: položka s vlastní hodnotou
+patří své hodnotě, ostatní položky hodnotě hlavičky, rozpad se dělí podle
+podílů na haléře. Výchozí dimenze klienta, zakázky a produktu ani pravidla
+dimenzí se tu nepoužijí, rozhoduje jen to, co je zadané na dokladu. Evidenci
+DPH lze filtrovat podle hodnot jednoho typu. Podrobnosti a kontrola na
+přiznání a na obrat účtu 343 jsou v [kapitole Kniha DPH](42_Kniha_DPH.md#4295-dimenze-v-evidenci-dph).
 
 #### Výkazy po dimenzi
 
@@ -805,10 +1080,54 @@ režim všech období. Rozvaha a obratová předvaha pracují s jedním obdobím
 vyberou období koncového data, předvaha rozsah omezí a obě stránky na úpravu
 upozorní.
 
+Záložka **Výsledovka** má navíc odkaz **Doklady**, u každé hodnoty i pod sestavou.
+Otevře **Účetní deník** se stejným obdobím a hodnotou včetně podřízených, bez
+zvolené větve za celé období. Náklady řádku tam doložíte volbou **Soupiska
+dokladů** v nabídce **…**, viz [§ 52.14.3.4](52_Ucetni_denik.md#521434-export-pdf-xlsx).
+Deník ukazuje celé zápisy, tedy i úhrady se stejnou dimenzí; soupiska z nich
+počítá jen účty ve zvoleném rozsahu. Je-li v Deníku zapnutý **Filtr firmy**,
+výběr dál zúží. Počáteční stavy zadané nebo převzaté přímo na nákladové účty
+(převod uprostřed roku) výsledovka započte, soupiska ne, protože k nim v aplikaci
+není doklad. Odkaz chybí u součtu za více firem a u období, které začíná v roce
+vedeném v daňové evidenci. Při výběru podle odpovědné osoby je jen u jednotlivých
+hodnot v tabulce, kterou volba **Rozpad po účtech** nahrazuje; pro odkaz ji
+vypněte. Sloupce odhadu do konce roku odkaz nezahrnuje.
+
 U globálního typu lze zapnout **Sečíst všechny firmy skupiny** a potom volitelný
 **Rozpad po firmách**. Tabulka ukáže výnosy, náklady a výsledek každé přístupné
 firmy pro stejný výběr hodnot a období, nulové firmy vynechá a skončí součtem.
 Při zapnutí rozpadu se tabulka přidá také do PDF a jako samostatný list do XLSX.
+
+#### Odhad do konce roku po dimenzi
+
+Volba **Zahrnout odhad do konce roku** přidá k výsledovce za hodnotami stejný
+odhad, jaký je pod [výsledovkou po účtech](58_Vysledovka_druhova.md#58761-odhad-do-konce-roku-nezauctovano),
+rozdělený po hodnotách dimenze. Sloupce jsou podbarvené a nad tabulkou je
+štítek **Odhad, nezaúčtováno**: nic z nich není v účetnictví.
+
+<!-- cols: 30 70 -->
+| Sloupec | Obsah |
+|---|---|
+| Zaúčtováno s pozdějším datem | zaúčtované zápisy datované po dni **Do** až do konce období, se stejným výběrem zápisů a hodnot jako výsledek sestavy; jen když **Do** leží před koncem období |
+| Odhad časového rozlišení | nezaúčtované časové rozlišení z náhledu uzávěrky ([kap. 72](72_Uzaverka.md)); náklady a výnosy příštích období leží na hodnotách řádků dokladů, ze kterých se odkládají, stejně jako je zaúčtuje krok uzávěrky (rozpad mezi víc hodnot po haléřích); rozlišení drobného majetku, rozpuštění z minulého roku a agenda Časové rozlišení jsou v řádku **Bez hodnoty** |
+| Odhad odpisů | nezaúčtované účetní odpisy roku podle plánu na hodnotách karty majetku ([§ 114.11.8](#114118-majetek)), stejně jako je dostane zaúčtovaný odpis |
+| Odhad ostatní uzávěrky | jen když je nenulový: kurzové rozdíly a konečný stav zásob, vždy v řádku **Bez hodnoty** |
+| Odhad VH | výsledek sestavy plus předchozí sloupce |
+
+Nadřízená hodnota sčítá celou větev jako ostatní sloupce. Řádek **Celkem**
+sloupce Odhad VH je odhad výsledku hospodaření před zdaněním firmy z bloku
+odhadu; pod tabulkou je tato kontrola uvedená. Kdyby součet po hodnotách
+nesouhlasil (účetnictví se mezi výpočty změnilo), sloupce se nezobrazí
+a sestava vyzve k novému načtení. Daň z příjmů se po hodnotách nerozpočítává.
+Návrhy k potvrzení (opravné a dohadné položky) se nezapočítávají, stejně
+jako v bloku odhadu.
+
+Volba je k dispozici jen pro jednu firmu v podvojném účetnictví, u sestavy
+od prvního dne otevřeného účetního období do dne uvnitř něj, bez rozpadu po
+účtech a uživateli s právem na přiznání k dani z příjmů. Odhad má jen
+právnická osoba v rámci 500 bez zaúčtované daně z příjmů za rok; jinak
+sestava uvede důvod. XLSX má sloupce odhadu za sloupcem Výsledek, PDF je
+přidá jako samostatnou tabulku s označením **Odhad, nezaúčtováno**.
 
 **Peněžní tok** počítá tok nepřímou metodou za celou firmu nebo za vybranou
 hodnotu:
@@ -846,8 +1165,10 @@ pracovat, dokud nebude licence znovu platná.
 Číselník dimenzí a výběry na dokladech vidí uživatel s právem číst účetnictví,
 měnit je smí uživatel s právem zápisu do účetnictví. Zapnutí dimenzí patří
 k nastavení firmy, skupinu firem spravuje správce firmy. Výchozí dimenze klienta
-a zakázky smí měnit ten, kdo smí upravovat klienta, resp. zakázku.
-Schvalování přijatých dokladů řídí oprávnění **Schvalovat přijaté doklady**;
+a zakázky smí měnit ten, kdo smí upravovat klienta, resp. zakázku. Výchozí
+dimenze bankovního účtu smí měnit uživatel s právem zápisu do účetnictví, stejně
+jako hromadně nastavit dimenze vybraným vydaným fakturám. Přes API token hromadná
+úprava dimenzí nejde. Schvalování přijatých dokladů řídí oprávnění **Schvalovat přijaté doklady**;
 odeslání ke schválení a jeho zrušení patří ke změně stavu přijaté faktury.
 
 ### 114.11.16 Převod z Money S3
@@ -858,15 +1179,21 @@ dimenze. Podrobnosti v kapitole [Přechod z Money S3](106_Prechod_z_Money_S3.md)
 ### 114.11.17 Systémové dimenze a původ přiřazení
 
 Systémový typ má vlastní identitu nezávislou na názvu a kódu vlastního typu.
-Vlastní typ se stejným kódem se automaticky nepřevádí. Příprava rámce 504
+Vlastní typ se stejným kódem se automaticky nepřevádí. Rámec 504
 rozlišuje činnost (hlavní nebo hospodářskou), druh činnosti a předběžné daňové
-zařazení. Rámec 504 zatím nelze v nastavení firmy aktivovat. Předběžné daňové
+zařazení. Rámec 504 se zapíná v nastavení firmy. Předběžné daňové
 zařazení samo nepotvrzuje daňové posouzení ani nárok na osvobození a systém
 automaticky nevybírá hlavní činnost ani předmět daně.
 
 Označení **Systémová dimenze** znamená, že typ nelze odstranit ani vypnout.
 Označení **Vestavěná hodnota** označuje pevný význam, který nelze přejmenovat,
 přesunout, vyřadit ani smazat. Odpovědnou osobu a poznámky lze upravit.
+Kód vestavěné hodnoty je interní označení jejího významu, proto se ve výběrech,
+štítcích seznamů, sestavách a jejich exportech ukazuje jen její název. Kód
+zůstává v API a v profilu firmy. Hlavní a hospodářská činnost a hodnoty
+předběžného daňového zařazení mají ve výběrech a sestavách název v jazyce
+aplikace; štítky seznamů a exporty je uvádějí česky. Název systémového typu je
+údaj firmy a zobrazuje se tak, jak je uložený.
 Název a význam použité systémové
 hodnoty, její kód a zařazení do stromu zůstávají zachované i v otevřeném období.
 Pro nový význam je nutná nová hodnota. Provozní poznámky a odpovědnou osobu lze
@@ -877,15 +1204,48 @@ převezme z původního zápisu. Pevné systémové hodnoty nelze
 přejmenovat ani ukončit. Tato přísnější pravidla nemění správu vlastních dimenzí.
 
 Přiřazení uchovává známý původ hodnoty, například přímý výběr, výchozí hodnotu
-klienta, zakázky nebo produktu, konkrétní účetní pravidlo či účetní modul. Kopie a
+klienta, zakázky, produktu nebo bankovního účtu, konkrétní účetní pravidlo,
+pravidlo účtování bankovních pohybů či účetní modul. Kopie a
 storno zachovají původ převzatého přiřazení. U starších přiřazení bez doloženého
 původu zůstává původ neznámý; opětovné uložení stejné hodnoty jej nedoplňuje
 odhadem.
 
 Povinné systémové dimenze rámce 504 platí také pro systémové účetní zdroje.
-U závěrky a otevření se kontrolují rozvahové řádky. Nezávislé procentní rozpady
+U závěrky a otevření se kontrolují rozvahové řádky. Když zápis činnost nebo jinou
+povinnou systémovou dimenzi nemá ani po výchozích hodnotách, odmítne se hláškou
+s účtem a chybějící dimenzí. Doplňte ji na doklad nebo zápis, případně nastavte
+pravidlo dimenze s výchozí hodnotou (**Firma → Dimenze → Pravidla**). Nezávislé procentní rozpady
 více systémových os na jednom řádku se odmítnou, protože neurčují jejich
 společné kombinace.
+
+#### Založení systémových dimenzí a Činnost odvozená ze střediska
+
+Firma, která v nastavení přejde na rámec 504, dostane systémové dimenze hned.
+Firmě účtující podle vyhlášky 504, které chybí (například spolek založený před
+touto úpravou), nabídne stránka `Firma → Dimenze` upozornění a tlačítko
+**Založit systémové dimenze**. Tlačítko smí použít správce firmy. Založení je
+bezpečné opakovat.
+
+Po založení vyžaduje deník Činnost na každém řádku tříd 5 a 6 ze všech zdrojů,
+tedy i u mezd. Aby se nemusela zadávat ručně, nastavte ji u hodnot vlastní
+dimenze, typicky Střediska:
+
+1. Otevřete `Firma → Dimenze`, typ **Středisko** a u hodnoty klikněte na úpravu.
+2. V poli **Činnost (Rámec 504)** zvolte hlavní nebo hospodářskou činnost a uložte.
+3. Řádek hodnoty ukáže štítek **Činnost: …**.
+
+Řádek nákladů nebo výnosů s touto hodnotou pak Činnost dostane sám při zaúčtování
+dokladu, banky, pokladny, ruční úpravě dimenzí i u mezd (také podle textového
+střediska mzdového řádku). Rozpad střediska 50 : 50 na hlavní a hospodářskou
+činnost se přenese ve stejném poměru. Výslovně zadaná Činnost má přednost. Když
+dvě dimenze řádku ukazují na různou Činnost nebo některá hodnota rozpadu Činnost
+nemá, nedoplní se nic a rozhodne účetní. Přiřazení nese původ **odvozeno**
+s odkazem na hodnotu, ze které vzniklo.
+
+Už zaúčtované řádky doplníte v `Uzávěrka → Daňové posouzení činností` tlačítkem
+**Hromadně doplnit členění** na záložce **Odvodit ze střediska**
+([§ 72](72_Uzaverka.md)). Celou firmu najednou nastaví také příkaz serveru
+`api/bin/setup-nonprofit-activity.php` (bez `--apply` jen ukáže, co udělá).
 
 ### 114.11.18 Společné alokace
 
@@ -911,6 +1271,23 @@ nepřepisuje.
 4. Vyplňte důvod a potvrďte zaúčtování. Aplikace znovu ověří aktuální zdroje,
    klíč, otevřené období a shodu náhledu. Změněný podklad vyžaduje nový náhled.
 
+Zúčtování fondu, tedy výnos na účtu 648 proti řádku fondu 911 ve stejné dvojici
+(u zápisu bez dvojic kdekoli v zápisu), ani jeho storno společně alokovat nelze.
+Takový řádek se mezi zdroji nenabízí a náhled ho odmítne. Přeúčtování by cílovým
+řádkům vzalo vazbu na fond a daňové posouzení by výnos z daru přes fond nemohlo
+spárovat s jeho přijetím. Činnost a předběžné daňové zařazení zúčtování určete
+přímo na jeho zápisu. Byla-li alokace výnosu na účtu 648 už dříve zrušena
+v jiném účetním období, nejde zápis výnosu změnit tak, aby v něm nově
+vzniklo zúčtování fondu, protože daňové posouzení by výnos nemohlo vyrovnat se zrušením
+alokace.
+Alokace zúčtování fondu, která už v datech je, do daňového posouzení (podle
+pravidel s dary přes fond) nevstupuje: zdrojový řádek 648 zůstává zúčtováním fondu
+s vazbou na přijetí daru a kompenzace, cíle ani jejich zrušení se neposuzují.
+Výsledek je stejný jako u zúčtování bez alokace. Má-li zdrojový řádek činnost
+a předběžné daňové zařazení, alokaci rušit nemusíte. Chybí-li, posouzení je hlásí
+u zdrojového řádku; zdroj alokace měnit nejde, členění na něm proto doplníte až po
+zrušení alokace ke dni v jejím období.
+
 Při tvorbě váženého klíče lze načíst **Návrh vah podle výnosů**. Zdrojové
 období je samostatné a oba jeho krajní dny jsou zahrnuté. Návrh sčítá
 zaúčtované výnosové řádky po celých trojicích systémových dimenzí, včetně
@@ -926,14 +1303,39 @@ Návrh nepotvrzuje daňovou ani právní správnost zvoleného rozdělení.
 
 Historie obsahuje neměnné podklady, odkaz do deníku, audit a případné storno.
 Použitý zdroj ani vytvořený alokační zápis nelze ručně změnit či smazat.
-Zrušení alokace vyžaduje datum v otevřeném období a důvod. Vytvoří přesný
-protizápis a uvolní zdrojové řádky pro nové doložené rozdělení. Opakování stejné
-operace nevytváří další zápis. Předběžné daňové zařazení nenahrazuje potvrzené
-daňové posouzení.
+Zrušení alokace vyžaduje důvod a datum v účetním období alokace, které je
+otevřené. Pole data zrušení v detailu alokace nabídne jen dny od data alokace
+do konce jejího účetního období. Uzavřené období nejdřív znovu otevřete (vezměte zpět kroky Uzavření
+knih a Otevření nového roku). Schválené nebo uzamčené období ani období po lhůtě
+pro znovuotevření už otevřít nejde a alokace pak zůstává konečná. Náhled i detail
+alokace na to upozorní. Zrušení vytvoří přesný protizápis a uvolní zdrojové řádky
+pro nové doložené rozdělení. Opakování stejné operace nevytváří další zápis.
+Předběžné daňové zařazení nenahrazuje potvrzené daňové posouzení.
+
+Zrušená alokace se v podkladech daňového posouzení činností vyrovná: alokační
+zápis ani protizápis do podkladů nevstupují a zdrojový řádek se posuzuje jako
+běžný řádek se svým členěním. Zdrojový doklad pak jde opravit i odúčtovat.
+Posouzení potvrzené dřív platí dál, dokud zdroj neopravíte. Opravíte-li zdroj
+zrušené alokace v roce, který je ještě otevřený, posouzení zastará a potvrďte ho
+znovu. Rozepsaný koncept z dřívějška obnovte. Byla-li alokace dříve zrušena
+v jiném účetním období, než je období alokace, v období alokace platí a její
+zdrojový řádek zůstává zamčený: zdrojový zápis nejde smazat, znovu zaúčtovat ani
+změnit účet, stranu nebo částku zdrojového řádku. Storno zápisu, členění
+a přeúčtování ostatních řádků zápisu projdou; opravu zdroje zaúčtujte stornem
+a novým zápisem.
+Změnil-li se zdrojový řádek dřív, podklady daňového posouzení obou období původ
+cílů alokace nedoloží a skončí chybou. Hláška uvede alokaci (datum, důvod,
+zrušení) a zdrojový zápis s účtem, stranou a částkou v alokaci a v deníku
+a nabídne odkazy na zápis a na alokaci. Zdrojový řádek přeúčtovaný na jiný účet
+vrátíte přeúčtováním zpět na účet z alokace (Účetnictví → Přeúčtovat doklady),
+odkaz z hlášky formulář předvyplní. Změněnou stranu nebo částku ani smazaný či
+přepsaný řádek vrátit nejde; podklady pak opraví jen zásah do dat, obraťte se
+na podporu MyÚčto.
 
 Náhled a historii může číst uživatel s právem číst účetnictví. Klíče,
-zaúčtování a storno vyžadují právo zápisu a přihlášení přes web. Veřejné API
-a MCP poskytují čtení klíčů, zdrojů a historie v rozsahu dostupné firmy.
+zaúčtování a storno vyžadují právo zápisu a přihlášení přes web nebo API
+token s [Plným zápisem](103_API.md#103973-plny-zapis-tokenem-systemwrite).
+Běžné API tokeny a MCP poskytují čtení klíčů, zdrojů a historie v rozsahu dostupné firmy.
 
 ## 114.12 Související kapitoly
 

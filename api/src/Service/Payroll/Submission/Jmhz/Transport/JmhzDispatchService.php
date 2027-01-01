@@ -125,7 +125,30 @@ readonly class JmhzDispatchService
         string $submissionClass = self::SUBMISSION_CLASS,
         ?string $form = null,
     ): JmhzDispatchOutcome {
-        $packages =$this->frozen?->packageArtifacts($supplierId, $environment, $submissionId) ?? [];
+        return $this->attempts->withVrepDispatchLock(
+            $supplierId,
+            $environment,
+            $submissionId,
+            fn (bool $owned): JmhzDispatchOutcome => $this->dispatchLocked(
+                $supplierId, $environment, $submissionId, $payloadXml, $variableSymbol,
+                $idempotencyKey, $actorUserId, $submissionClass, $form, $owned,
+            ),
+        );
+    }
+
+    private function dispatchLocked(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+        ?string $payloadXml,
+        string $variableSymbol,
+        string $idempotencyKey,
+        ?int $actorUserId,
+        string $submissionClass,
+        ?string $form,
+        bool $owned,
+    ): JmhzDispatchOutcome {
+        $packages = $this->frozen?->packageArtifacts($supplierId, $environment, $submissionId) ?? [];
         if ($packages !== []) {
             return $this->sendPackages(
                 $supplierId,
@@ -137,6 +160,7 @@ readonly class JmhzDispatchService
                 $actorUserId,
                 $submissionClass,
                 $packages,
+                $owned,
             );
         }
         $this->assertSendable(
@@ -162,7 +186,7 @@ readonly class JmhzDispatchService
             ) {
                 throw new JmhzTransportException(
                     'jmhz_dispatch_payload_not_frozen',
-                    'Předaná datová věta neodpovídá zmrazenému artefaktu podání.',
+                    'Předaná datová věta neodpovídá uloženému souboru podání.',
                 );
             }
             $payloadXml = $frozenXml;
@@ -171,10 +195,17 @@ readonly class JmhzDispatchService
             // `frozen` v Bootstrap svázaný) není odkud zmrazené XML vzít.
             throw new JmhzTransportException(
                 'jmhz_dispatch_payload_missing',
-                'Chybí datová věta zmrazeného podání.',
+                'Chybí datová věta uloženého podání.',
             );
         }
-        $this->assertNoOpenAttempt($supplierId, $environment, $submissionId, $idempotencyKey);
+        $replay = $this->replay(
+            $supplierId, $environment, $submissionId, $idempotencyKey, hash('sha256', $payloadXml),
+        );
+        if ($replay !== null) {
+            return new JmhzDispatchOutcome($replay);
+        }
+        self::assertOwnsDispatch($owned);
+        $this->assertNoOpenAttempt($supplierId, $environment, $submissionId);
 
         return $this->sendDocument(
             $supplierId,
@@ -238,11 +269,12 @@ readonly class JmhzDispatchService
         ?int $actorUserId,
         string $submissionClass,
         array $packages,
+        bool $owned,
     ): JmhzDispatchOutcome {
         if ($payloadXml !== null && trim($payloadXml) !== '') {
             throw new JmhzTransportException(
                 'jmhz_dispatch_payload_not_frozen',
-                'Rozdělené hlášení se odesílá jen ze zmrazených dílčích balíků.',
+                'Rozdělené hlášení se odesílá jen z uložených dílčích balíků.',
             );
         }
         $this->assertSendable(
@@ -253,22 +285,32 @@ readonly class JmhzDispatchService
             $idempotencyKey,
             true,
         );
-        $frozen = $this->frozen ?? throw new \LogicException('Zmrazené balíky nejsou k dispozici.');
+        $frozen = $this->frozen ?? throw new \LogicException('Uložené balíky nejsou k dispozici.');
         $count = count($packages);
         $previous = $this->attempts->listForSubmission($supplierId, $environment, $submissionId);
         $outcome = null;
         $replayed = null;
         foreach ($packages as $package) {
             $key = self::packageIdempotencyKey($idempotencyKey, $package['ordinal']);
+            $replay = $this->replay(
+                $supplierId, $environment, $submissionId, $key, $package['artifact_sha256'],
+            );
+            if ($replay !== null) {
+                $replayed = $replay;
+                if (!$owned) {
+                    return new JmhzDispatchOutcome($replay);
+                }
+                if (PayrollDispatchGate::possiblyDeliveredReason($replay) !== null) {
+                    return new JmhzDispatchOutcome($replay);
+                }
+                continue;
+            }
+            if (!$owned) {
+                continue;
+            }
             $sent = false;
             foreach ($previous as $attempt) {
                 if (!hash_equals($package['artifact_sha256'], (string) ($attempt['request_sha256'] ?? ''))) {
-                    continue;
-                }
-                $replay = $this->attempts->findByIdempotencyKey($key);
-                if ($replay !== null && (int) $replay['id'] === (int) $attempt['id']) {
-                    $replayed = $replay;
-                    $sent = true;
                     continue;
                 }
                 $reason = PayrollDispatchGate::possiblyDeliveredReason($attempt);
@@ -293,6 +335,7 @@ readonly class JmhzDispatchService
                 $submissionClass,
             );
         }
+        self::assertOwnsDispatch($owned);
         if ($outcome !== null) {
             return $outcome;
         }
@@ -303,6 +346,39 @@ readonly class JmhzDispatchService
         throw new \DomainException(
             'Všechny dílčí balíky hlášení už byly odeslány; pokračujte dotazem na výsledek.',
         );
+    }
+
+    private static function assertOwnsDispatch(bool $owned): void
+    {
+        if (!$owned) {
+            throw new \DomainException('Přenos tohoto podání právě probíhá. Výsledek najdete v historii odeslání.');
+        }
+    }
+
+    /** @return array<string,mixed>|null */
+    private function replay(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+        string $key,
+        string $requestSha256,
+    ): ?array {
+        $attempt = $this->attempts->findByIdempotencyKey($key);
+        if ($attempt === null) {
+            return null;
+        }
+        if ((int) $attempt['supplier_id'] !== $supplierId
+            || $attempt['environment'] !== $environment
+            || (int) $attempt['submission_id'] !== $submissionId
+            || $attempt['channel'] !== self::CHANNEL
+        ) {
+            throw new \DomainException('Idempotenční klíč pokusu o odeslání už patří jinému podání.');
+        }
+        if (!hash_equals($requestSha256, (string) $attempt['request_sha256'])) {
+            throw new \DomainException('Stejný klíč požadavku nesmí nést jiný obsah požadavku.');
+        }
+
+        return $attempt;
     }
 
     public static function packageIdempotencyKey(string $idempotencyKey, int $ordinal): string
@@ -341,7 +417,7 @@ readonly class JmhzDispatchService
         // Ledger se zakládá PŘED odesláním. Kdyby se založil až potom, pád
         // mezi odesláním a zápisem by po sobě nechal podání u ČSSZ, o kterém
         // aplikace neví — a druhý pokus by narazil na duplicitu bez vysvětlení.
-        $attempt = $this->attempts->open(
+        $reservation = $this->attempts->reserveVrep(
             $supplierId,
             $environment,
             $submissionId,
@@ -354,7 +430,8 @@ readonly class JmhzDispatchService
             hash('sha256', $payloadXml),
             $actorUserId,
         );
-        if (($attempt['status'] ?? null) !== 'prepared') {
+        $attempt = $reservation['attempt'];
+        if (!$reservation['created']) {
             // Klíč už jednou prošel: vracíme původní pokus, ne druhé odeslání.
             return new JmhzDispatchOutcome($attempt);
         }
@@ -463,7 +540,7 @@ readonly class JmhzDispatchService
      *
      * Opakované volání s TÝMŽ idempotenčním klíčem musí projít i u podání,
      * které už je `submitted`: to není nové odeslání, ale vrácení původního
-     * pokusu. Vlastní přehrání pak atomicky řeší `attempts->open()`.
+     * pokusu. Přehrání kontroluje také otisk zmrazeného dokumentu.
      */
     private function assertSendable(
         int $supplierId,
@@ -705,13 +782,8 @@ readonly class JmhzDispatchService
         int $supplierId,
         string $environment,
         int $submissionId,
-        string $idempotencyKey,
     ): void {
-        $replayed = $this->attempts->findByIdempotencyKey($idempotencyKey);
         foreach ($this->attempts->listForSubmission($supplierId, $environment, $submissionId) as $previous) {
-            if ($replayed !== null && (int) $replayed['id'] === (int) $previous['id']) {
-                continue;
-            }
             $reason = PayrollDispatchGate::possiblyDeliveredReason($previous);
             if ($reason !== null) {
                 throw new \DomainException($reason);
@@ -747,7 +819,7 @@ readonly class JmhzDispatchService
         int $supplierId,
         string $environment,
         int $attemptId,
-        string $variableSymbol,
+        ?string $variableSymbol,
         int $packageCount = 1,
         string $submissionClass = self::SUBMISSION_CLASS,
         ?string $form = null,
@@ -772,6 +844,7 @@ readonly class JmhzDispatchService
                     . ' nelze zeptat.',
             );
         }
+        $variableSymbol ??= $this->frozenAttemptVariableSymbol($supplierId, $environment, $attempt);
 
         // Každý dotaz se zapíše, ať dopadne jakkoli. Kdyby se počítaly jen ty
         // úspěšné, mlčící protistrana by automatiku nechala běžet donekonečna
@@ -830,11 +903,19 @@ readonly class JmhzDispatchService
 
             throw $exception;
         }
+        $reportingYear = $report->periodYear;
+        if ($reportingYear === null && $submissionClass === self::SUBMISSION_CLASS && $report->allErrors() !== []) {
+            try {
+                $reportingYear = $this->frozen?->identity($supplierId, $environment, (int) $attempt['submission_id'])->year;
+            } catch (\DomainException|\RuntimeException) {
+            }
+        }
         if ($report->status === JmhzSubmissionStatus::Processing) {
             return new JmhzDispatchOutcome(
                 $this->recordPoll($attempt, null, null),
                 null,
                 $report,
+                reportingYear: $reportingYear,
             );
         }
 
@@ -860,7 +941,7 @@ readonly class JmhzDispatchService
             $this->recordOriginalAtCssz((int) $attempt['supplier_id'], (int) $attempt['submission_id'], $correlation);
         }
 
-        return new JmhzDispatchOutcome($attempt, null, $report);
+        return new JmhzDispatchOutcome($attempt, null, $report, reportingYear: $reportingYear);
     }
 
     /**
@@ -1202,6 +1283,42 @@ readonly class JmhzDispatchService
     }
 
     /**
+     * Uložený protokol pokusu, bez dotazu na ČSSZ. Důvod odmítnutí musí být
+     * k přečtení i později a i tehdy, když výsledek dotáhla automatika.
+     */
+    public function storedReport(int $supplierId, string $environment, int $attemptId): ?JmhzDispatchOutcome
+    {
+        $attempt = $this->requireAttempt($supplierId, $environment, $attemptId);
+        $stored = $this->attempts->protocolReceipt($supplierId, $environment, $attemptId);
+        if ($stored === null || $this->submissions === null) {
+            return null;
+        }
+        $receipt = $this->submissions->storedReceipt(
+            $supplierId,
+            $environment,
+            $stored['submission_id'],
+            $stored['receipt_id'],
+        );
+        if ($receipt === null) {
+            return null;
+        }
+        $report = $this->protocols->parse(
+            $this->submissions->artifactBytes($supplierId, $receipt['artifact_id']),
+            1,
+            (string) $attempt['correlation_reference'],
+        );
+        $period = $this->submissions->obligationOf($supplierId, $environment, $stored['submission_id']);
+
+        return new JmhzDispatchOutcome(
+            $attempt,
+            null,
+            $report,
+            reportingYear: $report->periodYear
+                ?? ($period === null ? null : (int) substr((string) $period['period_end'], 0, 4)),
+        );
+    }
+
+    /**
      * Reference znovu ověřeného protokolu. Klíč `(firma, prostředí, kód
      * protokolu, reference)` je jedinečný, takže nový řádek nemůže převzít
      * referenci neověřeného předchůdce.
@@ -1327,7 +1444,7 @@ readonly class JmhzDispatchService
         int $supplierId,
         string $environment,
         int $attemptId,
-        string $variableSymbol,
+        ?string $variableSymbol,
         string $submissionClass = self::SUBMISSION_CLASS,
         ?string $form = null,
     ): array {
@@ -1343,6 +1460,7 @@ readonly class JmhzDispatchService
                     . ' zeptejte ČSSZ na výsledek zpracování.',
             );
         }
+        $variableSymbol ??= $this->frozenAttemptVariableSymbol($supplierId, $environment, $attempt);
 
         try {
             $this->pollOnce(
@@ -1563,6 +1681,22 @@ readonly class JmhzDispatchService
         }
 
         return $attempt;
+    }
+
+    /** @param array<string,mixed> $attempt */
+    private function frozenAttemptVariableSymbol(int $supplierId, string $environment, array $attempt): string
+    {
+        try {
+            if ($attempt['channel'] === self::CHANNEL && $this->frozen !== null) {
+                return $this->frozen->identity($supplierId, $environment, (int) $attempt['submission_id'])->variableSymbol;
+            }
+        } catch (\DomainException | \UnexpectedValueException) {
+        }
+        throw new JmhzTransportException(
+            'jmhz_dispatch_frozen_symbol_unavailable',
+            'Z uloženého hlášení nelze zjistit variabilní symbol. Protokol ověřte na ePortálu ČSSZ.',
+            409,
+        );
     }
 
     private function client(string $environment): JmhzVrepClient

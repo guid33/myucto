@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollQuickInputsAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -47,7 +46,7 @@ final class PayrollQuickInputSearchTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->action = $container->get(PayrollQuickInputsAction::class);
             $this->quickInputs = $container->get(PayrollQuickInputRepository::class);
@@ -109,6 +108,29 @@ final class PayrollQuickInputSearchTest extends TestCase
 
         self::assertSame([$this->employmentIds['SYN-QS-BETA']], $this->ids($month));
         self::assertSame(1, $month['total']);
+    }
+
+    /** Zaměstnanec s EČP nebo VČP má platný identifikátor i bez rodného čísla. */
+    public function testEcpCountsAsIdentifier(): void
+    {
+        $masked = fn (): mixed => ((array) ((array) $this->list(['q' => 'Nováková'])['month'])['items'])[0]['birth_number_masked'];
+        self::assertNull($masked());
+
+        $pdo = $this->db->pdo();
+        $employee = $pdo->prepare('SELECT employee_id FROM payroll_employments WHERE id = ?');
+        $employee->execute([$this->employmentIds['SYN-QS-ALFA']]);
+        $employeeId = (int) $employee->fetchColumn();
+        $insert = $pdo->prepare(
+            'INSERT INTO payroll_person_identifiers
+                (supplier_id, employee_id, identifier_type, value_ciphertext, value_hash, value_masked)
+             VALUES (?, ?, ?, "syntetická", ?, ?)',
+        );
+        $insert->execute([$this->supplierId, $employeeId, 'foreign_tax_identifier', random_bytes(32), 'cizí']);
+        self::assertNull($masked(), 'Zahraniční daňové číslo přihlášku nenese.');
+        $insert->execute([$this->supplierId, $employeeId, 'ecp', random_bytes(32), 'ecp••57']);
+        self::assertSame('ecp••57', $masked());
+        $insert->execute([$this->supplierId, $employeeId, 'birth_number', random_bytes(32), 'rc••01']);
+        self::assertSame('rc••01', $masked(), 'Rodné číslo má přednost.');
     }
 
     /** Účetní píše „novakova" i „CERNY" — diakritika ani velikost nesmí vadit. */

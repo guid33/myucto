@@ -16,6 +16,22 @@ use ZipArchive;
 
 final class AttendanceWorkbookReaderTest extends TestCase
 {
+    public function testOversizedCustomFormatIsRejected(): void
+    {
+        $book = AttendanceFixture::xlsx(['List1' => [
+            'rows' => [1 => ['A' => 1]], 'formats' => ['A1' => str_repeat('0', 1025)],
+        ]]);
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('formát čísla');
+        $this->read('format.xlsx', $book);
+    }
+
+    public function testDurationFormatPreservesTimeButIgnoresLabelsAndColours(): void
+    {
+        self::assertTrue(AttendanceCell::number(1.5, '[Red][HH]:mm')->hasDurationFormat());
+        self::assertFalse(AttendanceCell::number(1.5, '[White]0.00 "h:mm"')->hasDurationFormat());
+    }
+
     public function testReadsEverySheetOfTheWorkbook(): void
     {
         $sheets = $this->read('provoz.xlsx', AttendanceFixture::operationsWorkbook());
@@ -181,6 +197,66 @@ final class AttendanceWorkbookReaderTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('makra');
         $this->read('podklady.xlsx', $content);
+    }
+
+    public function testReadsOneHundredThousandDataRowsFromXlsx(): void
+    {
+        $fixture = tempnam(sys_get_temp_dir(), 'attendance-fixture-');
+        $worksheet = tempnam(sys_get_temp_dir(), 'attendance-rows-');
+        self::assertIsString($fixture);
+        self::assertIsString($worksheet);
+        try {
+            file_put_contents($fixture, AttendanceFixture::operationsWorkbook());
+            $rows = fopen($worksheet, 'wb');
+            self::assertIsResource($rows);
+            fwrite($rows, '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>');
+            for ($row = 1; $row <= 100_001; ++$row) {
+                fwrite($rows, sprintf('<row r="%d"><c r="A%d"><v>%d</v></c></row>', $row, $row, $row));
+            }
+            fwrite($rows, '</sheetData></worksheet>');
+            fclose($rows);
+            $zip = new ZipArchive();
+            self::assertTrue($zip->open($fixture));
+            self::assertTrue($zip->addFile($worksheet, 'xl/worksheets/sheet1.xml'));
+            self::assertTrue($zip->close());
+            $sheets = $this->read('synteticka-dochazka.xlsx', (string) file_get_contents($fixture));
+
+            self::assertSame(100_001, $sheets[0]->maxRow);
+            self::assertCount(100_001, $sheets[0]->rows);
+            self::assertSame(100001.0, $sheets[0]->cell(100_001, 1)->number);
+            self::assertSame([], $sheets[0]->warnings);
+        } finally {
+            unlink($fixture);
+            unlink($worksheet);
+        }
+    }
+
+    public function testNeverSilentlyDropsPayrollRowsPastWorkbookLimit(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'attendance-overflow-');
+        self::assertIsString($path);
+        try {
+            file_put_contents($path, AttendanceFixture::operationsWorkbook());
+            $zip = new ZipArchive();
+            self::assertTrue($zip->open($path));
+            $zip->addFromString('xl/worksheets/sheet1.xml',
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                . '<row r="2"><c r="A2"><v>30</v></c></row>'
+                . '<row r="100002"><c r="A100002"><v>45</v></c></row></sheetData></worksheet>');
+            $zip->close();
+            $this->expectException(\InvalidArgumentException::class);
+            $this->expectExceptionMessage('100000');
+            $this->read('velky.xlsx', (string) file_get_contents($path));
+        } finally {
+            unlink($path);
+        }
+    }
+
+    public function testRejectsExtraCsvColumnWithData(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('250');
+        $this->read('siroky.csv', "Osoba;Hodiny\nOsoba" . str_repeat(';', 250) . '8');
     }
 
     public function testNonWorkbookContentIsRejected(): void

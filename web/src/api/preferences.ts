@@ -33,6 +33,36 @@ export interface NavOrderPrefs {
   hidden?: string[]                       // položky skryté uživatelem
 }
 
+/**
+ * Předvolby zobrazení (`display.defaults`) — výchozí podoba sekcí a přepínačů napříč
+ * stránkami. Ruční změna na stránce je dál věcí té stránky; tohle je jen výchozí stav.
+ */
+export interface DisplayPrefs {
+  skip_issue_invoice?: boolean
+  skip_issue_proforma?: boolean
+  skip_issue_credit_note?: boolean
+  /** Sekce Zaúčtování v detailu dokladů rozbalená. */
+  posting_open?: boolean
+  /** Sekce Dimenze v detailu dokladů rozbalená. */
+  dimensions_open?: boolean
+  /** Náhled originálu (PDF) v detailu a editoru dokladu otevírat automaticky. */
+  preview_open?: boolean
+  preview_placement?: 'side' | 'below'
+  /** Výkazy po účtech: skrýt nulové účty / zobrazit analytiky. */
+  statement_hide_zero?: boolean
+  statement_analytics?: boolean
+  /** Jednotky rozvahy a výsledovky. */
+  statement_unit?: 'czk' | 'thousands'
+  /** Záložka, na které se rozvaha a výsledovka otevřou: výkaz, nebo po účtech (702/710). */
+  statement_view?: 'statement' | 'accounts'
+  /** Odhad do konce roku: rozpad rozbalený. */
+  estimate_open?: boolean
+  /** Výkazy: průběžné časové rozlišení a odpisy zapnuté, dokud ho uživatel na výkazu sám nepřepne. */
+  statement_accrual_spread?: boolean
+  /** Výkazy: průběžné ocenění zásob (sklad způsobem B) zapnuté, dokud ho uživatel na výkazu sám nepřepne. */
+  statement_inventory_valuation?: boolean
+}
+
 export const preferencesApi = {
   // filtry: jeden request na session — bez page_key vrací vše pro usera + aktuální firmu
   listFilters:  () => api.get<SavedFilter[]>('/user/filters').then(r => r.data),
@@ -46,6 +76,7 @@ export const preferencesApi = {
   getPreferences: () => api.get<Record<string, TablePrefs>>('/user/preferences').then(r => r.data),
   getPreferenceKey: <T>(key: string) =>
                     api.get<Record<string, T>>('/user/preferences', { params: { keys: key } }).then(r => r.data[key]),
+  getCompanyMessageEmail: () => api.get<{ enabled: boolean }>('/user/preferences/notifications.company_messages_email').then(r => r.data),
   putPreference:  (pageKey: string, prefs: TablePrefs) =>
                     api.put<TablePrefs>(`/user/preferences/table.${pageKey}`, prefs).then(r => r.data),
   deletePreference: (pageKey: string) =>

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollInstitutionAccountDeletionRepository;
 use MyInvoice\Repository\Payroll\PayrollInstitutionAccountRepository;
@@ -18,6 +17,7 @@ use MyInvoice\Service\Payroll\Payment\PayrollPaymentBatchBuilder;
 use MyInvoice\Service\Payroll\Payment\PayrollPaymentQueryService;
 use MyInvoice\Service\Payroll\Payment\PayrollSocialInsuranceLiabilityMaterializer;
 use MyInvoice\Service\Payroll\Payment\PayrollSocialOfficeAllocator;
+use MyInvoice\Service\Payroll\Run\PayrollRunSnapshotFixableException;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
@@ -49,7 +49,7 @@ final class PayrollSocialInsuranceLiabilityMaterializerTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $sensitiveData = $container->get(PayrollSensitiveData::class);
         $batches = $container->get(PayrollPaymentBatchBuilder::class);
@@ -138,7 +138,7 @@ final class PayrollSocialInsuranceLiabilityMaterializerTest extends TestCase
             'valid_from' => '2026-01-01',
             'valid_to' => null,
             'source_kind' => 'official_document',
-            'source_reference' => 'synthetic:cssz-account-notice',
+            'source_reference' => '',
             'verified_on' => '2026-06-15',
         ], $this->actorId);
         $pdo->prepare(
@@ -314,6 +314,31 @@ final class PayrollSocialInsuranceLiabilityMaterializerTest extends TestCase
             $decreaseRow,
             'amount_minor',
         ));
+    }
+
+    public function testUnrelatedEmployerSettingsEditDoesNotBlockPayment(): void
+    {
+        $service = $this->service();
+        $revision = $this->createRevision(1, 'regular', null, 7_100, 24_800, 7_100);
+        $prepared = $service->materialize($this->supplierId, $revision, $this->actorId);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employer_settings SET row_version = row_version + 1 WHERE supplier_id = ?',
+        )->execute([$this->supplierId]);
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_offices SET row_version = row_version + 1 WHERE supplier_id = ?',
+        )->execute([$this->supplierId]);
+
+        self::assertSame(
+            ['liability_ids' => $prepared['liability_ids'], 'created_count' => 0],
+            $service->materialize($this->supplierId, $revision, $this->actorId),
+        );
+        self::assertTrue($this->batches->build(
+            $this->supplierId,
+            'abo',
+            "currency:{$this->payerCurrencyId}",
+            [['liability_id' => $prepared['liability_ids'][0], 'amount_minor' => 31_900]],
+            $this->actorId,
+        )['created']);
     }
 
     public function testRejectsRootPersonTotalMismatch(): void
@@ -743,6 +768,55 @@ final class PayrollSocialInsuranceLiabilityMaterializerTest extends TestCase
     }
 
     /**
+     * Chybějící kód pracoviště OSSZ (formulář ho dřív vedl jako nepovinný) se
+     * ukázal až po zaúčtování větou „social_security_office_code není
+     * neprázdný text." bez cesty k opravě. Teď je to opravitelný nález
+     * s odkazem na pole v nastavení zaměstnavatele.
+     */
+    public function testMissingSocialSecurityOfficeCodeIsFixableWithRemediationPath(): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employer_settings
+                SET social_security_office_code = NULL
+              WHERE supplier_id = ?',
+        )->execute([$this->supplierId]);
+        $revisionId = $this->createRevision(1, 'regular', null, 7_100, 24_800, 7_100);
+
+        try {
+            $this->service()->materialize($this->supplierId, $revisionId, $this->actorId);
+            self::fail('Závazek bez kódu pracoviště OSSZ nesmí vzniknout.');
+        } catch (PayrollRunSnapshotFixableException $exception) {
+            self::assertSame('social_security_office_code_missing', $exception->findingCode);
+            self::assertSame(
+                '/payroll/settings?tab=employer#payroll-employer-registration',
+                $exception->remediationPath,
+            );
+            self::assertStringContainsString('kód správy sociálního zabezpečení', $exception->getMessage());
+        }
+    }
+
+    public function testMissingOfficeVariableSymbolIsFixableWithRemediationPath(): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_offices
+                SET social_security_variable_symbol = NULL
+              WHERE supplier_id = ? AND id = ?',
+        )->execute([$this->supplierId, $this->officeId]);
+        $revisionId = $this->createRevision(1, 'regular', null, 7_100, 24_800, 7_100);
+
+        try {
+            $this->service()->materialize($this->supplierId, $revisionId, $this->actorId);
+            self::fail('Závazek bez VS účtárny nesmí vzniknout.');
+        } catch (PayrollRunSnapshotFixableException $exception) {
+            self::assertSame('social_security_variable_symbol_missing', $exception->findingCode);
+            self::assertSame(
+                '/payroll/settings?tab=employer#payroll-employer-offices',
+                $exception->remediationPath,
+            );
+        }
+    }
+
+    /**
      * Osoba se dvěma vztahy ve dvou účtárnách: pojistné zaměstnance je
      * spočítané na osobu, takže se musí rozdělit uvnitř ní, ne padnout celé
      * pod jednu registraci.
@@ -794,6 +868,49 @@ final class PayrollSocialInsuranceLiabilityMaterializerTest extends TestCase
         }
         self::assertSame(3_600, $amounts[$this->officeId]);
         self::assertSame(2_400, $amounts[$this->secondOfficeId]);
+
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_posting_batches
+                (supplier_id, run_id, revision_id, entry_date, status, target_hash, delta_hash, posted_at)
+             VALUES (?, ?, ?, "2026-06-30", "prepared", REPEAT("a", 64), REPEAT("b", 64), NULL)',
+        )->execute([$this->supplierId, $this->runId, $revisionId]);
+        $batchId = (int) $pdo->lastInsertId();
+        $allocation = $pdo->prepare(
+            'INSERT INTO payroll_posting_allocations
+                (supplier_id, batch_id, allocation_key, account_code, signed_minor, description)
+             VALUES (?, ?, ?, ?, ?, "Sociální pojištění")',
+        );
+        $prefix = "employee:{$this->employeeId}:social-insurance";
+        foreach ([
+            ["{$prefix}:employee:settlement:employment:{$this->employmentId}:input:11", '331', 3_600],
+            ["{$prefix}:partner:settlement:employment:{$this->crossOfficeEmploymentId}:input:12", '366', 2_400],
+            ["{$prefix}:employee:liability", '336.101', -3_600],
+            ["{$prefix}:partner:liability", '336.102', -2_400],
+            ['employer-insurance:social:credit', '336.103', -12_000],
+            ['employer-insurance:social:debit', '524', 12_000],
+        ] as $row) {
+            $allocation->execute([$this->supplierId, $batchId, ...$row]);
+        }
+        $pdo->prepare(
+            'UPDATE payroll_posting_batches SET status = "no_change", posted_at = NOW() WHERE supplier_id = ? AND id = ?',
+        )->execute([$this->supplierId, $batchId]);
+        $repository = new \MyInvoice\Repository\Payroll\PayrollPaymentPostingRepository($this->db);
+        $payments = new \MyInvoice\Service\Payroll\Payment\PayrollInsurancePaymentAccounts(
+            $repository, new PayrollStatutoryResultRepository($this->db),
+            new \MyInvoice\Service\Payroll\Posting\PayrollPostingLineBuilder(), new PayrollSocialOfficeAllocator(),
+        );
+        foreach ($result['liability_ids'] as $liabilityId) {
+            $liability = $repository->liability($this->supplierId, $liabilityId);
+            self::assertNotNull($liability);
+            $first = $liability['liability_reference'] === "social-insurance:office:{$this->officeId}";
+            self::assertSame(
+                $first ? ['336.101' => 3_600, '336.103' => 7_200] : ['336.102' => 2_400, '336.103' => 4_800],
+                $payments->amounts($this->supplierId, $liability, [
+                    'id' => 0, 'amount_minor' => $first ? 10_800 : 7_200, 'source_match_id' => null,
+                ]),
+            );
+        }
     }
 
     private function service(): PayrollSocialInsuranceLiabilityMaterializer

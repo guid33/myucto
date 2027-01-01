@@ -259,7 +259,7 @@ final class JmhzReportPlanner
             if ($oicEmployees !== [] && !in_array((int) $hit['employee_id'], $oicEmployees, true)) {
                 return ['public' => ['status' => 'ambiguous']] + $result(
                     'OIČ a ID PPV ve formuláři ukazují v evidenci na různé osoby. Nejspíš jde o duplicitní kartu '
-                    . 'nebo překlep — vyjasněte to ručně a import zopakujte.',
+                    . 'nebo překlep; vyjasněte to ručně a import zopakujte.',
                 );
             }
             $auto = $this->employment($supplierId, (int) $hit['employment_id']);
@@ -491,7 +491,7 @@ final class JmhzReportPlanner
         }
         if ($sourceKind() === 'trusted_receipt') {
             $plan['blocker'] = "{$label} ve formuláři se liší od čísla, které v evidenci stojí podle protokolu ČSSZ. "
-                . 'Formulář nejspíš patří jiné osobě nebo vztahu — zkontrolujte ho a zpracujte ručně.';
+                . 'Formulář nejspíš patří jiné osobě nebo vztahu; zkontrolujte ho a zpracujte ručně.';
         } else {
             $plan['warnings'][] = "{$label} ve formuláři se liší od ručně zapsaného čísla v evidenci. Import ho "
                 . 'nepřepisuje; opravte ho na kartě vztahu, pokud je v evidenci překlep.';
@@ -691,13 +691,13 @@ final class JmhzReportPlanner
         if ($idle !== null) {
             $plan['warnings'][] = "Od {$idle['from']} ({$idle['months']} " . ($idle['months'] === 1 ? 'měsíc' : 'měsíce/ů')
                 . ') zaměstnanec podle hlášení neodpracoval žádnou hodinu a nemá mzdu, vztah přitom trvá. Nejspíš '
-                . 'čerpá mateřskou nebo rodičovskou dovolenou (nebo neplacené volno) — zaevidujte nepřítomnost '
+                . 'čerpá mateřskou nebo rodičovskou dovolenou (nebo neplacené volno); zaevidujte nepřítomnost '
                 . 'v Mzdy → Nepřítomnosti, jinak ji výpočet mzdy od prvního zpracovaného měsíce nezohlední.';
         }
         $form = $item->form;
         if (!$item->file->lenient && $form->eldp === null && ($form->socialBase ?? 0) === 0) {
             $plan['warnings'][] = 'Vztah není účasten na důchodovém pojištění (formulář nemá ELDP ani vyměřovací '
-                . 'základ). Jde nejspíš o dohodu nebo zaměstnání malého rozsahu — zkontrolujte druh vztahu na kartě.';
+                . 'základ). Jde nejspíš o dohodu nebo zaměstnání malého rozsahu; zkontrolujte druh vztahu na kartě.';
         }
     }
 
@@ -713,6 +713,7 @@ final class JmhzReportPlanner
             $desired['work_place'] = mb_substr($place['city'], 0, 255);
             $desired['jmhz_workplace_municipality_code'] = $place['municipality_code'];
             $desired['jmhz_workplace_country_code'] = $place['country_code'];
+            $desired += array_intersect_key($place, array_flip(JmhzReportForm::WORKPLACE_ADDRESS_ELEMENTS));
         }
         if ($form->apz === true && $form->apzInstrument === null) {
             $warnings[] = 'Hlášení uvádí příspěvek APZ bez kódu nástroje, příspěvek se nepřebírá.';
@@ -771,19 +772,34 @@ final class JmhzReportPlanner
         $frozen = is_string($view['frozen_through'] ?? null) ? $view['frozen_through'] : null;
 
         if ($form->hasSummary && $form->declarationSigned !== null) {
-            $result = JmhzStatutoryChanges::declaration($sections, $frozen, $monthStart, $form->declarationSigned, $reference);
+            $result = JmhzStatutoryChanges::declaration($sections, $frozen, $monthStart, $form->declarationSigned, $reference, $form->declarationSignedOn);
             if ($result['warning'] !== null) {
                 $plan['warnings'][] = $result['warning'];
             }
             if ($result['changed']) {
                 $plan['_steps']['declaration'] = ['signed' => $form->declarationSigned];
-                $this->change(
-                    $plan,
-                    'tax_declaration',
-                    'Prohlášení poplatníka od ' . $item->period(),
-                    $result['current'],
-                    $result['imported'],
-                );
+                if ($result['current'] !== $result['imported']) {
+                    $this->change(
+                        $plan,
+                        'tax_declaration',
+                        'Prohlášení poplatníka od ' . $item->period(),
+                        $result['current'],
+                        $result['imported'],
+                    );
+                }
+                $currentSignature = JmhzEvidenceTimeline::covering(
+                    $sections['tax_declarations'] ?? [],
+                    $monthStart,
+                )['signed_on'] ?? null;
+                if ($form->declarationSignedOn !== null && $form->declarationSignedOn !== $currentSignature) {
+                    $this->change(
+                        $plan,
+                        'tax_declaration_signed_on',
+                        'Datum podpisu prohlášení poplatníka',
+                        $currentSignature,
+                        $form->declarationSignedOn,
+                    );
+                }
             }
         }
         if ($form->hasSummary && $form->declarationSigned === true) {
@@ -923,6 +939,9 @@ final class JmhzReportPlanner
             }
             $plan['warnings'] = [...$plan['warnings'], ...$warnings];
         }
+        if ($form->declarationSignedOn !== null) {
+            $this->change($plan, 'tax_declaration_signed_on', 'Datum podpisu prohlášení poplatníka', null, $form->declarationSignedOn);
+        }
         if ($form->hasSummary && $form->declarationSigned !== null) {
             $this->change(
                 $plan,
@@ -967,8 +986,12 @@ final class JmhzReportPlanner
         return [
             'period' => $item->period(),
             'gross_minor' => $minor($form->wage),
-            'tax_base_minor' => $minor($form->advance['base'] ?? null),
-            'advance_tax_minor' => $minor($form->advance['after_credits'] ?? null),
+            'tax_base_minor' => $minor(JmhzPayrollTakeover::advanceTotalForPreview(
+                $item->file->year, $form->advance['base'] ?? null, $form->withholding['base'] ?? null,
+            )),
+            'advance_tax_minor' => $minor(JmhzPayrollTakeover::advanceTotalForPreview(
+                $item->file->year, $form->advance['after_credits'] ?? null, $form->withholding['tax'] ?? null,
+            )),
             'bonus_minor' => $minor($form->advance['bonus'] ?? null),
             'social_base_minor' => $minor($form->socialBase),
             'worked_hours' => $form->workedHoursText(),
@@ -1163,6 +1186,11 @@ final class JmhzReportPlanner
             'work_place' => 'Místo výkonu práce',
             'jmhz_workplace_municipality_code' => 'Kód obce pracoviště',
             'jmhz_workplace_country_code' => 'Stát pracoviště',
+            'jmhz_workplace_address_point_code' => 'Kód adresního místa pracoviště',
+            'jmhz_workplace_street' => 'Ulice pracoviště',
+            'jmhz_workplace_house_number' => 'Číslo popisné pracoviště',
+            'jmhz_workplace_orientation_number' => 'Číslo orientační pracoviště',
+            'jmhz_workplace_postal_code' => 'PSČ pracoviště',
             'jmhz_apz_contribution_status' => 'Příspěvek v rámci APZ',
             'jmhz_apz_instrument_code' => 'Nástroj APZ',
             'jmhz_functional_benefits_status' => 'Funkční požitky',

@@ -39,6 +39,17 @@ final class SnapshotBuilder
         ];
     }
 
+    /**
+     * Snapshot odběratele z aktuální karty, stejný jako při vystavení. Používá ho i převzetí
+     * údajů odběratele z karty na vystaveném dokladu.
+     *
+     * @return array<string,mixed>
+     */
+    public function clientSnapshotFor(int $clientId): array
+    {
+        return $this->clientSnapshot($clientId);
+    }
+
     private function clientSnapshot(int $clientId): array
     {
         $stmt = $this->db->pdo()->prepare(
@@ -112,7 +123,9 @@ final class SnapshotBuilder
             'phone'        => $row['phone'],
             'web'          => $row['web'],
             'tagline'      => $row['tagline'] ?? null,
+            'payment_gateway_name' => $row['payment_gateway_name'] ?? null,
             'commercial_register' => $row['commercial_register'] ?? null,
+            'commercial_register_en' => $row['commercial_register_en'] ?? null,
         ];
 
         $profile = $this->effectiveBrandingProfile($supplierId, $brandingProfileId);

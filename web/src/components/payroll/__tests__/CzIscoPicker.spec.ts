@@ -54,6 +54,15 @@ describe('CzIscoPicker', () => {
     m.searchCzIsco.mockResolvedValue(result([]))
   })
 
+  it('pro registraci nabídne jen pětimístné kategorie', async () => {
+    const wrapper = mount(CzIscoPicker, { props: { modelValue: null, categoriesOnly: true } })
+    await flushPromises()
+    m.searchCzIsco.mockResolvedValue(result([{ ...ACCOUNTANT, code: '4311', level: 4 }, ACCOUNTANT]))
+    await select(wrapper).vm.$emit('search', 'ucetni')
+    await flushPromises()
+    expect(select(wrapper).props('options').map((option: { value: string }) => option.value)).toEqual(['43111'])
+  })
+
   it('hledá na serveru a nabídne kód i název', async () => {
     const wrapper = mount(CzIscoPicker, { props: { modelValue: null } })
     await flushPromises()
@@ -62,13 +71,24 @@ describe('CzIscoPicker', () => {
     await select(wrapper).vm.$emit('search', 'ucetni')
     await flushPromises()
 
-    expect(m.searchCzIsco).toHaveBeenCalledWith('ucetni', 20)
+    expect(m.searchCzIsco).toHaveBeenCalledWith('ucetni', 20, undefined)
     const options = select(wrapper).props('options')
     expect(options).toEqual([{
       value: '43111',
       label: '43111 - Účetní všeobecní',
       secondary: 'Úředníci v oblasti účetnictví',
     }])
+  })
+
+  it('používá účinnost smlouvy pro hledání i popisek vybrané profese', async () => {
+    const wrapper = mount(CzIscoPicker, { props: { modelValue: '21527', effectiveOn: '2027-01-01' } })
+    await flushPromises()
+    expect(m.searchCzIsco).toHaveBeenCalledWith('21527', 5, '2027-01-01')
+    await wrapper.setProps({ effectiveOn: '2026-12-31' })
+    await select(wrapper).vm.$emit('search', '21527')
+    await flushPromises()
+    expect(m.searchCzIsco).toHaveBeenCalledWith('21527', 5, '2026-12-31')
+    expect(m.searchCzIsco).toHaveBeenCalledWith('21527', 20, '2026-12-31')
   })
 
   it('krátký dotaz vůbec neposílá a vysvětlí proč', async () => {

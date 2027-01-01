@@ -85,6 +85,7 @@ final class PayrollTimeImportApprovalService
      *   already_approved:int,
      *   written:int,
      *   replayed:int,
+     *   excluded_hourly?:int,
      *   exceptions:list<array{employment_id:int,name:string,employment_code:string,code:string,message:string}>,
      *   warnings:list<array{employment_id:int,name:string,employment_code:string,code:string,message:string}>
      * }
@@ -106,6 +107,7 @@ final class PayrollTimeImportApprovalService
      * Totéž nad už provedeným zápisem souhrnů (import docházky ho dělá sám).
      *
      * @param array{written:int,replayed:int,calendars_created?:int,exceptions:list<array{employment_id:int,message:string}>,warnings:list<array{employment_id:int,code:string,message:string}>} $writeResult
+     * @param list<int> $excludedEmploymentIds
      * @return array{
      *   approved:int,
      *   already_approved:int,
@@ -121,13 +123,16 @@ final class PayrollTimeImportApprovalService
         array $writeResult,
         bool $approveClean,
         ?int $userId,
+        array $excludedEmploymentIds = [],
     ): array {
         $batch = $this->batch($supplierId, $importId);
         $periodStart = $batch['period'] . '-01';
         $people = [];
+        $excluded = array_fill_keys($excludedEmploymentIds, true);
         foreach ($this->imports->batchRows($supplierId, $importId) as $row) {
             if (!in_array((string) $row['meaning'], AttendanceMeaning::HOURS, true)
                 || $row['quantity_millihours'] === null
+                || isset($excluded[$row['employment_id']])
             ) {
                 continue;
             }
@@ -138,6 +143,14 @@ final class PayrollTimeImportApprovalService
         }
         ksort($people);
         $writerExceptions = [];
+        if ($batch['source_approval_mode']) {
+            $sourceApproval = $this->imports->resultJson($supplierId, $importId, sourceApproval: true);
+            foreach ($sourceApproval['entries'] ?? [] as $entry) {
+                if ($entry['status'] === 'error') {
+                    $writerExceptions[(int) $entry['employment_id']] = 'Převzaté nepřítomnosti vyžadují kontrolu podle protokolu importu.';
+                }
+            }
+        }
         foreach ($writeResult['exceptions'] as $exception) {
             $writerExceptions[$exception['employment_id']] = $exception['message'];
         }
@@ -149,7 +162,7 @@ final class PayrollTimeImportApprovalService
             'replayed' => $writeResult['replayed'],
             'exceptions' => [],
             'warnings' => [],
-        ];
+        ] + ($excludedEmploymentIds === [] ? [] : ['excluded_hourly' => count($excluded)]);
         $item = static fn (int $employmentId, string $code, string $message): array => [
             'employment_id' => $employmentId,
             'name' => $people[$employmentId]['name'] ?? '',
@@ -158,6 +171,9 @@ final class PayrollTimeImportApprovalService
             'message' => $message,
         ];
         foreach ($writeResult['warnings'] as $warning) {
+            if (isset($excluded[$warning['employment_id']])) {
+                continue;
+            }
             // Chybějící úvazek je u schválení výjimka, ne varování — hlásí se níž.
             if ($warning['code'] !== PayrollEmploymentCalendarProvisioner::ISSUE_WEEKLY_HOURS_MISSING) {
                 $result['warnings'][] = $item($warning['employment_id'], $warning['code'], $warning['message']);
@@ -317,7 +333,7 @@ final class PayrollTimeImportApprovalService
             return [
                 'month_approved_other_source',
                 'Pracovní měsíc je už schválený z jiného zdroje docházky. Dávka ho nepřepíše; '
-                    . 'platí-li podklady z importu, měsíc nejdřív auditovaně znovu otevřete.',
+                    . 'platí-li podklady z importu, měsíc nejdřív znovu otevřete.',
             ];
         }
         if ($this->time->hasEntriesInPeriod($supplierId, $employmentId, $periodStart)) {
@@ -344,7 +360,7 @@ final class PayrollTimeImportApprovalService
                     'Podklady uvádějí %s jen jako součet hodin, bez dat od–do. Náhradu mzdy ani evidenční '
                         . 'list z toho spočítat nejde. Buď podklady opravte v docházkovém systému a importujte '
                         . 'znovu (opravná dávka souhrn otevřeného měsíce nahradí a čistý měsíc se schválí), '
-                        . 'nebo zapište nepřítomnost v Mzdy → Absence a průměry a měsíc schvalte ručně.',
+                        . 'nebo zapište nepřítomnost v Mzdy → Absence a dovolená a měsíc schvalte ručně.',
                     implode(', ', array_map(
                         static fn (string $meaning): string => self::DATED_HOURS_LABELS[$meaning] ?? $meaning,
                         $dated,

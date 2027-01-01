@@ -6,12 +6,18 @@ namespace MyInvoice\Action\Tax\Return;
 
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
+use MyInvoice\I18n\ErrorCatalog;
+use MyInvoice\I18n\Locale;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Migration\Shared\FiledDppoImporter;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationSnapshotService;
+use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException;
 use MyInvoice\Service\Tax\Return\DppoReconciliationService;
 use MyInvoice\Service\Tax\Return\TaxReturnException;
 use MyInvoice\Service\Tax\Return\TaxReturnReportService;
@@ -34,6 +40,8 @@ use Psr\Http\Message\UploadedFileInterface;
  *                                                     EPO XML do vstupů (jen po, nic neukládá)
  *   POST   /api/tax-return/{type}/{year}/filed-import → převzetí podaného EPO XML do vstupů
  *                                                     a evidence ztrát (jen po)
+ *   POST   /api/tax-return/{type}/{year}/filed-import/cancel → zrušení převzetí: vyčistí převzaté
+ *                                                     vstupy a jejich zápisy v evidenci ztrát
  *
  * RBAC (defense-in-depth, zrcadlí PermissionMiddleware): čtení/XML admin|účetní|readonly,
  * zápis (vstupy/finalize/reopen) admin|účetní. Klient nemá přístup (CLIENT_DENY).
@@ -41,7 +49,7 @@ use Psr\Http\Message\UploadedFileInterface;
 final class TaxReturnAction
 {
     /** Nahraný soubor EPO XML může nést vloženou přílohu (base64 PDF) — desítky KB až pár MB. */
-    private const RECONCILE_MAX_BYTES = 10 * 1024 * 1024;
+    private const RECONCILE_MAX_BYTES = \MyInvoice\Service\Tax\Return\DppoEpoXmlParser::MAX_XML_BYTES;
 
     public function __construct(
         private readonly TaxReturnService $service,
@@ -62,11 +70,11 @@ final class TaxReturnAction
             return $bad($response);
         }
         // Koncept a párování záloh vznikají jen v aplikaci; API token přiznání jen čte.
-        $session = RequestAuthorization::isSessionAuth($request);
+        $session = RequestAuthorization::actsAsSession($request);
         return $this->run($response, function () use ($request, $year, $type, $session): array {
             $state = $this->service->getReturn(
                 SupplierGuard::currentId($request), $year, $type, $this->userId($request), $this->variant($request), $this->seq($request),
-                $session,
+                $session, tolerateInvalidInputs: true,
             );
             // API token a MCP dostanou z rodiny jen počty měsíců a částky (H28).
             return $session ? $state : TaxFamilyIdentifierService::bearerReturnState($state);
@@ -87,6 +95,75 @@ final class TaxReturnAction
         ));
     }
 
+    public function statementPdf(Request $request, Response $response, array $args): Response
+    {
+        $write = $request->getMethod() === 'POST';
+        if (($deny = $this->requireAccess($request, $response, $write ? AccessLevel::WRITE : AccessLevel::READ, $write ? 'reports' : 'reports.export')) !== null
+            || ($deny = \MyInvoice\Http\SessionOnlyAccountingAct::deny($request, $response, 'Příloha DPPO')) !== null) {
+            return $deny;
+        }
+        [$type, $year, $bad] = $this->params($args);
+        if ($bad !== null) {
+            return $bad($response);
+        }
+        $query = $request->getQueryParams();
+        $variant = $query['variant'] ?? 'radne';
+        $seq = filter_var($query['seq'] ?? ($variant === 'dodatecne' ? null : 1), FILTER_VALIDATE_INT);
+        if ($type !== 'po' || !in_array($variant, ['radne', 'opravne', 'dodatecne'], true)
+            || $seq < 1 || ($variant !== 'dodatecne' && $seq !== 1)) {
+            return Json::error($response, 'invalid_return', 'Určete konkrétní přiznání DPPO včetně pořadí.', 400);
+        }
+        $supplierId = SupplierGuard::currentId($request);
+        if (!$write) {
+            try {
+                $file = $this->service->downloadStatementPdf($supplierId, $year, $variant, $seq);
+                $response->getBody()->write($file['content']);
+                return $response->withHeader('Content-Type', 'application/pdf')
+                    ->withHeader('Content-Disposition', 'attachment; filename="' . $file['filename'] . '"')
+                    ->withHeader('X-Content-Type-Options', 'nosniff')
+                    ->withHeader('Cache-Control', 'private, no-store');
+            } catch (\Throwable $e) {
+                return $this->failure($response, $e, 'server_error');
+            }
+        }
+        $userId = $this->userId($request);
+        if ($userId === null) {
+            return Json::error($response, 'forbidden', 'Přihlaste se do aplikace.', 403);
+        }
+        $body = (array) $request->getParsedBody();
+        $files = $request->getUploadedFiles();
+        $pdf = null;
+        if (($body['mode'] ?? '') === 'upload') {
+            $file = $files['file'] ?? null;
+            if (count($files) !== 1 || !$file instanceof UploadedFileInterface || $file->getError() !== UPLOAD_ERR_OK
+                || strtolower(pathinfo((string) $file->getClientFilename(), PATHINFO_EXTENSION)) !== 'pdf') {
+                return Json::error($response, 'invalid_statement_pdf', 'Nahrajte jeden soubor PDF. Zkontrolujte také limit velikosti na serveru.', 422);
+            }
+            $limit = \MyInvoice\Service\Tax\Return\DppoStatementPdf::MAX_BYTES;
+            if ($file->getSize() > $limit) {
+                return Json::error($response, 'statement_pdf_too_large', 'PDF může mít nejvýše 10 MiB.', 413);
+            }
+            $pdf = $file->getStream()->getContents();
+            if ($file->getSize() !== null && $file->getSize() !== strlen($pdf)) {
+                return Json::error($response, 'invalid_statement_pdf', 'Soubor se nepodařilo načíst celý.', 422);
+            }
+        } elseif (($body['mode'] ?? '') !== 'automatic' || $files !== []) {
+            return Json::error($response, 'invalid_mode', 'Zvolte vlastní PDF nebo automatickou přílohu.', 400);
+        }
+        $version = filter_var($body['row_version'] ?? null, FILTER_VALIDATE_INT);
+        if ($version < 1) {
+            return Json::error($response, 'invalid_version', 'Chybí verze přiznání.', 400);
+        }
+        return $this->run($response, function () use ($request, $supplierId, $userId, $year, $variant, $seq, $version, $pdf): array {
+            $state = $this->service->changeStatementPdf($supplierId, $year, $variant, $seq, $version, $userId, $pdf);
+            $this->logger->log($pdf === null ? 'tax_return.statement_pdf_removed' : 'tax_return.statement_pdf_uploaded', $userId, null, null, [
+                'year' => $year, 'variant' => $variant, 'seq' => $seq, 'row_version' => $version + 1,
+                'sha256' => $state['return']['inputs']['statement_pdf']['sha256'] ?? null,
+            ], $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
+            return $state;
+        });
+    }
+
     public function putInputs(Request $request, Response $response, array $args): Response
     {
         if (($err = $this->requireAccess($request, $response, AccessLevel::WRITE)) !== null) {
@@ -100,9 +177,70 @@ final class TaxReturnAction
         $body = (array) ($request->getParsedBody() ?? []);
         $inputs = (array) ($body['inputs'] ?? []);
         $rowVersion = (int) ($body['row_version'] ?? 0);
-        return $this->run($response, fn () => $this->service->saveInputs(
-            SupplierGuard::currentId($request), $year, $type, $inputs, $rowVersion, $this->userId($request), $this->variant($request), $this->seq($request), partial: true
-        ));
+        return $this->run($response, function () use ($request, $year, $type, $inputs, $rowVersion): array {
+            $supplierId = SupplierGuard::currentId($request);
+            $state = $this->service->saveInputs($supplierId, $year, $type, $inputs, $rowVersion, $this->userId($request), $this->variant($request), $this->seq($request), partial: true);
+            $ignored = TaxReturnService::ignoredInputs($type, $inputs);
+            if ($ignored !== []) {
+                $this->logger->log('tax_return.inputs_ignored', $this->userId($request), 'supplier', $supplierId,
+                    ['type' => $type, 'year' => $year, 'keys' => $ignored],
+                    $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
+            }
+            return $state + ['ignored_inputs' => $ignored];
+        });
+    }
+
+    /**
+     * Ruční zaevidování (nebo oprava) daňové ztráty z let před MyÚčtem v kartě Daňové ztráty.
+     * Tělo: amount, applied_before, applied_until_year, starts_on, ends_on, reason (povinný,
+     * jde do auditu).
+     */
+    public function putOpeningLoss(Request $request, Response $response, array $args): Response
+    {
+        if (($err = $this->requireAccess($request, $response, AccessLevel::WRITE)) !== null) {
+            return $err;
+        }
+        [$type, $year, $bad] = $this->params($args);
+        if ($bad !== null) {
+            return $bad($response);
+        }
+        $body = (array) ($request->getParsedBody() ?? []);
+        $reason = trim((string) ($body['reason'] ?? ''));
+        if ($reason === '') {
+            return Json::error($response, 'validation_failed', 'Uveďte, z jakého podaného přiznání ztráta pochází.', 422);
+        }
+        $origin = (int) ($args['origin'] ?? 0);
+        $supplierId = SupplierGuard::currentId($request);
+        $userId = $this->userId($request);
+        return $this->run($response, function () use ($supplierId, $year, $type, $origin, $body, $reason, $userId, $request): array {
+            $card = $this->service->registerOpeningLoss($supplierId, $year, $type, $origin, $body);
+            $this->logger->log('tax_loss.opening_saved', $userId, null, null, [
+                'type' => $type, 'origin_year' => $origin, 'amount' => $body['amount'] ?? null,
+                'applied_before' => $body['applied_before'] ?? null, 'applied_until_year' => $body['applied_until_year'] ?? null,
+                'starts_on' => $body['starts_on'] ?? null, 'ends_on' => $body['ends_on'] ?? null, 'reason' => mb_substr($reason, 0, 500),
+            ], $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
+            return ['tax_losses' => $card];
+        });
+    }
+
+    public function deleteOpeningLoss(Request $request, Response $response, array $args): Response
+    {
+        if (($err = $this->requireAccess($request, $response, AccessLevel::WRITE)) !== null) {
+            return $err;
+        }
+        [$type, $year, $bad] = $this->params($args);
+        if ($bad !== null) {
+            return $bad($response);
+        }
+        $origin = (int) ($args['origin'] ?? 0);
+        $supplierId = SupplierGuard::currentId($request);
+        $userId = $this->userId($request);
+        return $this->run($response, function () use ($supplierId, $year, $type, $origin, $userId, $request): array {
+            $card = $this->service->deleteOpeningLoss($supplierId, $year, $type, $origin);
+            $this->logger->log('tax_loss.opening_deleted', $userId, null, null, ['type' => $type, 'origin_year' => $origin],
+                $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
+            return ['tax_losses' => $card];
+        });
     }
 
     public function finalize(Request $request, Response $response, array $args): Response
@@ -139,6 +277,25 @@ final class TaxReturnAction
         ));
     }
 
+    public function deleteDraft(Request $request, Response $response, array $args): Response
+    {
+        if (($err = $this->requireAccess($request, $response, AccessLevel::WRITE)) !== null) {
+            return $err;
+        }
+        [$type, $year, $bad] = $this->params($args);
+        if ($bad !== null) {
+            return $bad($response);
+        }
+        $supplierId = SupplierGuard::currentId($request);
+        return $this->run($response, function () use ($request, $supplierId, $year, $type): array {
+            $result = $this->service->deleteDraft($supplierId, $year, $type, (int) ($request->getQueryParams()['row_version'] ?? 0), $this->variant($request), $this->seq($request));
+            $this->logger->log('tax_return.draft_deleted', $this->userId($request), null, null,
+                ['type' => $type, 'year' => $year, 'variant' => $result['variant'], 'variant_seq' => $result['variant_seq']],
+                $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
+            return $result;
+        });
+    }
+
     public function xml(Request $request, Response $response, array $args): Response
     {
         if (($err = $this->requireAccess($request, $response, AccessLevel::READ, 'reports.export')) !== null) {
@@ -150,14 +307,12 @@ final class TaxReturnAction
         }
         $supplierId = SupplierGuard::currentId($request);
         $userId = $this->userId($request);
-        $variant = $this->variant($request);
-        $seq = $this->seq($request);
         try {
-            $built = $this->service->generateXml($supplierId, $year, $type, $userId, $variant, $seq, RequestAuthorization::isSessionAuth($request));
-        } catch (TaxReturnException|\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException|\MyInvoice\Service\Accounting\PostingException $e) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            $variant = $this->variant($request);
+            $seq = $this->seq($request);
+            $built = $this->service->generateXml($supplierId, $year, $type, $userId, $variant, $seq, RequestAuthorization::actsAsSession($request));
         } catch (\Throwable $e) {
-            return Json::internalError($response, 'build_failed', $e->getMessage(), 500);
+            return $this->failure($response, $e, 'build_failed');
         }
 
         $this->logger->log('tax_return.xml_downloaded', $userId, null, null, [
@@ -171,6 +326,7 @@ final class TaxReturnAction
             ->withHeader('Content-Type', 'application/xml; charset=utf-8')
             ->withHeader('Content-Disposition', 'attachment; filename="' . $built['filename'] . '"')
             ->withHeader('X-Validation-Status', $built['validation_status'])
+            ->withHeader('X-Business-Errors', (string) count($built['business_errors']))
             ->withHeader('Cache-Control', 'no-store');
     }
 
@@ -187,16 +343,15 @@ final class TaxReturnAction
             $built = $this->service->previewXml(
                 SupplierGuard::currentId($request), $year, $type, $this->variant($request), $this->seq($request)
             );
-        } catch (TaxReturnException|\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException|\MyInvoice\Service\Accounting\PostingException $e) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
-            return Json::internalError($response, 'build_failed', $e->getMessage(), 500);
+            return $this->failure($response, $e, 'build_failed');
         }
         $response->getBody()->write($this->familyScopedXml($request, $type, $built['xml']));
         return $response
             ->withHeader('Content-Type', 'application/xml; charset=utf-8')
             ->withHeader('Content-Disposition', 'attachment; filename="' . $built['filename'] . '"')
             ->withHeader($type === 'po' ? 'X-DPPO-Preview' : 'X-DPFO-Preview', '1')
+            ->withHeader('X-Validation-Status', $built['xsd_status'])
             ->withHeader('X-Business-Errors', (string) count($built['business_errors']))
             ->withHeader('Cache-Control', 'no-store');
     }
@@ -218,10 +373,8 @@ final class TaxReturnAction
             $built = $this->reports->pdf(
                 SupplierGuard::currentId($request), $year, $type, $this->variant($request), $this->seq($request)
             );
-        } catch (TaxReturnException|\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException|\MyInvoice\Service\Accounting\PostingException $e) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
-            return Json::internalError($response, 'build_failed', $e->getMessage(), 500);
+            return $this->failure($response, $e, 'build_failed');
         }
         $response->getBody()->write($built['pdf']);
         return $response
@@ -255,10 +408,8 @@ final class TaxReturnAction
         }
         try {
             $built = $this->service->insurancePdf(SupplierGuard::currentId($request), $year, $type);
-        } catch (TaxReturnException|\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException|\MyInvoice\Service\Accounting\PostingException $e) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
-            return Json::internalError($response, 'build_failed', $e->getMessage(), 500);
+            return $this->failure($response, $e, 'build_failed');
         }
         $response->getBody()->write($built['pdf']);
         return $response
@@ -279,10 +430,8 @@ final class TaxReturnAction
         }
         try {
             $built = $this->service->healthInsurancePdf(SupplierGuard::currentId($request), $year, $type);
-        } catch (TaxReturnException|\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException|\MyInvoice\Service\Accounting\PostingException $e) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
-            return Json::internalError($response, 'build_failed', $e->getMessage(), 500);
+            return $this->failure($response, $e, 'build_failed');
         }
         $response->getBody()->write($built['pdf']);
         return $response
@@ -302,7 +451,7 @@ final class TaxReturnAction
             return $bad($response);
         }
         return $this->run($response, fn () => $this->service->advanceScheduleList(
-            SupplierGuard::currentId($request), $year, $type, RequestAuthorization::isSessionAuth($request)
+            SupplierGuard::currentId($request), $year, $type, RequestAuthorization::actsAsSession($request)
         ));
     }
 
@@ -380,7 +529,7 @@ final class TaxReturnAction
         $rawAmount = $body['amount'] ?? null;
         if (!array_key_exists('amount', $body)
             || ($rawAmount !== null && $rawAmount !== '' && !is_numeric($rawAmount))) {
-            return Json::error($response, 'validation_failed', 'Chybí nebo není číslo: amount.', 400, ['fields' => ['amount' => 'required']]);
+            return Json::error($response, 'validation_failed', 'Chybí nebo není číslo: amount.', 400, ['fields' => ['amount' => ['required']]]);
         }
         $amount = (float) ($rawAmount ?? 0);
         return $this->run($response, fn () => $this->service->updateAdvanceAmount(
@@ -399,10 +548,8 @@ final class TaxReturnAction
             return $bad($response);
         }
         $body = (array) ($request->getParsedBody() ?? []);
-        $amount = isset($body['amount']) && $body['amount'] !== '' && $body['amount'] !== null ? (float) $body['amount'] : null;
-        $paidOn = isset($body['paid_on']) ? (string) $body['paid_on'] : null;
         return $this->run($response, fn () => $this->service->confirmAdvancePaid(
-            SupplierGuard::currentId($request), $year, $type, (int) ($args['scheduleId'] ?? 0), $amount, $paidOn
+            SupplierGuard::currentId($request), $year, $type, (int) ($args['scheduleId'] ?? 0), $body['amount'] ?? null, $body['paid_on'] ?? null
         ));
     }
 
@@ -417,9 +564,8 @@ final class TaxReturnAction
             return $bad($response);
         }
         $body = (array) ($request->getParsedBody() ?? []);
-        $kind = isset($body['kind']) ? (string) $body['kind'] : null;
         return $this->run($response, fn () => $this->service->confirmAllAdvancesPaid(
-            SupplierGuard::currentId($request), $year, $type, $kind
+            SupplierGuard::currentId($request), $year, $type, $body['kind'] ?? null
         ));
     }
 
@@ -449,7 +595,7 @@ final class TaxReturnAction
             return $bad($response);
         }
         return $this->run($response, fn () => $this->service->advanceOverridesOverview(
-            SupplierGuard::currentId($request), $type
+            SupplierGuard::currentId($request), $type, RequestAuthorization::actsAsSession($request)
         ));
     }
 
@@ -513,10 +659,8 @@ final class TaxReturnAction
         $userId = $this->userId($request);
         try {
             $built = $this->service->generateCsszXml($supplierId, $year, $type, $userId);
-        } catch (TaxReturnException|\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException|\MyInvoice\Service\Accounting\PostingException $e) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
-            return Json::internalError($response, 'build_failed', $e->getMessage(), 500);
+            return $this->failure($response, $e, 'build_failed');
         }
 
         $this->logger->log('tax_return.cssz_xml_downloaded', $userId, null, null, [
@@ -534,7 +678,7 @@ final class TaxReturnAction
     }
 
     /**
-     * Featura A — rekonciliace proti PODANÉMU přiznání: nahraje se EPO XML DPPDP9 od účetní
+     * Featura A — rekonciliace proti PODANÉMU přiznání: nahraje se EPO XML DPPO od účetní
      * (multipart pole `file`), aplikace ho porovná se svým výpočtem za dané období. Jen `po`
      * (DPFDP7 parser není v rozsahu). Read-only — nic se neukládá ani neúčtuje.
      */
@@ -556,11 +700,8 @@ final class TaxReturnAction
             return $xml;
         }
 
-        $variant = $this->variant($request);
-        $seq = $this->seq($request) ?: 1;
-
         return $this->run($response, fn () => $this->reconciliation->reconcile(
-            SupplierGuard::currentId($request), $year, $xml, $variant, $seq
+            SupplierGuard::currentId($request), $year, $xml, $this->variant($request), $this->seq($request) ?: 1
         ));
     }
 
@@ -599,16 +740,54 @@ final class TaxReturnAction
             return $xml;
         }
         $supplierId = SupplierGuard::currentId($request);
-        $variant = $this->variant($request);
-        $seq = $this->seq($request) ?: 1;
+        try {
+            $variant = $this->variant($request);
+            $seq = $this->seq($request) ?: 1;
+        } catch (TaxReturnException $e) {
+            return $this->failure($response, $e, 'server_error');
+        }
         if (!$apply) {
             return $this->run($response, fn () => $this->filedImporter->preview($supplierId, $xml, $year, $variant, $seq));
         }
         $userId = $this->userId($request);
-        return $this->run($response, function () use ($supplierId, $xml, $userId, $year, $variant, $seq, $request): array {
-            $result = $this->filedImporter->apply($supplierId, $xml, $userId, $year, $variant, $seq, true, true);
+        $body = (array) $request->getParsedBody();
+        $version = array_key_exists('row_version', $body)
+            ? filter_var($body['row_version'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) : null;
+        if ($version === false) {
+            return Json::error($response, 'invalid_version', 'Chybí verze přiznání.', 400);
+        }
+        return $this->run($response, function () use ($supplierId, $xml, $userId, $year, $variant, $seq, $request, $version): array {
+            $result = $this->filedImporter->apply($supplierId, $xml, $userId, $year, $variant, $seq, true, true, $version);
             $this->logger->log('tax_return.filed_imported', $userId, null, null, [
                 'year' => $year, 'variant' => $variant, 'forma' => $result['filing']['dapdpp_forma'] ?? null, 'status' => $result['status'] ?? null,
+            ], $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
+            return $result;
+        });
+    }
+
+    /** Zrušení převzetí podaného přiznání k DPPO v rozpracovaném přiznání. */
+    public function filedImportCancel(Request $request, Response $response, array $args): Response
+    {
+        if (($err = $this->requireAccess($request, $response, AccessLevel::WRITE)) !== null) {
+            return $err;
+        }
+        [$type, $year, $bad] = $this->params($args);
+        if ($bad !== null) {
+            return $bad($response);
+        }
+        if ($type !== 'po') {
+            return Json::error($response, 'invalid_type', 'Převzetí podaného přiznání je jen pro DPPO (právnické osoby).', 400);
+        }
+        $version = filter_var(((array) $request->getParsedBody())['row_version'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($version === false) {
+            return Json::error($response, 'invalid_version', 'Chybí verze přiznání.', 400);
+        }
+        return $this->run($response, function () use ($request, $year, $version): array {
+            $variant = $this->variant($request);
+            $seq = $this->seq($request) ?: 1;
+            $result = $this->filedImporter->cancel(SupplierGuard::currentId($request), $year, $variant, $seq, $version);
+            $this->logger->log('tax_return.filed_import_cancelled', $this->userId($request), null, null, [
+                'year' => $year, 'variant' => $variant, 'variant_seq' => $result['variant_seq'],
             ], $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
             return $result;
         });
@@ -619,10 +798,10 @@ final class TaxReturnAction
     {
         $file = $this->firstFile($request->getUploadedFiles());
         if ($file === null || $file->getError() !== UPLOAD_ERR_OK) {
-            return Json::error($response, 'bad_file', 'Nahrajte soubor XML podaného přiznání DPPDP9.', 415);
+            return Json::error($response, 'bad_file', 'Nahrajte soubor XML podaného přiznání k DPPO (DPPDP9 nebo DPPD10).', 415);
         }
         if ((int) ($file->getSize() ?? 0) > self::RECONCILE_MAX_BYTES) {
-            return Json::error($response, 'bad_file', 'Soubor je větší než 10 MB.', 415);
+            return Json::error($response, 'bad_file', 'Soubor je větší než 16 MiB.', 415);
         }
         $filename = (string) ($file->getClientFilename() ?? '');
         $ext = strtolower((string) pathinfo($filename, PATHINFO_EXTENSION));
@@ -661,7 +840,7 @@ final class TaxReturnAction
     private function familyScopedXml(Request $request, string $type, string $xml): string
     {
         if ($type !== 'fo'
-            || (RequestAuthorization::isSessionAuth($request)
+            || (RequestAuthorization::actsAsSession($request)
                 && RequestAuthorization::allows($request, TaxFamilyIdentifierService::PERMISSION, AccessLevel::WRITE))
         ) {
             return $xml;
@@ -678,7 +857,7 @@ final class TaxReturnAction
         if (!in_array($type, ['fo', 'po'], true)) {
             return ['', 0, fn (Response $r) => Json::error($r, 'validation_failed', 'Neplatný typ přiznání (fo|po).', 400)];
         }
-        if ($year < 2020 || $year > 2050) {
+        if (!FiscalPeriodKey::isValid($year, TaxReturnService::MIN_YEAR, TaxReturnService::MAX_YEAR)) {
             return [$type, 0, fn (Response $r) => Json::error($r, 'validation_failed', 'Neplatný rok.', 400)];
         }
         return [$type, $year, null];
@@ -686,12 +865,19 @@ final class TaxReturnAction
 
     /**
      * Druh přiznání z query (?variant=radne|opravne|dodatecne). Aditivní k routám —
-     * default 'radne' drží BC. Neplatná hodnota spadne na 'radne' (service validuje dál).
+     * bez hodnoty 'radne'. Neznámou hodnotu odmítne, jinak by se četlo a přepsalo řádné přiznání.
      */
     private function variant(Request $request): string
     {
-        $v = strtolower((string) ($request->getQueryParams()['variant'] ?? 'radne'));
-        return in_array($v, ['radne', 'opravne', 'dodatecne'], true) ? $v : 'radne';
+        $value = $request->getQueryParams()['variant'] ?? '';
+        $v = is_string($value) ? strtolower(trim($value)) : null;
+        if ($v === '') {
+            return 'radne';
+        }
+        if (!in_array($v, ['radne', 'opravne', 'dodatecne'], true)) {
+            throw new TaxReturnException('invalid_variant', 'Neplatný druh přiznání (radne|opravne|dodatecne).', 400);
+        }
+        return $v;
     }
 
     /**
@@ -700,7 +886,12 @@ final class TaxReturnAction
      */
     private function seq(Request $request): int
     {
-        return max(0, (int) ($request->getQueryParams()['seq'] ?? 0));
+        $value = $request->getQueryParams()['seq'] ?? '';
+        $seq = $value === '' ? 0 : filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        if ($seq === false) {
+            throw new TaxReturnException('invalid_variant_seq', 'Pořadí dodatečného přiznání zadejte jako celé číslo od 1.', 400);
+        }
+        return $seq;
     }
 
     /** @param callable():array<string,mixed> $fn */
@@ -708,11 +899,31 @@ final class TaxReturnAction
     {
         try {
             return Json::ok($response, $fn());
-        } catch (TaxReturnException|\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException|\MyInvoice\Service\Accounting\PostingException $e) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
-            return Json::internalError($response, 'server_error', $e->getMessage(), 500);
+            return $this->failure($response, $e, 'server_error');
         }
+    }
+
+    /** Společná odpověď na chybu všech akcí přiznání. */
+    private function failure(Response $response, \Throwable $e, string $serverErrorCode): Response
+    {
+        if ($e instanceof TaxReturnException || $e instanceof NonprofitTaxAssessmentException || $e instanceof PostingException) {
+            $fields = $e instanceof TaxReturnException ? $e->fields : [];
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $fields === [] ? []
+                : ['fields' => array_map(static fn (string $message): array => [ErrorCatalog::lookup($message, Locale::current())], $fields)]);
+        }
+        return TaxReturnBusyResponse::from($response, $e)
+            ?? $this->packetLimit($response, $e)
+            ?? Json::internalError($response, $serverErrorCode, $e->getMessage(), 500);
+    }
+
+    /** Přiznání s velkým PDF nemusí projít limitem max_allowed_packet databáze. */
+    private function packetLimit(Response $response, \Throwable $e): ?Response
+    {
+        return $e instanceof \PDOException && JmhzPreparationSnapshotService::isPacketLimit($e)
+            ? Json::error($response, 'database_packet_limit', 'Databáze nepřijala tak velké přiznání. Přiložte menší PDF, '
+                . 'nebo požádejte správce, aby v MariaDB zvýšil max_allowed_packet alespoň na 64 MB (aktuální hodnotu ukazuje Diagnostika).', 413)
+            : null;
     }
 
     private function requireAccess(
@@ -723,7 +934,7 @@ final class TaxReturnAction
     ): ?Response
     {
         if (!RequestAuthorization::allows($request, $permission, $minimum)) {
-            return Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         return null;
     }

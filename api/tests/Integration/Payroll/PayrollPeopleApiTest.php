@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollPeopleAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -44,7 +43,7 @@ final class PayrollPeopleApiTest extends TestCase
         }
 
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->action = $container->get(PayrollPeopleAction::class);
             $this->sensitiveData = $container->get(PayrollSensitiveData::class);
@@ -302,6 +301,48 @@ final class PayrollPeopleApiTest extends TestCase
         self::assertNull($byKey['employment']['panel']);
     }
 
+    /** Samotné EČP číslo pojištěnce nenahradí; karta to musí říct dřív než oznámení ZP. */
+    public function testListReportsMissingHealthInsuranceNumberForPersonWithEcpOnly(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_employees
+                (supplier_id, full_name, taxpayer_type, employment_type,
+                 tax_declaration_signed, tax_credit_taxpayer, child_count,
+                 monthly_gross, auto_post, is_active)
+             VALUES (?, ?, ?, ?, 0, 0, 0, NULL, 0, 1)',
+        )->execute([$this->supplierId, 'Osoba s EČP', 'employee', 'hpp']);
+        $id = (int) $pdo->lastInsertId();
+        $identifier = $pdo->prepare(
+            "INSERT INTO payroll_person_identifiers
+                (supplier_id, employee_id, identifier_type, value_ciphertext, value_hash, value_masked)
+             VALUES (?, ?, ?, 'enc:v2:pending', ?, '')",
+        );
+        $gaps = fn (): array => array_column(
+            array_column($this->json($this->action->list(
+                $this->request('GET', '/api/payroll/people', 'accountant'),
+                new Response(),
+            ))['items'], null, 'id')[$id]['data_gaps'],
+            null,
+            'key',
+        );
+
+        $identifier->execute([$this->supplierId, $id, 'ecp', random_bytes(32)]);
+        self::assertArrayNotHasKey('health_insurance_number', $gaps());
+
+        $pdo->prepare(
+            "INSERT INTO payroll_person_health_coverage_history
+                (supplier_id, employee_id, jurisdiction, insurer_code, insurer_status, effective_from)
+             VALUES (?, ?, 'czech_regime_verified', '111', 'verified', '2020-01-01')",
+        )->execute([$this->supplierId, $id]);
+        $gap = $gaps()['health_insurance_number'] ?? null;
+        self::assertSame('advisory', $gap['severity'] ?? null);
+        self::assertSame('identifiers', $gap['panel'] ?? null);
+
+        $identifier->execute([$this->supplierId, $id, 'health_insurance_number', random_bytes(32)]);
+        self::assertArrayNotHasKey('health_insurance_number', $gaps());
+    }
+
     /**
      * Zúžení dělá SERVER. Kdyby filtroval prohlížeč, hledal by jen v načtené
      * stránce a o člověku z další stránky by tvrdil, že žádné údaje nechybí.
@@ -411,6 +452,38 @@ final class PayrollPeopleApiTest extends TestCase
             'employment_type' => 'dpp',
             'monthly_gross' => 12_500,
         ], $employee->fetch(\PDO::FETCH_ASSOC));
+    }
+
+    public function testCreateAgreementRetainsEditableHourlyTermsAndExactMonthlyAmount(): void
+    {
+        $payload = array_replace($this->validCreatePayload('Syntetická hodinová Osoba'), [
+            'relation_type' => 'dpp', 'monthly_gross' => null, 'remuneration_type' => 'hourly',
+            'hourly_rate_minor' => 35000, 'remuneration_basis_kind' => 'agreement',
+            'remuneration_basis' => 'Syntetická dohoda', 'weekly_hours' => null,
+            'work_place' => 'Testovací obec', 'regular_workplace' => 'Testovací dílna',
+        ]);
+        $invalid = $this->action->create($this->request('POST', '/api/payroll/people', 'accountant', body:
+            array_replace($payload, ['remuneration_basis' => null])), new Response());
+        self::assertSame(422, $invalid->getStatusCode());
+        $created = $this->action->create($this->request('POST', '/api/payroll/people', 'accountant', body: $payload), new Response());
+        self::assertSame(201, $created->getStatusCode(), (string) $created->getBody());
+        $terms = $this->json($created)['person']['employments'][0]['terms'][0];
+        self::assertSame('hourly', $terms['remuneration_type']);
+        self::assertSame(35000, $terms['hourly_rate_minor']);
+        self::assertNull($terms['monthly_gross_minor']);
+        self::assertNull($terms['weekly_hours']);
+        self::assertSame('Testovací dílna', $terms['regular_workplace']);
+
+        $monthly = array_replace($this->validCreatePayload('Syntetická měsíční Osoba'), [
+            'relation_type' => 'dpc', 'monthly_gross' => null, 'monthly_gross_minor' => 625005,
+            'remuneration_type' => 'monthly', 'weekly_hours' => '12.50',
+        ]);
+        $created = $this->action->create($this->request('POST', '/api/payroll/people', 'accountant', body: $monthly), new Response());
+        self::assertSame(201, $created->getStatusCode(), (string) $created->getBody());
+        $terms = $this->json($created)['person']['employments'][0]['terms'][0];
+        self::assertSame('monthly', $terms['remuneration_type']);
+        self::assertSame(625005, $terms['monthly_gross_minor']);
+        self::assertSame('12.50', $terms['weekly_hours']);
     }
 
     /**

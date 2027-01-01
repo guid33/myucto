@@ -7,7 +7,7 @@ const { t } = useI18n()
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import { projectsApi, type Project, type ProjectProfitDetail } from '@/api/projects'
 import { invoicesApi, type InvoiceListItem } from '@/api/invoices'
-import { formatMoney, formatDate, statusLabel, typeLabel, statusBadgeClass, isOverdue, invoiceRowClass } from '@/composables/useFormat'
+import { formatMoney, formatDate, statusLabel, invoiceTypeLabel, statusBadgeClass, isOverdue, invoiceRowClass } from '@/composables/useFormat'
 import MonthlyRevenueChart from '@/components/charts/MonthlyRevenueChart.vue'
 import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
@@ -155,6 +155,10 @@ const projectActions = computed<ActionItem[]>(() => {
   return [
     { key: 'new-invoice', label: t('project.new_invoice'), icon: 'plus', tier: 'primary', variant: 'primary',
       show: p.status === 'active' && auth.canWrite('invoices.create'), to: `/invoices/new?client_id=${p.client_id}&project_id=${p.id}` },
+    { key: 'quotes', label: t('nav.sales_quotes'), icon: 'doc', tier: 'secondary', variant: 'neutral',
+      show: auth.hasCommercialFeatures && auth.canRead('sales_quotes'), to: { name: 'sales-quotes', query: { project_id: p.id } } },
+    { key: 'new-quote', label: t('sales_quotes.new'), icon: 'plus', tier: 'overflow', variant: 'primary',
+      show: auth.hasCommercialFeatures && p.status === 'active' && auth.canWrite('sales_quotes.write'), to: { name: 'sales-quote-new', query: { client_id: p.client_id, project_id: p.id } } },
     { key: 'edit', label: t('project.edit_project'), icon: 'edit', tier: 'secondary', variant: 'success',
       show: w, to: `/projects/${p.id}/edit` },
     { key: 'client', label: t('project.client_detail'), icon: 'user', tier: 'secondary', variant: 'warning',
@@ -407,7 +411,7 @@ const projectActions = computed<ActionItem[]>(() => {
             <td class="px-4 py-2.5 font-mono">
               <RouterLink class="row-link" :to="`/invoices/${inv.id}`" @click.stop @auxclick.stop>{{ inv.varsymbol || `#${inv.id}` }}</RouterLink>
             </td>
-            <td class="px-4 py-2.5 text-neutral-600">{{ typeLabel(inv.invoice_type) }}</td>
+            <td class="px-4 py-2.5 text-neutral-600">{{ invoiceTypeLabel(inv.invoice_type, inv.is_simplified) }}</td>
             <td class="px-4 py-2.5 text-neutral-600">{{ formatDate(inv.issue_date) }}</td>
             <td class="px-4 py-2.5">
               <span :class="isOverdue(inv.due_date, inv.status) ? 'text-danger-600 font-medium' : 'text-neutral-600'">
@@ -439,7 +443,7 @@ const projectActions = computed<ActionItem[]>(() => {
             </div>
           </div>
           <div class="flex items-baseline justify-between gap-2 mt-1 text-xs text-neutral-500">
-            <span>{{ typeLabel(inv.invoice_type) }}</span>
+            <span>{{ invoiceTypeLabel(inv.invoice_type, inv.is_simplified) }}</span>
             <span>
               <span>{{ formatDate(inv.issue_date) }}</span>
               <span class="text-neutral-400 mx-1"> → </span>

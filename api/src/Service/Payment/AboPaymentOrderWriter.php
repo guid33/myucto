@@ -114,6 +114,13 @@ final class AboPaymentOrderWriter
             $fileNumber = '111111';
             $headerDefaults = '001999111111222222';
         }
+        // CREDITAS (nové bankovnictví od 12/2026) hlavičku s intervalem 000 a názvem
+        // malými písmeny odmítá („Nesprávný formát podpole"); přijme interval 001–999
+        // a název velkými písmeny, ostatní pole jako obecný profil.
+        if ($this->padLeft($payerBank, 4) === '2250') {
+            $clientName = strtoupper($clientName);
+            $headerDefaults = '001999000000000000';
+        }
 
         // Sestav položky a zároveň spočítej celkovou částku skupiny v haléřích.
         $itemLines = [];
@@ -224,7 +231,14 @@ final class AboPaymentOrderWriter
 
         // Zpráva pro příjemce (max 35 vč. prefixu „AV:"), čisté ASCII.
         $message = $this->optionalText($item, 'message', $vs);
-        $msg = 'AV:' . $this->asciiMessage($message);
+        if (!empty($item['vat_security_payment'])) {
+            if (preg_match('#^\d{2}/\d{2}/\d{4}-P$#D', $message) !== 1) {
+                throw new \InvalidArgumentException('Dělená platba DPH vyžaduje zprávu s DUZP ve formátu DD/MM/RRRR-P.');
+            }
+        } else {
+            $message = $this->asciiMessage($message);
+        }
+        $msg = 'AV:' . $message;
         $msg = substr($msg, 0, 35);
 
         $line = $prefix . '-' . $number

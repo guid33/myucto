@@ -6,6 +6,9 @@ namespace MyInvoice\Service\Invoice;
 
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\NumberSeries\NumberSeriesAllocator;
+use MyInvoice\Service\NumberSeries\NumberSeriesException;
+use MyInvoice\Service\NumberSeries\NumberSeriesKinds;
 use PDO;
 use Psr\Log\LoggerInterface;
 
@@ -68,7 +71,9 @@ final class VarsymbolGenerator
      * žádná dodatečná konfigurace, žádné kolize čísel.
      *
      * Daňový doklad k přijaté platbě, penalizační faktura (úrok z prodlení) a platební
-     * či splátkový kalendář (§ 31/31a ZDPH). Normalizace je na JEDNOM místě záměrně:
+     * či splátkový kalendář (§ 31/31a ZDPH). Daňový doklad k přijaté platbě dostane číslo
+     * z vlastní řady číselníku (druh `payment_tax_document`), má-li ji firma; sem padá
+     * jen bez ní ({@see self::nativeSeriesFor()}). Normalizace je na JEDNOM místě záměrně:
      * dřív ji každá metoda dělala po svém a `releaseIfLatest()` s 'penalty' tiše
      * nevracela číslo do řady, ze které ho `next()` vzal.
      */
@@ -96,6 +101,12 @@ final class VarsymbolGenerator
         return $type === 'invoice' && !empty($invoice['is_simplified']) ? self::SIMPLIFIED : $type;
     }
 
+    /** Při společné řadě samotné přepnutí zjednodušeného dokladu číslo nemění. */
+    public function hasSeparateSimplifiedSeries(int $supplierId): bool
+    {
+        return $this->resolveTemplateAndPeriod($supplierId, self::SIMPLIFIED, 0, 0)[4] === self::SIMPLIFIED;
+    }
+
     /**
      * Všechny typy dokladů, které dostávají čísla z řady daného typu. Kdo řadu čte
      * (kontrola úplnosti), musí počítat i s nimi, jinak číslo daňového dokladu
@@ -117,7 +128,118 @@ final class VarsymbolGenerator
         // se nikdy nezapsal.
         private readonly NumberSeriesGapGuard $gapGuard,
         private readonly LoggerInterface $logger,
+        private readonly NumberSeriesAllocator $numberSeries,
     ) {}
+
+    /** Stabilní kód chyby „pro řadu není šablona čísla" (422), který zobrazí i frontend. */
+    public const ERR_TEMPLATE_MISSING = 'numbering_template_missing';
+
+    /**
+     * Chybějící šablona čísla je řešitelný konfigurační stav (uživatel ji nastaví), ne interní
+     * chyba: vystavení, přečíslování i dávkové cesty ji hlásí stejně přes {@see NumberSeriesException}.
+     */
+    public static function templateMissing(string $invoiceType): NumberSeriesException
+    {
+        $label = match ($invoiceType) {
+            'proforma'    => 'zálohové faktury',
+            'credit_note' => 'dobropisy',
+            self::SIMPLIFIED => 'zjednodušené daňové doklady',
+            default       => 'faktury',
+        };
+        return new NumberSeriesException(
+            self::ERR_TEMPLATE_MISSING,
+            "Pro {$label} není nastavená šablona číselné řady. Nastavte ji v Nastavení → Číslování faktur."
+        );
+    }
+
+    /**
+     * Číslo pro vystavovaný doklad včetně volby řady z číselníku: řada vybraná na konceptu
+     * (`number_series_id`), jinak výchozí řada druhu. Je-li to nová (nativní) řada, číslo
+     * vydá {@see NumberSeriesAllocator}; převedená řada nebo prázdný číselník jde
+     * dosavadním {@see self::next()} beze změny (včetně řad klientů a kategorií tržby).
+     *
+     * Volej ve stejné transakci, která číslo zapíše na doklad, a výsledné id řady zapiš
+     * přes {@see self::recordSeries()}.
+     *
+     * @param array<string,mixed> $invoice koncept (`invoice_type`, `is_simplified`, `client_id`,
+     *                                     `revenue_category_id`, `number_series_id`)
+     * @return array{0: string, 1: ?int} [číslo, id nativní řady nebo null]
+     */
+    public function nextForInvoice(int $supplierId, array $invoice, ?\DateTimeInterface $for = null): array
+    {
+        $for = $for ?? new \DateTimeImmutable('today');
+        $native = $this->nativeSeriesFor($supplierId, $invoice, $for);
+        if ($native !== null) {
+            return [$this->numberSeries->allocate($supplierId, $native, $for), (int) $native['id']];
+        }
+        return [
+            $this->next(
+                $supplierId,
+                self::seriesTypeFor($invoice),
+                $for,
+                (int) ($invoice['client_id'] ?? 0),
+                (int) ($invoice['revenue_category_id'] ?? 0),
+            ),
+            null,
+        ];
+    }
+
+    /** Náhled čísla konceptu bez výdeje (viz {@see self::nextForInvoice()}). */
+    public function previewForInvoice(int $supplierId, array $invoice, ?\DateTimeInterface $for = null): string
+    {
+        $for = $for ?? new \DateTimeImmutable('today');
+        $native = $this->nativeSeriesFor($supplierId, $invoice, $for);
+        if ($native !== null) {
+            return $this->numberSeries->peek($supplierId, $native, $for);
+        }
+        return $this->preview(
+            $supplierId,
+            self::seriesTypeFor($invoice),
+            $for,
+            (int) ($invoice['client_id'] ?? 0),
+            (int) ($invoice['revenue_category_id'] ?? 0),
+        );
+    }
+
+    /**
+     * Zapíše na doklad řadu, ze které číslo dostal: id nativní řady, jinak NULL (dosavadní
+     * číslování). Koncept bez volby, který dostal číslo dosavadní cestou, se nemění.
+     *
+     * @param array<string,mixed> $invoice
+     */
+    public function recordSeries(int $invoiceId, array $invoice, ?int $usedSeriesId): void
+    {
+        $current = isset($invoice['number_series_id']) ? (int) $invoice['number_series_id'] : null;
+        if ($current === $usedSeriesId || ($current === null && $usedSeriesId === null)) {
+            return;
+        }
+        $this->db->pdo()->prepare('UPDATE invoices SET number_series_id = ? WHERE id = ?')
+            ->execute([$usedSeriesId, $invoiceId]);
+    }
+
+    /**
+     * Nativní řada pro doklad, nebo null. Zjednodušený doklad bez výslovné volby zůstává
+     * ve vlastní řadě firmy, má-li ji (`simplified_number_format`), jinak jde s fakturami.
+     * Daňový doklad k přijaté platbě jde výchozí řadou svého druhu, bez ní řadou faktur
+     * ({@see NumberSeriesAllocator::resolve()}), takže firma bez vlastní řady čísluje beze změny.
+     *
+     * @param array<string,mixed> $invoice
+     * @return array<string,mixed>|null
+     */
+    private function nativeSeriesFor(int $supplierId, array $invoice, \DateTimeInterface $for): ?array
+    {
+        $explicit = isset($invoice['number_series_id']) && (int) $invoice['number_series_id'] > 0
+            ? (int) $invoice['number_series_id'] : null;
+        $type = (string) ($invoice['invoice_type'] ?? 'invoice');
+        if ($type === 'cancellation') {
+            return null;
+        }
+        if ($explicit === null && self::seriesTypeFor($invoice) === self::SIMPLIFIED
+            && $this->numberSeries->resolve($supplierId, self::SIMPLIFIED, null) !== null) {
+            return null;
+        }
+        return $this->numberSeries->nativeFor($supplierId, NumberSeriesKinds::issuedKind($type), $explicit, $for);
+    }
 
     /**
      * Atomicky vygeneruje další var. symbol pro daný typ a datum.
@@ -134,7 +256,7 @@ final class VarsymbolGenerator
      * nastavený, použije se supplier-level template + jeho counter). Totéž platí pro
      * `$revenueCategoryId` = 0.
      *
-     * @throws \InvalidArgumentException pokud typ nemá template ani v clients, ani
+     * @throws NumberSeriesException    pokud typ nemá template ani v clients, ani
      *                                   v revenue_categories, ani v supplier, ani v cfg
      */
     public function next(
@@ -155,11 +277,11 @@ final class VarsymbolGenerator
         [$template, $period, $counterClientId, $counterCategoryId, $invoiceType] =
             $this->resolveTemplateAndPeriod($supplierId, $invoiceType, $clientId, $revenueCategoryId);
         if ($template === '') {
-            throw new \InvalidArgumentException(
-                "Chybí template pro {$invoiceType}: nastav v Systém → Dodavatelé → Číslování faktur,"
-                . " nebo doplň cfg.varsymbol.templates.{$invoiceType}."
-            );
+            throw self::templateMissing($invoiceType);
         }
+        // Šablona uložená před validací placeholderů (`{1YY}{CCC}`) by dala číslo
+        // s doslovnými závorkami — vystavení raději odmítne, než aby číslo použilo.
+        InvoiceNumberFormat::assertRenderable($template, "Číselná řada ({$invoiceType}) „{$template}\"");
 
         $for       = $for ?? new \DateTimeImmutable('today');
         $periodKey = $this->makePeriodKey($period, $for);
@@ -515,6 +637,71 @@ final class VarsymbolGenerator
     }
 
     /**
+     * Číslo, které skutečně dostane PŘÍŠTÍ vystavený doklad dané řady, bez zápisu
+     * (pro pole „Příští číslo" v nastavení). Na rozdíl od preview() napodobuje celé
+     * next(): srovnání počítadla dolů na max(nejvyšší použité, ruční začátek) jako
+     * NumberSeriesGapGuard a přeskok obsazených čísel. Jinak by UI ukazovalo číslo,
+     * které vystavení nakonec nepoužije.
+     *
+     * @return array{next_number:int, counter:int, period:string, preview:string,
+     *               client_id:int, revenue_category_id:int}|null
+     *         null = řada bez šablony nebo bez čítače ({C+})
+     */
+    public function peek(
+        int $supplierId,
+        string $invoiceType,
+        ?\DateTimeInterface $for = null,
+        int $clientId = 0,
+        int $revenueCategoryId = 0,
+    ): ?array {
+        if ($supplierId <= 0) return null;
+        $invoiceType = self::normalizeType($invoiceType);
+        if (!in_array($invoiceType, self::SUPPORTED_TYPES, true)) return null;
+
+        [$template, $period, $counterClientId, $counterCategoryId, $invoiceType] =
+            $this->resolveTemplateAndPeriod($supplierId, $invoiceType, $clientId, $revenueCategoryId);
+        if ($template === '' || !$this->hasCounterPlaceholder($template)) return null;
+
+        $for       = $for ?? new \DateTimeImmutable('today');
+        $periodKey = $this->makePeriodKey($period, $for);
+
+        $floorColumn = $this->db->hasColumn('invoice_counters', 'floor_number') ? 'floor_number' : '0';
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT last_number, {$floorColumn} AS floor_number FROM invoice_counters
+              WHERE supplier_id = ? AND client_id = ? AND revenue_category_id = ? AND invoice_type = ? AND period = ?"
+        );
+        $stmt->execute([$supplierId, $counterClientId, $counterCategoryId, $invoiceType, $periodKey]);
+        $row     = $stmt->fetch(\PDO::FETCH_ASSOC);
+        $stored  = $row === false ? 0 : (int) $row['last_number'];
+        $floor   = $row === false ? 0 : (int) $row['floor_number'];
+        $highest = $this->highestUsedCounter($supplierId, $template, $for);
+
+        $counter = $stored;
+        if ($row !== false && $counter > $floor) {
+            $counter = min($counter, max($highest, $floor));
+        }
+
+        $next = $counter + 1;
+        if ($this->varsymbolExists($supplierId, $this->render($template, $for, $next)) && $highest >= $next) {
+            $next = $highest + 1;
+        }
+        $attempts = 0;
+        while ($this->varsymbolExists($supplierId, $this->render($template, $for, $next))) {
+            if (++$attempts > self::MAX_SKIP) break;
+            $next++;
+        }
+
+        return [
+            'next_number'         => $next,
+            'counter'             => $stored,
+            'period'              => $periodKey,
+            'preview'             => $this->render($template, $for, $next),
+            'client_id'           => $counterClientId,
+            'revenue_category_id' => $counterCategoryId,
+        ];
+    }
+
+    /**
      * Pokud je daná faktura "poslední" ve své counter scope (její varsymbol odpovídá
      * aktuální hodnotě counteru), dekrementuj counter — to umožní, aby další vystavená
      * faktura ve stejné scope dostala stejné číslo.
@@ -522,6 +709,9 @@ final class VarsymbolGenerator
      * Volej PŘED vlastním DELETE z DB (potřebujeme issue_date a varsymbol). Idempotentní:
      * pokud counter neodpovídá (nepasuje render, byla manuálně přečíslovaná, mezitím
      * inkrementoval konkurenční zápis), nic neudělá.
+     *
+     * `$numberSeriesId` = `invoices.number_series_id` dokladu: nativní řada číselníku
+     * dostane číslo zpět sama, NULL znamená dosavadní řadu.
      *
      * @return bool true pokud byl counter dekrementován
      */
@@ -532,7 +722,13 @@ final class VarsymbolGenerator
         ?\DateTimeInterface $for = null,
         int $clientId = 0,
         int $revenueCategoryId = 0,
+        ?int $numberSeriesId = null,
     ): bool {
+        // Doklad z nové řady číselníku vrací číslo do své řady, ne do dosavadní.
+        $native = $this->numberSeries->nativeById($supplierId, $numberSeriesId);
+        if ($native !== null) {
+            return $this->numberSeries->releaseIfLatest($native, $varsymbol, $for ?? new \DateTimeImmutable('today'));
+        }
         $invoiceType = self::normalizeType($invoiceType);
         if ($supplierId <= 0 || $varsymbol === '' || !in_array($invoiceType, self::SUPPORTED_TYPES, true)) {
             return false;

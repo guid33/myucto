@@ -11,6 +11,7 @@ use MyInvoice\Repository\PostingRuleRepository;
 use MyInvoice\Service\Accounting\ForeignCurrencyAccountPolicy;
 use MyInvoice\Service\Accounting\AccountRoleResolver;
 use MyInvoice\Service\Accounting\JournalLineAmount;
+use MyInvoice\Service\Accounting\OtherItemForeignBalance;
 use MyInvoice\Service\Currency\CnbExchangeRateClient;
 
 /**
@@ -36,29 +37,6 @@ use MyInvoice\Service\Currency\CnbExchangeRateClient;
  */
 final class FxRevaluationService
 {
-    private static function settlementFindingText(string $finding): string
-    {
-        return match ($finding) {
-            'document_missing', 'document_ledger_missing' => 'Doklad nebo jeho účetní zápis není dostupný.',
-            'payment_posting_reversed' => 'Platba je stále přiřazena k dokladu, ale její účetní zápis byl stornován.',
-            'document_currency_conflict', 'payment_currency_conflict', 'legacy_payment_currency_unproven',
-            'advance_document_currency_conflict', 'advance_receipt_currency_unproven' => 'Měny dokladu, úhrad a účetních zápisů nesouhlasí.',
-            'payment_representation_conflict', 'advance_receipt_representation_conflict' => 'Bankovní párování a evidence úhrady uvádějí rozdílné částky.',
-            'advance_receipt_pool_conflict' => 'Jedna platba je přiřazena ve vyšší částce, než skutečně obsahuje.',
-            'advance_lineage_missing', 'advance_parent_unproven', 'advance_receipt_bank_missing' => 'Záloha nemá doloženou vazbu na platbu a vyúčtování.',
-            'advance_final_membership_unproven', 'advance_receipt_entry_ambiguous', 'advance_receipt_account_unproven',
-            'advance_receipt_allocation_rounding_unproven', 'advance_receipt_bank_allocation_unproven',
-            'advance_original_allocation_unproven' => 'Rozdělení platby nebo zálohy mezi doklady není jednoznačně doloženo.',
-            'advance_refund_exceeds_receipts', 'advance_settlement_exceeds_receipts', 'advance_settlement_pair_unproven' => 'Zúčtování zálohy neodpovídá aktuálně zaúčtovaným platbám a vratkám.',
-            'advance_tax_currency_unproven', 'advance_tax_valuation_unproven', 'advance_partial_tax_settlement_unproven' => 'Zúčtování daně ze zálohy nelze přesně přiřadit k částce v cizí měně.',
-            'advance_rate_missing', 'advance_settlement_valuation_unproven' => 'Čerpání zálohy nelze přesně rozdělit podle doložených kurzů.',
-            'manual_allocation_unproven', 'manual_currency_conflict', 'manual_original_allocation_unproven',
-            'manual_settlement_amount_conflict' => 'Ruční vypořádání nemá jednoznačné přiřazení k dokladu, jeho částce a měně.',
-            default => 'Částky úhrad a zúčtovaných záloh nesouhlasí s doloženým zůstatkem dokladu.',
-        };
-    }
-
-
     public function __construct(
         private readonly ClosingRepository $repo,
         private readonly CnbExchangeRateClient $cnb,
@@ -68,19 +46,81 @@ final class FxRevaluationService
     ) {}
 
     /**
+     * Doklad bez důkazu úhrady přecenění zastaví, protože jeho zůstatek v cizí měně nejde určit.
+     * Výjimkou je doklad, který je v deníku vyrovnaný a nenese dřívější přecenění: není co
+     * přeceňovat, ať už párování vypadá jakkoli. Hlásí se všechny doklady naráz i s číslem,
+     * jinak by se účetní k dalšímu dostala až po opravě předchozího. Výjimka nese v `details`
+     * úplný seznam dokladů ({@see FxUnprovenDocuments}) s čísly a nápravou pro průvodce
+     * uzávěrkou, včetně zůstatku doloženého z deníku pro rozhodnutí účetní.
+     *
+     * @param list<array<string,mixed>> $items projekce `item` + `evidence`
+     * @param array<string,int> $carrying
+     */
+    private function assertSettlementsProven(int $supplierId, array $items, array $carrying, string $endsOn): void
+    {
+        $unproven = [];
+        $rows = [];
+        $rates = [];
+        foreach ($items as $projection) {
+            $item = $projection['item'];
+            if ($projection['evidence']['complete'] || self::isNonMonetaryAdvanceAccount((string) $item['account_code'])) {
+                continue;
+            }
+            if (($carrying[FxCaseCarryingProjection::key($item)] ?? 0) === 0
+                && $this->repo->fxDocumentSettledInLedger($supplierId, (string) $item['doc_type'], (int) $item['doc_id'], (int) $item['account_id'], $endsOn)) {
+                continue;
+            }
+            $evidence = $projection['evidence'];
+            $unproven[] = sprintf(
+                '%s %s: %s',
+                $item['doc_type'] === 'invoice' ? 'vydaná faktura' : 'přijatá faktura',
+                (string) ($item['varsymbol'] ?: '#' . $item['doc_id']),
+                FxUnprovenDocuments::findingText((string) $evidence['findings'][0]),
+            );
+            $decision = $evidence['settlement_decision'] ?? null;
+            $ledger = $evidence['ledger_proof'] ?? ($decision === null && !in_array($evidence['findings'][0], ['document_missing', 'document_ledger_missing'], true)
+                ? $this->repo->fxLedgerProof($supplierId, $item, $endsOn) : null);
+            $rows[] = FxUnprovenDocuments::row($item, $evidence, $ledger, $decision, $this->optionalRate((string) $item['currency_code'], $endsOn, $rates), $endsOn);
+        }
+        if ($unproven === []) {
+            return;
+        }
+        $shown = array_slice($unproven, 0, 3);
+        $more = count($unproven) - count($shown);
+        throw new ClosingException(
+            'fx_settlement_unproven',
+            'Přecenění nelze dokončit, u ' . count($unproven) . ' dokladů nejde určit zůstatek v cizí měně: ' . implode(' ', $shown)
+                . ($more > 0 ? ' A dalších ' . $more . '.' : '')
+                . ' Seznam dokladů s důvodem a nápravou je v kroku Kurzové rozdíly.',
+            422,
+            ['documents' => $rows, 'as_of' => $endsOn],
+        );
+    }
+
+    /** Kurz pro odhad dopadu v seznamu nálezů; chybějící kurz seznam nezastaví. */
+    private function optionalRate(string $currency, string $endsOn, array &$rates): ?float
+    {
+        try {
+            return $this->rateFor($currency, $endsOn, $rates);
+        } catch (ClosingException) {
+            return null;
+        }
+    }
+
+    /**
      * Výpočet přecenění bez zápisu — podklad pro FE náhled i pro buildEntries.
      *
      * @param array<string,mixed> $period řádek accounting_periods (starts_on/ends_on/fiscal_year)
      * @param list<array{account_code:string, currency_code:string, foreign_balance:float|int|string}> $bankRows
      * @return array{
-     *     rate_info: list<array{currency:string, rate:float, rate_date:string, fallback_used:bool}>,
+     *     rate_info: list<array{currency:string, rate:float, rate_date:string, fallback_used:bool, expected_rate_date:string, stale:bool}>,
      *     saldo: array{lines: list<array<string,mixed>>, detail: list<array<string,mixed>>},
      *     bank: array{lines: list<array<string,mixed>>},
      *     totals: array{loss: float, gain: float},
      *     warnings: list<array<string,mixed>>
      * }
      */
-    public function preview(int $supplierId, array $period, array $bankRows = [], bool $currentRead = false): array
+    public function preview(int $supplierId, array $period, array $bankRows = [], bool $currentRead = false, array $otherItems = []): array
     {
         $endsOn = (string) $period['ends_on'];
         $rates = [];
@@ -92,6 +132,7 @@ final class FxRevaluationService
         if (!$carrying['complete']) {
             throw new ClosingException('fx_case_history_unproven', FxCaseCarryingProjection::findingMessage($carrying['findings'][0]), 422);
         }
+        $this->assertSettlementsProven($supplierId, $snapshot['items'], $carrying['carrying'], $endsOn);
 
         foreach ($snapshot['items'] as $projection) {
             $item = $projection['item'];
@@ -101,20 +142,17 @@ final class FxRevaluationService
             // NEPŘEPOČÍTÁVAJÍ (na rozdíl od peněžních pohledávek/závazků 311/321 a
             // banky/valutové pokladny 211/221, které přeceňujeme dál beze změny).
             // Datový model nerozlišuje peněžní vs. nepeněžní zálohu jiným spolehlivým
-            // příznakem než účtem (advance leg 314/324 se navíc účtuje CZK-only přes
-            // bank/cash source a settlement leg bez cizoměnové stopy — do openFxItems
-            // by měl vstoupit jen výjimečně, např. při ručně nastavené kontaci
-            // saldokonta na 314/324), proto konzervativně vylučujeme celou účtovou
-            // skupinu 314/324 z FX přecenění saldokonta.
+            // příznakem než účtem. Z přecenění vylučujeme celou skupinu 314/324,
+            // včetně bankovních úhrad záloh s cizoměnovou stopou.
             if (self::isNonMonetaryAdvanceAccount((string) $item['account_code'])) {
                 continue;
             }
 
             $currency = (string) $item['currency_code'];
             $evidence = $projection['evidence'];
+            // Sem dojde jen doklad vyrovnaný v deníku, ostatní odmítl assertSettlementsProven().
             if (!$evidence['complete']) {
-                $label = $item['doc_type'] === 'invoice' ? 'Vydaná faktura' : 'Přijatá faktura';
-                throw new ClosingException('fx_settlement_unproven', self::settlementFindingText($evidence['findings'][0]) . ' ' . $label . ': #' . $item['doc_id'], 422);
+                continue;
             }
             foreach ($evidence['diagnostics'] ?? [] as $diagnostic) {
                 $warnings[] = ['code' => $diagnostic, 'doc_type' => $item['doc_type'], 'doc_id' => $item['doc_id']];
@@ -122,7 +160,12 @@ final class FxRevaluationService
             $remainingForeign = (float) $evidence['remaining_foreign'];
             $caseKey = FxCaseCarryingProjection::key($item);
             $priorCents = $carrying['carrying'][$caseKey] ?? 0;
-            if (JournalLineAmount::cents($evidence['remaining_foreign']) === 0 && $priorCents === 0) {
+            // Zůstatek doložený z deníku (rozhodnutí účetní) nese i korunový zůstatek vypořádaného
+            // dokladu: realizovaný kurzový rozdíl, který úhrada nezaúčtovala. Ten se zaúčtuje i při
+            // nulovém zůstatku v měně, jinak by zůstal na saldokontu.
+            $ledgerResidual = ($evidence['settlement_decision']['decision'] ?? null) === 'ledger'
+                && JournalLineAmount::cents($evidence['booked_czk']) !== 0;
+            if (JournalLineAmount::cents($evidence['remaining_foreign']) === 0 && $priorCents === 0 && !$ledgerResidual) {
                 continue;
             }
             $rateCnb = $this->rateFor($currency, $endsOn, $rates);
@@ -157,6 +200,7 @@ final class FxRevaluationService
                 'source_proof_hash' => $item['source_proof_hash'] ?? null,
                 'source_line_id'    => (int) ($item['source_line_id'] ?? 0),
                 'source_entry_id'   => (int) ($item['source_entry_id'] ?? 0),
+                'settlement_decision' => $evidence['settlement_decision']['decision'] ?? null,
                 'carrying_before'   => bcdiv((string) $priorCents, '100', 2),
                 'incremental_signed' => bcdiv((string) $incrementCents, '100', 2),
             ];
@@ -197,12 +241,21 @@ final class FxRevaluationService
         // Action, proto duplicitu odmítáme tady doménovou výjimkou: buildEntries se
         // pak vůbec nespustí → ŽÁDNÝ zápis (idempotence R6, §24/6 ZoÚ).
         $bankLines = [];
+        $otherItemAccounts = array_fill_keys(array_column($otherItems, 'account_code'), true);
         $seenBankAccounts = [];
+        $bankReview = $this->repo->bankCurrencyReview($supplierId, $endsOn);
+        $reviewByAccount = array_column($bankReview, 'currencies', 'account_code');
         foreach ($bankRows as $row) {
             $currency = strtoupper(trim((string) $row['currency_code']));
             $accountCode = trim((string) $row['account_code']);
             if ($currency === '' || $currency === 'CZK' || $accountCode === '') {
                 continue;
+            }
+            if (count($reviewByAccount[$accountCode] ?? []) > 1) {
+                throw new ClosingException(
+                    'fx_mixed_bank_account',
+                    'Na účtu ' . $accountCode . ' se účtuje ve více měnách. Vynechte jej z návrhu a přeceňte jednotlivé měny ručně podle výpisů.',
+                );
             }
             if (isset($seenBankAccounts[$accountCode])) {
                 throw new ClosingException(
@@ -219,6 +272,10 @@ final class FxRevaluationService
                     'Účet ' . $accountCode . ' se přeceňuje automaticky z deníku; do devizových zůstatků '
                         . 'banky a pokladny nepatří.',
                 );
+            }
+            if (isset($otherItemAccounts[$accountCode])) {
+                throw new ClosingException('fx_other_item_account_in_bank_rows',
+                    'Účet ' . $accountCode . ' se přeceňuje z doložených ostatních položek a nelze ho započítat i do devizových zůstatků banky.');
             }
             $seenBankAccounts[$accountCode] = true;
             $foreignBalance = round((float) $row['foreign_balance'], 2);
@@ -272,12 +329,28 @@ final class FxRevaluationService
             ];
         }
 
+        $otherItemLines = [];
+        foreach ($otherItems as $item) {
+            $rate = $this->rateFor($item['currency_code'], $endsOn, $rates);
+            $newCents = (int) bcround(bcmul((string) $item['amount_cents'], (string) $rate, 8), 0);
+            $delta = $newCents - $item['carrying_cents'];
+            $signedDelta = $item['side'] === 'receivable' ? $delta : -$delta;
+            $otherItemLines[] = $item + [
+                'foreign_balance' => $item['amount_cents'] / 100.0,
+                'ledger_czk' => $item['carrying_cents'] / 100.0,
+                'new_czk' => $newCents / 100.0,
+                'rate_cnb' => $rate, 'delta_cents' => $delta,
+                'diff' => $signedDelta / 100.0,
+                'direction' => $signedDelta === 0 ? null : ($signedDelta > 0 ? 'gain' : 'loss'),
+            ];
+        }
+
         $loss = 0.0;
         $gain = 0.0;
         foreach ($groups as $g) {
             $g['direction'] === 'gain' ? $gain += $g['amount'] : $loss += $g['amount'];
         }
-        foreach ([...$bankLines, ...$ledgerLines] as $b) {
+        foreach ([...$bankLines, ...$ledgerLines, ...$otherItemLines] as $b) {
             if ($b['direction'] === 'gain') {
                 $gain += abs($b['diff']);
             } elseif ($b['direction'] === 'loss') {
@@ -286,10 +359,11 @@ final class FxRevaluationService
         }
 
         return [
-            'rate_info' => array_values($rates),
+            'rate_info' => BalanceDayFxRate::annotate(array_values($rates), $endsOn),
             'saldo'     => ['lines' => array_values($groups), 'detail' => $detail],
-            'bank'      => ['lines' => $bankLines],
+            'bank'      => ['lines' => $bankLines, 'review' => $bankReview],
             'ledger'    => ['lines' => $ledgerLines],
+            'other_items' => ['lines' => $otherItemLines],
             'totals'    => ['loss' => round($loss, 2), 'gain' => round($gain, 2)],
             'warnings'  => $warnings,
             'case_projection_version' => 1,
@@ -354,6 +428,16 @@ final class FxRevaluationService
                 $bank[] = ['account_code' => $lossAccount, 'side' => 'debit', 'amount' => $amount];
                 $bank[] = ['account_code' => (string) $b['account_code'], 'side' => 'credit', 'amount' => $amount] + $trace;
             }
+        }
+        foreach ($preview['other_items']['lines'] ?? [] as $item) {
+            if ($item['delta_cents'] === 0) continue;
+            $gain = $item['direction'] === 'gain';
+            $amount = abs($item['delta_cents']) / 100.0;
+            $tuple = $item['source_tuple'];
+            $bank[] = ['account_code' => $item['account_code'], 'side' => $gain ? 'debit' : 'credit', 'amount' => $amount,
+                'currency_code' => $item['currency_code'], 'fx_rate' => $item['rate_cnb'], 'amount_foreign' => 0.0,
+                'line_text' => OtherItemForeignBalance::valuationLineText((int) $item['doc_id'])] + $tuple;
+            $bank[] = ['account_code' => $gain ? $gainAccount : $lossAccount, 'side' => $gain ? 'credit' : 'debit', 'amount' => $amount] + $tuple;
         }
 
         return ['saldo' => $saldo, 'bank' => $bank];
@@ -442,7 +526,7 @@ final class FxRevaluationService
      * NEPŘECEŇUJE. Prefixový match kryje i analytiky (3141x, 3241x) — stejný vzor
      * jako guard účtů nákladu v PostingService.
      */
-    private static function isNonMonetaryAdvanceAccount(string $accountCode): bool
+    public static function isNonMonetaryAdvanceAccount(string $accountCode): bool
     {
         $code = trim($accountCode);
         return str_starts_with($code, '314') || str_starts_with($code, '324');

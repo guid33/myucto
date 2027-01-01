@@ -65,6 +65,8 @@ export interface Asset {
   is_m1_vehicle: boolean | number
   m1_limit_exception: boolean | number
   is_zero_emission: boolean | number
+  /** Fotovoltaika odpisovaná podle § 30b (tabulka B přiznání k DPPO, ř. 9). */
+  is_solar_30b?: boolean | number
   opening_tax_years: number
   opening_tax_amount: number
   opening_acc_months: number
@@ -175,6 +177,7 @@ export interface AssetPayload {
   is_m1_vehicle?: boolean
   m1_limit_exception?: boolean
   is_zero_emission?: boolean
+  is_solar_30b?: boolean
   opening_tax_years?: number
   opening_tax_amount?: number
   opening_acc_months?: number
@@ -228,6 +231,8 @@ export interface AssetSummary {
   tax_residual: number
   acc_residual: number
   accumulated_depreciation: number
+  /** Daňová ZC pro přiznání u vyřazeného vozidla M1 s přerušením (§ 30g odst. 3), jinak null. */
+  disposal_tax_residual?: number | null
 }
 
 export interface DepreciationPlan {
@@ -265,6 +270,8 @@ export interface BookYearResult {
   total_accounting: number
   total_tax: number
   errors: { asset_id: number; code: string }[]
+  /** Rok uzavřel původní program (převzatá uzávěrka): účetní odpisy se neúčtovaly. */
+  accounting_skipped?: 'closing_taken_over'
 }
 
 export interface DisposePayload {
@@ -295,14 +302,64 @@ export interface AccountSummaryResult {
   warnings: AssetWarning[]
 }
 
+export type TakenOverDraftState = 'ready' | 'review' | 'blocked'
+
+export interface TakenOverDraftIssue {
+  code: string
+  severity: 'blocked' | 'warning'
+  message: string
+}
+
+/** Karta v konceptu s převzatými odpisy a co s ní hromadné zařazení udělá. */
+export interface TakenOverDraftCard {
+  id: number
+  inventory_number: string
+  name: string
+  input_price: number
+  increased_price: number
+  put_into_use_date: string | null
+  tax_method: TaxMethod
+  tax_group: number | null
+  opening_acc_months: number
+  opening_acc_amount: number
+  opening_tax_years: number
+  opening_tax_amount: number
+  /** Poslední měsíc pokrytý počátečním stavem (YYYY-MM). */
+  covered_to: string | null
+  booked_551: number
+  taken_over_551: number
+  last_booked_month: string | null
+  tax_in_year: number | null
+  accounting_in_year: number | null
+  disposal: { entry_id: number; date: string; amount: number } | null
+  review_notes: string[]
+  issues: TakenOverDraftIssue[]
+  state: TakenOverDraftState
+}
+
+export interface TakenOverDraftPreview {
+  fiscal_year: number | null
+  starts_on: string | null
+  ends_on: string | null
+  cards: TakenOverDraftCard[]
+  summary: { ready: number; review: number; blocked: number; booked_551: number; taken_over_551: number }
+}
+
+export interface TakenOverDraftResult {
+  activated: number[]
+  disposed: number[]
+  failed: { id: number; inventory_number: string; code: string; message: string }[]
+}
+
 export const assetsApi = {
   previewRevision: (id: number, payload: AssetRevisionPayload) =>
     api.post<AssetRevisionPreview>(`/accounting/assets/${id}/depreciation/revision/preview`, payload).then(r => r.data),
   revise: (id: number, payload: AssetRevisionSavePayload) =>
     api.post<AssetSaveResult>(`/accounting/assets/${id}/depreciation/revision`, payload).then(r => r.data),
-  list: (filters?: { status?: AssetStatus | ''; q?: string; page?: number; per_page?: number }) => {
+  list: (filters?: { status?: AssetStatus | ''; q?: string; taken_over_draft?: boolean; page?: number; per_page?: number }) => {
     const params: Record<string, string | number> = {}
     if (filters?.status) params.status = filters.status
+    if (filters?.taken_over_draft) params.taken_over_draft = '1'
     if (filters?.q) params.q = filters.q
     if (filters?.page) params.page = filters.page
     if (filters?.per_page) params.per_page = filters.per_page
@@ -320,6 +377,8 @@ export const assetsApi = {
     api.get<PurchaseCandidate[]>('/accounting/assets/purchase-candidates').then(r => r.data),
   putIntoUse: (id: number, payload: { date: string; book_entry?: boolean }) =>
     api.post<AssetSaveResult>(`/accounting/assets/${id}/put-into-use`, payload).then(r => r.data),
+  revertPutIntoUse: (id: number) =>
+    api.post<AssetSaveResult>(`/accounting/assets/${id}/put-into-use/revert`).then(r => r.data),
   addImprovement: (id: number, payload: { completed_on: string; amount: number; description?: string; purchase_invoice_id?: number | null }) =>
     api.post<ImprovementResult>(`/accounting/assets/${id}/improvements`, payload).then(r => r.data),
   deleteImprovement: (id: number, impId: number) =>
@@ -349,4 +408,9 @@ export const assetsApi = {
     api.get<{ items: AccountSummaryCandidate[] }>('/accounting/assets/account-summary').then(r => r.data.items),
   syncAccountSummary: (accountCode: string) =>
     api.post<AccountSummaryResult>('/accounting/assets/account-summary', { account_code: accountCode }).then(r => r.data),
+  /** Náhled hromadného zařazení převzatých karet v konceptu za účetní období. */
+  takenOverDrafts: (fiscalYear?: number | null) =>
+    api.get<TakenOverDraftPreview>('/accounting/assets/taken-over-drafts', { params: fiscalYear ? { fiscal_year: fiscalYear } : {} }).then(r => r.data),
+  activateTakenOverDrafts: (fiscalYear: number | null, ids: number[]) =>
+    api.post<TakenOverDraftResult>('/accounting/assets/taken-over-drafts/activate', { fiscal_year: fiscalYear, ids }).then(r => r.data),
 }

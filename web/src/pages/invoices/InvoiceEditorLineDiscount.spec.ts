@@ -33,10 +33,11 @@ import InvoiceEditor from './InvoiceEditor.vue'
 
 type Row = { stock_item_id: number | null; unit: string; quantity: number; unit_price_without_vat: number; list_unit_price?: number | null }
 type Vm = {
-  form: { currency: string; items: Row[] }
+  form: { currency: string; exchange_rate?: number | null; items: Row[] }
   quoteStockRows: (rows: Row[], mode: 'select' | 'unit_change' | 'context') => Promise<boolean>
   onStockSelect: (rowIndex: number, itemId: number | null) => void
   lineDiscountHint: (row: Row) => string | null
+  hasNonPositiveAmountToPay: boolean
   setLineDiscount: (row: Row, raw: string) => void
   loaded: boolean
   error: string
@@ -81,6 +82,44 @@ describe('InvoiceEditor: ceníková cena řádku', () => {
     wrapper.unmount()
   })
 
+  it('změna měny zruší ceníkovou cenu ručně oceněného řádku, cenu nechá', async () => {
+    const { wrapper, vm } = await mountEditor()
+    vm.loaded = true
+    Object.assign(vm.form.items[0], { unit_price_without_vat: 500000, list_unit_price: 500000 })
+
+    vm.form.currency = 'EUR'
+    await wrapper.vm.$nextTick()
+    expect(vm.form.items[0]).toMatchObject({ unit_price_without_vat: 500000, list_unit_price: null })
+
+    vm.form.items[0].unit_price_without_vat = 25000
+    expect(vm.lineDiscountHint(vm.form.items[0])).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('změna měny automaticky naceněnému řádku ceníkovou cenu znovu doplní', async () => {
+    const { wrapper, vm } = await mountEditor()
+    vm.loaded = true
+    const row = vm.form.items[0]
+    await vm.quoteStockRows([row], 'context')
+    quoteItems.mockClear()
+
+    vm.form.currency = 'EUR'
+    vm.form.exchange_rate = 25
+    await vi.waitFor(() => expect(quoteItems).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(row).toMatchObject({ unit_price_without_vat: 900, list_unit_price: 1000 }))
+    wrapper.unmount()
+  })
+
+  it('načtení dokladu v cizí měně ceníkovou cenu nechá', async () => {
+    const { wrapper, vm } = await mountEditor()
+    vm.loaded = false
+    vm.form.items[0].list_unit_price = 1000
+    vm.form.currency = 'EUR'
+    await wrapper.vm.$nextTick()
+    expect(vm.form.items[0].list_unit_price).toBe(1000)
+    wrapper.unmount()
+  })
+
   it('odebrání karty ceníkovou cenu zruší', async () => {
     const { wrapper, vm } = await mountEditor()
     vm.form.items[0].list_unit_price = 1000
@@ -112,7 +151,7 @@ describe('InvoiceEditor: sleva v % zadaná u řádku', () => {
     }
   })
 
-  it('rozepsaná stoprocentní sleva se použije před kontrolou kladné částky', async () => {
+  it('rozepsaná stoprocentní sleva se uloží do nulového konceptu', async () => {
     createInvoice.mockClear()
     const { wrapper, vm } = await mountEditor(true)
     try {
@@ -124,8 +163,9 @@ describe('InvoiceEditor: sleva v % zadaná u řádku', () => {
       await field.trigger('input')
       await wrapper.find('form').trigger('submit')
       expect(vm.form.items[0].unit_price_without_vat).toBe(0)
-      expect(vm.error).toBe('invoice.amount_positive_required')
-      expect(createInvoice).not.toHaveBeenCalled()
+      expect(createInvoice).toHaveBeenCalledTimes(1)
+      expect(createInvoice.mock.calls[0][0].items[0]).toMatchObject({ unit_price_without_vat: 0, list_unit_price: 1000 })
+      expect(createInvoice.mock.calls[0][0]).not.toHaveProperty('confirm_zero_invoice')
     } finally {
       wrapper.unmount()
     }
@@ -269,5 +309,43 @@ describe('InvoiceEditor: sleva v % zadaná u řádku', () => {
     row.stock_item_id = null
     expect(vm.lineDiscountHint(row)).toBe('invoice.line_discount.hint_discount')
     wrapper.unmount()
+  })
+})
+
+describe('InvoiceEditor: řádek „cenu zadá člověk"', () => {
+  it('označí řádek bez ceny, zadaná cena označení zhasne a příznak jde zpět při uložení', async () => {
+    createInvoice.mockClear()
+    const { wrapper, vm } = await mountEditor()
+    try {
+      vm.loaded = true
+      Object.assign(vm.form.items[0], { description: 'Kampaň', vat_rate_id: 1, unit_price_without_vat: 0, manual_price: true })
+      await wrapper.vm.$nextTick()
+      expect(wrapper.findAll('[data-test="manual-price"]')).toHaveLength(2) // tabulka a mobilní karta
+
+      await wrapper.find('form').trigger('submit')
+      expect(createInvoice.mock.calls[0][0].items[0]).toMatchObject({ manual_price: true })
+
+      vm.form.items[0].unit_price_without_vat = 500
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-test="manual-price"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('hlídání nekladné částky vypne jen řádek bez ceny, ne samotný příznak', async () => {
+    const { wrapper, vm } = await mountEditor()
+    try {
+      vm.loaded = true
+      Object.assign(vm.form.items[0], { description: 'Kampaň', vat_rate_id: 1, unit_price_without_vat: 0, manual_price: true })
+      await wrapper.vm.$nextTick()
+      expect(vm.hasNonPositiveAmountToPay).toBe(false)
+
+      vm.form.items[0].unit_price_without_vat = -500
+      await wrapper.vm.$nextTick()
+      expect(vm.hasNonPositiveAmountToPay).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
   })
 })

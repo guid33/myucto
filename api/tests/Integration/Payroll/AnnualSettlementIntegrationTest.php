@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use DateTimeImmutable;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollAnnualSettlementRepository;
 use MyInvoice\Repository\Payroll\PayrollEmployeeDeletionRepository;
@@ -15,12 +14,14 @@ use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementClaimsService;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementOutcome;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementStatute;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualTaxSettlementService;
+use MyInvoice\Service\Payroll\Document\AnnualSettlementResultReader;
 use MyInvoice\Service\Payroll\Document\AnnualSettlementSnapshotBuilder;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzAnnualEvidenceService;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 
@@ -59,7 +60,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
      */
     public function testCompleteYearProducesOneSettlementAndLeavesMonthsUntouched(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $service = $container->get(AnnualTaxSettlementService::class);
         $snapshots = $container->get(AnnualSettlementSnapshotBuilder::class);
@@ -280,6 +281,386 @@ final class AnnualSettlementIntegrationTest extends TestCase
         }
     }
 
+    public function testDpsvd2UsesPaymentMonthAndOnlyFinalisedLateDeclarations(): void
+    {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $connection = $container->get(Connection::class);
+        $pdo = $connection->pdo();
+        $pdo->beginTransaction();
+        try {
+            [$supplierId, $employeeId] = $this->fixture(
+                $pdo,
+                (int) $pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn(),
+                $container->get(PayrollSensitiveData::class),
+                monthlyIncomeMinor: [0, ...array_fill(0, 10, 1_000_000), 0],
+                separate: [
+                    1 => [600_000, 600_000, 90_000],
+                    12 => [499_990, 499_900, 74_900],
+                ],
+                paymentDates: [1 => '2026-02-13', 12 => '2027-01-15'],
+            );
+            $preview = $container->get(AnnualTaxSettlementService::class)
+                ->preview($supplierId, $employeeId, 2026, new DateTimeImmutable('2027-02-10'));
+            $result = $preview['result'];
+            self::assertTrue($result->performed, implode(', ', $result->blockerCodes()));
+            $prepared = $container->get(AnnualSettlementSnapshotBuilder::class)->build(
+                $supplierId, $employeeId, 2026, $result, '2027-02-10',
+                $preview['credit_rows'], $preview['child_rows'], null,
+            );
+            $reader = $container->get(AnnualSettlementResultReader::class);
+            self::assertSame([], $reader->linkedTaxByPaymentMonth($supplierId, 2026));
+            $container->get(PayrollAnnualSettlementRepository::class)->insertOutcome(
+                $supplierId, $employeeId, 2026,
+                [
+                    'annual_revision_id' => $prepared['revision']['id'],
+                    'outcome' => $result->outcome->value,
+                    'tax_difference_minor' => $result->taxDifferenceMinorUnits,
+                    'bonus_difference_minor' => $result->bonusDifferenceMinorUnits,
+                    'settlement_difference_minor' => $result->settlementDifferenceMinorUnits,
+                    'payable_minor' => $result->payableMinorUnits,
+                    'payout_threshold_minor' => AnnualSettlementStatute::PAYOUT_THRESHOLD_MINOR_UNITS,
+                    'settled_on' => '2027-02-10',
+                ],
+                null,
+            );
+            $repository = $container->get(PayrollAnnualSettlementRepository::class);
+            $saved = $repository->findRequest($supplierId, $employeeId, 2026);
+            self::assertSame(
+                $saved['row_version'] + 1,
+                $repository->saveRequest($supplierId, $employeeId, 2026, $saved, $saved['row_version'], null)['row_version'],
+            );
+            try {
+                $repository->saveRequest(
+                    $supplierId, $employeeId, 2026,
+                    [...$saved, 'late_declaration_months_mask' => 'ANNNNNNNNNNN'], null, null,
+                );
+                self::fail('Dodatečné prohlášení po provedeném zúčtování nesmí jít změnit.');
+            } catch (\MyInvoice\Repository\Payroll\PayrollAnnualSettlementConflictException $exception) {
+                self::assertStringContainsString('Dodatečné prohlášení', $exception->getMessage());
+            }
+            self::assertSame([2 => 90_000], $reader->linkedTaxByPaymentMonth($supplierId, 2026));
+            self::assertSame([1 => 74_900], $reader->linkedTaxByPaymentMonth($supplierId, 2027));
+            $taxResult = json_encode([
+                'advance_tax_minor_units' => 0,
+                'tax_bonus_minor_units' => 0,
+                'withholding_tax_minor_units' => 74_900,
+            ], JSON_THROW_ON_ERROR);
+            $pdo->prepare(
+                'INSERT INTO payroll_statutory_results
+                    (supplier_id, revision_id, calculation_kind, schema_version, result_status,
+                     ruleset_id, ruleset_hash, input_snapshot_json, input_snapshot_hash,
+                     result_snapshot_json, result_snapshot_hash, result_set_hash)
+                 SELECT r.supplier_id, rev.id, "income_tax", "payroll-income-tax-result.v1",
+                        "calculated", "test", ?, "{}", ?, ?, ?, ?
+                   FROM payroll_runs r JOIN payroll_run_revisions rev
+                     ON rev.run_id = r.id AND rev.supplier_id = r.supplier_id
+                  WHERE r.supplier_id = ? AND r.period_start = "2026-12-01"',
+            )->execute([
+                str_repeat('b', 64), hash('sha256', '{}'), $taxResult,
+                hash('sha256', $taxResult), hash('sha256', 'dpsvd2-december'), $supplierId,
+            ]);
+            $service = $container->get(\MyInvoice\Service\Payroll\TaxStatement\TaxStatementService::class);
+            $built = $service->build($supplierId, 2027, 'dpsvd2');
+            self::assertStringContainsString('kc_dpsi06="749.00"', $built['xml']);
+            self::assertStringContainsString('s_kc_dpsi06="749.00"', $built['xml']);
+            self::assertSame(74_900, $built['summary']['total']['settled_amount_minor']);
+        } finally {
+            $pdo->rollBack();
+            $connection->close();
+        }
+    }
+
+    #[DataProvider('lateDeclarations')]
+    public function testSeparateIncomeRequiresEvidenceForEachMonth(
+        int $year, int $firstSignedMonth, int $includedIncome, int $includedTax,
+    ): void {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $connection = $container->get(Connection::class);
+        $service = $container->get(AnnualTaxSettlementService::class);
+        $pdo = $connection->pdo();
+        $pdo->beginTransaction();
+        try {
+            [$supplierId, $employeeId] = $this->fixture(
+                $pdo,
+                (int) $pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn(),
+                $container->get(PayrollSensitiveData::class),
+                monthlyIncomeMinor: [0, 0, ...array_fill(0, 10, 1_000_000)],
+                taxYear: $year,
+                separate: [
+                    1 => [600_000, 600_000, 90_000],
+                    2 => [499_990, $year === 2026 ? 499_900 : 500_000, $year === 2026 ? 74_900 : 75_000],
+                ],
+            );
+            $pdo->prepare(
+                'UPDATE payroll_person_tax_declarations SET effective_from = ?
+                  WHERE supplier_id = ? AND employee_id = ?',
+            )->execute([sprintf('%04d-%02d-01', $year, $firstSignedMonth), $supplierId, $employeeId]);
+            $result = $service->preview($supplierId, $employeeId, $year, new DateTimeImmutable(($year + 1) . '-02-10'))['result'];
+            self::assertTrue($result->performed, implode(', ', $result->blockerCodes()));
+            self::assertSame(10_000_000 + $includedIncome, $result->taxBaseBeforeDeductionsMinorUnits);
+            self::assertSame(10_000_000 + $includedIncome, $result->trace['total_bonus_qualifying_income_minor_units']);
+            self::assertSame(3_084_000, $result->annualCreditsMinorUnits);
+            self::assertSame($includedTax, $result->payableMinorUnits);
+            $pdo->prepare(
+                'UPDATE payroll_person_tax_declarations SET signed_on = ? WHERE supplier_id = ? AND employee_id = ?',
+            )->execute([($year + 1) . '-02-16', $supplierId, $employeeId]);
+            $late = $service->preview($supplierId, $employeeId, $year, new DateTimeImmutable(($year + 1) . '-03-01'));
+            self::assertContains('declaration_unverified', $late['result']->blockerCodes());
+        } finally {
+            $pdo->rollBack();
+            $connection->close();
+        }
+    }
+
+    public static function lateDeclarations(): iterable
+    {
+        yield 'srážka bez podpisu' => [2026, 3, 0, 0];
+        yield 'srážka, podpis od února' => [2026, 2, 499_990, 74_900];
+        yield 'srážka, podpis od ledna' => [2026, 1, 1_099_990, 164_900];
+        yield 'samostatná záloha bez podpisu' => [2027, 3, 0, 0];
+        yield 'samostatná záloha, podpis od února' => [2027, 2, 499_990, 75_000];
+        yield 'samostatná záloha, podpis od ledna' => [2027, 1, 1_099_990, 165_000];
+    }
+
+    #[DataProvider('retroactiveDeclarations')]
+    public function testLateDeclarationFromTheRequestIsUsedOnlyInTheSettlement(
+        int $year, string $monthsMask, int $includedIncome, int $includedTax,
+    ): void {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $connection = $container->get(Connection::class);
+        $service = $container->get(AnnualTaxSettlementService::class);
+        $pdo = $connection->pdo();
+        $pdo->beginTransaction();
+        try {
+            [$supplierId, $employeeId] = $this->fixture(
+                $pdo,
+                (int) $pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn(),
+                $container->get(PayrollSensitiveData::class),
+                declarationStatus: 'not-signed',
+                monthlyIncomeMinor: [0, 0, ...array_fill(0, 10, 1_000_000)],
+                taxYear: $year,
+                separate: [
+                    1 => [600_000, 600_000, 90_000],
+                    2 => [499_990, $year === 2026 ? 499_900 : 500_000, $year === 2026 ? 74_900 : 75_000],
+                ],
+            );
+            $months = $this->monthsFingerprint($pdo, $supplierId, $employeeId);
+            $today = new DateTimeImmutable(($year + 1) . '-02-10');
+            $preview = $service->preview($supplierId, $employeeId, $year, $today);
+            self::assertSame(['declaration_not_signed'], $preview['result']->blockerCodes());
+
+            $this->lateDeclaration($pdo, $supplierId, $employeeId, ($year + 1) . '-02-10', $monthsMask);
+            $preview = $service->preview($supplierId, $employeeId, $year, $today);
+            $result = $preview['result'];
+            self::assertTrue($result->performed, implode(', ', $result->blockerCodes()));
+            self::assertSame(10_000_000 + $includedIncome, $result->taxBaseBeforeDeductionsMinorUnits);
+            self::assertSame(3_084_000, $result->annualCreditsMinorUnits);
+            self::assertSame($includedTax, $result->payableMinorUnits);
+            self::assertSame($monthsMask, $preview['request']['late_declaration_months_mask']);
+            self::assertSame(($year + 1) . '-02-10', $result->trace['late_declaration']['signed_on']);
+            self::assertSame($months, $this->monthsFingerprint($pdo, $supplierId, $employeeId));
+        } finally {
+            $pdo->rollBack();
+            $connection->close();
+        }
+    }
+
+    public static function retroactiveDeclarations(): iterable
+    {
+        yield 'srážka, celý rok' => [2026, 'AAAAAAAAAAAA', 1_099_990, 164_900];
+        yield 'srážka, od února' => [2026, 'NAAAAAAAAAAA', 499_990, 74_900];
+        yield 'samostatná záloha, celý rok' => [2027, 'AAAAAAAAAAAA', 1_099_990, 165_000];
+        yield 'samostatná záloha, od března' => [2027, 'NNAAAAAAAAAA', 0, 0];
+    }
+
+    /** @param list<string> $expected */
+    #[DataProvider('invalidLateDeclarations')]
+    public function testInvalidLateDeclarationStopsTheSettlement(
+        ?string $signedOn, ?string $monthsMask, string $today, array $expected, ?string $reference = 'synthetic-late',
+    ): void {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $connection = $container->get(Connection::class);
+        $pdo = $connection->pdo();
+        $pdo->beginTransaction();
+        try {
+            [$supplierId, $employeeId] = $this->fixture(
+                $pdo,
+                (int) $pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn(),
+                $container->get(PayrollSensitiveData::class),
+            );
+            $pdo->prepare(
+                'UPDATE payroll_person_tax_declarations SET effective_from = "2026-05-01"
+                  WHERE supplier_id = ? AND employee_id = ?',
+            )->execute([$supplierId, $employeeId]);
+            $pdo->prepare(
+                'INSERT INTO payroll_employments (supplier_id, employee_id, code, relation_type, status, start_date)
+                 VALUES (?, ?, "A", "employment", "active", "2026-02-01")',
+            )->execute([$supplierId, $employeeId]);
+            $this->lateDeclaration($pdo, $supplierId, $employeeId, $signedOn, $monthsMask, $reference);
+            $result = $container->get(AnnualTaxSettlementService::class)
+                ->preview($supplierId, $employeeId, self::YEAR, new DateTimeImmutable($today))['result'];
+            self::assertSame($expected, $result->blockerCodes());
+        } finally {
+            $pdo->rollBack();
+            $connection->close();
+        }
+    }
+
+    public static function invalidLateDeclarations(): iterable
+    {
+        yield 'platné' => ['2027-02-10', 'NAAANNNNNNNN', '2027-02-10', []];
+        yield 'poslední den lhůty' => ['2027-02-15', 'NAAANNNNNNNN', '2027-03-01', []];
+        yield 'po lhůtě' => ['2027-02-16', 'NAAANNNNNNNN', '2027-03-01', ['late_declaration_after_deadline']];
+        yield 'v budoucnu' => ['2027-02-12', 'NAAANNNNNNNN', '2027-02-10', ['late_declaration_date_invalid']];
+        yield 'před rokem zúčtování' => ['2025-12-31', 'NAAANNNNNNNN', '2027-02-10', ['late_declaration_date_invalid']];
+        yield 'bez data' => [null, 'NAAANNNNNNNN', '2027-02-10', ['late_declaration_incomplete']];
+        yield 'bez měsíců' => ['2027-02-10', null, '2027-02-10', ['late_declaration_incomplete']];
+        yield 'bez dokladu' => ['2027-02-10', 'NAAANNNNNNNN', '2027-02-10', ['late_declaration_incomplete'], null];
+        yield 'měsíc krytý dvakrát' => ['2027-02-10', 'NAAAANNNNNNN', '2027-02-10', ['late_declaration_month_already_signed']];
+        yield 'měsíc bez pracovního vztahu' => ['2027-02-10', 'AAAANNNNNNNN', '2027-02-10', ['late_declaration_month_without_employment']];
+    }
+
+    private function lateDeclaration(
+        PDO $pdo, int $supplierId, int $employeeId, ?string $signedOn, ?string $monthsMask, ?string $reference = 'synthetic-late',
+    ): void {
+        $pdo->prepare(
+            'UPDATE payroll_annual_settlement_requests
+                SET late_declaration_signed_on = ?, late_declaration_months_mask = ?,
+                    late_declaration_evidence_reference = ?
+              WHERE supplier_id = ? AND employee_id = ?',
+        )->execute([$signedOn, $monthsMask, $reference, $supplierId, $employeeId]);
+    }
+
+    #[DataProvider('priorPeriods')]
+    public function testPriorPayerMustPrecedeLastEmployment(
+        ?string $from,
+        ?string $to,
+        ?string $received,
+        ?string $expectedBlocker,
+        bool $separateOnly = false,
+        bool $retroactive = false,
+        ?string $withoutIncome = null,
+    ): void {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $connection = $container->get(Connection::class);
+        $service = $container->get(AnnualTaxSettlementService::class);
+        $pdo = $connection->pdo();
+        $pdo->beginTransaction();
+        try {
+            [$supplierId, $employeeId] = $this->fixture(
+                $pdo,
+                (int) $pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn(),
+                $container->get(PayrollSensitiveData::class),
+                monthlyIncomeMinor: $separateOnly || $withoutIncome !== null
+                    ? [0, 0, 0, ...array_fill(0, 9, 1_000_000)]
+                    : null,
+                separate: $separateOnly ? [3 => [600_000, 600_000, 90_000]] : [],
+                monthsWithoutResult: $withoutIncome === 'missing' ? [3] : [],
+            );
+            if ($separateOnly && !$retroactive) {
+                $pdo->prepare(
+                    'UPDATE payroll_person_tax_declarations SET effective_from = "2026-04-01"
+                      WHERE supplier_id = ? AND employee_id = ?',
+                )->execute([$supplierId, $employeeId]);
+            }
+            $pdo->prepare(
+                'INSERT INTO payroll_employments
+                    (supplier_id, employee_id, code, relation_type, status, start_date, end_date)
+                 VALUES (?, ?, "A", "employment", "ended", "2026-03-16", "2026-10-25")',
+            )->execute([$supplierId, $employeeId]);
+            $pdo->prepare(
+                'UPDATE payroll_annual_settlement_requests
+                    SET prior_employers = "all_documented", prior_documents_received_on = "2027-02-10"
+                  WHERE supplier_id = ? AND employee_id = ? AND tax_year = ?',
+            )->execute([$supplierId, $employeeId, self::YEAR]);
+
+            if ($withoutIncome === 'late') {
+                $pdo->prepare(
+                    'UPDATE payroll_person_tax_declarations SET effective_from = "2026-04-01"
+                      WHERE supplier_id = ? AND employee_id = ?',
+                )->execute([$supplierId, $employeeId]);
+                $this->lateDeclaration($pdo, $supplierId, $employeeId, '2027-02-10', 'NNANNNNNNNNN');
+            }
+
+            if ($from !== null) {
+                $service->saveCertificates($supplierId, $employeeId, self::YEAR, [[
+                    'certificate_reference' => 'A',
+                    'employment_from' => $from,
+                    'employment_to' => $to,
+                    'received_on' => $received,
+                    'gross_income_minor_units' => 3_000_000,
+                    'advance_base_minor_units' => 3_000_000,
+                    'advance_tax_minor_units' => 193_000,
+                    'non_refundable_credit_minor_units' => 257_000,
+                    'child_credit_minor_units' => 0,
+                    'tax_bonus_minor_units' => 0,
+                    'evidence_status' => 'verified',
+                ]], null);
+            }
+            $result = $service->preview($supplierId, $employeeId, self::YEAR, new DateTimeImmutable('2027-02-10'))['result'];
+            self::assertSame($expectedBlocker === null ? [] : [$expectedBlocker], $result->blockerCodes());
+            self::assertSame($expectedBlocker === null, $result->performed);
+        } finally {
+            $pdo->rollBack();
+            $connection->close();
+        }
+    }
+
+    public static function priorPeriods(): iterable
+    {
+        yield 'souběh pouze se srážkou' => ['2026-01-01', '2026-03-31', null, null, true];
+        yield 'překrývající se zpětný podpis' => [
+            '2026-01-01', '2026-03-31', null, 'prior_employer_documents_inconsistent', true, true,
+        ];
+        yield 'souběh v měsíci bez zúčtovaného příjmu' => [
+            '2026-01-01', '2026-03-31', null, null, false, false, 'approved',
+        ];
+        yield 'souběh v měsíci bez schváleného výsledku' => [
+            '2026-01-01', '2026-03-31', null, 'prior_employer_documents_inconsistent', false, false, 'missing',
+        ];
+        yield 'souběh v měsíci dodatečného prohlášení' => [
+            '2026-01-01', '2026-03-31', null, 'prior_employer_documents_inconsistent', false, false, 'late',
+        ];
+        yield 'navazuje ve stejném měsíci' => ['2026-01-01', '2026-03-15', '2027-02-10', null];
+        yield 'souběh jeden den' => ['2026-01-01', '2026-03-16', null, 'prior_employer_documents_inconsistent'];
+        yield 'pozdější zaměstnavatel' => ['2026-11-01', '2026-12-31', null, 'prior_employer_documents_inconsistent'];
+        yield 'potvrzení v budoucnosti' => ['2026-01-01', '2026-02-28', '2027-02-11', 'prior_employer_documents_missing'];
+        yield 'chybí veškeré doklady' => [null, null, null, 'prior_employer_documents_missing'];
+    }
+
+    #[DataProvider('invalidCertificates')]
+    public function testInvalidCertificateIsRejectedBeforeSave(array $fields): void
+    {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $connection = $container->get(Connection::class);
+        $service = $container->get(AnnualTaxSettlementService::class);
+        $pdo = $connection->pdo();
+        $pdo->beginTransaction();
+        try {
+            [$supplierId, $employeeId] = $this->fixture(
+                $pdo,
+                (int) $pdo->query('SELECT MIN(id) FROM supplier')->fetchColumn(),
+                $container->get(PayrollSensitiveData::class),
+            );
+            $this->expectException(\InvalidArgumentException::class);
+            $service->saveCertificates(
+                $supplierId, $employeeId, self::YEAR, [$fields + ['certificate_reference' => 'P1']], null,
+            );
+        } finally {
+            $pdo->rollBack();
+            $connection->close();
+        }
+    }
+
+    public static function invalidCertificates(): iterable
+    {
+        yield [['received_on' => '2027-02-31']];
+        yield [['employment_to' => '2026-02-28x']];
+        yield [['employment_from' => false]];
+        yield [['certificate_reference' => str_repeat('x', 201)]];
+        yield [['advance_base_minor_units' => '9999999999999999999999']];
+    }
+
     /**
      * Potvrzení od jiného plátce projde celou cestou: uloží se, vrátí se
      * z náhledu, neúplné zúčtování zastaví a úplné se přičte do úhrnu.
@@ -290,7 +671,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
      */
     public function testExternalCertificateRoundTripsAndOnlyCountsWhenComplete(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $service = $container->get(AnnualTaxSettlementService::class);
         $snapshots = $container->get(AnnualSettlementSnapshotBuilder::class);
@@ -377,6 +758,14 @@ final class AnnualSettlementIntegrationTest extends TestCase
                 null,
             );
 
+            $contradiction = $service->preview($supplierId, $employeeId, self::YEAR, $today);
+            self::assertContains('prior_employer_documents_inconsistent', $contradiction['result']->blockerCodes());
+            $pdo->prepare(
+                'UPDATE payroll_annual_settlement_requests
+                    SET prior_employers = "all_documented", prior_documents_received_on = "2027-02-10"
+                  WHERE supplier_id = ? AND employee_id = ? AND tax_year = ?',
+            )->execute([$supplierId, $employeeId, self::YEAR]);
+
             $complete = $service->preview($supplierId, $employeeId, self::YEAR, $today);
             self::assertSame([], $complete['result']->blockerCodes());
             self::assertTrue($complete['result']->performed);
@@ -453,6 +842,13 @@ final class AnnualSettlementIntegrationTest extends TestCase
                 [],
                 $service->saveCertificates($supplierId, $employeeId, self::YEAR, [], null),
             );
+            $missing = $service->preview($supplierId, $employeeId, self::YEAR, $today);
+            self::assertContains('prior_employer_documents_missing', $missing['result']->blockerCodes());
+            $pdo->prepare(
+                'UPDATE payroll_annual_settlement_requests
+                    SET prior_employers = "none", prior_documents_received_on = NULL
+                  WHERE supplier_id = ? AND employee_id = ? AND tax_year = ?',
+            )->execute([$supplierId, $employeeId, self::YEAR]);
             $cleared = $service->preview($supplierId, $employeeId, self::YEAR, $today);
             self::assertTrue($cleared['result']->performed);
             self::assertSame(
@@ -470,7 +866,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
     /** Zaměstnanec bez podepsaného prohlášení — zúčtování se neprovede a řekne proč. */
     public function testUnsignedDeclarationRefusesWithAReason(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $service = $container->get(AnnualTaxSettlementService::class);
         $sensitive = $container->get(PayrollSensitiveData::class);
@@ -525,7 +921,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
      */
     public function testEmployeeWhoMustFileTaxReturnIsRefused(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $service = $container->get(AnnualTaxSettlementService::class);
         $sensitive = $container->get(PayrollSensitiveData::class);
@@ -578,7 +974,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
      */
     public function testYearWithoutRequestsListsEmployeesWithUnknownState(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $settlements = $container->get(PayrollAnnualSettlementRepository::class);
         $sensitive = $container->get(PayrollSensitiveData::class);
@@ -620,7 +1016,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
 
     public function testAnnualSettlementCatchesUpTwoMonthsBelowMonthlyBonusThreshold(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $service = $container->get(AnnualTaxSettlementService::class);
         $sensitive = $container->get(PayrollSensitiveData::class);
@@ -713,7 +1109,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
      */
     public function testTakenOverChildBenefitWithoutClaimBlocksTheSettlement(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $service = $container->get(AnnualTaxSettlementService::class);
         $sensitive = $container->get(PayrollSensitiveData::class);
@@ -781,7 +1177,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
 
     public function testChildIdentityMonthsAndOtherCaregiverAreFrozenForJmhz(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $service = $container->get(AnnualTaxSettlementService::class);
         $snapshots = $container->get(AnnualSettlementSnapshotBuilder::class);
@@ -830,6 +1226,23 @@ final class AnnualSettlementIntegrationTest extends TestCase
                 self::YEAR . '-03-01',
                 self::YEAR . '-08-31',
             ]);
+            // Mladší dítě je do srpna druhé, od září jediné.
+            $youngerId = $this->dependant($pdo, $supplierId, $employeeId, 'child_own', '2020-05-06');
+            $pdo->prepare('UPDATE payroll_dependants SET given_name = "Jan", family_name = "Syntetický" WHERE id = ?')
+                ->execute([$youngerId]);
+            foreach ([[2, '-03-01', '-08-31'], [1, '-09-01', '-12-31']] as [$order, $from, $to]) {
+                $pdo->prepare(
+                    'INSERT INTO payroll_person_tax_child_claims
+                        (supplier_id, employee_id, dependant_id, child_reference,
+                         child_order, ztp_p, evidence_status, evidence_reference,
+                         shared_household_confirmed, other_claimant_excluded,
+                         effective_from, effective_to)
+                     VALUES (?, ?, ?, ?, ?, 0, "verified", "synthetic-child", 1, 1, ?, ?)',
+                )->execute([
+                    $supplierId, $employeeId, $youngerId, 'dependant-' . $youngerId,
+                    $order, self::YEAR . $from, self::YEAR . $to,
+                ]);
+            }
             $request = $settlements->findRequest(
                 $supplierId,
                 $employeeId,
@@ -873,6 +1286,10 @@ final class AnnualSettlementIntegrationTest extends TestCase
             );
             self::assertSame([], $preview['result']->blockerCodes());
             self::assertSame([3, 4, 5, 6, 7, 8], $preview['child_rows'][0]['claimed_months']);
+            self::assertArrayNotHasKey('order_by_month', $preview['child_rows'][0]);
+            self::assertSame('2. dítě v měsících 3-8, 1. dítě v měsících 9-12', $preview['child_rows'][1]['label']);
+            // § 35c odst. 1: 6 × 1 860 Kč jako druhé a 4 × 1 267 Kč jako první dítě.
+            self::assertSame(1_622_800, $preview['child_rows'][1]['amount_minor_units']);
 
             $built = $snapshots->build(
                 $supplierId,
@@ -908,7 +1325,9 @@ final class AnnualSettlementIntegrationTest extends TestCase
                 $supplierId,
                 [$employeeId],
                 self::YEAR + 1,
-            )[$employeeId]['settlement']['child_rows'][0];
+            )[$employeeId]['settlement']['child_rows'];
+            self::assertSame('NN2222221111', $frozen[1]['order_months_mask']);
+            $frozen = $frozen[0];
             self::assertSame('Anna', $frozen['given_name']);
             self::assertSame('Syntetická', $frozen['family_name']);
             self::assertSame('2018-04-12', $frozen['birth_date']);
@@ -937,7 +1356,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
      */
     public function testAnnualClaimsRoundTripAndValidation(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $claims = $container->get(AnnualSettlementClaimsService::class);
         $sensitive = $container->get(PayrollSensitiveData::class);
@@ -1070,7 +1489,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
      */
     public function testPreschoolClaimsRoundTripValidationAndDeletion(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $claims = $container->get(AnnualSettlementClaimsService::class);
         $deletion = $container->get(PayrollEmployeeDeletionRepository::class);
@@ -1190,7 +1609,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
      */
     public function testAnnualClaimsFeedTheAssessmentAndInconsistencyBlocks(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $service = $container->get(AnnualTaxSettlementService::class);
         $claims = $container->get(AnnualSettlementClaimsService::class);
@@ -1297,7 +1716,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
      */
     public function testDeletingEmployeeRemovesAnnualClaims(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $claims = $container->get(AnnualSettlementClaimsService::class);
         $deletion = $container->get(PayrollEmployeeDeletionRepository::class);
@@ -1428,6 +1847,10 @@ final class AnnualSettlementIntegrationTest extends TestCase
         ?array $monthlyIncomeMinor = null,
         ?array $monthlyTaxBonusMinor = null,
         string $openingEvidenceJson = '[]',
+        int $taxYear = self::YEAR,
+        array $separate = [],
+        array $paymentDates = [],
+        array $monthsWithoutResult = [],
     ): array {
         $supplierId = $this->createIsolatedSupplier($pdo, $sourceSupplierId);
         $pdo->prepare(
@@ -1453,7 +1876,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
                 (supplier_id, employee_id, full_name, first_name, last_name,
                  effective_from)
              VALUES (?, ?, "Syntetická roční osoba", "Syntetická", "Osoba", ?)',
-        )->execute([$supplierId, $employeeId, sprintf('%04d-01-01', self::YEAR)]);
+        )->execute([$supplierId, $employeeId, sprintf('%04d-01-01', $taxYear)]);
 
         $pdo->prepare(
             'INSERT INTO payroll_person_identifiers
@@ -1490,20 +1913,20 @@ final class AnnualSettlementIntegrationTest extends TestCase
             $supplierId,
             $employeeId,
             $declarationStatus,
-            sprintf('%04d-01-01', self::YEAR),
+            sprintf('%04d-01-01', $taxYear),
         ]);
         $pdo->prepare(
             'INSERT INTO payroll_person_tax_residences
                 (supplier_id, employee_id, residence, country_code,
                  effective_from, evidence_reference)
              VALUES (?, ?, "czech-resident", "CZ", ?, "synthetic-residence")',
-        )->execute([$supplierId, $employeeId, sprintf('%04d-01-01', self::YEAR)]);
+        )->execute([$supplierId, $employeeId, sprintf('%04d-01-01', $taxYear)]);
         $pdo->prepare(
             'INSERT INTO payroll_person_tax_credit_claims
                 (supplier_id, employee_id, credit_kind, evidence_status,
                  effective_from, evidence_reference)
              VALUES (?, ?, "taxpayer", "verified", ?, "synthetic-credit")',
-        )->execute([$supplierId, $employeeId, sprintf('%04d-01-01', self::YEAR)]);
+        )->execute([$supplierId, $employeeId, sprintf('%04d-01-01', $taxYear)]);
 
         if ($withRequest) {
             $pdo->prepare(
@@ -1516,8 +1939,8 @@ final class AnnualSettlementIntegrationTest extends TestCase
             )->execute([
                 $supplierId,
                 $employeeId,
-                self::YEAR,
-                sprintf('%04d-02-05', self::YEAR + 1),
+                $taxYear,
+                sprintf('%04d-02-05', $taxYear + 1),
                 $filingObligation,
                 $filingReason,
             ]);
@@ -1544,7 +1967,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
         )->execute([
             $supplierId,
             $employeeId,
-            self::YEAR,
+            $taxYear,
             $openingValues,
             $openingEvidenceJson,
             random_bytes(32),
@@ -1557,9 +1980,12 @@ final class AnnualSettlementIntegrationTest extends TestCase
         $taxpayerCreditMonthly = 257_000;
         $advanceTaxTotal = 0;
         for ($month = 1; $month <= 12; $month++) {
+            if (in_array($month, $monthsWithoutResult, true)) {
+                continue;
+            }
             $monthlyIncome = $monthlyIncomeMinor[$month - 1] ?? self::MONTHLY_GROSS_MINOR;
             $monthlyTaxBonus = $monthlyTaxBonusMinor[$month - 1] ?? 0;
-            $periodStart = sprintf('%04d-%02d-01', self::YEAR, $month);
+            $periodStart = sprintf('%04d-%02d-01', $taxYear, $month);
             $pdo->prepare(
                 'INSERT INTO payroll_runs
                     (supplier_id, period_start, payment_date, status,
@@ -1568,7 +1994,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
             )->execute([
                 $supplierId,
                 $periodStart,
-                sprintf('%04d-%02d-15', self::YEAR, $month),
+                $paymentDates[$month] ?? sprintf('%04d-%02d-15', $taxYear, $month),
             ]);
             $runId = (int) $pdo->lastInsertId();
 
@@ -1600,8 +2026,19 @@ final class AnnualSettlementIntegrationTest extends TestCase
             ]);
             $revisionId = (int) $pdo->lastInsertId();
 
+            [$gross, $base, $tax] = $separate[$month] ?? [0, 0, 0];
             $personResult = json_encode(
-                ['employee_id' => $employeeId, 'period_start' => $periodStart],
+                [
+                    'employee_id' => $employeeId,
+                    'period_start' => $periodStart,
+                    'statutory' => ['income_tax' => [
+                        'withholding_groups' => $gross === 0 ? [] : [[
+                            'base_minor_units' => $base,
+                            'unrounded_base_minor_units' => $gross,
+                            'tax_minor_units' => $tax,
+                        ]],
+                    ]],
+                ],
                 JSON_THROW_ON_ERROR,
             );
             $pdo->prepare(
@@ -1633,8 +2070,8 @@ final class AnnualSettlementIntegrationTest extends TestCase
                 'bonus_qualifying_income_minor_units' => $monthlyIncome,
                 'completed_months' => 1,
                 'tax_bonus_minor_units' => $monthlyTaxBonus,
-                'withholding_base_minor_units' => 0,
-                'withholding_tax_minor_units' => 0,
+                'withholding_base_minor_units' => $base,
+                'withholding_tax_minor_units' => $tax,
             ], JSON_THROW_ON_ERROR);
             $pdo->prepare(
                 'INSERT INTO payroll_statutory_accumulator_entries
@@ -1645,7 +2082,7 @@ final class AnnualSettlementIntegrationTest extends TestCase
             )->execute([
                 $supplierId,
                 $employeeId,
-                self::YEAR,
+                $taxYear,
                 $periodStart,
                 $revisionId,
                 $entryValues,

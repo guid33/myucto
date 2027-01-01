@@ -44,9 +44,16 @@ final class NonprofitTaxDocumentRenderer extends ReportPdfRendererBase
             ['Otisk podkladů revize', $revision['input_hash']],
             ['Otisk aktuálních podkladů', $payload['current_check']['input_hash'] ?? 'Nedostupný'],
             ['Kontrola aktuálních podkladů', $payload['current_check']['complete'] ? 'Bez zjištěných nedostatků' : implode('; ', array_map(static fn (array $finding): string => $finding['message'] ?? match ($finding['code']) {
-                'assessment_stale' => 'Potvrzení neodpovídá současným podkladům', 'assessment_withdrawn' => 'Posouzení bylo odvoláno', 'assessment_missing' => 'Chybí potvrzené posouzení', 'mixed_framework' => 'Smíšené účetní rámce', default => $finding['code'],
+                'assessment_stale' => 'Potvrzení neodpovídá současným podkladům', 'assessment_withdrawn' => 'Posouzení bylo odvoláno', 'assessment_missing' => 'Chybí potvrzené posouzení', 'mixed_framework' => 'Smíšené účetní rámce',
+                'assessment_legal_profile_conflict' => 'Postavení potvrzeného posouzení nesouhlasí s právním profilem nebo modulem SVJ',
+                'assessment_prior_year_stale' => 'Změnil se dřívější rok, na jehož zdroj posouzení navazuje',
+                'legal_profile_unavailable' => 'Právní profil období nejde doložit', default => $finding['code'],
             }, $payload['current_check']['findings']))],
         ];
+        // Upozornění uzamčeného období (J6RevisionRules::outdated): revize platí, dokument ho nesmí zamlčet.
+        if (in_array('fund_rules_outdated', array_column($payload['current_check']['warnings'] ?? [], 'code'), true)) {
+            $meta[] = ['Upozornění', 'Posouzení bylo potvrzeno podle pravidel, která neznala dary přes fond (účet 911); podklady roku takové řádky obsahují. Přiznání prověřte, případnou opravu řešte dodatečným přiznáním.'];
+        }
         if (($result['assessment_method'] ?? null) === 'documented_manual') {
             $method = $revision['assessment']['method'];
             $meta[] = ['Způsob posouzení', 'Uživatelem doložený podklad bez automatického ověření daňového režimu'];
@@ -176,6 +183,7 @@ final class NonprofitTaxDocumentRenderer extends ReportPdfRendererBase
             'income_treatment' => 'Posouzený druh příjmu', 'qualifying_membership' => 'Splněné podmínky členského příspěvku',
             'public_budget' => 'Veřejný rozpočet', 'domestic_bank_account' => 'Účet u tuzemské banky',
             'foundation_endowment' => 'Nadační jistina', 'foundation_purpose_only' => 'Výhradně účel nadace',
-            'gross_interest_cents' => 'Hrubý úrok v haléřích', 'withholding_cents' => 'Sražená daň v haléřích'][$key] ?? $key;
+            'public_collection' => 'Úrok z prostředků veřejné sbírky', 'public_collection_purpose' => 'Zákonný účel veřejné sbírky',
+            'gross_interest_cents' => 'Hrubý úrok na tomto řádku v haléřích', 'withholding_cents' => 'Sražená daň na tomto řádku v haléřích'][$key] ?? $key;
     }
 }

@@ -37,6 +37,11 @@ final class TextScrubber
      */
     private const JSON_KEYS = [
         'costcenter' => 'cost_center',
+        // Členské číslo (audit oprav členské evidence) zachová tvar, ne hodnotu.
+        'membernumber' => 'shape',
+        // Číslo dokladu v historii čerpání zdroje: stejně jako purchase_invoices.varsymbol. Vlastní číselné
+        // řady (interní doklad, pokladna) projdou beze změny, `symbol` mění jen už nahrazené identifikátory.
+        'documentsymbol' => 'symbol',
         'companyname' => 'party_name', 'displayname' => 'party_name', 'partnername' => 'party_name',
         'vendorname' => 'party_name', 'buyername' => 'party_name', 'customername' => 'party_name',
         'counterpartyname' => 'party_name', 'payername' => 'party_name', 'payeename' => 'party_name',
@@ -46,7 +51,7 @@ final class TextScrubber
         'firstname' => 'first_name', 'givenname' => 'first_name', 'jmeno' => 'first_name',
         'lastname' => 'last_name', 'familyname' => 'last_name', 'surname' => 'last_name', 'prijmeni' => 'last_name',
         'fullname' => 'person_name', 'personname' => 'person_name', 'contactname' => 'person_name',
-        'employeename' => 'person_name',
+        'employeename' => 'person_name', 'responsibleperson' => 'person_name',
         'street' => 'street', 'ulice' => 'street', 'streetline' => 'street',
         'city' => 'city', 'obec' => 'city', 'mesto' => 'city',
         'zip' => 'zip', 'postalcode' => 'zip', 'psc' => 'zip',
@@ -69,6 +74,11 @@ final class TextScrubber
     {
         if ($text === '' || preg_match('/[\p{L}\p{N}]/u', $text) !== 1) {
             return $text;
+        }
+        if (str_contains($text, 'PP_OPISPUV')) {
+            $text = preg_replace_callback('~(<PredepsanaPriloha\b[^>]*\bkod=["\']PP_OPISPUV["\'][^>]*>)[^<]*</PredepsanaPriloha>~i',
+                static fn (array $match): string => $match[1] . base64_encode(PlaceholderFiles::pdf()) . '</PredepsanaPriloha>', $text)
+                ?? throw new \RuntimeException('Nelze anonymizovat přílohu závěrky.');
         }
         $text = $this->pseudonymizer->dictionary()->apply($text);
 
@@ -170,7 +180,9 @@ final class TextScrubber
             'cost_center' => $this->pseudonymizer->costCenter($value),
             'shape' => $this->pseudonymizer->shape($value),
             'shape_digits' => $this->pseudonymizer->shapeDigits($value),
+            'payment_symbol' => $this->pseudonymizer->paymentSymbol($value),
             'symbol' => $this->pseudonymizer->symbol($value),
+            'cssz_variable_symbol' => $this->pseudonymizer->csszVariableSymbol($value),
             'file_name' => $this->pseudonymizer->fileName($value),
             'file_path' => $this->pseudonymizer->filePath($value),
             'text' => $this->scrub($value),

@@ -472,6 +472,21 @@ final class StereoNxImportTest extends TestCase
         self::assertSame($existing, (int) $this->scalar("SELECT client_id FROM invoices WHERE supplier_id = ? AND varsymbol LIKE 'VF%' LIMIT 1", [$this->supplierId]));
     }
 
+    /** Existující kontakt bez IČO se stejným DIČ (jiný zápis) se spáruje podle DIČ, druhý nevznikne. */
+    public function testExistingClientWithoutIcoIsReusedByVatId(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("INSERT INTO clients (supplier_id, company_name, ic, dic, street, city, zip, country_id, currency_default_id, is_customer, is_vendor, is_vat_payer, auto_send_reminders)
+            VALUES (?, 'Odběratel bez IČO', NULL, 'cz 1111 1111', 'Testovací 1', 'Vzorov', '10000',
+                    (SELECT id FROM countries WHERE iso2 = 'CZ' LIMIT 1), (SELECT default_currency_id FROM supplier WHERE id = ?), 1, 0, 1, 0)")->execute([$this->supplierId, $this->supplierId]);
+        $existing = (int) $pdo->lastInsertId();
+
+        $report = $this->importer->run($this->backup(), $this->supplierId, $this->userId, false);
+        self::assertTrue($report['ok'], json_encode($report, JSON_UNESCAPED_UNICODE));
+        self::assertSame(0, (int) $this->scalar("SELECT COUNT(*) FROM clients WHERE supplier_id = ? AND company_name = 'Syntetický odběratel'", [$this->supplierId]));
+        self::assertSame($existing, (int) $this->scalar("SELECT client_id FROM invoices WHERE supplier_id = ? AND varsymbol LIKE 'VF%' LIMIT 1", [$this->supplierId]));
+    }
+
     /** Krácený odpočet (§ 76): převod nastaví koeficient, jinak by přiznání s ř. 52 nešlo sestavit. */
     public function testReducedDeductionGetsCoefficientSoTheReturnCanBeBuilt(): void
     {
@@ -719,7 +734,9 @@ final class StereoNxImportTest extends TestCase
         $preview = $this->json($this->call('preview', $body, $token));
         self::assertSame(SyntheticStereoNxTables::identity()['dic'], $preview['companies'][0]['profile_suggestions']['dic']);
         self::assertSame('Aktuální název', $preview['companies'][0]['profile_current']['company_name']);
-        $limited = $this->request($body)->withAttribute('auth.effective_role', new EffectiveRole(9, 'Test', 'staff', false, ['utilities.import' => 2]));
+        // Nastavení firmy zapisuje jen člen firmy, stejně jako za SupplierScopeMiddleware.
+        $this->db->pdo()->prepare('INSERT INTO user_suppliers (user_id, supplier_id) VALUES (?, ?)')->execute([$this->userId, $this->supplierId]);
+        $limited =$this->request($body)->withAttribute('auth.effective_role', new EffectiveRole(9, 'Test', 'staff', false, ['utilities.import' => 2]));
         $denied = $this->action->fillCompanyProfile($limited, (new ResponseFactory())->createResponse(), ['token' => $token]);
         self::assertSame(403, $denied->getStatusCode());
         self::assertSame('', $this->scalar('SELECT dic FROM supplier WHERE id = ?', [$this->supplierId]));

@@ -27,6 +27,8 @@ use MyInvoice\Service\Submission\InboxMessageClassifier;
 use MyInvoice\Service\Submission\SubmissionArtifactResolver;
 use MyInvoice\Service\Submission\SubmissionArtifactValidator;
 use MyInvoice\Service\Submission\SubmissionChannelRegistry;
+use MyInvoice\Service\Submission\SubmissionInboxPollFlow;
+use MyInvoice\Service\Submission\SubmissionInboxService;
 use MyInvoice\Service\Submission\SubmissionInboxStorageSettingsService;
 use MyInvoice\Service\Submission\SubmissionOutboxService;
 use MyInvoice\Service\Validation\XmlSchemaValidator;
@@ -60,6 +62,7 @@ final class DeliveryReceiptServiceTest extends TestCase
 
     private Connection $db;
     private DeliveryReceiptService $service;
+    private SubmissionInboxService $inboxService;
     private SubmissionOutboxService $outboxService;
     private SubmissionOutboxRepository $outbox;
     private SubmissionInboxRepository $inbox;
@@ -75,6 +78,9 @@ final class DeliveryReceiptServiceTest extends TestCase
         $db = $container->get(Connection::class);
         self::assertInstanceOf(Connection::class, $db);
         $this->db = $db;
+        $inboxService = $container->get(SubmissionInboxService::class);
+        self::assertInstanceOf(SubmissionInboxService::class, $inboxService);
+        $this->inboxService = $inboxService;
 
         $this->outbox = new SubmissionOutboxRepository($db);
         if (!$this->outbox->isAvailable()) {
@@ -167,6 +173,181 @@ final class DeliveryReceiptServiceTest extends TestCase
         self::assertSame('9900001', $submission['external_message_id']);
         self::assertNotNull($submission['receipt_document_id']);
         self::assertSame(DeliveryReceiptMatcher::BY_CORRELATION, $submission['receipt_matched_by']);
+    }
+
+    /** Doručenka vyvrací, že přiznání neodešlo: číslo zprávy se zapíše jako důkaz, i když schránka příjemce ověřená nebyla. */
+    #[\PHPUnit\Framework\Attributes\TestWith(['gateway'])]
+    #[\PHPUnit\Framework\Attributes\TestWith(['channel'])]
+    #[\PHPUnit\Framework\Attributes\TestWith(['cancelled'])]
+    #[\PHPUnit\Framework\Attributes\TestWith(['stuck'])]
+    #[\PHPUnit\Framework\Attributes\TestWith(['without times'])]
+    public function testReceiptProvesATaxReturnClosedAsNotSent(string $case): void
+    {
+        $id = $this->enqueueReturn();
+        if ($case === 'cancelled') {
+            $row = $this->outboxService->cancel($this->supplierId, $id);
+        } else {
+            $row = $case === 'gateway' ? $this->outbox->claimForGatewaySending($this->supplierId, $id, $this->userId) : $this->outbox->claimForSending($this->supplierId, $id, $this->userId, null);
+            if ($case !== 'stuck') {
+                $row = $this->outbox->markFailed($this->supplierId, $id, 'verified_not_sent', 'Ručně ověřeno.', (int) $row['row_version']);
+            }
+        }
+        $this->upload($this->receiptFor($row, $case === 'without times' ? ['delivery_time' => null, 'acceptance_time' => null] : []));
+        self::assertSame('9900001', $this->outbox->knownMessageId($this->supplierId, $id));
+        self::assertNotNull($this->outbox->find($this->supplierId, $id)['receipt_document_id']);
+        self::assertFalse($this->outboxService->markSentManually($this->supplierId, $id, $this->userId, '9900001')['recorded']);
+        try {
+            $this->outboxService->markSentManually($this->supplierId, $id, $this->userId, '9900002');
+            self::fail('Jiné číslo nesmí důkaz přepsat.');
+        } catch (SubmissionChannelException $e) {
+            self::assertSame('submission_already_sent', $e->errorCode);
+        }
+    }
+
+    /** Přiznání poslané ručně bez naší značky: doručenka z nezařazených se dá doložit i nahráním u zrušené zprávy. */
+    public function testReceiptWaitingAmongUnmatchedProvesACancelledReturn(): void
+    {
+        $id = $this->enqueueReturn();
+        $row = $this->outboxService->cancel($this->supplierId, $id);
+        $payroll = $this->enqueue()['row'];
+        $this->outboxService->cancel($this->supplierId, (int) $payroll['id']);
+        $bytes = $this->receiptFor($row, ['sender_ident' => null]);
+        $first = $this->upload($bytes);
+        self::assertNull($first['outbox_id']);
+        self::assertSame([$id], array_column($first['candidates'], 'id'), 'Zrušená mzdová zpráva se nenabízí, zrušené přiznání ano.');
+        $vat = $this->upload($this->receiptFor($row, ['message_id' => '9900008', 'sender_ident' => null, 'annotation' => 'Přiznání k DPH']));
+        self::assertSame(['unmatched', []], [$vat['status'], $vat['candidates']], 'Doručenka jiné agendy zrušené přiznání nenabídne.');
+        $open = (int) $this->enqueue(artifactId: 43)['row']['id'];
+        $other = $this->upload($this->receiptFor($row, ['message_id' => '9900009', 'sender_ident' => null, 'annotation' => 'Jiná věc']));
+        self::assertSame([$open], array_column($other['candidates'], 'id'), 'Vedle čekajícího podání se uzavřené přiznání nabídne jen při shodné věci.');
+        $second = $this->upload($bytes, outboxId: $id);
+        self::assertSame([$id, 'duplicate_upload_completed'], [$second['outbox_id'], $second['reason']]);
+        self::assertSame('9900001', $this->outbox->knownMessageId($this->supplierId, $id));
+    }
+
+    /** Přiznání poslané znovu: doručenka první zprávy nesmí obsadit druhou, ať ji určí značka, nebo číslo. */
+    #[\PHPUnit\Framework\Attributes\TestWith([true, false])]
+    #[\PHPUnit\Framework\Attributes\TestWith([false, true])]
+    #[\PHPUnit\Framework\Attributes\TestWith([false, false])]
+    public function testReceiptOfTheFirstMessageDoesNotOccupyTheSecondOne(bool $withReference, bool $knownNumber): void
+    {
+        $first = $this->enqueueReturn();
+        $firstRow = $this->outboxService->cancel($this->supplierId, $first);
+        if ($knownNumber) {
+            $this->outboxService->markSentManually($this->supplierId, $first, $this->userId, '9900001');
+        }
+        $second = $this->enqueueReturn('-2');
+        $row = $this->outbox->claimForGatewaySending($this->supplierId, $second, $this->userId);
+        $row = $this->outbox->markSent($this->supplierId, $second, '9900002', (int) $row['row_version']);
+
+        $result = $this->upload($this->receiptFor($firstRow, $withReference ? [] : ['sender_ident' => null]), outboxId: $second);
+        $matched = $withReference || $knownNumber;
+        if (!$matched) {
+            self::assertSame('receipt_not_attached', $result['reason']);
+            self::assertStringContainsString('9900002', $result['message']);
+        }
+        self::assertSame($matched ? $first : null, $result['outbox_id']);
+        self::assertSame($matched ? '9900001' : null, $this->outbox->knownMessageId($this->supplierId, $first));
+        $row = $this->outbox->find($this->supplierId, $second);
+        self::assertSame(['sent', null, null], [$row['dispatch_state'], $row['receipt_document_id'], $row['delivered_at']]);
+
+        $own = $this->upload($this->receiptFor($row, ['message_id' => '9900002']), outboxId: $second);
+        self::assertSame($second, $own['outbox_id']);
+        self::assertNotNull($this->outbox->find($this->supplierId, $second)['receipt_document_id'], 'Pravá doručenka druhé zprávy se připojí.');
+    }
+
+    /** Číslo opsané s překlepem opravit nejde. Doručenka s naší značkou se přesto připojí a zpráva zůstane doložená. */
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    public function testOurReferenceOutweighsAMistypedNumber(bool $closed): void
+    {
+        $id = $this->enqueueReturn();
+        $row = $closed ? $this->outboxService->cancel($this->supplierId, $id) : $this->outbox->find($this->supplierId, $id);
+        $this->outboxService->markSentManually($this->supplierId, $id, $this->userId, '9900010');
+        $result = $this->upload($this->receiptFor($row), outboxId: $id);
+        self::assertSame($id, $result['outbox_id'], (string) $result['message']);
+        self::assertNotNull($this->outbox->find($this->supplierId, $id)['receipt_document_id']);
+    }
+
+    /** Doručenka cizího podání se u přiznání odmítne při nahrání i při přiřazení z nezařazených. */
+    public function testForeignReceiptIsRefusedAtTheReturn(): void
+    {
+        $id = $this->enqueueReturn();
+        $other = $this->receiptFor($this->enqueue()['row'], ['message_id' => '9900005']);
+        self::assertSame('matched', $this->upload($other)['status']);
+        $refused = function (callable $step): void {
+            try {
+                $step();
+                self::fail('Cizí doručenka se k přiznání nesmí připojit.');
+            } catch (SubmissionChannelException $e) {
+                self::assertSame('receipt_not_attached', $e->errorCode);
+            }
+        };
+        $refused(fn () => $this->upload($other, outboxId: $id));
+
+        $row = $this->outbox->claimForGatewaySending($this->supplierId, $id, $this->userId);
+        $row = $this->outbox->markSent($this->supplierId, $id, '9900002', (int) $row['row_version']);
+        $waiting = $this->upload($this->receiptFor($row, ['sender_ident' => null]));
+        self::assertNull($waiting['outbox_id']);
+        $refused(fn () => $this->service->confirmMatch($this->supplierId, (int) $waiting['inbox_message_id'], $id, $this->userId));
+        $row = $this->outbox->find($this->supplierId, $id);
+        self::assertSame(['sent', null], [$row['dispatch_state'], $row['receipt_document_id']]);
+        self::assertContains((int) $waiting['inbox_message_id'], array_map('intval', array_column($this->service->listUnmatched($this->supplierId, 'test'), 'id')));
+    }
+
+    /** Nabídka je omezená počtem: novější uzavřená přiznání nesmí vytlačit podání, které na doručenku čeká. */
+    public function testClosedReturnsDoNotPushOutAnOpenFiling(): void
+    {
+        $open = (int) $this->enqueue()['row']['id'];
+        for ($i = 1; $i <= 20; $i++) {
+            $row = $this->outboxService->cancel($this->supplierId, $this->enqueueReturn('-' . $i));
+        }
+        $result = $this->upload($this->receiptFor($row, ['sender_ident' => null]));
+        self::assertContains($open, array_column($result['candidates'], 'id'));
+    }
+
+    /** Odeslání dohledané den po doručení nese pozdější čas. Doručenka se přesto připojí. */
+    public function testReceiptOlderThanTheRecordedDispatchIsAttached(): void
+    {
+        $id = $this->enqueueReturn();
+        $row = $this->outbox->claimForGatewaySending($this->supplierId, $id, $this->userId);
+        $row = $this->outbox->markSent($this->supplierId, $id, '9900001', (int) $row['row_version']);
+        $yesterday = new \DateTimeImmutable('-1 day');
+        $this->upload($this->receiptFor($row, [
+            'delivery_time' => $yesterday->format(\DateTimeInterface::ATOM),
+            'acceptance_time' => $yesterday->modify('+1 hour')->format(\DateTimeInterface::ATOM),
+        ]));
+        $row = $this->outbox->find($this->supplierId, $id);
+        self::assertNotNull($row['receipt_document_id']);
+        self::assertSame(['sent', null], [$row['dispatch_state'], $row['delivered_at']]);
+    }
+
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    public function testAnotherFilingCannotClaimTheNumberOfACancelledMessage(bool $conflictingReference): void
+    {
+        $first = $this->enqueueReturn();
+        $row = $this->outboxService->cancel($this->supplierId, $first);
+        $this->outboxService->markSentManually($this->supplierId, $first, $this->userId, '9900001');
+        $second = $this->enqueueReturn('-2', 43);
+        try {
+            $reference = $conflictingReference ? 'TEST-F15-RECEIPT-2' : null;
+            $this->upload($this->receiptFor($row, ['sender_ident' => $reference]), outboxId: $second);
+            self::fail('Doručenka patří jinému podání.');
+        } catch (SubmissionChannelException $e) {
+            self::assertSame('receipt_not_attached', $e->errorCode);
+        }
+        self::assertSame('ready', $this->outbox->find($this->supplierId, $second)['dispatch_state']);
+    }
+
+    private function enqueueReturn(string $suffix = '', int $artifactId = 42): int
+    {
+        return (int) $this->outbox->enqueue([
+            'supplier_id' => $this->supplierId, 'environment' => 'test', 'channel' => 'isds', 'agenda_code' => 'DPPD10',
+            'recipient_id' => $this->recipientId, 'recipient_box_id' => self::RECIPIENT_BOX, 'subject' => 'Syntetické přiznání',
+            'artifact_kind' => 'tax_submission', 'artifact_id' => $artifactId, 'artifact_filename' => 'podani.xml',
+            'artifact_sha256' => hash('sha256', $this->currentArtifactBytes()), 'correlation_reference' => 'TEST-F15-RECEIPT' . $suffix, 'created_by' => $this->userId,
+        ], 'f15-receipt' . $suffix)['row']['id'];
     }
 
     /**
@@ -645,6 +826,24 @@ final class DeliveryReceiptServiceTest extends TestCase
         self::assertSame('unverified', $submission['receipt_signature_status']);
     }
 
+    /** Čas odeslání se píše až po odpovědi ISDS, dodání proto bývá o vteřiny dřív. */
+    public function testReceiptDeliveredMomentsBeforeTheRecordedDispatchIsAttached(): void
+    {
+        $row = $this->sentSubmission();
+        $earlier = new \DateTimeImmutable('-5 seconds');
+        $this->transport->deliveryReceipt = $this->receiptFor($row, [
+            'delivery_time' => $earlier->format(\DateTimeInterface::ATOM),
+            'acceptance_time' => $earlier->modify('+1 second')->format(\DateTimeInterface::ATOM),
+        ]);
+
+        $result = $this->download((int) $row['id']);
+
+        self::assertSame(DeliveryReceiptService::STATUS_MATCHED, $result['status']);
+        $submission = $this->outbox->find($this->supplierId, (int) $row['id']);
+        self::assertNotNull($submission['receipt_document_id'] ?? null);
+        self::assertSame(['delivered', $row['sent_at']], [$submission['dispatch_state'], $submission['delivered_at']]);
+    }
+
     /**
      * Nedoručená zpráva dodejku ještě nemá. Je to STAV, u kterého se čeká —
      * ne chyba, kterou má kdo opravovat, a hlavně se u něj nesmí nic zapsat.
@@ -790,6 +989,48 @@ final class DeliveryReceiptServiceTest extends TestCase
         self::assertNull($submission['receipt_document_id']);
     }
 
+    // ───────────────────────── načtení schránky ─────────────────────────
+
+    /**
+     * Načtení schránky stáhne v téže relaci i doručenky. Bez toho účetní načetla
+     * schránku, podání dál „čekalo na doručenku" a povinnost se neuzavřela.
+     */
+    public function testInboxPollAttachesWaitingReceiptsInTheSameSession(): void
+    {
+        $row = $this->sentSubmission();
+        $this->transport->deliveryReceipt = $this->receiptFor($row, ['sender_ident' => null]);
+
+        $result = $this->pollFlow()->poll($this->channelContext(), $this->transport, $this->userId);
+
+        self::assertSame(['attached' => 1, 'pending' => 0, 'failed' => 0], $result['receipts']);
+        self::assertSame(0, $result['failed']);
+        $submission = $this->outbox->find($this->supplierId, (int) $row['id']);
+        self::assertNotNull($submission);
+        self::assertNotNull($submission['receipt_document_id']);
+        self::assertSame('delivered', $submission['dispatch_state']);
+    }
+
+    /** Nedostupná schránka: na doručenky se neptáme a chyba zůstává vidět. */
+    public function testInboxPollSkipsReceiptsWhenTheBoxIsUnreachable(): void
+    {
+        $row = $this->sentSubmission();
+        $this->transport->deliveryReceipt = $this->receiptFor($row, ['sender_ident' => null]);
+        $this->transport->inboxBehaviour = 'fail';
+
+        $result = $this->pollFlow()->poll($this->channelContext(), $this->transport, $this->userId);
+
+        self::assertNotNull($result['error']);
+        self::assertNull($result['receipts']);
+        $submission = $this->outbox->find($this->supplierId, (int) $row['id']);
+        self::assertNotNull($submission);
+        self::assertNull($submission['receipt_document_id']);
+    }
+
+    private function pollFlow(): SubmissionInboxPollFlow
+    {
+        return new SubmissionInboxPollFlow($this->inboxService, $this->service, new NullLogger());
+    }
+
     // ───────────────────────── pomocné ─────────────────────────
 
     /**
@@ -929,6 +1170,13 @@ final class DeliveryReceiptServiceTest extends TestCase
                     'bytes' => $this->test->currentArtifactBytes(),
                 ];
             }
+
+            public function resolveForRecord(int $supplierId, string $artifactKind, int $artifactId): ?array
+            {
+                return $this->resolve($supplierId, $artifactKind, $artifactId);
+            }
+
+            public function assertStillDispatchable(int $supplierId, string $artifactKind, int $artifactId, ?int $ownMessageId = null): void {}
         };
     }
 

@@ -19,6 +19,7 @@ use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\Bank\GpcParser;
 use MyInvoice\Service\Bank\AccountNumberNormalizer;
 use MyInvoice\Service\Bank\FxPaymentSettlement;
+use MyInvoice\Service\Bank\PurchasePaymentKinds;
 use MyInvoice\Service\Bank\CreditRefundAllocation;
 use MyInvoice\Service\Bank\PurchasePaymentMatchReader;
 use MyInvoice\Service\Bank\StatementReconciliationConfirmation;
@@ -26,18 +27,22 @@ use MyInvoice\Service\Bank\StatementReconciliationException;
 use MyInvoice\Service\Bank\StatementImporter;
 use MyInvoice\Service\Bank\StatementProcessingState;
 use MyInvoice\Service\Bank\StatementTransactionScope;
+use MyInvoice\Service\Bank\StatementAccountLabel;
 use MyInvoice\Service\Bank\BankNoticeLifecycle;
+use MyInvoice\Service\Bank\BankPaymentCandidateScope;
 use MyInvoice\Service\Bank\BankTransactionPostingScope;
 use MyInvoice\Service\Bank\NonInvoiceBankTransactionScope;
 use MyInvoice\Service\Bank\BankTransactionReleaseException;
 use MyInvoice\Service\Bank\BankTransactionReleaseService;
 use MyInvoice\Service\Invoice\InvoiceAlreadySettledException;
 use MyInvoice\Service\Invoice\InvoicePaymentService;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Invoice\RefundDocument;
 use MyInvoice\Service\Bank\StatementMatcher;
 use MyInvoice\Service\Bank\Match\MatchSuggestionException;
 use MyInvoice\Service\Bank\Match\MatchSuggestionService;
 use MyInvoice\Service\Bank\Match\SubsetSumSolver;
+use MyInvoice\Service\Bank\OtherItemPaymentMatchReader;
 use MyInvoice\Service\Bank\StatementScanner;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\IpMatcher;
@@ -61,6 +66,20 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  */
 final class BankStatementAction
 {
+    /**
+     * Atribut požadavku (ne pole těla, klient ho podvrhnout nemůže): režim dokladu po úhradě
+     * zálohy pro ruční spárování 1:1, který přebije volbu firmy. Nastavuje ho jen serverový
+     * kód, který doklad výslovně slibuje ({@see AdvancesFromPaymentsAction}).
+     */
+    public const PROFORMA_DOCUMENT_MODE = 'bank.match.proforma_document_mode';
+
+    /**
+     * Atribut požadavku: ruční spárování 1:1 nepošle děkovný e-mail za úhradu. Jen pro
+     * serverový kód, který páruje historické platby hromadně ({@see AdvancesFromPaymentsAction});
+     * ruční párování z UI posílá poděkování dál podle nastavení firmy.
+     */
+    public const SUPPRESS_PAYMENT_THANKS = 'bank.match.suppress_payment_thanks';
+
     /** Absolutní tolerance shody částky ve stejné měně (měna faktury). */
     private const CANDIDATE_AMOUNT_TOLERANCE = FxPaymentSettlement::AMOUNT_TOLERANCE;
     /** Okno ±N dní kolem data transakce (issue_date nebo due_date faktury). */
@@ -76,6 +95,7 @@ final class BankStatementAction
     private const SPLIT_DAY_WINDOW_MAX = 60;
     /** Sloučená úhrada: max počet faktur v jedné kombinaci (omezení subset-sum). */
     private const SPLIT_MAX_INVOICES = 6;
+    private const PAYOUT_MAX_INVOICES = 100;
     /** Sloučená úhrada: max velikost poolu faktur na klienta (omezení kombinatoriky). */
     private const SPLIT_POOL_PER_CLIENT = 14;
     /** Sloučená úhrada: max počet vrácených návrhů kombinací. */
@@ -88,6 +108,9 @@ final class BankStatementAction
      * duplicitní vůči překrývajícímu se výpisu; pod prahem se založí nový výpis.
      */
     private const PDF_ATTACH_MIN_COVERAGE = 0.8;
+
+    /** Kolik PDF se nejvýš přečte při jednom zobrazení, viz {@see healPdfBalances()}. */
+    private const PDF_BALANCE_HEAL_LIMIT = 5;
 
     public function __construct(
         private readonly Connection $db,
@@ -128,6 +151,7 @@ final class BankStatementAction
         // Výpis k účtu jiné firmy, kam smí uživatel importovat banku, se naimportuje tam.
         private readonly \MyInvoice\Security\CrossSupplierAuthorization $crossSupplier,
         private readonly ClientBankAccess $clientAccess,
+        private readonly \MyInvoice\Service\Bank\TransactionRematcher $rematcher,
         private readonly ?SubsetSumSolver $subsetSolver = null,
     ) {}
 
@@ -403,6 +427,7 @@ final class BankStatementAction
         // idempotentně vrať původní výpis místo druhé kopie.
         $existingPdfId = $this->statementWithPdfHash($pdfHash, $sid);
         if ($existingPdfId !== null) {
+            $this->recordPdfBalances($existingPdfId, $parsed);
             return Json::ok($response, $this->withTargetSupplier($request, [
                 'statement_id' => $existingPdfId,
                 'transactions' => 0,
@@ -420,11 +445,7 @@ final class BankStatementAction
             return Json::error($response, 'statement_overlap', $e->getMessage(), 409);
         }
         if ($target !== null) {
-            $this->db->pdo()->prepare(
-                'UPDATE bank_statements
-                    SET pdf_content = ?, pdf_name = ?, pdf_hash = ?, pdf_size_bytes = ?, pdf_uploaded_at = NOW()
-                  WHERE id = ?'
-            )->execute([$pdfBytes, $name, $pdfHash, strlen($pdfBytes), $target]);
+            $this->attachParsedPdf($target, $parsed, $pdfBytes, $name, $pdfHash);
 
             $this->logger->log('bank.statement_pdf_attached', $user['id'] ?? null, 'bank_statement', $target, [
                 'pdf_name' => $name,
@@ -453,6 +474,72 @@ final class BankStatementAction
         $this->logger->log('bank.statement_pdf_imported', $user['id'] ?? null, 'bank_statement', $r['statement_id'], $r + ['parser' => $parsed['parser'] ?? null], $ip, $request->getHeaderLine('User-Agent'), $sid);
 
         return Json::ok($response, $this->withTargetSupplier($request, $r, $sid));
+    }
+
+    /** @param array{header:array<string,mixed>,transactions:list<array<string,mixed>>} $parsed */
+    private function attachParsedPdf(int $target, array $parsed, string $pdfBytes, string $name, string $pdfHash): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE bank_statements
+                SET pdf_content = ?, pdf_name = ?, pdf_hash = ?, pdf_size_bytes = ?, pdf_uploaded_at = NOW()
+              WHERE id = ?'
+        )->execute([$pdfBytes, $name, $pdfHash, strlen($pdfBytes), $target]);
+        $this->recordPdfBalances($target, $parsed);
+    }
+
+    /**
+     * Měsíc složený z bankovního feedu zůstatky nemá. PDF je údaj banky a parser je přečetl,
+     * takže zapsané doloží vypočtený zůstatek a jsou kotvou dalšího měsíce. Bez nich výpočet
+     * přiložené PDF odmítl jako neověřené (`balance_pdf_unverified`).
+     *
+     * @param array{header:array<string,mixed>,transactions:list<array<string,mixed>>} $parsed
+     */
+    private function recordPdfBalances(int $statementId, array $parsed): void
+    {
+        $previous = $parsed['header']['prev_balance'] ?? null;
+        $current = $parsed['header']['curr_balance'] ?? null;
+        if (!is_numeric($previous) || !is_numeric($current)) {
+            return;
+        }
+        $this->db->pdo()->prepare(
+            "UPDATE bank_statements SET prev_balance = ?, curr_balance = ?
+              WHERE id = ? AND source = 'bank_api' AND file_content IS NULL AND curr_balance IS NULL"
+        )->execute([$previous, $current, $statementId]);
+    }
+
+    /**
+     * Dohledá zůstatky u měsíců, kde PDF visí, ale zůstatky z něj zapsané nejsou: PDF přiložené
+     * ručně, nebo importem před touhle opravou. Bez toho by takový měsíc zůstal „Zůstatek nelze
+     * bezpečně vypočítat" a opakovaný import by ho nespravil, dokud ho někdo nepošle znovu.
+     *
+     * Nečitelné PDF se zkouší znovu při každém zobrazení, proto strop na jeden požadavek.
+     * Vlastní obsah PDF se ověří stejně jako při přiložení: účet a pokrytí pohybů.
+     *
+     * @param list<int> $statementIds
+     */
+    private function healPdfBalances(array $statementIds): void
+    {
+        if ($statementIds === []) {
+            return;
+        }
+        $rows = $this->db->pdo()->query(
+            "SELECT id, account_number, pdf_content FROM bank_statements
+              WHERE id IN (" . implode(',', array_map('intval', $statementIds)) . ")
+                AND source = 'bank_api' AND file_content IS NULL AND curr_balance IS NULL
+                AND OCTET_LENGTH(pdf_content) > 0
+              ORDER BY statement_date DESC LIMIT " . self::PDF_BALANCE_HEAL_LIMIT
+        )->fetchAll(\PDO::FETCH_ASSOC);
+        foreach ($rows as $row) {
+            try {
+                $parsed = $this->pdfParsers->parse((string) $row['pdf_content']);
+            } catch (\Throwable) {
+                continue;
+            }
+            if (AccountNumberNormalizer::equals((string) ($parsed['header']['account_number'] ?? ''), (string) $row['account_number'])
+                && $this->pdfCoversStatement((int) $row['id'], $parsed['transactions'])) {
+                $this->recordPdfBalances((int) $row['id'], $parsed);
+            }
+        }
     }
 
     /**
@@ -898,8 +985,7 @@ final class BankStatementAction
         $countStmt->execute(array_merge($scopeParams, $filterParams));
         $total = (int) $countStmt->fetchColumn();
 
-        // account_label: vlastní pojmenování účtu z currencies.label (např. "CZK — Fio Bank")
-        // přes scalar subselect (LIMIT 1 — sup. může mít jen 1 záznam per account_number+bank_code).
+        // account_label: vlastní pojmenování účtu podle čísla, banky a měny výpisu.
         $stmt = $this->db->pdo()->prepare(
             "SELECT bs.id, bs.source, bs.file_name, bs.account_number,
                     -- Uložený kód výpisu je autoritativní. Starší NULL doplň jen při
@@ -931,18 +1017,7 @@ final class BankStatementAction
                     " . StatementTransactionScope::countSql('bs.id', 'ubt', "ubt.source = 'statement'
                         AND ubt.match_status <> 'ignored' AND NOT " . BankTransactionPostingScope::existsSql($sid, 'ubt.id')) . " AS unposted_count,
                     " . StatementTransactionScope::countSql('bs.id', 'pbt', StatementProcessingState::failedSql('pbt')) . " AS unprocessed_count,
-                    (SELECT CASE
-                              WHEN COUNT(DISTINCT COALESCE(NULLIF(cur.bank_code, ''), '?')) = 1
-                              THEN MAX(cur.label)
-                              ELSE NULL
-                            END
-                       FROM currencies cur
-                      WHERE cur.supplier_id = ?
-                        AND TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(cur.account_number, ''), '[^0-9]', ''))
-                          = TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(bs.account_number, ''),  '[^0-9]', ''))
-                        AND (bs.currency IS NULL OR cur.code = bs.currency)
-                        AND (bs.bank_code IS NULL OR cur.bank_code IS NULL OR cur.bank_code = bs.bank_code)
-                    ) AS account_label
+                    " . StatementAccountLabel::sql('bs') . " AS account_label
                FROM bank_statements bs
               WHERE $scopeSql$filterSql
               ORDER BY bs.statement_date DESC, bs.id DESC
@@ -952,6 +1027,10 @@ final class BankStatementAction
         // pak parametry scope predikátu ve WHERE a nakonec filtry.
         $stmt->execute(array_merge([$sid, $sid], $scopeParams, $filterParams));
         $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        $this->healPdfBalances(array_map('intval', array_column(
+            array_filter($rows, static fn (array $row): bool => $row['source'] === 'bank_api' && !empty($row['has_pdf'])),
+            'id',
+        )));
         $balanceSummaries = (new \MyInvoice\Service\Bank\StatementBalanceService($this->db))->summaries(
             $sid,
             // Stav se počítá výpisům, jejichž GPC se skládá ze zůstatků (API, převod z jiného programu).
@@ -1189,21 +1268,28 @@ final class BankStatementAction
             $closings = [];
             foreach ($rows as $r) {
                 $reported = $r['bal'] !== null;
+                $confirmed = false;
                 if ($r['bal'] === null) {
                     $calculation = $balanceSummaries[(int) $r['id']];
                     if (!in_array($calculation['status'], ['calculated', 'confirmed'], true)) continue;
                     $r['bal'] = $calculation['confirmed_closing'] ?? $calculation['closing'];
                     if ($r['bal'] === null) continue;
+                    $confirmed = $calculation['status'] === 'confirmed';
                 }
+                // Potvrzený měsíc z API nese zůstatek banky doplněný na konec dne. Stažený
+                // výpis téhož dne může nést jen stav z rána (StatementBalanceService::withDayEndBalances).
                 $previous = $closings[(string) $r['ym']] ?? null;
                 if ($previous !== null && $previous['date'] === (string) $r['sdate']
                     && $r['src'] === 'bank_api'
-                    && (in_array($previous['src'], ['gpc', 'pdf'], true) || ($previous['reported'] && !$reported))) continue;
+                    && (in_array($previous['src'], ['gpc', 'pdf'], true)
+                        || ($previous['reported'] && !$reported && !$confirmed)
+                        || ($previous['confirmed'] && $reported))) continue;
                 $closings[(string) $r['ym']] = [
                     'bal' => (float) $r['bal'],
                     'date' => (string) $r['sdate'],
                     'src' => (string) $r['src'],
                     'reported' => $reported,
+                    'confirmed' => $confirmed,
                 ];
             }
             foreach ($emailRows as $r) {
@@ -1492,12 +1578,15 @@ final class BankStatementAction
                 $this->release->release($sid, $txId, BankTransactionReleaseService::MODE_DELETE, $userId ?: null);
                 $released++;
             }
+            // Posun stavů převzatých výpisů podle tohoto výpisu banky s ním zmizí.
+            $rebaseReverted = (new \MyInvoice\Service\Bank\ImportedStatementRebase($this->db))->revert($sid, $id);
             $pdo->prepare('DELETE FROM bank_statements WHERE id = ?')->execute([$id]);
             $monthly->refreshMonths($months, $sid);
             $this->logger->log('bank.statement_deleted', $userId ?: null, 'bank_statement', $id, [
                 'file_name'             => $fileName,
                 'released_transactions' => $released,
                 'api_months'            => $months,
+                'imported_rebase_reverted' => $rebaseReverted,
             ], $ip, $request->getHeaderLine('User-Agent'), $sid);
             self::commitAtomic($pdo, $own, $savepoint);
         } catch (BankTransactionReleaseException $e) {
@@ -1639,9 +1728,11 @@ final class BankStatementAction
         $hash = hash('sha256', $content);
         $this->db->pdo()->prepare(
             'UPDATE bank_statements
-                SET pdf_content = ?, pdf_name = ?, pdf_hash = ?, pdf_size_bytes = ?, pdf_uploaded_at = NOW()
+                SET pdf_content = ?, pdf_name = ?, pdf_hash = ?, pdf_size_bytes = ?, pdf_uploaded_at = NOW(), '
+                . \MyInvoice\Service\Bank\BankApiMonthlyStatements::DROP_PDF_BALANCES . '
               WHERE id = ?'
         )->execute([$content, $name, $hash, strlen($content), $id]);
+        $this->healPdfBalances([$id]);
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('bank.pdf_uploaded', $user['id'] ?? null, 'bank_statement', $id, [
@@ -1719,7 +1810,8 @@ final class BankStatementAction
 
         $this->db->pdo()->prepare(
             'UPDATE bank_statements
-                SET pdf_content = NULL, pdf_name = NULL, pdf_hash = NULL, pdf_size_bytes = NULL, pdf_uploaded_at = NULL
+                SET pdf_content = NULL, pdf_name = NULL, pdf_hash = NULL, pdf_size_bytes = NULL, pdf_uploaded_at = NULL, '
+                . \MyInvoice\Service\Bank\BankApiMonthlyStatements::DROP_PDF_BALANCES . '
               WHERE id = ?'
         )->execute([$id]);
 
@@ -1760,12 +1852,7 @@ final class BankStatementAction
                     bs.imported_at, bs.imported_by,
                     (bs.file_content IS NOT NULL) AS has_file,
                     (bs.pdf_content IS NOT NULL) AS has_pdf, bs.pdf_name,
-                    (SELECT cur.label FROM currencies cur
-                      WHERE cur.supplier_id = ?
-                        AND TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(cur.account_number, ''), '[^0-9]', ''))
-                          = TRIM(LEADING '0' FROM REGEXP_REPLACE(IFNULL(bs.account_number, ''),  '[^0-9]', ''))
-                        AND (bs.bank_code IS NULL OR cur.bank_code IS NULL OR cur.bank_code = bs.bank_code)
-                      LIMIT 1) AS account_label
+                    " . StatementAccountLabel::sql('bs') . " AS account_label
                FROM bank_statements bs
               WHERE bs.id = ?
                 AND " . \MyInvoice\Repository\BankStatementOwnershipResolver::sql()
@@ -1839,6 +1926,7 @@ final class BankStatementAction
         // zobrazení, kdo všechno byl touto platbou uhrazen.
         $matchedByTx = [];
         $matchedPurchasesByTx = [];
+        $matchedOtherItemsByTx = [];
         $txIds = array_map(static fn ($t) => (int) $t['id'], $transactions);
         if ($txIds !== []) {
             $ph = implode(',', array_fill(0, count($txIds), '?'));
@@ -1863,6 +1951,8 @@ final class BankStatementAction
             }
 
             $matchedPurchasesByTx = PurchasePaymentMatchReader::byTransactions($this->db->pdo(), $sid, $txIds);
+            $matchedOtherItemsByTx = OtherItemPaymentMatchReader::byTransactions($this->db->pdo(), $sid, $txIds);
+            $matchedMembershipByTx = OtherItemPaymentMatchReader::membershipByTransactions($this->db->pdo(), $sid, $txIds);
         }
 
         // Automatizace: stav zaúčtování per transakce (jen double_entry, §3.7 #6).
@@ -1873,6 +1963,9 @@ final class BankStatementAction
         // vidět jen po rozbalení dokladů pohybu v nabídce „…".
         $dimensionsByTx = (new \MyInvoice\Repository\DimensionAssignmentRepository($this->db))
             ->headerDimensionsIfEnabled($sid, 'bank_transaction', $txIds);
+        $ruleDimensionTypes = $dimensionsByTx !== null
+            ? (new \MyInvoice\Service\Accounting\Dimension\BankRuleDimensions($this->db))->typesFor($sid, $txIds)
+            : [];
 
         foreach ($transactions as &$t) {
             $t['card'] = $cardByTx[(int) $t['id']] ?? null;
@@ -1886,11 +1979,17 @@ final class BankStatementAction
             $t['matched_vendor_name'] = isset($t['matched_vendor_name']) && $t['matched_vendor_name'] !== null ? (string) $t['matched_vendor_name'] : null;
             $t['matched_invoices'] = $matchedByTx[$t['id']] ?? [];
             $t['matched_purchase_invoices'] = $matchedPurchasesByTx[$t['id']] ?? [];
+            $t['matched_other_items'] = $matchedOtherItemsByTx[$t['id']] ?? [];
+            $t['matched_membership_claims'] = array_map(static function (array $claim): array {
+                unset($claim['pairing_id'], $claim['entry_id']);
+                return $claim;
+            }, $matchedMembershipByTx[$t['id']] ?? []);
             $t['posting'] = $postingByTx[$t['id']] ?? null;
             // Stav zpracování po importu nese výpis (`processing_failed`), ne pohyb.
             unset($t['processing_pending_at'], $t['processing_error']);
             if ($dimensionsByTx !== null) {
                 $t['dimensions'] = (object) ($dimensionsByTx[$t['id']] ?? []);
+                $t['rule_dimension_types'] = $ruleDimensionTypes[$t['id']] ?? [];
             }
         }
         unset($t);
@@ -1925,6 +2024,7 @@ final class BankStatementAction
             : null;
         $s['balance_calculation'] = null;
         if (\MyInvoice\Service\Bank\BankStatementSource::isStatement((string) $s['source'])) {
+            $this->healPdfBalances([$id]);
             $s['balance_calculation'] = (new \MyInvoice\Service\Bank\StatementBalanceService($this->db))->summary($sid, $id);
         }
         return Json::ok($response, $s);
@@ -2286,15 +2386,73 @@ final class BankStatementAction
 
         try {
             $suggestions = $this->matchV2->listForStatement($statementId, $supplierId);
-            if (RequestAuthorization::isClientType($request)) {
-                $suggestions = array_values(array_filter($suggestions, static fn (array $suggestion): bool =>
-                    $suggestion['candidates'] !== [] && array_all($suggestion['candidates'], static fn (array $candidate): bool =>
-                        ClientBankAccess::canRead($request, (string) ($candidate['type'] ?? '')))));
-            }
-            return Json::ok($response, ['suggestions' => $suggestions]);
+            return Json::ok($response, ['suggestions' => self::visibleSuggestions($request, $suggestions)]);
         } catch (\Throwable) {
             return Json::error($response, 'match_suggestions_failed', 'Návrhy párování se nepodařilo načíst.', 500);
         }
+    }
+
+    /** Nejvyšší počet výpisů v jednom dávkovém dotazu na návrhy párování. */
+    public const MATCH_SUGGESTIONS_BATCH_LIMIT = 200;
+
+    /**
+     * GET /api/bank-match-suggestions?statement_ids=1,2,3
+     *
+     * Čekající návrhy párování pro více výpisů jedním požadavkem (stránka „Všechny
+     * pohyby" zobrazuje pohyby napříč výpisy a dřív se ptala po jednom výpisu).
+     * Stejný tvar dat, oprávnění i filtr klientské role jako návrhy jednoho výpisu;
+     * cizí a neexistující výpisy se tiše vynechají.
+     */
+    public function matchSuggestionsBatch(Request $request, Response $response): Response
+    {
+        $raw = $request->getQueryParams()['statement_ids'] ?? '';
+        $parts = is_array($raw) ? $raw : explode(',', (string) $raw);
+        $ids = [];
+        foreach ($parts as $part) {
+            $part = trim((string) $part);
+            if ($part === '') {
+                continue;
+            }
+            if (preg_match('/^[1-9][0-9]{0,18}$/D', $part) !== 1) {
+                return Json::error($response, 'validation_failed', 'Parametr statement_ids musí být seznam ID výpisů oddělených čárkou.', 422);
+            }
+            $ids[(int) $part] = true;
+        }
+        if ($ids === []) {
+            return Json::error($response, 'validation_failed', 'Zadejte alespoň jeden výpis v parametru statement_ids.', 422);
+        }
+        if (count($ids) > self::MATCH_SUGGESTIONS_BATCH_LIMIT) {
+            return Json::error($response, 'validation_failed',
+                'Najednou lze načíst návrhy nejvýš pro ' . self::MATCH_SUGGESTIONS_BATCH_LIMIT . ' výpisů.', 422);
+        }
+        $supplierId = SupplierGuard::currentId($request);
+        if ($supplierId <= 0) {
+            return Json::ok($response, ['suggestions' => []]);
+        }
+
+        try {
+            $owned = $this->ownership->ownedStatementIdsAmong($supplierId, array_keys($ids));
+            $suggestions = $owned === [] ? [] : $this->matchV2->listForStatements($owned, $supplierId);
+            return Json::ok($response, ['suggestions' => self::visibleSuggestions($request, $suggestions)]);
+        } catch (\Throwable) {
+            return Json::error($response, 'match_suggestions_failed', 'Návrhy párování se nepodařilo načíst.', 500);
+        }
+    }
+
+    /**
+     * Klientská role vidí jen návrhy, jejichž všechny kandidáty smí číst.
+     *
+     * @param list<array<string,mixed>> $suggestions
+     * @return list<array<string,mixed>>
+     */
+    private static function visibleSuggestions(Request $request, array $suggestions): array
+    {
+        if (!RequestAuthorization::isClientType($request)) {
+            return $suggestions;
+        }
+        return array_values(array_filter($suggestions, static fn (array $suggestion): bool =>
+            $suggestion['candidates'] !== [] && array_all($suggestion['candidates'], static fn (array $candidate): bool =>
+                ClientBankAccess::canRead($request, (string) ($candidate['type'] ?? '')))));
     }
 
     public function acceptMatchSuggestion(Request $request, Response $response, array $args): Response
@@ -2307,13 +2465,21 @@ final class BankStatementAction
         $body = (array) ($request->getParsedBody() ?? []);
         $candidateIndex = (int) ($body['candidate_index'] ?? 0);
 
+        if (RequestAuthorization::isRestrictedBearer($request)) {
+            $owner = $this->db->pdo()->prepare('SELECT bank_transaction_id FROM bank_match_suggestions WHERE id = ? AND supplier_id = ?');
+            $owner->execute([(int) ($args['id'] ?? 0), $supplierId]);
+            $suggestedTxId = (int) $owner->fetchColumn();
+            $guard = $suggestedTxId > 0 ? $this->tokenJournalChangeError($request, $response, $suggestedTxId, false) : null;
+            if ($guard !== null) {
+                return $guard;
+            }
+        }
+
         try {
             $result = $this->matchV2->accept((int) ($args['id'] ?? 0), $supplierId, $userId, $candidateIndex,
                 RequestAuthorization::isClientType($request) ? fn (array $candidate, array $transaction) => $this->clientAccess->assertAvailableCandidate($request, $candidate, $transaction) : null);
             $transactionId = (int) ($result['bank_transaction_id'] ?? 0);
-            $posting = $transactionId > 0
-                ? $this->postingSummary($this->bankPosting->handleTransaction($transactionId, $userId ?: null))
-                : null;
+            $posting = $transactionId > 0 ? $this->postAfterMatch($request, $transactionId, $userId) : null;
             $result['posting'] = RequestAuthorization::isClientType($request) ? null : $posting;
             return Json::ok($response, $result);
         } catch (\DomainException $e) {
@@ -2403,19 +2569,19 @@ final class BankStatementAction
             if (RequestAuthorization::allows($request, 'invoices', AccessLevel::READ)) $types[] = 'invoice';
             if (RequestAuthorization::allows($request, 'purchase_invoices', AccessLevel::READ)) $types[] = 'purchase_invoice';
             $candidates = (new \MyInvoice\Service\Bank\BankMatchSearch($this->db))->searchDocuments(
-                $sid, (float) $tx['amount'], $txCcy, $search, $types,
+                $sid, (float) $tx['amount'], $txCcy, $search, $types, batchOnly: ($query['batch'] ?? '') === '1', transactionId: $txId,
             );
             return Json::ok($response, ['candidates' => $candidates, 'fallback' => false]);
         }
 
-        $candidates = $this->searchMatchCandidates($sid, $posted, $txAmount, $txCcy, self::CANDIDATE_DAY_WINDOW, false, ($tx['card_last4'] ?? null) !== null);
+        $candidates = $this->searchMatchCandidates($sid, $txId, $posted, $txAmount, $txCcy, self::CANDIDATE_DAY_WINDOW, false, ($tx['card_last4'] ?? null) !== null);
         if (RequestAuthorization::isClientType($request)) {
             $candidates = array_values(array_filter($candidates, static fn (array $candidate): bool => ClientBankAccess::canRead($request, (string) $candidate['type'])));
         }
         $fallback = false;
         if ($candidates === []) {
             $fallback = true;
-            $candidates = $this->searchMatchCandidates($sid, $posted, $txAmount, $txCcy, self::CANDIDATE_FALLBACK_DAY_WINDOW, true, ($tx['card_last4'] ?? null) !== null);
+            $candidates = $this->searchMatchCandidates($sid, $txId, $posted, $txAmount, $txCcy, self::CANDIDATE_FALLBACK_DAY_WINDOW, true, ($tx['card_last4'] ?? null) !== null);
         }
 
         if (RequestAuthorization::isClientType($request)) {
@@ -2429,28 +2595,34 @@ final class BankStatementAction
      *   converted_amount:?float,converted_currency:?string,issue_date:string,due_date:string,
      *   party:?string,paid:bool,currency_mismatch:bool}>
      */
-    private function searchMatchCandidates(int $sid, string $posted, float $txAmount, string $txCcy, int $win, bool $allowRawAmountFallback, bool $card = false): array
+    private function searchMatchCandidates(int $sid, int $txId, string $posted, float $txAmount, string $txCcy, int $win, bool $allowRawAmountFallback, bool $card = false): array
     {
         $pdo = $this->db->pdo();
 
-        // Otevřené i zaplacené doklady v okně ±N dní (vydané + přijaté). 'paid' zahrnujeme —
-        // uživatel chce spárovat i s už zaplacenou fakturou (duplicitní/druhá platba, doplatek).
+        // Otevřené i zaplacené doklady v okně ±N dní (vydané + přijaté). 'paid' zahrnujeme,
+        // ručně označenou úhradu bankovní pohyb teprve doloží. Doklad, který už plně kryje
+        // jiná platba (banka, pokladna, zápočet), mezi návrhy nepatří: další pohyb by byl
+        // druhá úhrada. Najde ho jen vyhledávání a párování pak vyžaduje potvrzení
+        // ({@see \MyInvoice\Service\Bank\DuplicatePaymentGuard}).
         // Částku NEfiltrujeme v SQL — kvůli cizí měně se porovnává přes kurz až v PHP.
+        $issuedSettled = \MyInvoice\Service\Bank\DuplicatePaymentGuard::issuedSettledSql('i', $txId);
+        $purchaseSettled = \MyInvoice\Service\Bank\DuplicatePaymentGuard::purchaseSettledSql('p', $txId);
         $issued = "SELECT 'invoice' AS mtype, i.id, i.varsymbol AS ref, i.amount_to_pay AS amount,
-                          i.exchange_rate, i.issue_date, i.due_date, cur.code AS currency,
-                          c.company_name AS party, i.status AS status
+                          i.exchange_rate, i.import_amount_to_pay_czk, i.issue_date, i.due_date, cur.code AS currency,
+                          c.company_name AS party, i.status AS status, ($issuedSettled) AS settled_other
                      FROM invoices i
                      JOIN currencies cur ON cur.id = i.currency_id
                      LEFT JOIN clients c ON c.id = i.client_id
                     WHERE i.supplier_id = ?
                       AND i.status IN ('issued','sent','reminded','paid')
                       AND i.invoice_type IN ('invoice','proforma','credit_note')
+                      AND " . \MyInvoice\Service\Invoice\InvoiceOtherItemPayments::notLinkedSql('i') . "
                       AND (ABS(DATEDIFF(i.due_date, ?)) <= ? OR ABS(DATEDIFF(i.issue_date, ?)) <= ?)";
 
         $purchase = "SELECT 'purchase_invoice' AS mtype, p.id,
                             COALESCE(NULLIF(p.vendor_invoice_number,''), p.varsymbol) AS ref, p.amount_to_pay AS amount,
-                            p.exchange_rate, p.issue_date, p.due_date, cur.code AS currency,
-                            c.company_name AS party, p.status AS status
+                            p.exchange_rate, NULL AS import_amount_to_pay_czk, p.issue_date, p.due_date, cur.code AS currency,
+                            c.company_name AS party, p.status AS status, ($purchaseSettled) AS settled_other
                        FROM purchase_invoices p
                        JOIN currencies cur ON cur.id = p.currency_id
                        LEFT JOIN clients c ON c.id = p.vendor_id
@@ -2470,6 +2642,9 @@ final class BankStatementAction
         $candidates = [];
         foreach ($q->fetchAll(\PDO::FETCH_ASSOC) as $r) {
             $invAmt = (float) $r['amount'];
+            if (\MyInvoice\Service\Bank\DuplicatePaymentGuard::fullySettled(round($invAmt, 2), round((float) $r['settled_other'], 2))) {
+                continue;
+            }
             // Dobropisy (vydané i přijaté) nesou ZÁPORNOU amount_to_pay (total_with_vat < 0),
             // jejich úhrada/refundace ale dorazí na účet s opačným znaménkem: přijatý dobropis
             // = dodavatel vrací → kladný pohyb. Porovnáváme proto magnitudy (|faktura| × |tx|),
@@ -2488,7 +2663,7 @@ final class BankStatementAction
                 $tol = $absTol;
             } elseif ($txCcy === $local) {
                 // Cizoměnová faktura placená v CZK → přepočet kurzem faktury (CZK = částka × kurz).
-                $expected = FxPaymentSettlement::expectedLocalAmount($invMag, $rate);
+                $expected = abs((float) ($r['import_amount_to_pay_czk'] ?? FxPaymentSettlement::expectedLocalAmount($invMag, $rate)));
                 $tol = FxPaymentSettlement::matchTolerance($expected, $absTol, $card);
                 $converted = $expected;
             } elseif ($allowRawAmountFallback) {
@@ -2590,8 +2765,29 @@ final class BankStatementAction
         $stmt->execute([$txId]);
         $tx = $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
         $txAmount = round((float) ($tx['amount'] ?? 0), 2);
-        if (RequestAuthorization::isClientType($request) && !ClientBankAccess::canRead($request, $txAmount < 0 ? 'purchase_invoice' : 'invoice')) {
-            return Json::ok($response, ['suggestions' => [], 'window' => $window, 'max' => $maxInv]);
+        $isClient = RequestAuthorization::isClientType($request);
+        // Příchozí platba může být i vratka dodavatele za více přijatých dobropisů:
+        // návrhy z přijatých dokladů (refund) se nabízí vedle vystavených faktur.
+        $refundSuggestions = fn (int $anchor): array => $txAmount > 0.0
+            && (!$isClient || ClientBankAccess::canRead($request, 'purchase_invoice'))
+            ? $this->purchaseSplitSuggestions(
+                $sid,
+                $txAmount,
+                (string) ($tx['posted_at'] ?? date('Y-m-d')),
+                (string) ($tx['ccy'] ?? 'CZK'),
+                (string) ($tx['counterparty_name'] ?? ''),
+                $window,
+                $maxInv,
+                $anchor,
+                in_array((string) ($tx['match_status'] ?? ''), ['auto_partial', 'auto_exact'], true) ? $txId : 0,
+                refund: true,
+            )
+            : [];
+        if ($txAmount > 0.0 && $purchaseAnchorId > 0) {
+            return Json::ok($response, ['suggestions' => $refundSuggestions($purchaseAnchorId), 'window' => $window, 'max' => $maxInv]);
+        }
+        if ($isClient && !ClientBankAccess::canRead($request, $txAmount < 0 ? 'purchase_invoice' : 'invoice')) {
+            return Json::ok($response, ['suggestions' => $anchorId > 0 ? [] : $refundSuggestions(0), 'window' => $window, 'max' => $maxInv]);
         }
         if ($txAmount < 0.0) {
             return Json::ok($response, [
@@ -2649,7 +2845,7 @@ final class BankStatementAction
         // NEfiltrujeme v SQL (efektivní příspěvek se počítá v PHP — kvůli cizí měně + paid).
         $reconcilableSql = InvoicePaymentService::bankReconcilableSql('ip');
         $sql = "SELECT i.id, i.client_id, i.varsymbol AS ref, i.amount_to_pay, i.paid_total, i.status,
-                       i.exchange_rate, i.issue_date, i.due_date, cur.code AS currency,
+                       i.exchange_rate, i.import_amount_to_pay_czk, i.issue_date, i.due_date, cur.code AS currency,
                        c.company_name AS party,
                        (SELECT COALESCE(SUM(ip.amount), 0) FROM invoice_payments ip
                          WHERE ip.invoice_id = i.id AND {$reconcilableSql}) AS reconcilable,
@@ -2661,7 +2857,8 @@ final class BankStatementAction
                  WHERE i.supplier_id = ?
                    AND i.client_id IS NOT NULL
                    AND i.status IN ('issued','sent','reminded','paid')
-                   AND i.invoice_type IN ('invoice','proforma')";
+                   AND i.invoice_type IN ('invoice','proforma')
+                   AND " . \MyInvoice\Service\Invoice\InvoiceOtherItemPayments::notLinkedSql('i');
         $params = [$sid];
         if ($useWindow) {
             $sql .= " AND (ABS(DATEDIFF(i.due_date, ?)) <= ? OR ABS(DATEDIFF(i.issue_date, ?)) <= ?)";
@@ -2700,7 +2897,7 @@ final class BankStatementAction
                 continue;
             }
             $invCcy = strtoupper((string) $r['currency']);
-            $rate   = (float) ($r['exchange_rate'] ?: 0);
+            $rate   = IssuedCzkAmounts::settlementRate($r);
             $conv   = $this->remainingInTxCurrency($effective, $invCcy, $rate, $txCcy);
             if ($conv === null) {
                 continue; // cizoměnový účet × jiná měna faktury bez kurzu → nepřevedeme
@@ -2777,6 +2974,9 @@ final class BankStatementAction
             unset($s['_name_sim'], $s['_diff'], $s['_date_dist']);
         }
         unset($s);
+        if ($anchorId === 0) {
+            array_push($suggestions, ...$refundSuggestions(0));
+        }
 
         return Json::ok($response, ['suggestions' => $suggestions, 'window' => $window, 'max' => $maxInv]);
     }
@@ -2792,9 +2992,20 @@ final class BankStatementAction
         int $maxInv,
         int $anchorId,
         int $excludeTxId,
+        bool $refund = false,
     ): array {
         $pdo = $this->db->pdo();
         $txCcy = strtoupper($txCcy);
+        // Režim vratky: příchozí platba, kterou dodavatel vrací peníze za více přijatých
+        // dobropisů (nebo konečných faktur s přeplatkem záloh) najednou. Zbytek se počítá
+        // stejně jako u jednotlivého párování vratky (CreditRefundAllocation) a jen
+        // v korunách: cizoměnovou vratku zaúčtování banky neumí (fx_not_supported).
+        if ($refund && $txCcy !== FxPaymentSettlement::LOCAL_CURRENCY) {
+            return [];
+        }
+        $kindSql = static fn (string $alias): string => $refund
+            ? \MyInvoice\Service\PurchaseInvoice\PurchaseRefundDocument::refundDocumentSql($alias)
+            : PurchasePaymentKinds::bankPayableSql($alias);
         $anchorRefDate = null;
         if ($anchorId > 0) {
             $anchor = $pdo->prepare(
@@ -2802,7 +3013,7 @@ final class BankStatementAction
                    FROM purchase_invoices
                   WHERE id = ? AND supplier_id = ?
                     AND status IN ('received','booked','paid')
-                    AND document_kind IN ('invoice','advance')"
+                    AND " . $kindSql('purchase_invoices')
             );
             $anchor->execute([$anchorId, $supplierId]);
             $anchorRefDate = $anchor->fetchColumn();
@@ -2811,7 +3022,9 @@ final class BankStatementAction
             }
         }
 
-        $settled = PurchaseSettledExpr::settled('p', excludeBankTransactionId: $excludeTxId);
+        $settled = $refund
+            ? CreditRefundAllocation::purchaseRemainingSql('p', $excludeTxId)
+            : PurchaseSettledExpr::settled('p', excludeBankTransactionId: $excludeTxId);
         $sql = "SELECT p.id, p.vendor_id,
                        COALESCE(NULLIF(p.vendor_invoice_number,''), p.varsymbol) AS ref,
                        p.amount_to_pay, p.status, p.document_kind, p.exchange_rate,
@@ -2841,8 +3054,12 @@ final class BankStatementAction
              LEFT JOIN clients c ON c.id = p.vendor_id
                  WHERE p.supplier_id = ?
                    AND p.status IN ('received','booked','paid')
-                   AND p.document_kind IN ('invoice','advance')";
+                   AND " . $kindSql('p');
         $params = [$supplierId];
+        if ($refund) {
+            $sql .= ' AND cur.code = ?';
+            $params[] = $txCcy;
+        }
         if ($window > 0 && $anchorId === 0) {
             $sql .= ' AND (ABS(DATEDIFF(p.due_date, ?)) <= ? OR ABS(DATEDIFF(p.issue_date, ?)) <= ?)';
             array_push($params, $posted, $window, $posted, $window);
@@ -2862,10 +3079,17 @@ final class BankStatementAction
             $settledAmount = round((float) $row['settled'], 2);
             $isPaid = (string) $row['status'] === 'paid';
 
-            if ($invoiceCurrency !== $txCcy) {
+            if ($refund) {
+                // Vratku vyrovnanou hotově nebo zápočtem nenabízíme (zbytek vratky je
+                // počítá jen z bankovních alokací, návrh by doklad uhradil podruhé).
+                if ($invoiceCurrency !== $txCcy || $cashCount > 0 || $offsetCount > 0) {
+                    continue;
+                }
+                $effective = $settledAmount;
+            } elseif ($invoiceCurrency !== $txCcy) {
                 if ($txCcy !== FxPaymentSettlement::LOCAL_CURRENCY
                     || (float) $row['exchange_rate'] <= 0
-                    || (string) $row['document_kind'] !== 'invoice'
+                    || !PurchasePaymentKinds::allowsCrossCurrency((string) $row['document_kind'])
                     || $paymentCount > 0
                     || $offsetCount > 0
                     || $cashCount > 0
@@ -2978,6 +3202,7 @@ final class BankStatementAction
             }
             $suggestion = $this->buildSuggestion(0, $combo, $txCcy, $counterpartyName, null, $txAmount, $posted);
             $suggestion['document_type'] = 'purchase_invoice';
+            $suggestion['refund'] = $refund;
             $suggestion['client_id'] = null;
             foreach ($suggestion['invoices'] as $index => &$invoice) {
                 $invoice['vendor_name'] = $combo[$index]['party'];
@@ -3155,6 +3380,13 @@ final class BankStatementAction
 
     private function manualMatchWithCurrentSource(Request $request, Response $response, array $args): Response
     {
+        $txId = (int) ($args['id'] ?? 0);
+        $body = (array) ($request->getParsedBody() ?? []);
+        if (array_key_exists('payout_allocations', $body)) {
+            return $this->manualMatchPayout($request, $response, $txId, $body);
+        }
+        $guard = $this->tokenJournalChangeError($request, $response, $txId, false);
+        if ($guard !== null) return $guard;
         if (!RequestAuthorization::isClientType($request)) return $this->performManualMatch($request, $response, $args);
         if (!RequestAuthorization::allows($request, 'bank.match', AccessLevel::WRITE)) {
             return Json::error($response, 'forbidden', 'Chybí oprávnění pro párování banky.', 403);
@@ -3184,6 +3416,71 @@ final class BankStatementAction
             if ($e instanceof \DomainException) return Json::error($response, 'payment_unavailable', $e->getMessage(), self::domainHttpStatus($e));
             throw $e;
         }
+    }
+
+    private function manualMatchPayout(Request $request, Response $response, int $txId, array $body): Response
+    {
+        if (RequestAuthorization::isClientType($request)
+            || !RequestAuthorization::allows($request, 'bank', AccessLevel::READ)
+            || !RequestAuthorization::allows($request, 'bank.match', AccessLevel::WRITE)
+            || !RequestAuthorization::allows($request, 'invoices', AccessLevel::READ)
+            || !RequestAuthorization::allows($request, 'invoices.mark_paid', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Chybí oprávnění pro párování banky nebo změnu úhrady faktury.', 403);
+        }
+        $allocations = $body['payout_allocations'];
+        if (!is_array($allocations) || !array_is_list($allocations) || count($allocations) < 2
+            || count($allocations) > self::PAYOUT_MAX_INVOICES || count($body) !== 1) {
+            return Json::error($response, 'invalid_payout_allocations',
+                'Pro rozpad souhrnné platby zadejte pouze payout_allocations se 2 až 100 doklady.', 422);
+        }
+        $amounts = [];
+        foreach ($allocations as $allocation) {
+            $id = is_array($allocation) ? ($allocation['invoice_id'] ?? null) : null;
+            $cents = is_array($allocation) ? ($allocation['amount_cents'] ?? null) : null;
+            if (!is_array($allocation) || count($allocation) !== 2 || !is_int($id) || $id <= 0
+                || !is_int($cents) || $cents <= 0 || $cents > 999_999_999_999 || isset($amounts[$id])) {
+                return Json::error($response, 'invalid_payout_allocations',
+                    'Každý doklad uveďte právě jednou a zadejte kladnou částku v celých haléřích.', 422);
+            }
+            $amounts[$id] = $cents;
+        }
+        return $this->manualMatchSplit($request, $response, $txId, array_keys($amounts), $amounts);
+    }
+
+    /**
+     * Částečná úhrada by nechala zbytek v toleranci úhrady, takže by
+     * {@see InvoicePaymentService::recomputeLocked()} doklad uzavřel jako uhrazený.
+     */
+    private static function payoutLeavesSettledRest(int $remainingCents, int $amountCents): bool
+    {
+        $rest = $remainingCents - $amountCents;
+        return $rest > 0 && $rest <= (int) round(InvoicePaymentService::TOLERANCE * 100);
+    }
+
+    /** @param array<int,int> $amounts */
+    private function payoutMatchReplay(
+        Response $response, int $supplierId, int $txId, string $postedAt, array $amounts,
+    ): Response {
+        $query = $this->db->pdo()->prepare(
+            'SELECT invoice_id, amount, currency, source FROM invoice_payments
+              WHERE bank_transaction_id = ? AND supplier_id = ? FOR UPDATE',
+        );
+        $query->execute([$txId, $supplierId]);
+        $rows = $query->fetchAll(\PDO::FETCH_ASSOC);
+        $stored = [];
+        foreach ($rows as $row) {
+            if ($row['currency'] === 'CZK' && $row['source'] === 'bank') {
+                $stored[(int) $row['invoice_id']] = (int) round((float) $row['amount'] * 100);
+            }
+        }
+        if ($stored != $amounts || count($stored) !== count($rows)) {
+            return Json::error($response, 'tx_already_paired', 'Pohyb už má jiný rozpad úhrady. Nejprve zrušte párování.', 409);
+        }
+        $status = $this->bankPosting->transactionPostingInfo($supplierId, [$txId])[$txId]['status'] ?? null;
+        return Json::ok($response, [
+            'matched' => true, 'split' => true, 'paid_at' => $postedAt, 'invoice_ids' => array_keys($amounts),
+            'posting' => $status === null ? null : ['action' => $status], 'replayed' => true,
+        ]);
     }
 
     private function performManualMatch(Request $request, Response $response, array $args): Response
@@ -3289,12 +3586,18 @@ final class BankStatementAction
         }
 
         // Faktura musí patřit aktuálnímu supplier (anti cross-supplier match)
-        $invoice = $this->invoices->find($invoiceId);
+        $invoice = $this->invoices->find($invoiceId, includeImportedCzk: true);
         if (!SupplierGuard::owns($request, $invoice)) {
             return Json::error($response, 'invoice_not_found', 'Faktura nenalezena.', 404);
         }
         $this->clientAccess->assertDocuments($request, 'invoice', [$invoiceId]);
         $refundDocument = RefundDocument::isRefundDocument($invoice);
+        // Druh dokladu, který platby nepřijímá (opravný doklad, DDKP, kalendář …), se odmítne
+        // dřív, než párování cokoli zapíše: 422 s cestou v UI, ne chyba serveru.
+        $notPayable = $refundDocument ? null : InvoicePaymentService::notPayableReason($invoice);
+        if ($notPayable !== null) {
+            return Json::error($response, \MyInvoice\Service\Invoice\InvoiceNotPayableException::CODE, $notPayable, 422);
+        }
         if (
             in_array($invoice['status'], ['issued', 'sent', 'reminded'], true)
             && !$refundDocument
@@ -3329,6 +3632,15 @@ final class BankStatementAction
             return Json::error($response, \MyInvoice\Service\Bank\AdvanceFinalMatchGuard::CODE, $violation['message'], 409, [
                 'advance_id' => $violation['advance_id'], 'advance_type' => $violation['advance_type'],
             ]);
+        }
+
+        // Nezaplacenou fakturu, kterou platby už kryjí, odmítne bez možnosti potvrzení
+        // recordPayment (InvoiceAlreadySettledException). Druhou úhradu jde vědomě
+        // spárovat jen na fakturu ve stavu zaplaceno, pohyb se na ni jen naváže.
+        if (!$refundDocument && $invoice['status'] === 'paid' && empty($body[\MyInvoice\Service\Bank\DuplicatePaymentGuard::FORCE_FIELD])
+            && ($duplicate = (new \MyInvoice\Service\Bank\DuplicatePaymentGuard($this->db))
+                ->issuedViolation($supplierId, $invoiceId, $txId)) !== null) {
+            return Json::error($response, \MyInvoice\Service\Bank\DuplicatePaymentGuard::CODE, $duplicate['message'], 409);
         }
 
         // Guard: transakce už založila platbu na JINÉ faktuře — tiché přepárování by
@@ -3395,17 +3707,18 @@ final class BankStatementAction
                 $txCurrency = isset($txRow['tx_currency']) && $txRow['tx_currency'] !== null
                     ? (string) $txRow['tx_currency']
                     : null;
+                $rate = IssuedCzkAmounts::settlementRate($invoice);
                 $invAmount = $this->txAmountInInvoiceCurrency(
                     $txAmount,
                     (string) ($invoice['currency'] ?? 'CZK'),
-                    (float) ($invoice['exchange_rate'] ?? 0),
+                    $rate,
                     $txCurrency,
                     $remaining,
                     FxPaymentSettlement::isFullCzkSettlement(
                         $txAmount,
                         $remaining,
                         (string) ($invoice['currency'] ?? 'CZK'),
-                        (float) ($invoice['exchange_rate'] ?? 0),
+                        $rate,
                         $txCurrency,
                     ),
                 );
@@ -3414,13 +3727,14 @@ final class BankStatementAction
                 // z dob před evidencí plateb ji nemá, nově ano) — nevkládat duplicitně.
                 $existing = $pdo->prepare('SELECT id FROM invoice_payments WHERE bank_transaction_id = ?');
                 $existing->execute([$txId]);
-                if ($existing->fetchColumn() === false && $invAmount > 0) {
+                if ($existing->fetchColumn() === false && $invAmount > 0 && $txAmount > 0) {
                     $recorded = $this->payments->recordPayment($invoiceId, $invAmount, $postedAt, [
                         'source'              => 'bank',
                         'bank_transaction_id' => $txId,
                         'variable_symbol'     => isset($txRow['variable_symbol']) ? (string) $txRow['variable_symbol'] : null,
                         'bank_reference'      => isset($txRow['bank_ref']) ? (string) $txRow['bank_ref'] : null,
                         'created_by'          => $userId,
+                        'proforma_document_mode' => $request->getAttribute(self::PROFORMA_DOCUMENT_MODE),
                     ]);
                     $markedPaid = $recorded['became_paid'];
                     $partialPayment = !$recorded['became_paid'];
@@ -3448,6 +3762,9 @@ final class BankStatementAction
             // vazbu na pohyb) — druhá platba by ji přeplatila a zápis odúčtoval 311 podruhé.
             self::rollbackAtomic($pdo, $own, $savepoint, $e);
             return Json::error($response, InvoiceAlreadySettledException::CODE, $e->getMessage(), 409);
+        } catch (\MyInvoice\Service\Invoice\InvoiceNotPayableException $e) {
+            self::rollbackAtomic($pdo, $own, $savepoint, $e);
+            return Json::error($response, \MyInvoice\Service\Invoice\InvoiceNotPayableException::CODE, $e->getMessage(), 422);
         } catch (\Throwable $e) {
             self::rollbackAtomic($pdo, $own, $savepoint, $e);
             if (TransactionFailure::aborted($e)) throw $e;
@@ -3457,7 +3774,7 @@ final class BankStatementAction
         $this->recordManualMatchV2($txId, SupplierGuard::currentId($request), $userId);
 
         // Automatizace: zaúčtování po spárování (M5 — „spárováno" × „spárováno a zaúčtováno").
-        $posting = $this->postingSummary($this->bankPosting->handleTransaction($txId, $userId ?: null));
+        $posting = $this->postAfterMatch($request, $txId, $userId);
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('bank.tx_manual_match', $userId ?: null, 'bank_transaction', $txId, [
@@ -3477,7 +3794,7 @@ final class BankStatementAction
         // a jen pokud má dodavatel zapnuté auto-odesílání. Mimo transakci, best-effort
         // (service chyby odchytí — selhání e-mailu nesmí rozbít spárování).
         $thanks = null;
-        if ($markedPaid) {
+        if ($markedPaid && $request->getAttribute(self::SUPPRESS_PAYMENT_THANKS) !== true) {
             $thanks = $this->paymentThanks->sendForInvoice(
                 $invoiceId,
                 'bank_match',
@@ -3530,7 +3847,7 @@ final class BankStatementAction
             ? (string) $txRow['tx_currency']
             : null;
         $invoiceCurrency = (string) ($invoice['currency'] ?? 'CZK');
-        $rate = (float) ($invoice['exchange_rate'] ?? 0);
+        $rate = IssuedCzkAmounts::settlementRate($invoice);
         $remaining = CreditRefundAllocation::issuedRemaining($pdo, $supplierId, $invoiceId, $txId, true);
         $amount = $remaining !== null ? round($this->txAmountInInvoiceCurrency(
             $txAmount,
@@ -3561,10 +3878,58 @@ final class BankStatementAction
     }
 
     /**
+     * Zaúčtování po spárování (M5). API token bez plného zápisu jen páruje: deník je pro něj
+     * jednosměrný ({@see \MyInvoice\Middleware\ApiScopeMiddleware}), takže pohyb zůstane
+     * spárovaný a nezaúčtovaný ({@see \MyInvoice\Service\Accounting\Bank\BankPostingService::deferMatchedPosting()}).
+     *
+     * @return array{action:string, reason?:string}|null
+     */
+    private function postAfterMatch(Request $request, int $txId, int $userId): ?array
+    {
+        if (RequestAuthorization::isRestrictedBearer($request)) {
+            return $this->bankPosting->deferMatchedPosting(SupplierGuard::currentId($request), $txId);
+        }
+        return $this->postingSummary($this->bankPosting->handleTransaction($txId, $userId ?: null));
+    }
+
+    /**
+     * Párování ani jeho zrušení tokenem bez plného zápisu nesmí sáhnout do deníku. U pohybu
+     * s živým zápisem (i nezaúčtovaným konceptem) by přepárování zápis přepsalo a zrušení
+     * párování ho stornovalo, zrušení úhrady zálohy navíc dorovnává její zúčtování. Takovou
+     * změnu udělá uživatel v aplikaci.
+     */
+    private function tokenJournalChangeError(Request $request, Response $response, int $txId, bool $unmatch): ?Response
+    {
+        if (!RequestAuthorization::isRestrictedBearer($request)) {
+            return null;
+        }
+        $supplierId = SupplierGuard::currentId($request);
+        $types = BankTransactionReleaseService::TRANSACTION_SOURCE_TYPES;
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT 1 FROM journal_entries
+              WHERE supplier_id = ? AND source_type IN (' . implode(',', array_fill(0, count($types), '?')) . ') AND source_id = ?
+                AND reversed_by IS NULL
+              LIMIT 1'
+        );
+        $stmt->execute([$supplierId, ...$types, $txId]);
+        $journal = $stmt->fetchColumn() !== false;
+        $advances = $unmatch && !$journal
+            && array_merge(...array_values($this->bankPosting->advancesOfTransaction($supplierId, $txId))) !== [];
+        if (!$journal && !$advances) {
+            return null;
+        }
+        return Json::error($response, 'token_write_forbidden', $journal
+            ? 'Pohyb má zápis v účetním deníku. Párování zaúčtovaného pohybu přes API token měnit nelze, '
+                . 'zrušení párování nebo přepárování proveďte ve webovém rozhraní.'
+            : 'Pohyb hradí zálohu a zrušení párování by změnilo její zúčtování v deníku. '
+                . 'Proveďte ho ve webovém rozhraní.', 403);
+    }
+
+    /**
      * Normalizuje výsledek BankPostingService::handleTransaction pro odpověď (M5).
      *
-     * @param array{action:string, reason?:string}|null $r
-     * @return array{action:string, reason?:string}|null
+     * @param array{action:string, reason?:string, warnings?:list<string>}|null $r
+     * @return array{action:string, reason?:string, warnings?:list<string>}|null
      */
     private function postingSummary(?array $r): ?array
     {
@@ -3574,6 +3939,9 @@ final class BankStatementAction
         $out = ['action' => (string) ($r['action'] ?? 'skipped')];
         if (isset($r['reason'])) {
             $out['reason'] = (string) $r['reason'];
+        }
+        if (!empty($r['warnings'])) {
+            $out['warnings'] = array_values($r['warnings']);
         }
         return $out;
     }
@@ -3623,9 +3991,11 @@ final class BankStatementAction
      *
      * Pravidla (potvrzeno se zadavatelem):
      *   - jen příchozí platba (amount > 0); přijaté faktury split neřeší (mají vlastní cestu);
-     *   - VŠECHNY faktury musí patřit STEJNÉMU klientovi (tvrdý guard i v potvrzení);
-     *   - každá faktura se uhradí svým PLNÝM zbytkem → součet zbytků (v měně platby) musí
-     *     ≈ částka platby (tolerance jako u kandidátů). Žádné částečné rozpouštění platby.
+     *   - s invoice_ids musí všechny faktury patřit stejnému klientovi;
+     *   - každá faktura se uhradí svým plným zbytkem. Běžné párování má toleranci jako
+     *     návrhy. Výslovný rozpad v CZK (payout_allocations) nese částku každého dokladu:
+     *     smí být nižší než zbytek (částečná úhrada), nikdy vyšší, a součet musí přesně
+     *     odpovídat pohybu.
      *
      * Každá faktura dostane řádek v invoice_payments se stejným bank_transaction_id
      * (migrace 0119 uvolnila UNIQUE na (bank_transaction_id, invoice_id)). Zaplacená
@@ -3633,8 +4003,9 @@ final class BankStatementAction
      * první fakturu (kvůli kompatibilitě UI/odpárování); úplný seznam drží invoice_payments.
      *
      * @param list<int> $invoiceIds
+     * @param array<int,int>|null $payoutAmounts
      */
-    private function manualMatchSplit(Request $request, Response $response, int $txId, array $invoiceIds): Response
+    private function manualMatchSplit(Request $request, Response $response, int $txId, array $invoiceIds, ?array $payoutAmounts = null): Response
     {
         $this->clientAccess->assertDocuments($request, 'invoice', $invoiceIds);
         $sid = SupplierGuard::currentId($request);
@@ -3643,7 +4014,7 @@ final class BankStatementAction
 
         // Transakce — jen příchozí (sloučená úhrada nám).
         $tx = $pdo->prepare(
-            'SELECT bt.posted_at, bt.statement_id, bt.amount, bt.variable_symbol, bt.bank_ref,
+            'SELECT bt.posted_at, bt.statement_id, bt.amount, bt.variable_symbol, bt.bank_ref, bt.source, bt.match_status,
                     UPPER(COALESCE(NULLIF(bt.currency, ""), NULLIF(bs.currency, ""), "CZK")) AS tx_currency
                FROM bank_transactions bt
                JOIN bank_statements bs ON bs.id = bt.statement_id
@@ -3659,22 +4030,42 @@ final class BankStatementAction
         $postedAt = (string) ($txRow['posted_at'] ?? date('Y-m-d'));
         $statementId = (int) ($txRow['statement_id'] ?? 0);
         $txCcy = (string) ($txRow['tx_currency'] ?? 'CZK');
+        $payoutReplay = $payoutAmounts !== null && $txRow['match_status'] === 'manual';
+        if ($payoutAmounts !== null) {
+            if ($txRow['source'] !== 'statement' || $txCcy !== 'CZK') {
+                return Json::error($response, 'invalid_payout_source', 'Souhrnná úhrada vyžaduje příchozí pohyb v CZK z bankovního výpisu.', 422);
+            }
+            if (array_sum($payoutAmounts) !== (int) round($txAmount * 100)) {
+                return Json::error($response, 'sum_mismatch', 'Součet rozpadu musí přesně odpovídat bankovnímu pohybu.', 409);
+            }
+            if (!$payoutReplay) {
+                $guard = $this->tokenJournalChangeError($request, $response, $txId, false);
+                if ($guard !== null) return $guard;
+                $available = $pdo->prepare('SELECT 1 FROM bank_transactions bt WHERE bt.id = ? AND '
+                    . BankPaymentCandidateScope::sql($sid) . ' AND ' . BankTransactionPostingScope::noMigrationReviewSql('bt')
+                    . ' AND NOT ' . BankTransactionPostingScope::existsSql($sid, 'bt.id'));
+                $available->execute([$txId]);
+                if ($available->fetchColumn() === false) {
+                    return Json::error($response, 'payment_unavailable', 'Bankovní pohyb již není volný pro souhrnnou úhradu.', 409);
+                }
+            }
+        }
 
         // Načti vybrané faktury (supplier scope). Pořadí dle vstupu.
         $place = implode(',', array_fill(0, count($invoiceIds), '?'));
         $reconcilableSql = InvoicePaymentService::bankReconcilableSql('ip');
         $stmt = $pdo->prepare(
             "SELECT i.id, i.supplier_id, i.invoice_type, i.status, i.client_id,
-                    i.amount_to_pay, i.paid_total, i.exchange_rate, cur.code AS currency,
+                    i.amount_to_pay, i.paid_total, i.exchange_rate, i.import_amount_to_pay_czk, cur.code AS currency,
                     (SELECT COALESCE(SUM(ip.amount), 0) FROM invoice_payments ip
                       WHERE ip.invoice_id = i.id AND {$reconcilableSql}) AS reconcilable,
                     (SELECT COUNT(*) FROM invoice_payments ip
                       WHERE ip.invoice_id = i.id AND {$reconcilableSql}) AS reconcilable_count
                FROM invoices i
                JOIN currencies cur ON cur.id = i.currency_id
-              WHERE i.id IN ($place)"
+              WHERE i.supplier_id = ? AND i.id IN ($place)" . ($payoutAmounts === null ? '' : ' FOR UPDATE')
         );
-        $stmt->execute($invoiceIds);
+        $stmt->execute([$sid, ...$invoiceIds]);
         $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC) ?: [];
         $byId = [];
         foreach ($rows as $r) {
@@ -3704,13 +4095,30 @@ final class BankStatementAction
             if ($cid <= 0) {
                 return Json::error($response, 'no_client', "Faktura #$iid nemá klienta.", 409);
             }
+            $remaining = round((float) $inv['amount_to_pay'] - (float) $inv['paid_total'], 2);
+            if ($payoutAmounts !== null) {
+                if (strtoupper((string) $inv['currency']) !== 'CZK') {
+                    return Json::error($response, 'currency_mismatch', 'Všechny doklady souhrnné úhrady musí být v CZK.', 409, ['invoice_id' => $iid]);
+                }
+                if ($payoutReplay) continue;
+                // Doklad lze uhradit i částečně (typicky poslední v rozpadu), přeplatit ne.
+                if ($inv['status'] === 'paid' || $payoutAmounts[$iid] > (int) round($remaining * 100)) {
+                    return Json::error($response, 'payout_amount_mismatch', 'Částka souhrnné úhrady nesmí převýšit zbývající částku dokladu.', 409, ['invoice_id' => $iid]);
+                }
+                if (self::payoutLeavesSettledRest((int) round($remaining * 100), $payoutAmounts[$iid])) {
+                    return Json::error($response, 'payout_amount_mismatch',
+                        'Částečná úhrada nesmí nechat zbytek do 0,05 Kč, doklad by se uzavřel jako uhrazený. Uhraďte celý zbytek dokladu.', 409, ['invoice_id' => $iid]);
+                }
+                $toPay[$iid] = $payoutAmounts[$iid] / 100;
+                $sumConverted += $toPay[$iid];
+                continue;
+            }
             if ($clientId === null) {
                 $clientId = $cid;
             } elseif ($cid !== $clientId) {
                 return Json::error($response, 'client_mismatch',
                     'Sloučená úhrada musí být v rámci jednoho klienta.', 409);
             }
-            $remaining = round((float) $inv['amount_to_pay'] - (float) $inv['paid_total'], 2);
             $isPaid = (string) $inv['status'] === 'paid' || $remaining <= self::CANDIDATE_AMOUNT_TOLERANCE;
             if ($isPaid) {
                 // Zaplacená faktura → rekonciliace (navázat existující platbu, žádné dvojí
@@ -3733,7 +4141,7 @@ final class BankStatementAction
                 $toPay[$iid] = $remaining;
             }
             $conv = $this->remainingInTxCurrency(
-                $contrib, (string) $inv['currency'], (float) ($inv['exchange_rate'] ?: 0), $txCcy
+                $contrib, (string) $inv['currency'], IssuedCzkAmounts::settlementRate($inv), $txCcy
             );
             if ($conv === null) {
                 return Json::error($response, 'currency_mismatch',
@@ -3744,6 +4152,10 @@ final class BankStatementAction
             if (strtoupper((string) $inv['currency']) !== $txCcy) {
                 $hasFx = true;
             }
+        }
+
+        if ($payoutReplay) {
+            return $this->payoutMatchReplay($response, $sid, $txId, $postedAt, $payoutAmounts);
         }
 
         // Guard: součet zbytků (v měně platby) musí ≈ částka platby.
@@ -3803,8 +4215,20 @@ final class BankStatementAction
                     return Json::error($response, 'state_changed',
                         'Stav faktur se mezitím změnil (faktura už nemá co uhradit). Zkus párování znovu.', 409);
                 }
+                if ($payoutAmounts !== null) {
+                    // Rozpad nese vlastní částku dokladu (může být částečná); pod zámkem jen
+                    // ověř, že ji zbývající dluh pořád pokryje.
+                    if ($payoutAmounts[$iid] > (int) round($rem * 100)
+                        || self::payoutLeavesSettledRest((int) round($rem * 100), $payoutAmounts[$iid])) {
+                        self::rollbackAtomic($pdo, $own, $savepoint);
+                        return Json::error($response, 'state_changed',
+                            'Stav faktur se mezitím změnil (částka převyšuje zbývající dluh). Zkus párování znovu.', 409);
+                    }
+                    $sumLocked += $toPay[$iid];
+                    continue;
+                }
                 $conv = $this->remainingInTxCurrency(
-                    $rem, (string) $byId[$iid]['currency'], (float) ($byId[$iid]['exchange_rate'] ?: 0), $txCcy
+                    $rem, (string) $byId[$iid]['currency'], IssuedCzkAmounts::settlementRate($byId[$iid]), $txCcy
                 );
                 if ($conv === null) {
                     self::rollbackAtomic($pdo, $own, $savepoint);
@@ -3845,6 +4269,13 @@ final class BankStatementAction
                     'bank_reference'      => isset($txRow['bank_ref']) ? (string) $txRow['bank_ref'] : null,
                     'created_by'          => $userId,
                 ]);
+                // recordPayment ořízne bankovní platbu na zbytek podle součtu plateb, kontrola
+                // pod zámkem ale vychází z paid_total. Rozpad musí zapsat přesně zadanou částku.
+                if ($payoutAmounts !== null && (int) round($recorded['amount'] * 100) !== $payoutAmounts[$iid]) {
+                    self::rollbackAtomic($pdo, $own, $savepoint);
+                    return Json::error($response, 'state_changed',
+                        'Stav faktur se mezitím změnil (částka převyšuje zbývající dluh). Zkus párování znovu.', 409, ['invoice_id' => $iid]);
+                }
                 if ($recorded['became_paid']) {
                     $paidInvoiceIds[] = $iid;
                 }
@@ -3884,7 +4315,7 @@ final class BankStatementAction
             'paid_at'         => $postedAt,
             'final_draft_ids' => array_values($finalDraftIds),
             'tax_document_ids' => array_values($taxDocumentIds),
-        ], $ip, $request->getHeaderLine('User-Agent'), $sid);
+        ] + ($payoutAmounts === null ? [] : ['payout_amount_cents_by_invoice' => $payoutAmounts]), $ip, $request->getHeaderLine('User-Agent'), $sid);
 
         // Děkovné e-maily za úhradu — per faktura, best-effort (selhání nesmí rozbít spárování).
         foreach ($paidInvoiceIds as $iid) {
@@ -3896,7 +4327,7 @@ final class BankStatementAction
         $this->recordManualMatchV2($txId, SupplierGuard::currentId($request), $userId);
 
         // Automatizace: zaúčtování sloučené úhrady (split = 1 zápis s N řádky saldokonta).
-        $posting = $this->postingSummary($this->bankPosting->handleTransaction($txId, $userId ?: null));
+        $posting = $this->postAfterMatch($request, $txId, $userId);
 
         $result = ['matched' => true, 'split' => true, 'paid_at' => $postedAt, 'invoice_ids' => $invoiceIds, 'posting' => $posting];
         if ($finalDraftIds !== []) {
@@ -3946,10 +4377,13 @@ final class BankStatementAction
                 return Json::error($response, 'not_found', 'Transakce nenalezena.', 404);
             }
             $txAmount = round(abs((float) $tx['amount']), 2);
-            if ((float) $tx['amount'] >= 0 || $txAmount <= 0) {
+            if ($txAmount <= 0) {
                 self::rollbackAtomic($pdo, $own, $savepoint);
-                return Json::error($response, 'invalid_direction', 'Přijaté faktury lze párovat jen s odchozí platbou.', 409);
+                return Json::error($response, 'invalid_direction', 'Pohyb s nulovou částkou nelze spárovat.', 409);
             }
+            // Příchozí platba = sloučená vratka dodavatele za více přijatých dobropisů
+            // (PurchaseRefundDocument), odchozí = úhrada více přijatých faktur.
+            $incoming = (float) $tx['amount'] > 0;
             $txCurrency = strtoupper((string) $tx['currency']);
             $postedAt = (string) $tx['posted_at'];
             $statementId = (int) $tx['statement_id'];
@@ -3994,7 +4428,7 @@ final class BankStatementAction
                     $paidStmt->execute(array_merge($requestedIds, [$supplierId]));
                     if ((int) $paidStmt->fetchColumn() === count($requestedIds)) {
                         self::commitAtomic($pdo, $own, $savepoint);
-                        $posting = $this->postingSummary($this->bankPosting->handleTransaction($txId, $userId ?: null));
+                        $posting = $this->postAfterMatch($request, $txId, $userId);
                         return Json::ok($response, [
                             'matched' => true,
                             'split' => true,
@@ -4014,12 +4448,12 @@ final class BankStatementAction
             }
 
             $placeholders = implode(',', array_fill(0, count($purchaseInvoiceIds), '?'));
+            $settledExpr = PurchaseSettledExpr::settled('p', excludeBankTransactionId: $txId);
             $invoiceStmt = $pdo->prepare(
-                "SELECT p.id, p.supplier_id, p.status, p.document_kind, p.amount_to_pay,
+                "SELECT p.id, p.supplier_id, p.status, p.document_kind,
+                        COALESCE(p.amount_to_pay, p.total_with_vat, 0) AS amount_to_pay,
                         p.exchange_rate, cur.code AS currency,
-                        COALESCE((SELECT SUM(pm.amount) FROM payment_matches pm
-                                   WHERE pm.supplier_id = p.supplier_id AND pm.purchase_invoice_id = p.id
-                                     AND pm.bank_transaction_id <> ?), 0) AS bank_paid,
+                        ({$settledExpr}) AS settled,
                         COALESCE((SELECT SUM(oi.amount) FROM offset_agreement_items oi
                                    JOIN offset_agreements oa ON oa.id = oi.agreement_id AND oa.status = 'confirmed'
                                   WHERE oi.supplier_id = p.supplier_id AND oi.doc_type = 'purchase_invoice' AND oi.doc_id = p.id), 0)
@@ -4041,16 +4475,13 @@ final class BankStatementAction
                   WHERE p.id IN ($placeholders) AND p.supplier_id = ?
                   FOR UPDATE"
             );
-            $invoiceStmt->execute(array_merge([$txId, $txId], $purchaseInvoiceIds, [$supplierId]));
+            $invoiceStmt->execute(array_merge([$txId], $purchaseInvoiceIds, [$supplierId]));
             $rows = $invoiceStmt->fetchAll(\PDO::FETCH_ASSOC) ?: [];
             $byId = [];
             foreach ($rows as $row) {
                 $byId[(int) $row['id']] = $row;
             }
 
-            $mode = null;
-            $expectedById = [];
-            $sumExpected = 0.0;
             foreach ($purchaseInvoiceIds as $purchaseInvoiceId) {
                 $invoice = $byId[$purchaseInvoiceId] ?? null;
                 if ($invoice === null || (int) $invoice['supplier_id'] !== $supplierId) {
@@ -4061,9 +4492,32 @@ final class BankStatementAction
                     self::rollbackAtomic($pdo, $own, $savepoint);
                     return Json::error($response, 'invalid_status', "Přijatou fakturu #$purchaseInvoiceId v jejím stavu nelze spárovat.", 409);
                 }
-                if (!in_array((string) $invoice['document_kind'], ['invoice', 'advance'], true)) {
+                if (\MyInvoice\Service\PurchaseInvoice\PurchaseRefundDocument::isRefundDocument($invoice) !== $incoming) {
                     self::rollbackAtomic($pdo, $own, $savepoint);
-                    return Json::error($response, 'invalid_type', "Doklad #$purchaseInvoiceId není faktura ani zálohová faktura.", 409);
+                    return $incoming
+                        ? Json::error($response, 'refund_split_mixed', "Příchozí platbu lze sloučeně spárovat jen s přijatými dobropisy (vratkami). Doklad #$purchaseInvoiceId vratkou není.", 409)
+                        : Json::error($response, 'purchase_credit_refund_requires_incoming', "Přijatý dobropis #$purchaseInvoiceId lze spárovat jen s příchozí vratkou, ne s odchozí platbou.", 409);
+                }
+            }
+
+            if ($incoming) {
+                $refundMatch = $this->allocatePurchaseRefundSplit(
+                    $pdo, $supplierId, $txId, $txAmount, $txCurrency, $postedAt, $purchaseInvoiceIds, $byId, $userId,
+                );
+                if ($refundMatch !== null) {
+                    self::rollbackAtomic($pdo, $own, $savepoint);
+                    return Json::error($response, $refundMatch['code'], $refundMatch['message'], 409);
+                }
+            }
+
+            $mode = null;
+            $expectedById = [];
+            $sumExpected = 0.0;
+            foreach ($incoming ? [] : $purchaseInvoiceIds as $purchaseInvoiceId) {
+                $invoice = $byId[$purchaseInvoiceId];
+                if (!PurchasePaymentKinds::isBankPayable((string) $invoice['document_kind'])) {
+                    self::rollbackAtomic($pdo, $own, $savepoint);
+                    return Json::error($response, 'invalid_type', "Doklad #$purchaseInvoiceId není faktura, zálohová faktura ani účtenka.", 409);
                 }
 
                 $invoiceCurrency = strtoupper((string) $invoice['currency']);
@@ -4075,18 +4529,18 @@ final class BankStatementAction
                     return Json::error($response, 'currency_mismatch', 'V jedné platbě nelze míchat doklady v měně účtu a v jiné měně.', 409);
                 }
 
-                $bankPaid = round((float) $invoice['bank_paid'], 2);
+                $settled = round((float) $invoice['settled'], 2);
                 $offsetPaid = round((float) $invoice['offset_paid'], 2);
                 $cashCount = (int) $invoice['cash_count'];
                 if ($invoiceMode === 'cross') {
                     if ($txCurrency !== FxPaymentSettlement::LOCAL_CURRENCY
                         || (float) $invoice['exchange_rate'] <= 0
-                        || (string) $invoice['document_kind'] !== 'invoice'
+                        || !PurchasePaymentKinds::allowsCrossCurrency((string) $invoice['document_kind'])
                     ) {
                         self::rollbackAtomic($pdo, $own, $savepoint);
                         return Json::error($response, 'currency_mismatch', "Přijatou fakturu #$purchaseInvoiceId nelze převést do měny platby.", 409);
                     }
-                    if ($bankPaid != 0.0 || $offsetPaid != 0.0 || $cashCount > 0) {
+                    if ($settled != 0.0 || $cashCount > 0) {
                         self::rollbackAtomic($pdo, $own, $savepoint);
                         return Json::error($response, 'cross_currency_partial_unsupported', 'Částečně uhrazenou cizoměnovou fakturu nelze párovat s korunovou platbou.', 409);
                     }
@@ -4105,7 +4559,6 @@ final class BankStatementAction
                         self::rollbackAtomic($pdo, $own, $savepoint);
                         return Json::error($response, 'cross_currency_partial_unsupported', 'Měnu předchozí částečné úhrady nelze bezpečně doložit.', 409);
                     }
-                    $settled = $bankPaid + $offsetPaid;
                     if ((string) $invoice['status'] === 'paid') {
                         if ($settled != 0.0) {
                             self::rollbackAtomic($pdo, $own, $savepoint);
@@ -4127,7 +4580,7 @@ final class BankStatementAction
             $tolerance = $mode === 'cross'
                 ? FxPaymentSettlement::matchTolerance($sumExpected, self::CANDIDATE_AMOUNT_TOLERANCE)
                 : self::CANDIDATE_AMOUNT_TOLERANCE;
-            if (abs(round($sumExpected, 2) - $txAmount) > $tolerance) {
+            if (!$incoming && abs(round($sumExpected, 2) - $txAmount) > $tolerance) {
                 self::rollbackAtomic($pdo, $own, $savepoint);
                 return Json::error($response, 'sum_mismatch', 'Součet přijatých faktur neodpovídá částce platby.', 409);
             }
@@ -4152,7 +4605,7 @@ final class BankStatementAction
                 $allocations = $expectedById;
             }
 
-            foreach ($purchaseInvoiceIds as $purchaseInvoiceId) {
+            foreach ($incoming ? [] : $purchaseInvoiceIds as $purchaseInvoiceId) {
                 \MyInvoice\Service\Bank\PurchasePaymentMatchWriter::record(
                     $pdo,
                     $supplierId,
@@ -4197,7 +4650,7 @@ final class BankStatementAction
         }
 
         $this->recordManualMatchV2($txId, $supplierId, $userId);
-        $posting = $this->postingSummary($this->bankPosting->handleTransaction($txId, $userId ?: null));
+        $posting = $this->postAfterMatch($request, $txId, $userId);
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('bank.tx_manual_match_purchase_split', $userId ?: null, 'bank_transaction', $txId, [
             'purchase_invoice_ids' => $purchaseInvoiceIds,
@@ -4211,6 +4664,64 @@ final class BankStatementAction
             'paid_at' => $postedAt,
             'posting' => $posting,
         ]);
+    }
+
+    /**
+     * Sloučená vratka: jedna příchozí platba vrací peníze za více přijatých dobropisů
+     * (nebo konečných faktur s přeplatkem záloh). Každý doklad dostane celý svůj zbytek
+     * vratky stejně jako při jednotlivém párování ({@see CreditRefundAllocation}), součet
+     * musí sedět na částku platby. Jen koruny: cizoměnovou vratku zaúčtování banky neumí.
+     * Volá se uvnitř transakce se zamčeným pohybem i doklady.
+     *
+     * @param list<int> $purchaseInvoiceIds
+     * @param array<int,array<string,mixed>> $byId
+     * @return array{code:string,message:string}|null chyba, nebo null po zápisu alokací
+     */
+    private function allocatePurchaseRefundSplit(
+        \PDO $pdo,
+        int $supplierId,
+        int $txId,
+        float $txAmount,
+        string $txCurrency,
+        string $postedAt,
+        array $purchaseInvoiceIds,
+        array $byId,
+        int $userId,
+    ): ?array {
+        $remainingById = [];
+        foreach ($purchaseInvoiceIds as $purchaseInvoiceId) {
+            $currency = strtoupper((string) $byId[$purchaseInvoiceId]['currency']);
+            if ($currency !== $txCurrency || $currency !== FxPaymentSettlement::LOCAL_CURRENCY) {
+                return ['code' => 'currency_mismatch', 'message' => "Sloučenou vratku lze spárovat jen s korunovými dobropisy v měně platby (doklad #$purchaseInvoiceId)."];
+            }
+            $remaining = CreditRefundAllocation::purchaseRemaining($pdo, $supplierId, $purchaseInvoiceId, $txId, true);
+            if ($remaining === null || $remaining <= InvoicePaymentService::TOLERANCE) {
+                return ['code' => InvoiceAlreadySettledException::CODE, 'message' => "Přijatý dobropis #$purchaseInvoiceId už nemá co vracet."];
+            }
+            $remainingById[$purchaseInvoiceId] = $remaining;
+        }
+        if (abs(round(array_sum($remainingById), 2) - $txAmount) > self::CANDIDATE_AMOUNT_TOLERANCE) {
+            return ['code' => 'sum_mismatch', 'message' => 'Součet přijatých dobropisů neodpovídá částce platby.'];
+        }
+        foreach ($remainingById as $purchaseInvoiceId => $remaining) {
+            $allocation = CreditRefundAllocation::allocatePurchase(
+                $pdo,
+                $supplierId,
+                $txId,
+                $purchaseInvoiceId,
+                $remaining,
+                'manual',
+                userId: $userId ?: null,
+            );
+            if ($allocation === null || !$allocation['covered']) {
+                return ['code' => InvoiceAlreadySettledException::CODE, 'message' => "Zbytek přijatého dobropisu #$purchaseInvoiceId se mezitím změnil."];
+            }
+            // Ručně uhrazený dobropis jen navážeme, paid_at nepřepisujeme (jako jednotlivé párování).
+            $pdo->prepare(
+                "UPDATE purchase_invoices SET status = 'paid', paid_at = ? WHERE id = ? AND supplier_id = ? AND status <> 'paid'"
+            )->execute([$postedAt, $purchaseInvoiceId, $supplierId]);
+        }
+        return null;
     }
 
     /**
@@ -4246,6 +4757,7 @@ final class BankStatementAction
         // Load transaction for amount + posted_at
         $tx = $pdo->prepare(
             'SELECT bt.posted_at, bt.amount, bt.statement_id, bt.card_last4,
+                    bt.original_amount, bt.original_currency,
                     COALESCE(NULLIF(bt.currency, ""), NULLIF(bs.currency, "")) AS currency
                FROM bank_transactions bt
                JOIN bank_statements bs ON bs.id = bt.statement_id
@@ -4257,13 +4769,19 @@ final class BankStatementAction
         $statementId = (int) ($txRow['statement_id'] ?? 0);
         $absAmount = abs((float) ($txRow['amount'] ?? 0));
         $txCurrency = isset($txRow['currency']) && $txRow['currency'] !== null ? strtoupper((string) $txRow['currency']) : null;
-        $creditRefund = (string) ($pi['document_kind'] ?? '') === 'credit_note'
-            && (float) ($pi['amount_to_pay'] ?? 0) < 0;
+        // Vratka dodavatele: přijatý dobropis i konečná faktura s přeplatkem záloh
+        // (záporná částka k úhradě, PurchaseRefundDocument).
+        $creditRefund = \MyInvoice\Service\PurchaseInvoice\PurchaseRefundDocument::isRefundDocument($pi);
+        // Příchozí platba k běžné přijaté faktuře nebo záloze je vrácená úhrada: zbytek zvyšuje,
+        // doklad neuzavírá a druhou úhradou není.
+        $returnedPayment = !$creditRefund && (float) ($txRow['amount'] ?? 0) > 0;
         if ($creditRefund && (float) ($txRow['amount'] ?? 0) <= 0) {
             return Json::error(
                 $response,
                 'purchase_credit_refund_requires_incoming',
-                'Přijatý dobropis lze spárovat jen s příchozí vratkou.',
+                (string) $pi['document_kind'] === 'credit_note'
+                    ? 'Přijatý dobropis lze spárovat jen s příchozí vratkou.'
+                    : 'Faktura s přeplatkem záloh (záporná částka k úhradě) se páruje s příchozí platbou, kterou dodavatel přeplatek vrací.',
                 409,
             );
         }
@@ -4276,6 +4794,12 @@ final class BankStatementAction
             return Json::error($response, \MyInvoice\Service\Bank\AdvanceFinalMatchGuard::CODE, $violation['message'], 409, [
                 'advance_id' => $violation['advance_id'], 'advance_type' => $violation['advance_type'],
             ]);
+        }
+
+        if (!$creditRefund && !$returnedPayment && empty(((array) ($request->getParsedBody() ?? []))[\MyInvoice\Service\Bank\DuplicatePaymentGuard::FORCE_FIELD])
+            && ($duplicate = (new \MyInvoice\Service\Bank\DuplicatePaymentGuard($this->db))
+                ->purchaseViolation($supplierId, $purchaseInvoiceId, $txId)) !== null) {
+            return Json::error($response, \MyInvoice\Service\Bank\DuplicatePaymentGuard::CODE, $duplicate['message'], 409);
         }
 
         $userId = (int) (((array) $request->getAttribute(AuthMiddleware::ATTR_USER, []))['id'] ?? 0);
@@ -4308,6 +4832,7 @@ final class BankStatementAction
             $doc = $docStmt->fetch(\PDO::FETCH_ASSOC) ?: [];
             $docCurrency = strtoupper((string) ($doc['currency'] ?? 'CZK'));
             $docRate = (float) ($doc['exchange_rate'] ?? 0);
+            $originalInDoc = null;
             if ($creditRefund) {
                 $remaining = CreditRefundAllocation::purchaseRemaining(
                     $pdo,
@@ -4369,14 +4894,24 @@ final class BankStatementAction
                 // i automatické párování). Menší platba nechá doklad částečně uhrazený a UI
                 // nabídne rozdíl vyrovnat zápočtem proti účtu. Sloučená úhrada
                 // (manualMatchPurchaseSplit) nesoulad odmítá celou, proto ji to netýká.
-                $settlesFully = FxPaymentSettlement::settlesRemaining(
-                    $absAmount,
-                    $remaining,
-                    $docCurrency,
-                    $docRate,
-                    $txCurrency,
-                    ($txRow['card_last4'] ?? null) !== null,
-                );
+                // Banka uvádí původní částku v měně dokladu (karta za dolarovou službu
+                // z korunového účtu): úhrada se posuzuje jí, ne přepočtem korun kurzem
+                // dokladu (stejně jako PurchaseSettledExpr). Je přesná, takže doklad uzavře
+                // jen platba, která zbytek pokryje na haléř; zaúčtování ji odúčtuje přesně.
+                $originalInDoc = strtoupper((string) ($txRow['original_currency'] ?? '')) === $docCurrency
+                    && abs((float) ($txRow['original_amount'] ?? 0)) >= 0.005
+                    ? round(abs((float) $txRow['original_amount']), 2)
+                    : null;
+                $settlesFully = !$returnedPayment && ($originalInDoc !== null
+                    ? $originalInDoc >= round($remaining - 0.005, 2)
+                    : FxPaymentSettlement::settlesRemaining(
+                        $absAmount,
+                        $remaining,
+                        $docCurrency,
+                        $docRate,
+                        $txCurrency,
+                        ($txRow['card_last4'] ?? null) !== null,
+                    ));
             }
 
             // Mark purchase paid — jen pokud ještě není (ručně zaplacenou jen navážeme,
@@ -4388,9 +4923,10 @@ final class BankStatementAction
                 )->execute([$postedAt, $purchaseInvoiceId]);
             }
             if (!$creditRefund && !$settlesFully) {
-                $paidInDocCurrency = FxPaymentSettlement::amountInInvoiceCurrency($absAmount, $docCurrency, $docRate, $txCurrency, 0.0);
+                $paidInDocCurrency = $originalInDoc
+                    ?? FxPaymentSettlement::amountInInvoiceCurrency($absAmount, $docCurrency, $docRate, $txCurrency, 0.0);
                 $partial = [
-                    'remaining' => round($remaining - $paidInDocCurrency, 2),
+                    'remaining' => round($remaining + ($returnedPayment ? 1 : -1) * $paidInDocCurrency, 2),
                     'currency'  => $docCurrency,
                 ];
             }
@@ -4433,7 +4969,7 @@ final class BankStatementAction
         $this->recordManualMatchV2($txId, $supplierId, $userId);
 
         // Automatizace: zaúčtování úhrady přijaté faktury (321/221).
-        $posting = $this->postingSummary($this->bankPosting->handleTransaction($txId, $userId ?: null));
+        $posting = $this->postAfterMatch($request, $txId, $userId);
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('bank.tx_manual_match_purchase', $userId ?: null, 'bank_transaction', $txId, [
@@ -4453,6 +4989,9 @@ final class BankStatementAction
             $result['partial_payment'] = true;
             $result['remaining'] = $partial['remaining'];
             $result['currency'] = $partial['currency'];
+        }
+        if ($returnedPayment) {
+            $result['returned_payment'] = true;
         }
         return Json::ok($response, $result);
     }
@@ -4474,6 +5013,8 @@ final class BankStatementAction
 
     private function unmatchWithCurrentSource(Request $request, Response $response, array $args): Response
     {
+        $guard = $this->tokenJournalChangeError($request, $response, (int) ($args['id'] ?? 0), true);
+        if ($guard !== null) return $guard;
         if (!RequestAuthorization::isClientType($request)) return $this->performUnmatch($request, $response, $args);
         if (!RequestAuthorization::allows($request, 'bank.match', AccessLevel::WRITE)) return Json::error($response, 'forbidden', 'Chybí oprávnění pro párování banky.', 403);
         $pdo = $this->db->pdo();
@@ -4615,6 +5156,11 @@ final class BankStatementAction
             if (RequestAuthorization::isClientType($request) && $tx['match_status'] === 'unmatched') {
                 $this->clientAccess->assertAvailable($request, $txId);
             }
+            $allocated = $pdo->prepare('SELECT 1 FROM other_item_allocations WHERE bank_transaction_id = ? AND reversed_on IS NULL LIMIT 1');
+            $allocated->execute([$txId]);
+            if ($allocated->fetchColumn() !== false) {
+                throw new \DomainException('Pohyb je přiřazený ostatní položce. Nejprve zrušte přiřazení.', 409);
+            }
             $note = array_key_exists('note', $body) ? ($note !== null ? trim($note) : null) : $tx['ignore_note'];
             $note = $note === '' ? null : $note;
             $this->bankPosting->onIgnore(SupplierGuard::currentId($request), $txId);
@@ -4662,6 +5208,34 @@ final class BankStatementAction
         return is_int($code) && $code >= 400 && $code <= 599 ? $code : 409;
     }
 
+    /**
+     * Smaže jeden pohyb načtený z bankovního API (duplicitu po změně systému banky).
+     * Pravidla drží {@see \MyInvoice\Service\Bank\BankTransactionDeletion}; tady je jen
+     * oprávnění (import výpisu, ne klient) a záznam do auditu.
+     */
+    public function deleteTransaction(Request $request, Response $response, array $args): Response
+    {
+        if (RequestAuthorization::isClientType($request)
+            || !RequestAuthorization::allows($request, 'bank.import', AccessLevel::WRITE)) {
+            return Json::error($response, 'forbidden', 'Chybí oprávnění ke smazání pohybu.', 403);
+        }
+        $txId = (int) ($args['id'] ?? 0);
+        $pdo = $this->db->pdo();
+        $own = self::beginAtomic($pdo, 'bank_tx_delete');
+        try {
+            $deleted = (new \MyInvoice\Service\Bank\BankTransactionDeletion($pdo))->delete(SupplierGuard::currentId($request), $txId);
+            $this->logIgnoreChange($request, $txId, 'bank.tx_deleted', $deleted);
+            self::commitAtomic($pdo, $own, 'bank_tx_delete');
+            return Json::ok($response, ['deleted' => true, 'statement_id' => $deleted['statement_id']]);
+        } catch (\Throwable $e) {
+            self::rollbackAtomic($pdo, $own, 'bank_tx_delete', $e);
+            if ($e instanceof \DomainException) {
+                return Json::error($response, $e->getCode() === 404 ? 'not_found' : 'transaction_not_deletable', $e->getMessage(), $e->getCode() === 404 ? 404 : 409);
+            }
+            throw $e;
+        }
+    }
+
     private function logIgnoreChange(Request $request, int $txId, string $event, array $context): void
     {
         $userId = (int) (((array) $request->getAttribute(AuthMiddleware::ATTR_USER, []))['id'] ?? 0);
@@ -4705,60 +5279,16 @@ final class BankStatementAction
         $txIds = $txs->fetchAll(\PDO::FETCH_COLUMN);
 
         $userId = (int) (((array) $request->getAttribute(AuthMiddleware::ATTR_USER, []))['id'] ?? 0);
-        $newlyMatched = 0;
-        $newlyPartial = 0;
-        $stillUnmatched = 0;
-        $takenOver = 0;
-        $superseded = 0;
-        $matchIds = [];
-        foreach ($txIds as $txId) {
-            // Nejdřív cross-source dedup: pokud tatáž platba visí spárovaná na
-            // e-mailovém avízu, převezmi párování na oficiální výpis místo dvojího
-            // párování. Při importu to dělá StatementImporter; tady je to jediná
-            // cesta, jak dorovnat výpisy naimportované dřív (nebo pár, který se
-            // napoprvé nespojil).
-            $takeover = $this->reconciler->takeOverFromEmailNotice((int) $txId);
-            if ($takeover !== null) {
-                $takenOver++;
-                $newlyMatched++;
-                if ($takeover['match_status'] === 'auto_exact') $this->matcher->match((int) $txId);
-                $this->bankPosting->handleTransaction((int) $txId, $userId ?: null);
-                continue;
-            }
-
-            // Nespárované avízo nemá co předat, takže ho převzetí výš minulo — pro
-            // karetní výdaje a poplatky je tohle jediná cesta, jak se zbavit dvojího
-            // řádku po importu GPC za období pokryté i avízy (#76).
-            if ($this->reconciler->supersedeUnmatchedEmailNotice((int) $txId) !== null) $superseded++;
-
-            $matchIds[] = (int) $txId;
-        }
-
-        foreach ($this->matcher->matchBatch($matchIds) as $txId => $r) {
-            $s = (string) ($r['status'] ?? 'unmatched');
-            if ($s === 'auto_exact' && empty($r['already_recorded'])) $newlyMatched++;
-            elseif ($s === 'auto_partial') $newlyPartial++;
-            elseif ($s === 'unmatched') $stillUnmatched++;
-            // Automatizace: zaúčtování po (re)match (best-effort, no-op mimo double_entry).
-            $this->bankPosting->handleTransaction(
-                $txId,
-                $userId ?: null,
-                !empty($r['requires_review']),
-            );
-        }
+        $r = $this->rematcher->rematch(array_map('intval', $txIds), $userId ?: null);
+        $newlyMatched = $r['newly_matched'];
+        $newlyPartial = $r['newly_partial'];
+        $stillUnmatched = $r['still_unmatched'];
+        $takenOver = $r['taken_over'];
+        $superseded = $r['superseded'];
         // Zpracování přerušené při importu je tímhle dorovnané.
         StatementProcessingState::completeStatement($pdo, $statementId);
 
-        // Recompute matched_count na výpisu
-        $pdo->prepare(
-            "UPDATE bank_statements
-                SET matched_count = (
-                    SELECT COUNT(*) FROM bank_transactions
-                     WHERE statement_id = ?
-                       AND match_status IN ('auto_exact', 'auto_partial', 'manual')
-                )
-              WHERE id = ?"
-        )->execute([$statementId, $statementId]);
+        $this->rematcher->recountStatements([$statementId]);
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('bank.statement_rematch', $userId ?: null, 'bank_statement', $statementId, [

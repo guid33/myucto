@@ -1,5 +1,5 @@
 import { api } from './client'
-import { createMigrationApi, type MigrationNonprofitNotice } from './migrationApi'
+import { createMigrationApi, type MigrationNonprofitNotice, type MigrationPayrollNotice } from './migrationApi'
 import { downloadApiFile } from '@/utils/downloadFile'
 import type { AcceptedDifference, MoneyS3Diff, MoneyS3RunStatus, MoneyS3Step, SourceDifference } from './moneyS3'
 
@@ -22,6 +22,10 @@ export interface PohodaAgendaCounts {
   cash: number
   bank: number
   partners: number
+  /** Zakázky agendy (chybí u přehledu nahraného dřív). */
+  contracts?: number
+  /** Činnosti agendy (chybí u přehledu nahraného dřív). */
+  activities?: number
 }
 
 export interface PohodaAgendaFile {
@@ -37,6 +41,8 @@ export interface PohodaPayrollSummary {
   payslips: number
   first: string | null
   last: string | null
+  /** Kdo mzdy vedl: `pohoda` = agenda Mzdy přímo v POHODĚ, `pamica` = PAMICA (chybí u přehledu nahraného dřív). */
+  source?: 'pohoda' | 'pamica'
 }
 
 /** Jak převést karty skladu POHODY bez druhu zásoby; `skip` = sklad se nepřevádí. */
@@ -98,6 +104,10 @@ export interface PohodaMessage {
 
 export interface PohodaUpload {
   nonprofit_notice?: MigrationNonprofitNotice
+  /** Mzdy firmy v exportu, které nejde převzít (licence, modul Mzdy); chybí, když převzít jdou. */
+  payroll_notice?: MigrationPayrollNotice
+  /** Modul Sklad firmy: vypnutý sklad ostrý převod zapne sám, jde-li to (`can_enable`). */
+  stock_module?: { available?: boolean; enabled: boolean; can_enable: boolean }
   token: string
   status: 'ready'
   file_name: string
@@ -111,6 +121,10 @@ export interface PohodaUpload {
   preflight: Record<string, PohodaMessage[]>
   /** Kontrola před převodem mezd po letech (klíč = rok), jen agendy se mzdami. */
   payroll_preflight?: Record<string, PohodaMessage[]>
+  /** Firma už má převod účetnictví z POHODY: průvodce nabídne opravný převod vazeb. */
+  pohoda_converted?: boolean
+  /** Kontrola před opravným převodem vazeb po letech, jen u firmy převedené z POHODY. */
+  relink_preflight?: Record<string, PohodaMessage[]>
 }
 
 /** Export se ještě nahrává po částech nebo ho server na pozadí rozbaluje a čte. */
@@ -162,7 +176,7 @@ export interface PohodaProtocolData {
   /** Převod selhal JEN na rozdílech k přijetí. */
   acceptable_only?: boolean
   accepted_differences?: AcceptedDifference[]
-  agenda?: { ico: string; year: number; program: string; exported_at: string | null; dir: string; skipped_years?: number[] }
+  agenda?: { ico: string; year: number; program: string; exported_at: string | null; dir: string; skipped_years?: number[]; relink_only?: boolean }
   /** Job víc roků: roky jobu vzestupně a pořadí tohoto roku. */
   job_years?: { years: number[]; index: number; dry_run_isolated: boolean }
   preflight?: PohodaMessage[]
@@ -207,6 +221,8 @@ export interface PohodaStartParams {
   accept_differences?: boolean
   /** Převod skladu z nejnovější agendy: volba po skladech (kód skladu => volba). Bez ní se sklad nepřevádí. */
   stock?: { warehouses: Record<string, PohodaStockChoice> }
+  /** Opravný převod vazeb už převedené firmy: zápisy z MyÚčtu zůstanou, nové doklady se nepřidají. Jen účetnictví. */
+  relink_only?: boolean
 }
 
 export interface PohodaToolFile {

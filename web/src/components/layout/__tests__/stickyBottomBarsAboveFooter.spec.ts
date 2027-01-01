@@ -15,8 +15,11 @@ import { join, relative, resolve } from 'node:path'
 const root = resolve(process.cwd(), 'src')
 const allowed = new Set([
   'components/layout/AppLayout.vue',
+  'components/layout/InstanceAdminLayout.vue',
   'components/cash/CashRegisterManager.vue',
   'pages/payroll/PayrollQuickInputs.vue',
+  // Modální okno přes celou obrazovku s vlastním posuvníkem nad patičkou aplikace.
+  'components/stock/PurchaseOrderReceiptModal.vue',
 ])
 
 function vueFiles(dir: string): string[] {

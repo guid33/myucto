@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 const auth = reactive({
@@ -14,6 +15,7 @@ const api = {
   completePurchase: vi.fn(),
   startPurchase: vi.fn(),
   resumePendingChanges: vi.fn(async () => []),
+  payrollPaymentRetry: vi.fn(async () => null),
   supportLink: vi.fn(),
   refresh: vi.fn(async () => ({ refreshed: true })),
 }
@@ -78,7 +80,7 @@ async function mountPage(path = '/activation/purchase') {
   })
   await router.push(path)
   await router.isReady()
-  const wrapper = mount(Zakoupeni, { global: { plugins: [router] } })
+  const wrapper = mount(Zakoupeni, { global: { plugins: [router, createPinia()] } })
   await flushPromises()
   return wrapper
 }
@@ -95,6 +97,12 @@ beforeEach(() => {
 })
 
 describe('automatický purchase handoff', () => {
+  it('ověří rozsah licence při otevření Zakoupení bez předaného nákupu', async () => {
+    const wrapper = await mountPage('/activation/purchase')
+    expect(api.status).toHaveBeenCalledWith(undefined, true)
+    wrapper.unmount()
+  })
+
   it('dokončí nákup z paměťové routy pracovního okna, ne z bootstrap URL iframe', async () => {
     const purchase = 'c'.repeat(32)
     const state = 'D'.repeat(43)

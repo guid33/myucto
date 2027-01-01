@@ -10,7 +10,9 @@ use MyInvoice\Repository\MovementClassificationRepository;
 use MyInvoice\Repository\SupplierBankAccountRepository;
 use MyInvoice\Service\Migration\MoneyS3\ImportProtocol;
 use MyInvoice\Service\Migration\OssMigrationPolicy;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Migration\Shared\BankAccountRegistrar;
+use MyInvoice\Service\Migration\Shared\BankSymbols;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyTakeover;
 use MyInvoice\Service\Migration\Shared\MigrationHomeCurrency;
 use MyInvoice\Service\Migration\Shared\MigratedPaymentWriter;
@@ -24,6 +26,7 @@ use MyInvoice\Service\Migration\Shared\MigrationVatRateLookup;
 use MyInvoice\Service\Migration\Shared\BankStatementImportWriter;
 use MyInvoice\Service\Migration\Shared\PartnerIdentityMatcher;
 use MyInvoice\Service\Migration\Shared\VatCoefficientSeeder;
+use MyInvoice\Service\Migration\Shared\VatReturnLineClassifier;
 use MyInvoice\Service\Stats\StatsRecomputer;
 use PDO;
 use PDOException;
@@ -577,6 +580,14 @@ final class StereoNxImporter
                 return;
             }
         }
+        // Bez shody IČO (zahraniční partner z EU IČO nemá) kontakt se stejným DIČ bez
+        // konfliktního IČO.
+        $byVatId = $this->identity->clientByVatId($ctx['supplier_id'], (string) ($record['dic'] ?? ''), $ico, trim((string) ($record['name'] ?? '')));
+        if ($byVatId !== null) {
+            $this->put($ctx, 'client', $key, $hash, $byVatId);
+            $ctx['ids']['client'][$key] = $byVatId;
+            return;
+        }
         $name = trim((string) ($record['name'] ?? ''));
         if ($name === '') throw new StereoNxException('client_name_missing', 'Adresář obsahuje partnera bez názvu.');
         $country = strtoupper(trim((string) ($record['country_code'] ?? '')));
@@ -633,6 +644,15 @@ final class StereoNxImporter
         $reviewCodes = array_values(array_unique(array_map('strval', $record['review_codes'] ?? [])));
         if ($items === []) $reviewCodes[] = 'missing_items';
         $liveSnapshot = $this->clientSnapshot($ctx['supplier_id'], $partnerId);
+        if ($kind === 'issued') {
+            // Ř. 26 u tuzemského odběratele je § 71i, ne služba mimo tuzemsko.
+            foreach ($items as $i => $item) {
+                if (is_array($item) && isset($item['vat_classification_code'])) {
+                    $items[$i]['vat_classification_code'] = VatReturnLineClassifier::saleCodeForCustomer(
+                        (string) $item['vat_classification_code'], $liveSnapshot['country_code']);
+                }
+            }
+        }
         $historical = $record['partner_snapshot'] ?? [];
         if (is_array($historical) && ($historical['country_unresolved'] ?? true) === false
             && ($historical['country_code'] ?? '') !== ''
@@ -887,7 +907,7 @@ final class StereoNxImporter
             $ctx['ico'] . '|' . $ctx['company_index'] . '|' . $key, [
                 'source_ref' => mb_substr($key, 0, 190), 'posted_at' => $date,
                 'amount' => number_format($amount, 2, '.', ''), 'currency' => (string) ($record['currency'] ?? 'CZK'),
-                'variable_symbol' => mb_substr((string) ($record['variable_symbol'] ?? ''), 0, 10) ?: null,
+                'variable_symbol' => BankSymbols::digitsSymbol((string) ($record['variable_symbol'] ?? ''), VariableSymbolNormalizer::MAX_LENGTH),
                 'constant_symbol' => mb_substr((string) ($record['constant_symbol'] ?? ''), 0, 10) ?: null,
                 'specific_symbol' => mb_substr((string) ($record['specific_symbol'] ?? ''), 0, 10) ?: null,
                 'counterparty_account' => mb_substr((string) ($record['counterparty_account'] ?? ''), 0, 40) ?: null,
@@ -996,7 +1016,7 @@ final class StereoNxImporter
                 AND bank_transaction_id = ? AND {$column} = ? AND ABS(amount - ?) < 0.01");
             $stmt->execute([$mappedId, $supplierId, $movementId, $docId, $kind === 'purchase' ? abs($amount) : $amount]);
             if ($stmt->fetchColumn() === false) throw new StereoNxException('mapped_payment_changed', 'Dříve převedená úhrada byla změněna nebo odstraněna.');
-            if ($kind === 'issued') {
+            if ($kind === 'issued' && !$this->payments->isIssuedRefund($supplierId, $docId, 'bank', $movementId)) {
                 $stmt = $this->db->pdo()->prepare('SELECT 1 FROM invoice_payments WHERE supplier_id = ?
                     AND invoice_id = ? AND bank_transaction_id = ? AND ABS(amount - ?) < 0.01 LIMIT 1');
                 $stmt->execute([$supplierId, $docId, $movementId, $amount]);
@@ -1010,7 +1030,7 @@ final class StereoNxImporter
         $stmt->execute([$mappedId, $supplierId, $movementId, $docId, $amount]);
         $paymentId = $stmt->fetchColumn();
         if ($paymentId === false) throw new StereoNxException('mapped_payment_changed', 'Dříve převedená hotovostní úhrada byla změněna.');
-        if ($kind === 'issued') {
+        if ($kind === 'issued' && !$this->payments->isIssuedRefund($supplierId, $docId, 'cash', $movementId)) {
             $stmt = $this->db->pdo()->prepare('SELECT 1 FROM invoice_payments WHERE id = ? AND supplier_id = ?
                 AND invoice_id = ? AND source = "cash" AND ABS(amount - ?) < 0.01');
             $stmt->execute([$paymentId, $supplierId, $docId, $amount]);

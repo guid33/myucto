@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Import;
 
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Service\Accounting\Accrual\AccrualPeriodDetector;
 use MyInvoice\Service\Invoice\PurchaseInvoiceCalculator;
 use MyInvoice\Service\Invoice\TimeBilling;
 use MyInvoice\Service\Oss\OssItemPlanner;
+use MyInvoice\Service\PurchaseInvoice\VendorNumberDuplicates;
 
 /**
  * Mapper z ISDOC normalized array (z IsdocParser) na purchase_invoice draft.
@@ -48,7 +50,9 @@ final class IsdocToPurchaseInvoiceMapper
      *        {@see PurchaseInvoiceInboxScanner}, {@see AiPdfExtractor} i dropzone na
      *        novém dokladu zakládají po jednom a uživatel doklad stejně otevírá —
      *        u AI extrakce je kontrola dokonce nutná. Stav volí tedy volající.
-     * @return array{purchase_invoice_id:int, vendor_id:int, vendor_created:bool}
+     * @return array{purchase_invoice_id:int, vendor_id:int, vendor_created:bool, duplicate:bool, likely_duplicate?:bool}
+     *         `likely_duplicate` = doklad zůstal konceptem kvůli pravděpodobné duplicitě
+     *         s jiným datem vystavení, i když volající chtěl `received`.
      * @throws \InvalidArgumentException pokud ISDOC nemá vendor / patří jinému tenantovi
      */
     public function map(array $parsed, int $supplierId, int $userId, string $status = 'draft'): array
@@ -100,6 +104,10 @@ final class IsdocToPurchaseInvoiceMapper
 
         $items = [];
         foreach ((array) ($parsed['items'] ?? []) as $i => $line) {
+            if (InvoiceItemKind::isText($line)) {
+                $items[] = ['description' => $line['description'], 'item_kind' => InvoiceItemKind::TEXT, 'order_index' => $i];
+                continue;
+            }
             $rate = (float) ($line['vat_rate'] ?? 0);
             $match = $this->planner->resolveDomesticRate($supplierId, $rate, $rateDate);
             if (!$match->found()) {
@@ -119,6 +127,8 @@ final class IsdocToPurchaseInvoiceMapper
                 'order_index'            => $i,
                 'accrual_from'           => $accrual['from'] ?? null,
                 'accrual_to'             => $accrual['to'] ?? null,
+                'seller_item_code'       => $line['seller_item_code'] ?? null,
+                'item_ean'               => $line['item_ean'] ?? null,
             ];
         }
 
@@ -139,6 +149,7 @@ final class IsdocToPurchaseInvoiceMapper
             $parsed['issue_date'] ?? null,
             $parsed['tax_date'] ?? null,
         );
+        $documentKind = $this->mapDocumentKind((string) ($parsed['invoice_type'] ?? 'invoice'));
 
         $payload = [
             'vendor_id'             => $resolved['id'],
@@ -146,9 +157,9 @@ final class IsdocToPurchaseInvoiceMapper
                 ?? $resolved['is_vat_payer']
                 ?? $this->liveVendorVatPayer((int) $resolved['id']),
             'vendor_invoice_number' => $this->safeVarsymbol((string) ($parsed['varsymbol'] ?? '')),
-            'document_kind'         => $this->mapDocumentKind((string) ($parsed['invoice_type'] ?? 'invoice')),
+            'document_kind'         => $documentKind,
             'issue_date'            => (string) ($parsed['issue_date'] ?? date('Y-m-d')),
-            'tax_date'              => $parsed['tax_date'] !== null ? (string) $parsed['tax_date'] : null,
+            'tax_date'              => ImportedTaxDatePolicy::resolve($parsed['tax_date'] ?? null, null, $parsed['issue_date'] ?? null, $documentKind),
             'due_date'              => (string) ($parsed['due_date'] ?? date('Y-m-d', strtotime('+14 days'))),
             'received_at'           => $receivedAt['date'],
             // C6 (§ 73/1/a): received_at je jen otisk dat ze souboru, ne vědomé zadání data
@@ -171,6 +182,9 @@ final class IsdocToPurchaseInvoiceMapper
         // Platební účet dodavatele z ISDOC <PaymentMeans> — pro „Zaplatit pomocí QR".
         // Repository nastaví source/checked_at jen pokud je účet skutečně použitelný.
         $isdocPayment = (array) ($parsed['payment'] ?? []);
+        if (($parsed['payment_method'] ?? null) === 'card') {
+            $payload['payment_method'] = 'card';
+        }
         $payload['payment'] = [
             'account_number'  => $isdocPayment['account_number'] ?? null,
             'bank_code'       => $isdocPayment['bank_code'] ?? null,
@@ -201,12 +215,29 @@ final class IsdocToPurchaseInvoiceMapper
         $payload['vendor_number_seq'] = $this->repo->importDuplicateSeq(
             $supplierId, $resolved['id'], (string) $payload['vendor_invoice_number'], (string) $payload['issue_date'],
         );
+        // Tentýž doklad s jiným datem vystavení (převzatý dřív, nebo z jiného zdroje) unikátní
+        // index nechytí. Neblokuje, ale doklad nevznikne jako přijatý: zůstane konceptem
+        // s varováním, ať ho účetní porovná dřív, než vstoupí do nákladů a DPH.
+        $likelyDuplicates = VendorNumberDuplicates::likely(
+            $this->db->pdo(), $supplierId, (int) $resolved['id'],
+            (string) $payload['vendor_invoice_number'], (string) $payload['issue_date'],
+        );
+        if ($likelyDuplicates !== []) {
+            $payload['status'] = 'draft';
+        }
 
         $id = $this->repo->createDraft($payload, $userId, $supplierId);
+        if ($likelyDuplicates !== []) {
+            $this->repo->flagLikelyVendorDuplicate($id, $supplierId, $likelyDuplicates);
+        }
         // Soubor bez čitelného data vystavení i DUZP → datum přijetí je NÁHRADA. Ať to
         // uživatel vidí na dokladu, ne aby to tiše prošlo (stejný box jako varování DPH níž).
         if ($receivedAt['fell_back']) {
             $this->repo->appendExtractionWarning($id, $supplierId, ImportedReceivedDatePolicy::fallbackWarning());
+        }
+        // Karta dodavatele nalezená podle DIČ bez IČO, nebo s IČO doplněným z dokladu.
+        foreach ($resolved['warnings'] ?? [] as $vendorWarning) {
+            $this->repo->appendExtractionWarning($id, $supplierId, $vendorWarning);
         }
         $this->repo->replaceItems($id, $items);
         $this->calc->recompute($id);
@@ -232,6 +263,16 @@ final class IsdocToPurchaseInvoiceMapper
             }
         }
 
+        // Rozpory souboru se sebou samým (příznak nedaňového dokladu proti uvedené DPH,
+        // řádky proti rekapitulaci). Import nezastaví, ale uživatel je musí vidět.
+        foreach ((array) ($parsed['file_issues'] ?? []) as $issue) {
+            try {
+                $this->repo->appendExtractionWarning($id, $supplierId, (string) $issue);
+            } catch (\Throwable) {
+                // Varování je „nice to have" — faktura už je vytvořená.
+            }
+        }
+
         // Auto-ČNB kurz pro non-CZK fakturu pokud ISDOC neobsahoval explicitní kurz
         $this->cnbApplier->applyIfMissing(
             $id,
@@ -244,12 +285,14 @@ final class IsdocToPurchaseInvoiceMapper
         // Zaokrouhlení „k úhradě" z ISDOC <LegalMonetaryTotal>/<PayableAmount>.
         // Až po recompute/seederu/ČNB (kdy je total_with_vat finální).
         $this->applyRoundingFromPayable($id, $supplierId, $parsed, $payload['document_kind'] === 'credit_note');
+        $this->repo->refreshPaymentRegistryCheck($id, $supplierId);
 
         return [
             'purchase_invoice_id' => $id,
             'vendor_id'           => $resolved['id'],
             'vendor_created'      => $resolved['created'],
             'duplicate'           => false,
+            'likely_duplicate'    => $likelyDuplicates !== [],
         ];
     }
 
@@ -282,6 +325,18 @@ final class IsdocToPurchaseInvoiceMapper
                 $this->repo->setRounding($id, $supplierId, $isCredit ? -1.0 * $diff : $diff);
             } catch (\Throwable) {
                 // rounding je „nice to have" — faktura je vytvořená správně i bez něj.
+            }
+        } elseif ($diff >= 1.0) {
+            // K úhradě víc než součet položek: zálohy úhradu jen snižují, takže položky
+            // dokladu něco chybí (typicky DPH). Neopravujeme, jen hlásíme.
+            try {
+                $this->repo->appendExtractionWarning($id, $supplierId, sprintf(
+                    'Částka k úhradě v souboru (%s) je vyšší než součet dokladu (%s). '
+                        . 'Zkontrolujte sazby a částky DPH proti PDF.',
+                    number_format($payable, 2, ',', ' '),
+                    number_format($exactTotal, 2, ',', ' '),
+                ));
+            } catch (\Throwable) {
             }
         }
     }
@@ -363,11 +418,6 @@ final class IsdocToPurchaseInvoiceMapper
      */
     private function safeVarsymbol(string $vs): string
     {
-        $vs = trim($vs);
-        if ($vs === '') $vs = 'ISDOC-import';
-        // Remove control chars
-        $vs = (string) preg_replace('/[\x00-\x1F\x7F]/', '', $vs);
-        if (strlen($vs) > 50) $vs = substr($vs, 0, 50);
-        return $vs;
+        return ImportedVendorNumber::sanitize($vs, 'ISDOC-import');
     }
 }

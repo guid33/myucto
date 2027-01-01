@@ -77,6 +77,39 @@ final class InvoiceListOptionalColumnsTest extends TestCase
         if (isset($this->db)) $this->db->close();
     }
 
+    public function testListDistinguishesSimplifiedInvoicesWithoutChangingTheirType(): void
+    {
+        $simple = $this->document('invoice', 'LC-SIMPLE', 'Alpha', '200');
+        $regular = $this->document('invoice', 'LC-REGULAR', 'Zulu', '100');
+        $this->db->pdo()->prepare('UPDATE invoices SET is_simplified = 1 WHERE supplier_id = ? AND id = ?')
+            ->execute([$this->supplierId, $simple]);
+        $repo = $this->container->get(InvoiceRepository::class);
+        foreach ([true, false] as $grouped) {
+            $result = $repo->listGroupedByMonth(['supplier_id' => $this->supplierId, 'group_by_month' => $grouped]);
+            $rows = array_column($result['data'][0]['invoices'], null, 'id');
+            self::assertSame('invoice', $rows[$simple]['invoice_type']);
+            self::assertTrue($rows[$simple]['is_simplified']);
+            self::assertFalse($rows[$regular]['is_simplified']);
+        }
+    }
+
+    public function testIssuedSearchIncludesBothPrintedNotesAndEscapesWildcards(): void
+    {
+        $top = $this->document('invoice', 'SEARCH01', 'Servis TEST-A_99% v dílně', '111');
+        $bottom = $this->document('invoice', 'SEARCH02', '', '222');
+        $both = $this->document('invoice', 'SEARCH03', 'TEST-A_99%', '333');
+        $this->document('invoice', 'SEARCH04', 'TEST-AB993', '444');
+        $this->db->pdo()->prepare('UPDATE invoices SET note_below_items = ? WHERE id IN (?, ?)')
+            ->execute(['Doplňující údaj TEST-A_99% zde', $bottom, $both]);
+
+        $repo = $this->container->get(InvoiceRepository::class);
+        $filter = ['supplier_id' => $this->supplierId, 'q' => 'TEST-A_99%'];
+        self::assertSame(['total' => 3, 'ids' => [$top, $bottom, $both]], $repo->listIds($filter, 5));
+        self::assertSame(['total' => 3, 'ids' => [$top]], $repo->listIds($filter, 1));
+        $filter['supplier_id'] = (int) $this->db->pdo()->query('SELECT MIN(id) FROM supplier')->fetchColumn();
+        self::assertSame(0, $repo->listIds($filter, 5)['total']);
+    }
+
     public function testNewSortFieldsApplyBeforePaginationAndKeepDeterministicTies(): void
     {
         foreach (['invoice', 'purchase_invoice'] as $source) {
@@ -100,6 +133,56 @@ final class InvoiceListOptionalColumnsTest extends TestCase
                 self::assertSame('bank_transfer', $row['payment_method']);
             }
         }
+    }
+
+    /** Vydané faktury se řadí i podle data vystavení, ne jen podle DUZP (issue #432). */
+    public function testIssuedInvoicesSortByIssueDate(): void
+    {
+        $later = $this->document('invoice', 'LC-ISSUE-LATER', 'Alpha', '300');
+        $earlier = $this->document('invoice', 'LC-ISSUE-EARLIER', 'Zulu', '400');
+        // DUZP v opačném pořadí než vystavení: řazení musí jít podle issue_date.
+        $this->db->pdo()->prepare('UPDATE invoices SET issue_date = ?, tax_date = ? WHERE supplier_id = ? AND id = ?')
+            ->execute(['2097-01-20', '2097-01-02', $this->supplierId, $later]);
+        $this->db->pdo()->prepare('UPDATE invoices SET issue_date = ?, tax_date = ? WHERE supplier_id = ? AND id = ?')
+            ->execute(['2097-01-10', '2097-01-25', $this->supplierId, $earlier]);
+        $repo = $this->container->get(InvoiceRepository::class);
+        $filter = ['supplier_id' => $this->supplierId, 'group_by_month' => false, 'sort_key' => 'issue_date', 'sort_dir' => 'asc'];
+        $first = $repo->listGroupedByMonth($filter, 1, 1)['data'][0]['invoices'][0];
+        self::assertSame($earlier, $first['id']);
+        self::assertSame('2097-01-10', $first['issue_date']);
+        $filter['sort_dir'] = 'desc';
+        self::assertSame($later, $repo->listGroupedByMonth($filter, 1, 1)['data'][0]['invoices'][0]['id']);
+    }
+
+    public function testTaxIdColumnsComeFromDocumentSnapshotWithClientCardFallback(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE clients SET ic = '12345679', dic = 'CZ12345679' WHERE id = ?")->execute([$this->clientId]);
+
+        $draft = $this->document('invoice', 'LC-DIC-DRAFT', '', '100');
+        $issued = $this->document('invoice', 'LC-DIC-ISSUED', '', '200');
+        $pdo->prepare('UPDATE invoices SET client_snapshot = ? WHERE id = ?')
+            ->execute([json_encode(['id' => $this->clientId, 'ic' => '87654321', 'dic' => 'CZ87654321']), $issued]);
+        $repo = $this->container->get(InvoiceRepository::class);
+        $filter = ['supplier_id' => $this->supplierId, 'group_by_month' => false, 'sort_key' => 'client_dic', 'sort_dir' => 'asc'];
+        $first = $repo->listGroupedByMonth($filter, 1, 1)['data'][0]['invoices'][0];
+        $second = $repo->listGroupedByMonth($filter, 2, 1)['data'][0]['invoices'][0];
+        self::assertSame([$draft, '12345679', 'CZ12345679'], [$first['id'], $first['client_ic'], $first['client_dic']]);
+        self::assertSame([$issued, '87654321', 'CZ87654321'], [$second['id'], $second['client_ic'], $second['client_dic']]);
+        $filter['sort_key'] = 'client_ic';
+        $filter['sort_dir'] = 'desc';
+        self::assertSame($issued, $repo->listGroupedByMonth($filter, 1, 1)['data'][0]['invoices'][0]['id']);
+
+        $cardOnly = $this->document('purchase_invoice', 'LC-DIC-CARD', '', '300');
+        $onDocument = $this->document('purchase_invoice', 'LC-DIC-DOC', '', '400');
+        $pdo->prepare('UPDATE purchase_invoices SET vendor_snapshot = ? WHERE id = ?')
+            ->execute([json_encode(['dic' => 'CZ00000001']), $onDocument]);
+        $purchases = $this->container->get(PurchaseInvoiceRepository::class);
+        $filter = ['supplier_id' => $this->supplierId, 'group_by_month' => false, 'sort_key' => 'vendor_dic', 'sort_dir' => 'asc'];
+        $first = $purchases->listGroupedByMonth($filter, 1, 1)['data'][0]['invoices'][0];
+        $second = $purchases->listGroupedByMonth($filter, 2, 1)['data'][0]['invoices'][0];
+        self::assertSame([$onDocument, 'CZ00000001'], [$first['id'], $first['vendor_dic']]);
+        self::assertSame([$cardOnly, 'CZ12345679'], [$second['id'], $second['vendor_dic']]);
     }
 
     public function testPostingAccountsPreserveBalanceSheetAndPlaceVatLast(): void

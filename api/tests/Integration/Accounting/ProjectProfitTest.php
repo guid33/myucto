@@ -98,6 +98,22 @@ final class ProjectProfitTest extends TestCase
         }
     }
 
+    /** Přijatý doklad zakázky nese naše číslo (varsymbol), číslo dodavatele jen bez něj. */
+    public function testPurchaseDocumentShowsOurNumberFirst(): void
+    {
+        $organizer = $this->client('Pořadatel čísla s.r.o.', true, false);
+        $projectId = $this->project($organizer, 'Akce čísla 2098', 'AKCE-NUM');
+        $vendor = $this->client('Dodavatel čísla s.r.o.', false, true);
+
+        $own = $this->purchase('DOD-77', $vendor, 1_000.00, 210.00, $projectId);
+        $this->db->pdo()->prepare('UPDATE purchase_invoices SET varsymbol = ? WHERE id = ?')->execute(['PF2098077', $own]);
+        $plain = $this->purchase('DOD-78', $vendor, 500.00, 105.00, $projectId);
+
+        $numbers = array_column($this->profit->detail($this->supplierId, $projectId)['documents'] ?? [], 'number', 'id');
+        self::assertSame('PF2098077', $numbers[$own] ?? null);
+        self::assertSame('DOD-78', $numbers[$plain] ?? null);
+    }
+
     /**
      * Jádro issue #29: akce se dvěma odběrateli a dvěma dodavateli dá jednu marži.
      */
@@ -142,6 +158,29 @@ final class ProjectProfitTest extends TestCase
         }
         self::assertNotNull($row, 'Zakázka je v přehledu.');
         self::assertEqualsWithDelta(45_000.00, $row['margin'], 0.01);
+    }
+
+    /** Částka dokladu valutové pokladny je v korunách, kurzem se podruhé nenásobí. */
+    public function testForeignCashDocumentIsNotConvertedTwice(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE supplier SET accounting_mode = 'tax_evidence' WHERE id = ?")->execute([$this->supplierId]);
+        $projectId = $this->project($this->client('Pořadatel valuty s.r.o.', true, false), 'Akce valuta 2098', 'AKCE-EUR');
+        $pdo->prepare("INSERT INTO cash_registers (supplier_id, name, currency_code, account_code, is_default) VALUES (?, 'Pokladna EUR zakázka', 'EUR', '211', 0)")
+            ->execute([$this->supplierId]);
+        $pdo->prepare(
+            "INSERT INTO cash_documents (supplier_id, register_id, doc_type, purpose, doc_number, issue_date, description,
+                                         total_amount, currency_code, fx_rate, amount_foreign, project_id, status)
+             VALUES (?, ?, 'in', 'sale', 'PPD-EUR-2098', ?, 'Vstupné', 2500, 'EUR', 25, 100, ?, 'posted')"
+        )->execute([$this->supplierId, (int) $pdo->lastInsertId(), self::YEAR . '-06-15', $projectId]);
+
+        $detail = $this->profit->detail($this->supplierId, $projectId);
+
+        self::assertSame('documents', $detail['source']);
+        self::assertSame(2500.0, $detail['revenue']);
+        self::assertSame([100.0, 'EUR', 2500.0], [
+            $detail['documents'][0]['amount'], $detail['documents'][0]['currency'], $detail['documents'][0]['amount_czk'],
+        ]);
     }
 
     /** Doklad se zakázkou orazítkuje KAŽDÝ řádek svého zápisu, ne jen nákladový. */

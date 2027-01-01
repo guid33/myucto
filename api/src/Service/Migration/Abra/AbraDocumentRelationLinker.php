@@ -83,6 +83,9 @@ final class AbraDocumentRelationLinker
      * (`primUcet`). Otevírací zápis převodu je po účtech, saldokonto proto potřebuje
      * vazbu právě na zápis s řádkem saldokontního účtu dokladu. Bez `primUcet` (záloha)
      * rozhoduje druh dokladu: vydaná faktura 311, přijatá 321, přijatá záloha 314.
+     * Záloha jde na zápis svého účtu 314, jinak na zápis skupiny 314 s nejvyšší částkou (ABRA
+     * zálohu účet nenese a platí ji i přes 321). ZDD minulého roku se nenaváže: předpis nese
+     * jeho záloha.
      * Doklad s vlastním zaúčtováním se nenaváže.
      *
      * @param list<array{type:string,id:int,account:string,kind:string}> $documents
@@ -94,11 +97,12 @@ final class AbraDocumentRelationLinker
             return;
         }
         $pdo = $this->db->pdo();
+        // Bez účtu dokladu rozhoduje zápis skupiny s nejvyšší částkou (hlavní saldokontní analytika).
         $stmt = $pdo->prepare("SELECT m.abra_key, e.id FROM abra_flexi_import_map m
             JOIN journal_entries e ON e.id = m.target_id AND e.supplier_id = m.supplier_id
             WHERE m.supplier_id = ? AND m.kind = 'stav-uctu' AND m.source_year = ?
               AND e.source_type = 'opening' AND e.reversed_by IS NULL
-            ORDER BY m.abra_key");
+            ORDER BY (SELECT SUM(l.signed_amount) FROM journal_entry_lines l WHERE l.entry_id = e.id AND l.side = 'debit') DESC, m.abra_key");
         $stmt->execute([$supplierId, $year]);
         $byAccount = [];
         $bySynthetic = [];
@@ -117,12 +121,20 @@ final class AbraDocumentRelationLinker
                 AND reversed_by IS NULL
             UNION ALL SELECT 1 FROM journal_document_postings WHERE supplier_id = ? AND doc_type = ? AND doc_id = ?
             LIMIT 1');
+        $paid = $pdo->prepare('SELECT 1 FROM payment_matches WHERE supplier_id = ? AND purchase_invoice_id = ?
+            UNION ALL SELECT 1 FROM cash_documents WHERE supplier_id = ? AND purchase_invoice_id = ?
+            LIMIT 1');
         $link = $pdo->prepare('INSERT IGNORE INTO journal_entry_document_links
             (supplier_id, entry_id, doc_type, doc_id, note, created_by) VALUES (?, ?, ?, ?, ?, ?)');
         $note = OpeningBalanceDocuments::NOTE . ' (' . self::NOTE . ')';
         foreach ($documents as $document) {
+            // ZDD minulého roku: předpis zálohy nese záloha (314), DPH uplatnil minulý rok.
+            if ($document['kind'] === 'tax_document' && $document['type'] === 'purchase_invoice') {
+                continue;
+            }
             $fallback = $document['kind'] === 'advance' ? '314' : ($document['type'] === 'invoice' ? '311' : '321');
-            $account = $document['kind'] === 'advance' ? '' : $document['account'];
+            $account = $document['kind'] === 'advance' && !str_starts_with($document['account'], '314')
+                ? '' : $document['account'];
             $entryId = $byAccount[$account] ?? $bySynthetic[$account !== '' ? substr($account, 0, 3) : $fallback] ?? null;
             if ($entryId === null) {
                 $report['warnings'][] = 'opening_document_account_missing';
@@ -131,6 +143,15 @@ final class AbraDocumentRelationLinker
             $own->execute([$supplierId, $document['type'], $document['id'], $supplierId, $document['type'], $document['id']]);
             if ($own->fetchColumn() !== false) {
                 continue;
+            }
+            // Záloha minulého roku zaplacená až ve vybraném roce na zálohovém účtu v počátečním
+            // stavu není: převod přebírá úhrady jen z vybraných let a saldokonto ji ukáže
+            // podle úhrady. Vazba na otevírací zápis by ji započetla ještě jednou.
+            if ($document['kind'] === 'advance' && $document['type'] === 'purchase_invoice') {
+                $paid->execute([$supplierId, $document['id'], $supplierId, $document['id']]);
+                if ($paid->fetchColumn() !== false) {
+                    continue;
+                }
             }
             $link->execute([$supplierId, $entryId, $document['type'], $document['id'], $note, $userId]);
             if ($link->rowCount() > 0) {
@@ -299,7 +320,9 @@ final class AbraDocumentRelationLinker
                     continue;
                 }
                 $withTaxDocument = $type === 'typVazbyDokl.odpocetZDD';
-                $advanceId = $withTaxDocument ? ($taxDocumentAdvance[$sourceTarget['id']] ?? null) : $sourceTarget['id'];
+                $advanceId = $withTaxDocument
+                    ? ($taxDocumentAdvance[$sourceTarget['id']] ?? self::positiveInt($kindOf($sourceTarget['id'])['parent_purchase_invoice_id'] ?? null))
+                    : $sourceTarget['id'];
                 $advanceRow = $advanceId !== null ? $kindOf($advanceId) : null;
                 if ($advanceRow === null || $advanceRow['document_kind'] !== 'advance') {
                     $report['warnings'][] = 'advance_deduction_target_missing';
@@ -340,10 +363,18 @@ final class AbraDocumentRelationLinker
     }
 
     /**
-     * Kurzový rozdíl úhrady (`uhradaKR` k internímu dokladu) a vzájemný zápočet (`uhrada`
-     * k evidenci `vzajemny-zapocet`): zápisy interního dokladu či zápočtu se navážou na
-     * vyrovnaný doklad. Saldokonto je počítá jako ruční vyrovnání jen tehdy, když zápis
-     * vyrovnává jediný doklad téhož druhu; víc dokladů zůstane k ruční kontrole.
+     * Kurzový rozdíl úhrady (`uhradaKR`) a přecenění (`preceneni`) k internímu dokladu
+     * a vzájemný zápočet (`uhrada` k evidenci `vzajemny-zapocet`): zápisy interního dokladu
+     * či zápočtu se navážou na vyrovnaný doklad.
+     *
+     * Kurzový rozdíl a přecenění mění korunovou hodnotu dokladu, úhradou nejsou. Vazba je
+     * proto kurzová (`fx_revaluation`) se základem v měně dokladu: saldokonto je přičte
+     * k předpisu dokladu a uhrazený doklad uzavře. Jako ruční vyrovnání by kurzová ztráta
+     * u přijaté faktury (563/321) doklad naopak znovu otevřela. Interní doklad k více
+     * dokladům se rozdělí podle částky vazby, když jí odpovídá právě jeden jeho zápis.
+     *
+     * Zápočet saldokonto počítá jako ruční vyrovnání, jen když vyrovnává jediný doklad
+     * téhož druhu; víc dokladů zůstane k ruční kontrole.
      *
      * @param list<array<string,mixed>> $links
      * @param array<string,array{type:string,id:int}> $documents
@@ -353,46 +384,104 @@ final class AbraDocumentRelationLinker
     public function linkInternalSettlements(int $supplierId, ?int $userId, array $links, array $documents, array $entries, array &$report): void
     {
         $settled = [];
+        $fxTypes = ['typVazbyDokl.uhradaKR', 'typVazbyDokl.preceneni'];
         foreach ($links as $link) {
-            if (!in_array($link['type'], ['typVazbyDokl.uhradaKR', 'typVazbyDokl.uhrada'], true)) {
+            if (!in_array($link['type'], [...$fxTypes, 'typVazbyDokl.uhrada'], true)) {
                 continue;
             }
             $internal = self::endOf($link, ['interni-doklad', 'vzajemny-zapocet']);
-            $document = self::endOf($link, ['faktura-vydana', 'faktura-prijata']);
-            if ($internal === null || $document === null) {
+            $document = self::endOf($link, ['faktura-vydana', 'faktura-prijata', 'zavazek']);
+            if ($internal === null || $document === null
+                || (in_array($link['type'], $fxTypes, true) !== ($internal['evidence'] === 'interni-doklad'))) {
                 continue;
             }
             $target = $this->target($supplierId, $document, $documents);
             if ($target === null || !in_array($target['type'], ['invoice', 'purchase_invoice'], true)) {
                 continue;
             }
-            $settled[$internal['evidence'] . '|' . $internal['key']][$target['type']][$target['id']] = true;
+            $key = $internal['evidence'] . '|' . $internal['key'];
+            $settled[$key][$target['type']][$target['id']] = [
+                'fx' => in_array($link['type'], $fxTypes, true),
+                'amount' => round(abs((float) $link['amount']), 2),
+            ];
         }
         $pdo = $this->db->pdo();
         $insert = $pdo->prepare('INSERT IGNORE INTO journal_entry_document_links
             (supplier_id, entry_id, doc_type, doc_id, note, created_by) VALUES (?, ?, ?, ?, ?, ?)');
+        $insertFx = $pdo->prepare('INSERT INTO journal_entry_document_links
+            (supplier_id, entry_id, doc_type, doc_id, note, created_by, fx_revaluation, fx_basis_foreign)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+            ON DUPLICATE KEY UPDATE fx_revaluation = 1, fx_basis_foreign = VALUES(fx_basis_foreign), note = VALUES(note)');
         foreach ($settled as $internalKey => $byType) {
             $entryIds = $entries[$internalKey] ?? [];
             if ($entryIds === []) {
                 continue;
             }
-            foreach ($byType as $type => $ids) {
-                if (count($ids) !== 1) {
+            foreach ($byType as $type => $docs) {
+                $assignment = $this->assignEntries($supplierId, $entryIds, $docs);
+                if ($assignment === null) {
                     $report['counts']['internal_settlements_ambiguous'] = ($report['counts']['internal_settlements_ambiguous'] ?? 0) + 1;
                     $report['warnings'][] = 'internal_settlement_requires_review';
                     continue;
                 }
                 $created = false;
-                foreach ($entryIds as $entryId) {
-                    $insert->execute([$supplierId, $entryId, $type, (int) array_key_first($ids),
-                        'Vyrovnání interním dokladem (' . self::NOTE . ')', $userId]);
-                    $created = $created || $insert->rowCount() > 0;
+                foreach ($assignment as $docId => $docEntries) {
+                    $fx = $docs[$docId]['fx'];
+                    $basis = $fx ? $this->foreignBasis($supplierId, $type, $docId) : null;
+                    foreach ($docEntries as $entryId) {
+                        $statement = $fx ? $insertFx : $insert;
+                        $statement->execute($fx
+                            ? [$supplierId, $entryId, $type, $docId, 'Kurzový rozdíl interním dokladem (' . self::NOTE . ')', $userId, $basis]
+                            : [$supplierId, $entryId, $type, $docId, 'Vyrovnání interním dokladem (' . self::NOTE . ')', $userId]);
+                        $created = $created || $statement->rowCount() > 0;
+                    }
                 }
                 if ($created) {
                     $report['counts']['internal_settlements_linked'] = ($report['counts']['internal_settlements_linked'] ?? 0) + 1;
                 }
             }
         }
+    }
+
+    /**
+     * Zápisy interního dokladu po dokladech: jediný doklad dostane všechny, víc dokladů
+     * se dělí podle částky vazby (každé vazbě právě jeden zápis téže částky).
+     *
+     * @param list<int> $entryIds
+     * @param array<int,array{fx:bool,amount:float}> $docs
+     * @return array<int,list<int>>|null null = rozdělení není jednoznačné
+     */
+    private function assignEntries(int $supplierId, array $entryIds, array $docs): ?array
+    {
+        if (count($docs) === 1) {
+            return [(int) array_key_first($docs) => $entryIds];
+        }
+        $in = implode(',', array_fill(0, count($entryIds), '?'));
+        $stmt = $this->db->pdo()->prepare("SELECT entry_id, MAX(amount) AS amount FROM journal_entry_lines
+            WHERE supplier_id = ? AND entry_id IN ({$in}) GROUP BY entry_id");
+        $stmt->execute([$supplierId, ...$entryIds]);
+        $byAmount = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $byAmount[number_format((float) $row['amount'], 2, '.', '')][] = (int) $row['entry_id'];
+        }
+        $out = [];
+        foreach ($docs as $docId => $doc) {
+            $match = $byAmount[number_format($doc['amount'], 2, '.', '')] ?? [];
+            if (count($match) !== 1) return null;
+            $out[(int) $docId] = $match;
+        }
+        return count(array_unique(array_merge(...array_values($out)))) === count($out) ? $out : null;
+    }
+
+    private function foreignBasis(int $supplierId, string $type, int $docId): ?string
+    {
+        $table = $type === 'invoice' ? 'invoices' : 'purchase_invoices';
+        $stmt = $this->db->pdo()->prepare("SELECT d.total_with_vat, c.code FROM {$table} d
+            JOIN currencies c ON c.id = d.currency_id WHERE d.supplier_id = ? AND d.id = ?");
+        $stmt->execute([$supplierId, $docId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row === false || $row['code'] === 'CZK' || abs((float) $row['total_with_vat']) < 0.005
+            ? null : number_format(abs((float) $row['total_with_vat']), 2, '.', '');
     }
 
     private function offsetCreditNote(int $supplierId, ?int $userId, string $type, int $invoiceId, int $noteId,
@@ -458,6 +547,12 @@ final class AbraDocumentRelationLinker
      * @param list<string> $evidences
      * @return array{evidence:string,key:string}|null
      */
+    private static function positiveInt(mixed $value): ?int
+    {
+        $id = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        return is_int($id) ? $id : null;
+    }
+
     private static function endOf(array $link, array $evidences): ?array
     {
         foreach (['a', 'b'] as $end) {

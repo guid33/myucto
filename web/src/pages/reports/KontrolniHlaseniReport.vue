@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AiAssistantContextButton from '@/components/ai/AiAssistantContextButton.vue'
 import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
@@ -11,7 +12,9 @@ import { useAuthStore } from '@/stores/auth'
 import { downloadApiFile } from '@/utils/downloadFile'
 import DateInput from '@/components/ui/DateInput.vue'
 import PendingApprovalVatNotice from '@/components/reports/PendingApprovalVatNotice.vue'
+import CounterpartyDicVatNotice from '@/components/reports/CounterpartyDicVatNotice.vue'
 import VatBookSectionActions from '@/components/reports/VatBookSectionActions.vue'
+import SubmissionDeadlineCard from '@/components/reports/SubmissionDeadlineCard.vue'
 
 const { t, locale } = useI18n()
 const router = useRouter()
@@ -37,12 +40,22 @@ function sectionBookRoute(section: string) {
 }
 const loading = ref(true)
 const error = ref('')
+const postFilingDocs = computed(() => preview.value?.post_filing_changes?.documents ?? [])
+function formatAmount(value: number): string {
+  return new Intl.NumberFormat(locale.value, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value)
+}
 
 type KhSectionRow = {
-  code: string
+  code: 'A.1' | 'A.2' | 'A.4' | 'A.5' | 'B.1' | 'B.2' | 'B.3'
   labelKey: string
   count: number
   aggregated: boolean
+}
+
+function correctionCounts(section: KhSectionRow['code']): string {
+  if (section !== 'A.4' && section !== 'B.2') return ''
+  return Object.entries(preview.value?.summary.correction_counts?.[section] ?? {})
+    .map(([code, count]) => `${code} (${count})`).join(', ')
 }
 
 const sectionARows = computed<KhSectionRow[]>(() => preview.value ? [
@@ -94,11 +107,13 @@ async function loadPreview() {
 
 const crossCheck = computed(() => preview.value?.cross_check ?? [])
 const hasBlockingCrossCheck = computed(() => crossCheck.value.some(f => f.blocking))
+// Mimo doklady ve schvalování brání podání i neplatné DIČ protistrany (counterparty_dic_invalid).
+const hasOtherBlockingCrossCheck = computed(() => crossCheck.value.some(f => f.blocking && !f.check.startsWith('pending_approval_')))
 
 async function downloadXml() {
   if (!ready.value || !preview.value || loading.value) return
   const acknowledge = hasBlockingCrossCheck.value
-    ? confirm(t('reports.pending_approval.confirm_download_anyway'))
+    ? confirm(t(hasOtherBlockingCrossCheck.value ? 'reports.counterparty_dic.confirm_download_anyway' : 'reports.pending_approval.confirm_download_anyway'))
     : false
   if (hasBlockingCrossCheck.value && !acknowledge) return
   try {
@@ -122,14 +137,6 @@ const monthOptions = computed(() =>
 )
 // Distinct roky z dat (issue #33).
 const yearOptions = useYearOptions('combined', year)
-
-const daysToDeadline = computed(() => {
-  if (!preview.value?.summary.submission_deadline) return null
-  const d = new Date(preview.value.summary.submission_deadline)
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  return Math.ceil((d.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
-})
 
 watch([ready, year, month, effectivePeriod, variant, dZjist, cJedVyzvy], () => {
   if (!ready.value) {
@@ -191,6 +198,9 @@ onMounted(() => { void initialize() })
             <option v-for="y in yearOptions" :key="y" :value="y">{{ y }}</option>
           </select>
         </template>
+        <AiAssistantContextButton v-if="loadedPeriod && preview && variant === 'radne'" :disabled="loading"
+          :context="{ kind: 'vat_control', ...loadedPeriod, intent: 'diagnose' }"
+          :origin="`/reports/kh?year=${loadedPeriod.year}&month=${loadedPeriod.month}&period=${loadedPeriod.period}&remember=0`" />
         <button v-if="auth.canRead('reports.export')" type="button" @click="downloadXml" :disabled="loading || !preview"
           :class="btnOutline('primary')">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" /></svg>
@@ -224,6 +234,10 @@ onMounted(() => { void initialize() })
         {{ t('reports.kh.variant.vyzva_hint') }}
       </span>
       <span class="text-xs text-neutral-500">{{ t('reports.kh.variant.hint') }}</span>
+      <details v-if="!isVyzvaOdpoved" class="basis-full text-xs text-neutral-600">
+        <summary class="cursor-pointer font-medium">{{ t('reports.kh.post_registration.title') }}</summary>
+        <p class="mt-1">{{ t('reports.kh.post_registration.hint') }}</p>
+      </details>
     </div>
 
     <div v-if="loading" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-8 text-center text-neutral-400">{{ t('common.loading') }}…</div>
@@ -245,20 +259,36 @@ onMounted(() => { void initialize() })
       </div>
 
       <PendingApprovalVatNotice :findings="crossCheck" />
+      <CounterpartyDicVatNotice :findings="crossCheck" @changed="loadPreview" />
+
+      <!-- Rozdíly dnešního hlášení proti podanému XML -->
+      <div v-if="postFilingDocs.length > 0" data-testid="kh-post-filing"
+        class="bg-warning-50 border border-warning-500/40 rounded-md p-3 text-sm text-warning-700 space-y-2">
+        <strong>{{ t('reports.kh.post_filing.title') }}</strong>
+        <p class="text-xs">{{ t('reports.kh.post_filing.hint') }}</p>
+        <ul class="list-disc list-inside">
+          <li v-for="d in postFilingDocs" :key="d.section + d.status + d.doc_number">
+            <span class="font-mono">{{ d.section }}</span>
+            <span v-if="d.doc_number" class="font-mono"> {{ d.doc_number }}</span>
+            <span v-if="d.kh_bad_debt && d.kh_bad_debt !== 'N'"> · {{ t('reports.kh.correction_code', { code: d.kh_bad_debt }) }}</span>
+            - {{ t(`reports.kh.post_filing.status.${d.status}`) }}
+            <span class="text-xs text-neutral-500">
+              <template v-if="d.filed">{{ t('reports.kh.post_filing.filed') }}: {{ formatAmount(d.filed.base) }} / {{ formatAmount(d.filed.vat) }}</template>
+              <template v-if="d.filed && d.current"> · </template>
+              <template v-if="d.current">{{ t('reports.kh.post_filing.current') }}: {{ formatAmount(d.current.base) }} / {{ formatAmount(d.current.vat) }}</template>
+            </span>
+          </li>
+        </ul>
+        <RouterLink
+          v-if="preview.post_filing_changes?.submission"
+          :to="`/reports/submissions/${preview.post_filing_changes.submission.id}/kh-evidence`"
+          class="text-xs font-medium underline hover:no-underline"
+          data-testid="kh-post-filing-evidence"
+        >{{ t('reports.kh.post_filing.evidence') }}</RouterLink>
+      </div>
 
       <!-- Deadline card -->
-      <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5">
-        <div class="text-xs uppercase tracking-wide text-neutral-500 font-medium mb-1">{{ t('reports.dph.deadline') }}</div>
-        <div class="text-xl font-bold font-mono"
-          :class="(daysToDeadline ?? 999) < 0 ? 'text-danger-500' : (daysToDeadline ?? 999) <= 7 ? 'text-warning-600' : 'text-neutral-900'">
-          {{ preview.summary.submission_deadline }}
-        </div>
-        <div class="text-xs mt-1"
-          :class="(daysToDeadline ?? 999) < 0 ? 'text-danger-500' : (daysToDeadline ?? 999) <= 7 ? 'text-warning-600' : 'text-neutral-500'">
-          <template v-if="daysToDeadline !== null && daysToDeadline >= 0">{{ t('reports.dph.deadline_in', { n: daysToDeadline }) }}</template>
-          <template v-else-if="daysToDeadline !== null">{{ t('reports.dph.deadline_passed', { n: Math.abs(daysToDeadline) }) }}</template>
-        </div>
-      </div>
+      <SubmissionDeadlineCard :deadline="preview.summary.submission_deadline" :filed-at="preview.summary.filed_at" />
 
       <!-- Sekce A — plnění s povinností přiznat daň -->
       <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-hidden">
@@ -273,6 +303,9 @@ onMounted(() => { void initialize() })
             <tr v-for="section in sectionARows" :key="section.code">
               <td class="px-5 py-2.5 text-neutral-700">
                 <strong class="font-mono">{{ section.code }}</strong> - {{ t(section.labelKey) }}
+                <p v-if="correctionCounts(section.code)" class="text-xs text-neutral-500">
+                  {{ t('reports.kh.correction_counts', { counts: correctionCounts(section.code) }) }}
+                </p>
               </td>
               <td class="px-5 py-2.5 text-right font-mono">
                 {{ section.count }} {{ t(section.aggregated ? 'reports.kh.aggregated' : 'reports.kh.rows') }}
@@ -298,6 +331,9 @@ onMounted(() => { void initialize() })
             <tr v-for="section in sectionBRows" :key="section.code">
               <td class="px-5 py-2.5 text-neutral-700">
                 <strong class="font-mono">{{ section.code }}</strong> - {{ t(section.labelKey) }}
+                <p v-if="correctionCounts(section.code)" class="text-xs text-neutral-500">
+                  {{ t('reports.kh.correction_counts', { counts: correctionCounts(section.code) }) }}
+                </p>
               </td>
               <td class="px-5 py-2.5 text-right font-mono">
                 {{ section.count }} {{ t(section.aggregated ? 'reports.kh.aggregated' : 'reports.kh.rows') }}

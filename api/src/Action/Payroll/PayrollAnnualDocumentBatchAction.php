@@ -50,7 +50,7 @@ final class PayrollAnnualDocumentBatchAction
             AccessLevel::WRITE,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $kind = self::KINDS[$args['kind'] ?? ''] ?? null;
         if ($kind === PayrollDocumentKind::AnnualSettlementResult
@@ -138,7 +138,7 @@ final class PayrollAnnualDocumentBatchAction
             AccessLevel::READ,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $batch = $this->batch->detail(
             $this->currentSupplierId($request),
@@ -153,6 +153,26 @@ final class PayrollAnnualDocumentBatchAction
     }
 
     /** @param array<string,string> $args */
+    public function unresolved(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->requirePermission(
+            $request,
+            $response,
+            'payroll.documents',
+            AccessLevel::READ,
+            $error,
+        ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
+        }
+        return Json::ok($response, ['batches' => $this->batch->unresolved(
+            $this->currentSupplierId($request),
+            (int) ($args['year'] ?? 0),
+        )])
+            ->withHeader('Cache-Control', 'private, no-store')
+            ->withHeader('Pragma', 'no-cache');
+    }
+
+    /** @param array<string,string> $args */
     public function items(Request $request, Response $response, array $args): Response
     {
         if (!$this->requirePermission(
@@ -162,7 +182,7 @@ final class PayrollAnnualDocumentBatchAction
             AccessLevel::READ,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $query = $request->getQueryParams();
         try {
@@ -190,7 +210,7 @@ final class PayrollAnnualDocumentBatchAction
             AccessLevel::WRITE,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $supplierId = $this->currentSupplierId($request);
         $batchId = (int) ($args['batchId'] ?? 0);
@@ -229,7 +249,7 @@ final class PayrollAnnualDocumentBatchAction
      */
     private function settlementGuard(Request $request, Response $response): ?Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired(
                 $response,
                 'Tento endpoint je dostupný pouze z přihlášené webové session.',
@@ -242,7 +262,7 @@ final class PayrollAnnualDocumentBatchAction
             AccessLevel::WRITE,
             $error,
         )) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         return null;
     }

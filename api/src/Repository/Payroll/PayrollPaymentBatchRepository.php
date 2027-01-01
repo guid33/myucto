@@ -7,6 +7,7 @@ namespace MyInvoice\Repository\Payroll;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\Payroll\Payment\PayrollPaymentBatchDiscardScope;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPrimaryEmployment;
 use PDO;
 
 final class PayrollPaymentBatchRepository
@@ -125,6 +126,10 @@ final class PayrollPaymentBatchRepository
      * @return list<array{
      *   id:int,
      *   revision_id:int,
+     *   period_start:string,
+     *   personal_number:?string,
+     *   variable_symbol_template:?string,
+     *   specific_symbol_template:?string,
      *   employee_id:?int,
      *   liability_reference:string,
      *   liability_kind:string,
@@ -153,7 +158,8 @@ final class PayrollPaymentBatchRepository
                     liability.recipient_reference, liability.due_on,
                     liability.currency_code, liability.amount_minor,
                     liability.source_snapshot_json,
-                    liability.source_snapshot_hash,
+                    liability.source_snapshot_hash, run.period_start, run.id AS run_id,
+                    account.variable_symbol_template, account.specific_symbol_template,
                     (
                       SELECT COALESCE(SUM(allocation.amount_minor), 0)
                         FROM payroll_payment_allocations allocation
@@ -162,6 +168,12 @@ final class PayrollPaymentBatchRepository
                          AND ' . PayrollPaymentBatchDiscardScope::activeAllocation('allocation') . '
                     ) AS allocated_minor
                FROM payroll_payment_liabilities liability
+               JOIN payroll_run_revisions revision ON revision.supplier_id = liability.supplier_id AND revision.id = liability.revision_id
+               JOIN payroll_runs run ON run.supplier_id = revision.supplier_id AND run.id = revision.run_id
+               LEFT JOIN payroll_person_accounts account ON account.supplier_id = liability.supplier_id
+                AND account.employee_id = liability.employee_id
+                AND account.id = CASE WHEN liability.recipient_reference LIKE \'employee-account:%\'
+                        THEN CAST(SUBSTRING_INDEX(liability.recipient_reference, \':\', -1) AS UNSIGNED) END
               WHERE liability.supplier_id = ?
                 AND liability.id IN (' . $placeholders . ')
               ORDER BY liability.id
@@ -169,12 +181,23 @@ final class PayrollPaymentBatchRepository
         );
         $statement->execute([$supplierId, ...$liabilityIds]);
 
+        $rows = $statement->fetchAll(PDO::FETCH_ASSOC);
+        $reductions = $rows === [] ? [] : PayrollLiabilityBalance::reductionsForRuns(
+            $this->db->pdo(), $supplierId, array_values(array_unique(array_map('intval', array_column($rows, 'run_id')))),
+        );
+        $personalNumbers = array_any($rows, static fn (array $row): bool =>
+            $row['variable_symbol_template'] !== null || $row['specific_symbol_template'] !== null)
+            ? $this->frozenPersonalNumbers($supplierId, $liabilityIds, $placeholders) : [];
         $result = [];
-        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        foreach ($rows as $row) {
             $row = self::associativeRow($row, 'platební závazek');
             $result[] = [
                 'id' => self::integer($row, 'id'),
                 'revision_id' => self::integer($row, 'revision_id'),
+                'period_start' => self::string($row, 'period_start'),
+                'personal_number' => $personalNumbers[$row['revision_id']][$row['employee_id']] ?? null,
+                'variable_symbol_template' => self::nullableString($row, 'variable_symbol_template'),
+                'specific_symbol_template' => self::nullableString($row, 'specific_symbol_template'),
                 'employee_id' => self::nullableInteger(
                     $row,
                     'employee_id',
@@ -198,6 +221,7 @@ final class PayrollPaymentBatchRepository
                     'currency_code',
                 ),
                 'amount_minor' => self::integer($row, 'amount_minor'),
+                'correction_reduction_minor' => $reductions[(int) $row['id']] ?? 0,
                 'allocated_minor' => self::integer(
                     $row,
                     'allocated_minor',
@@ -214,6 +238,38 @@ final class PayrollPaymentBatchRepository
         }
 
         return $result;
+    }
+
+    /** @param list<int> $liabilityIds @return array<int,array<int,string>> */
+    private function frozenPersonalNumbers(int $supplierId, array $liabilityIds, string $placeholders): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT emp.revision_id, emp.employee_id, emp.input_json
+               FROM (SELECT DISTINCT revision_id, employee_id FROM payroll_payment_liabilities
+                      WHERE supplier_id = ? AND id IN ({$placeholders}) AND employee_id IS NOT NULL) target
+               JOIN payroll_run_employments emp ON emp.supplier_id = ?
+                AND emp.revision_id = target.revision_id AND emp.employee_id = target.employee_id
+              ORDER BY emp.employment_id"
+        );
+        $stmt->execute([$supplierId, ...$liabilityIds, $supplierId]);
+        $snapshots = [];
+        foreach ($stmt as $row) {
+            $snapshots[$row['revision_id']][$row['employee_id']][] = json_decode($row['input_json'], true, flags: JSON_THROW_ON_ERROR);
+        }
+        $numbers = [];
+        foreach ($snapshots as $revisionId => $employees) {
+            foreach ($employees as $employeeId => $employments) {
+                $primary = array_keys(array_filter(JmhzPrimaryEmployment::flags($employments), static fn (?bool $flag): bool => $flag === true));
+                if (count($primary) > 1) {
+                    continue;
+                }
+                $code = $employments[$primary[0] ?? 0]['employment']['code'] ?? null;
+                if (is_string($code) && $code !== '') {
+                    $numbers[$revisionId][$employeeId] = $code;
+                }
+            }
+        }
+        return $numbers;
     }
 
     /**
@@ -368,14 +424,45 @@ final class PayrollPaymentBatchRepository
             'valid_from' => self::string($row, 'valid_from'),
             'valid_to' => self::nullableString($row, 'valid_to'),
             'source_kind' => self::string($row, 'source_kind'),
-            'source_reference' => self::string(
-                $row,
-                'source_reference',
-            ),
+            'source_reference' => (string) ($row['source_reference'] ?? ''),
             'verified_on' => self::string($row, 'verified_on'),
             'verified_by' => self::nullableInteger($row, 'verified_by'),
             'row_version' => self::integer($row, 'row_version'),
         ];
+    }
+
+    /** @return list<int> */
+    public function effectiveInstitutionAccountIds(
+        int $supplierId,
+        string $institutionType,
+        string $institutionCode,
+        string $currencyCode,
+        string $effectiveOn,
+    ): array {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT account.id
+               FROM payroll_institution_accounts account
+               JOIN payroll_institutions institution
+                 ON institution.supplier_id = account.supplier_id
+                AND institution.id = account.institution_id
+              WHERE account.supplier_id = ?
+                AND institution.institution_type = ?
+                AND institution.institution_code = ?
+                AND account.currency_code = ?
+                AND account.valid_from <= ?
+                AND (account.valid_to IS NULL OR account.valid_to >= ?)
+              ORDER BY account.id',
+        );
+        $statement->execute([
+            $supplierId,
+            $institutionType,
+            $institutionCode,
+            $currencyCode,
+            $effectiveOn,
+            $effectiveOn,
+        ]);
+
+        return array_map(intval(...), $statement->fetchAll(PDO::FETCH_COLUMN));
     }
 
     /**

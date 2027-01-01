@@ -31,7 +31,7 @@ use Psr\Log\NullLogger;
  * - `current()` načte řádek `license`, ověří podpis tokenu a spočítá stav.
  * - `activate()` / `deactivate()` volají licenční server a ukládají klíč+token.
  * - `renewIfDue()` jednou denně obnoví token (chráněno atomickým UPDATE mutexem).
- * - `renewScheduled()` kolem platby zkrátí interval obnovy na jednu hodinu.
+ * - `renewScheduled()` zkrátí interval obnovy kolem platby a ověřuje změny rozsahu.
  *
  * Síťové chyby serveru se tolerují — stav se řídí platností posledního tokenu.
  */
@@ -126,6 +126,48 @@ final class LicenseService
 
     private readonly LicenseConsistency $consistency;
 
+    /** @var array<string,array<string,bool|int>> */
+    private array $paramsMemo = [];
+
+    /** Lhůta od zjištění překročení do přepnutí započítávaných tokenů na čtení. */
+    public const WRITE_TOKENS_GRACE_DAYS = 14;
+
+    /**
+     * Zapamatuje si, odkdy budou započítávané tokeny jen pro čtení, a po
+     * srovnání počtu termín zruší. Zapisuje se jen při změně.
+     *
+     * Bez platné licence se nic nemění: parametry licence tam neplatí a po
+     * obnovení se má pokračovat ve stejné lhůtě, ne začít novou.
+     */
+    public function trackWriteTokenOverage(): LicenseState
+    {
+        $state = $this->current();
+        if (!in_array($state->state, [LicenseState::ACTIVE, LicenseState::OVERAGE], true)) {
+            return $state;
+        }
+        $row = $this->loadRow();
+        if (!array_key_exists('write_tokens_read_only_from', $row)
+            || ($row['write_tokens_read_only_from'] !== null) === ($state->writeTokensReadOnlyFrom !== null)
+        ) {
+            return $state;
+        }
+        if ($state->writeTokensReadOnlyFrom !== null) {
+            $this->writeLicense(
+                'UPDATE license SET write_tokens_read_only_from = ? WHERE id = 1 AND write_tokens_read_only_from IS NULL',
+                [date('Y-m-d H:i:s', $state->writeTokensReadOnlyFrom)],
+            );
+            $this->logger->warning('license.write_tokens.over_limit', [
+                'users_active' => $state->usersActive,
+                'users_licensed' => $state->usersLicensed,
+                'read_only_from' => date('c', $state->writeTokensReadOnlyFrom),
+            ]);
+        } else {
+            $this->writeLicense('UPDATE license SET write_tokens_read_only_from = NULL WHERE id = 1');
+            $this->logger->info('license.write_tokens.within_limit');
+        }
+        return $state;
+    }
+
     public function current(): LicenseState
     {
         if (!$this->db->hasTable('license')) {
@@ -159,10 +201,10 @@ final class LicenseService
             }
             $row = $this->loadRow();
             $fingerprint = $this->ensureFingerprint($row);
-            $usersActive = $this->countActiveUsers();
+            $usersActive = $this->countActiveUsers($this->reportsWriteTokens($row));
             $companiesActive = $this->countCompanies();
             $payrollEmployeesActive = $this->countActivePayrollEmployees();
-            $payrollUsersActive = $this->countActivePayrollUsers();
+            $payrollUsersActive = $this->countActivePayrollUsers($this->reportsWriteTokens($row));
 
             try {
                 $resp = $this->client->activate(
@@ -307,7 +349,7 @@ final class LicenseService
                     (string) ($row['instance_id'] ?? ''),
                     $fingerprint,
                     $this->appVersion(),
-                    $this->countActiveUsers(),
+                    $this->countActiveUsers($this->reportsWriteTokens($row)),
                     $this->countCompanies(),
                 );
             } catch (LicenseNetworkException $e) {
@@ -380,8 +422,9 @@ final class LicenseService
         if ($this->keyOf($row) === null) {
             return;
         }
-        if (!$this->billingWatchActive($row)) {
-            $this->renewIfDue();
+        $quotaPending = ($this->entitlement?->deliveredRaw()['quota_change_pending'] ?? false) === true;
+        if (!$quotaPending && !$this->billingWatchActive($row)) {
+            $this->refreshPaidCapacityIfChanged();
             return;
         }
 
@@ -408,19 +451,50 @@ final class LicenseService
         $this->renewIfDue();
     }
 
+    public function refreshPaidCapacityIfChanged(): void
+    {
+        if (!$this->db->hasTable('license')) return;
+        $row = $this->loadRow();
+        $key = $this->keyOf($row);
+        if ($key === null) return;
+
+        $lastCheck = (string) ($row['last_check_at'] ?? '');
+        if (!str_starts_with($lastCheck, date('Y-m-d'))) {
+            $this->renewIfDue();
+            return;
+        }
+        if (strtotime($lastCheck) >= time() - 60 || $this->subscriptionOf($row) === null) return;
+
+        $instanceId = (string) $row['instance_id'];
+        $token = (string) ($row['token'] ?? '');
+        $payload = $token === '' ? null : $this->verifier->verify($token, $this->publicKeys());
+        if ($payload === null || ($payload['iid'] ?? null) !== $instanceId) return;
+
+        $capacity = array_intersect_key($payload, array_fill_keys(['tier', 'users', 'payroll_tier', 'payroll_users_licensed'], true));
+        try {
+            $response = $this->client->paidCapacityChanged($key, $instanceId, $capacity);
+        } catch (LicenseNetworkException) {
+            return;
+        }
+        if (($response['ok'] ?? false) !== true || ($response['renew_required'] ?? false) !== true) return;
+
+        $released = $this->writeLicense('UPDATE license SET last_check_at = NULL WHERE id = 1 AND last_check_at = ?', [$lastCheck]);
+        if ($released !== 0) $this->renewIfDue();
+    }
+
     /**
      * Denní obnova tokenu. Atomický UPDATE mutex zajistí, že renew provede jen
      * první request dne; ostatní se vrátí bez akce. Síťovou chybu jen zaloguje.
      */
-    public function renewIfDue(): void
+    public function renewIfDue(): bool
     {
         if (!$this->db->hasTable('license')) {
-            return;
+            return false;
         }
         $row = $this->loadRow();
         $key = $this->keyOf($row);
         if ($key === null) {
-            return; // trial → není co obnovovat
+            return false; // trial → není co obnovovat
         }
 
         // Předfiltr nad už načteným řádkem: mutex níž je zápis a bere zámek na
@@ -435,7 +509,7 @@ final class LicenseService
         // kdyby se přesto rozešly, dopad je nanejvýš o request odložená obnova.
         $lastCheck = $row['last_check_at'] ?? null;
         if (is_string($lastCheck) && $lastCheck !== '' && str_starts_with($lastCheck, date('Y-m-d'))) {
-            return;
+            return false;
         }
 
         $pdo = $this->db->pdo();
@@ -446,14 +520,14 @@ final class LicenseService
         $mutex->execute();
         $this->rowCache = null; // mutex právě přepsal last_check_at
         if ($mutex->rowCount() === 0) {
-            return; // dnes už proběhlo (jiný request / cron)
+            return false; // dnes už proběhlo (jiný request / cron)
         }
 
         $counter = (int) $row['counter'] + 1;
-        $usersActive = $this->countActiveUsers();
+        $usersActive = $this->countActiveUsers($this->reportsWriteTokens($row));
         $companiesActive = $this->countCompanies();
         $payrollEmployeesActive = $this->countActivePayrollEmployees();
-        $payrollUsersActive = $this->countActivePayrollUsers();
+        $payrollUsersActive = $this->countActivePayrollUsers($this->reportsWriteTokens($row));
 
         try {
             $resp = $this->client->renew(
@@ -472,7 +546,7 @@ final class LicenseService
         } catch (LicenseNetworkException $e) {
             $this->writeLicense('UPDATE license SET last_check_ok = 0, counter = ? WHERE id = 1', [$counter]);
             $this->logger->info('license.renew.network_error', ['error' => $e->getMessage()]);
-            return;
+            return false;
         }
 
         if (($resp['ok'] ?? false) === true && !empty($resp['token'])) {
@@ -481,7 +555,7 @@ final class LicenseService
             if ($payload === null) {
                 $this->writeLicense('UPDATE license SET last_check_ok = 0, counter = ? WHERE id = 1', [$counter]);
                 $this->logger->warning('license.renew.bad_signature');
-                return;
+                return false;
             }
             $this->writeLicense(
                 'UPDATE license
@@ -492,7 +566,7 @@ final class LicenseService
             );
             $this->storeSubscription($resp);
             $this->storeInstanceInfo($resp);
-            return;
+            return true;
         }
 
         // ⚠️ Odmítnutí kvůli PŘETÍŽENÍ není odpověď na otázku, jestli licence platí.
@@ -510,7 +584,7 @@ final class LicenseService
                 [$counter],
             );
             $this->logger->info('license.renew.rate_limited');
-            return;
+            return false;
         }
 
         // Server odmítl (not_bound / clone_suspected / subscription_expired / overage_expired) —
@@ -528,6 +602,7 @@ final class LicenseService
         // a přepsat rozsah na prázdno by instalaci uvrhlo do read-only.
         $this->storeSubscription($resp);
         $this->logger->warning('license.renew.rejected', ['error' => (string) ($resp['error'] ?? 'unknown')]);
+        return false;
     }
 
     /** @param array<string,mixed> $row */
@@ -810,7 +885,7 @@ final class LicenseService
      * „zkuste to prosím znovu", což s mrtvou kartou nevyjde nikdy.
      *
      * @param  array<string,mixed> $resp
-     * @return array{ok:false,error:string,pay_url?:string}
+     * @return array{ok:false,error:string,pay_url?:string,order_id?:string}
      */
     private function rejection(array $resp, string $fallback): array
     {
@@ -818,6 +893,12 @@ final class LicenseService
         $payUrl = isset($resp['pay_url']) ? (string) $resp['pay_url'] : '';
         if ($payUrl !== '') {
             $out['pay_url'] = $payUrl;
+            if (in_array($out['error'], ['upgrade_in_progress', 'annual_checkout_pending'], true)) {
+                $out['error'] = 'previous_payment_open';
+            }
+            if (isset($resp['order_id'])) {
+                $out['order_id'] = (string) $resp['order_id'];
+            }
         }
 
         return $out;
@@ -897,7 +978,7 @@ final class LicenseService
      *
      * @return array<string,mixed>
      */
-    public function switchToAnnual(string $quoteToken): array
+    public function switchToAnnual(string $quoteToken, bool $checkout = false): array
     {
         $row = $this->loadRow();
         $key = $this->keyOf($row);
@@ -905,7 +986,7 @@ final class LicenseService
             return ['ok' => false, 'error' => 'invalid_key'];
         }
         try {
-            $resp = $this->client->annualSwitch($key, $this->instanceIdOf($row), $quoteToken);
+            $resp = $this->client->annualSwitch($key, $this->instanceIdOf($row), $quoteToken, $checkout);
         } catch (LicenseNetworkException $e) {
             // ⚠️ `result_unknown`, ne „nepovedlo se". Roční částka mohla projít
             // a odpověď se cestou ztratit - druhý pokus na vlastní pěst by se
@@ -916,7 +997,7 @@ final class LicenseService
         if (($resp['ok'] ?? false) !== true && ($resp['error'] ?? '') !== 'charge_pending') {
             return $this->rejection($resp, 'change_failed');
         }
-        $pending = ($resp['error'] ?? '') === 'charge_pending';
+        $pending = ($resp['pending'] ?? false) === true || ($resp['error'] ?? '') === 'charge_pending';
         if (!$pending) {
             $this->forceRenew();
         }
@@ -936,10 +1017,9 @@ final class LicenseService
         }
         $employeesActive = $this->countActivePayrollEmployees();
         $usersActive = $this->countActivePayrollUsers();
-        $employeesTarget ??= $employeesActive;
         $usersTarget ??= max($usersActive, 1);
-        if ($employeesTarget < $employeesActive
-            || $employeesTarget > self::MAX_PAYROLL_EMPLOYEES_TARGET
+        if (($employeesTarget !== null && ($employeesTarget < $employeesActive
+                || $employeesTarget > self::MAX_PAYROLL_EMPLOYEES_TARGET))
             || $usersTarget < max($usersActive, 1)
             || $usersTarget > self::MAX_PAYROLL_USERS_TARGET
         ) {
@@ -979,10 +1059,9 @@ final class LicenseService
         }
         $employeesActive = $this->countActivePayrollEmployees();
         $usersActive = $this->countActivePayrollUsers();
-        $employeesTarget ??= $employeesActive;
         $usersTarget ??= max($usersActive, 1);
-        if ($employeesTarget < $employeesActive
-            || $employeesTarget > self::MAX_PAYROLL_EMPLOYEES_TARGET
+        if (($employeesTarget !== null && ($employeesTarget < $employeesActive
+                || $employeesTarget > self::MAX_PAYROLL_EMPLOYEES_TARGET))
             || $usersTarget < max($usersActive, 1)
             || $usersTarget > self::MAX_PAYROLL_USERS_TARGET
         ) {
@@ -1078,7 +1157,7 @@ final class LicenseService
     }
 
     /** @return array<string,mixed> */
-    public function changeStatus(string $orderId): array
+    public function changeStatus(?string $orderId): array
     {
         $row = $this->loadRow();
         $key = $this->keyOf($row);
@@ -1091,8 +1170,10 @@ final class LicenseService
             return ['ok' => false, 'error' => 'server_unreachable'];
         }
         if (($resp['ok'] ?? false) === true && ($resp['applied'] ?? false) === true) {
-            $this->forceRenew();
-            $resp['state_local'] = $this->current();
+            $resp['applied'] = $this->forceRenew();
+            if ($resp['applied']) {
+                $resp['state_local'] = $this->current();
+            }
         }
         return $resp;
     }
@@ -1102,13 +1183,13 @@ final class LicenseService
      * a spustí `renewIfDue()`. Používá se po in-place upgradu, ať se nový limit
      * promítne hned, ne až při další denní kontrole.
      */
-    public function forceRenew(): void
+    public function forceRenew(): bool
     {
         if (!$this->db->hasTable('license')) {
-            return;
+            return false;
         }
         $this->writeLicense('UPDATE license SET last_check_at = NULL WHERE id = 1');
-        $this->renewIfDue();
+        return $this->renewIfDue();
     }
 
     /**
@@ -1689,6 +1770,18 @@ final class LicenseService
         $state = ((string) ($payload['status'] ?? 'ok')) === 'overage'
             ? LicenseState::OVERAGE
             : LicenseState::ACTIVE;
+        $params = self::paramsOf($payload);
+        $writeTokenSeats = 0;
+        $readOnlyFrom = null;
+        if (($params[LicenseState::PARAM_COUNT_WRITE_TOKENS_AS_SEATS] ?? false) === true) {
+            $writeTokenSeats = (new SeatPolicy($this->db))->countWriteTokenSeats();
+            $usersActive += $writeTokenSeats;
+            if (LicenseState::writeTokensOverLimit($usersActive, $usersLicensed, $writeTokenSeats)) {
+                $readOnlyFrom = self::timestampOf($row['write_tokens_read_only_from'] ?? null)
+                    ?? $now + self::WRITE_TOKENS_GRACE_DAYS * 86400;
+            }
+            $payrollUsersActive = $this->countActivePayrollUsers(true);
+        }
 
         return new LicenseState(
             $state, $instanceId, $tier, $maxCompanies, $usersLicensed,
@@ -1696,6 +1789,7 @@ final class LicenseService
             $perpetual, $subscription, $commercial, $this->isManaged(),
             $payrollEnabled, $payrollTier, $payrollMaxEmployees, $payrollUsersLicensed,
             $payrollEmployeesActive, $payrollUsersActive,
+            $params, $writeTokenSeats, $readOnlyFrom,
         );
     }
 
@@ -1709,6 +1803,24 @@ final class LicenseService
     private function isManaged(): bool
     {
         return (bool) $this->config->get('app.managed', false);
+    }
+
+    /**
+     * Licenční klíč a `instance_id` instalace pro služby, které licenční server poskytuje
+     * jen instalacím, které vede jako spravované (banky přes aplikaci MyÚčta, {@see BankBroker}).
+     * null = instalace licenci ještě nemá. O oprávnění rozhoduje server, ne tahle metoda.
+     *
+     * @return array{license_key:string,instance_id:string}|null
+     */
+    public function licenseIdentity(): ?array
+    {
+        if (!$this->db->hasTable('license')) {
+            return null;
+        }
+        $row = $this->loadRow();
+        $key = $this->keyOf($row);
+        $instanceId = $this->instanceIdOf($row);
+        return $key !== null && $instanceId !== '' ? ['license_key' => $key, 'instance_id' => $instanceId] : null;
     }
     /**
      * Identifikace TÉHLE instalace, kterou licenční server zná z aktivace.
@@ -1752,7 +1864,11 @@ final class LicenseService
         return hash('sha256', $host . '|' . $dbName . '|' . $appUrl);
     }
 
-    public function countActiveUsers(): int
+    /**
+     * @param bool $includeWriteTokens přičíst tokeny se zápisem; rozhoduje
+     *                                 parametr licence, viz {@see writeTokensCountIn()}
+     */
+    public function countActiveUsers(bool $includeWriteTokens = false): int
     {
         if (!$this->db->hasTable('users')) {
             return 0;
@@ -1760,11 +1876,114 @@ final class LicenseService
 
         // Licenční místa se přepočítávají na každý request, ale mění se jen při
         // zásahu do users/roles — a ten cache invaliduje na úrovni PDO.
-        return (int) $this->cache->remember(
+        $seats = (int) $this->cache->remember(
             EntityCache::GROUP_USER,
             'license:active_users',
             fn (): int => $this->queryActiveUsers(),
         );
+
+        // Tokeny se zápisem se přičítají mimo cache: `api_tokens` cache
+        // neinvaliduje a platnost tokenu navíc běží časem (expires_at).
+        if ($includeWriteTokens) {
+            $seats += (new SeatPolicy($this->db))->countWriteTokenSeats();
+        }
+        return $seats;
+    }
+
+    /**
+     * Započítávají se podle parametrů licence uložené v `$row` tokeny se
+     * zápisem do míst? Pro hlášení počtu licenčnímu serveru.
+     *
+     * Rozhoduje podepsaný parametr, platnost tokenu se tu neposuzuje.
+     * Instalace bez licence žádné parametry nemá a tokeny nepočítá.
+     *
+     * @param array<string,mixed> $row
+     */
+    private function writeTokensCountIn(array $row): bool
+    {
+        $params = $this->verifiedParams($row);
+        return ($params[LicenseState::PARAM_COUNT_WRITE_TOKENS_AS_SEATS] ?? false) === true;
+    }
+
+    /**
+     * Hlásit licenčnímu serveru místa za tokeny?
+     *
+     * Token, který je kvůli překročení jen pro čtení, místo nezabírá. Server by
+     * jinak po své lhůtě přestal licenci obnovovat a kvůli tokenům, které už
+     * nezapisují, by se vypnuly komerční moduly. Ze stejného důvodu se tokeny
+     * nehlásí, ani když lhůta serveru končí dřív než zdejší.
+     *
+     * @param array<string,mixed> $row
+     */
+    private function reportsWriteTokens(array $row): bool
+    {
+        if (!$this->writeTokensCountIn($row)) {
+            return false;
+        }
+        $now = time();
+        $readOnlyFrom = self::timestampOf($row['write_tokens_read_only_from'] ?? null);
+        if ($readOnlyFrom !== null && $readOnlyFrom <= $now) {
+            return false;
+        }
+        $serverDeadline = $this->computeState($row)->overageDeadline;
+
+        return $serverDeadline === null || $serverDeadline > $now + 3600;
+    }
+
+    private static function timestampOf(mixed $value): ?int
+    {
+        return is_string($value) && $value !== '' ? (strtotime($value) ?: null) : null;
+    }
+
+    /**
+     * Parametry z ověřeného tokenu této instalace; neověřený token = žádné.
+     *
+     * @param array<string,mixed> $row
+     * @return array<string,bool|int>
+     */
+    private function verifiedParams(array $row): array
+    {
+        $token = (string) ($row['token'] ?? '');
+        if ($token === '' || $this->keyOf($row) === null || $this->consistency->isDegraded()) {
+            return [];
+        }
+        $memoKey = hash('sha256', $token);
+        if (!array_key_exists($memoKey, $this->paramsMemo)) {
+            $payload = $this->verifier->verify($token, $this->publicKeys());
+            $this->paramsMemo[$memoKey] = $payload !== null
+                && (string) ($payload['iid'] ?? '') === (string) ($row['instance_id'] ?? '')
+                ? self::paramsOf($payload)
+                : [];
+        }
+        return $this->paramsMemo[$memoKey];
+    }
+
+    /**
+     * Obecné parametry licence z payloadu tokenu (`params`).
+     *
+     * Bere jen skalární bool/int hodnoty s kódem ve tvaru snake_case. Cokoli
+     * jiného se zahodí, takže neznámý nebo poškozený parametr nic nezpřísní
+     * ani neuvolní.
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,bool|int>
+     */
+    private static function paramsOf(array $payload): array
+    {
+        $raw = $payload['params'] ?? null;
+        if (!is_array($raw)) {
+            return [];
+        }
+        $params = [];
+        foreach ($raw as $code => $value) {
+            if (!is_string($code) || preg_match('/^[a-z][a-z0-9_]{0,63}$/', $code) !== 1) {
+                continue;
+            }
+            if (is_bool($value) || is_int($value)) {
+                $params[$code] = $value;
+            }
+        }
+        return $params;
     }
 
     /**
@@ -1796,9 +2015,13 @@ final class LicenseService
         return (new PayrollUsagePolicy($this->db))->countActiveEmployees();
     }
 
-    public function countActivePayrollUsers(): int
+    public function countActivePayrollUsers(bool $includeWriteTokens = false): int
     {
-        return (new PayrollUsagePolicy($this->db))->countActiveUsers();
+        $users = (new PayrollUsagePolicy($this->db))->countActiveUsers();
+        if ($includeWriteTokens) {
+            $users += (new SeatPolicy($this->db))->countWriteTokenPayrollUsers();
+        }
+        return $users;
     }
 
     /**

@@ -20,7 +20,7 @@ final class NonprofitTaxAssessmentService
         private readonly J6FundingCapacity $fundingCapacity,
         private readonly FundingEligibilityGuard $fundingEligibility,
         private readonly J6FundingDependencyGuard $laterFunding,
-        private readonly J6FundingProjection $funding,
+        private readonly NonprofitGiftElectionGuard $giftElections,
     ) {}
 
     public function read(int $supplierId, int $periodId): array
@@ -32,7 +32,11 @@ final class NonprofitTaxAssessmentService
     public function preview(int $supplierId, int $periodId, array $assessment): array
     {
         $snapshot = $this->sources->snapshot($supplierId, $periodId);
-        return ['snapshot' => $snapshot, 'result' => $this->calculate($snapshot, $assessment),
+        $result = $this->calculate($snapshot, $assessment);
+        $interest = new J6InterestMismatch();
+        $interest->add($result['rows']);
+        return ['snapshot' => $snapshot, 'result' => $result, 'warnings' => [...$interest->warnings(),
+            ...$this->fundingCapacity->laterCorrections($supplierId, $periodId, array_column($result['funding'], 'cost_id'))],
             'previous_assessment_id' => $this->assessments->latest($supplierId, $periodId)['id'] ?? null];
     }
 
@@ -47,6 +51,9 @@ final class NonprofitTaxAssessmentService
     {
         $this->validateMutation($reason, $key, $actor);
         if (!preg_match('/^[a-f0-9]{64}$/D', $inputHash)) NonprofitTaxRules::invalid('Chybí platný otisk zkontrolovaných podkladů.');
+        // Připnutí právního profilu vzniká jen převzetím na stránkované cestě (J6LegalProfileMatch); legacy tělo ho nesmí podvrhnout,
+        // jinak by ho převod revize přenesl do hlavičky rozhodnutí jako doložený původ postavení.
+        if (array_key_exists('legal_profile', $assessment)) NonprofitTaxRules::invalid('Připnutí právního profilu nelze zadat ručně.');
         $requestHash = NonprofitTaxRules::hash(['action' => 'confirm', 'period_id' => $periodId, 'assessment' => $assessment,
             'input_hash' => $inputHash, 'reason' => $reason, 'actor' => $actor, 'expected_assessment_id' => $expectedAssessmentId]);
         return $this->periodGuard->transaction(function () use ($supplierId, $periodId, $assessment, $inputHash, $reason, $key, $actor, $requestHash, $expectedAssessmentId): array {
@@ -58,7 +65,13 @@ final class NonprofitTaxAssessmentService
             $history = $this->assessments->history($supplierId, $periodId, true);
             $previous = $history === [] ? null : $history[array_key_last($history)];
             if (($previous['id'] ?? null) !== $expectedAssessmentId) throw new NonprofitTaxAssessmentException('nonprofit_tax_assessment_changed', 'Mezitím vzniklo jiné posouzení. Je nutné zkontrolovat aktuální revizi.', 409);
-            $this->assertGiftElections($this->assessments->confirmedHistory($supplierId, true), $snapshot, $assessment);
+            $this->giftElections->assert($supplierId, $periodId, (static function () use ($snapshot, $assessment): \Generator {
+                foreach ($snapshot['sources'] as $source) {
+                    $decision = $assessment['decisions'][$source['id']];
+                    yield ['origin' => (int) $source['origin']['line_id'], 'title' => (string) ($decision['title'] ?? ''),
+                        'claim_exemption' => $decision['facts']['claim_exemption'] ?? null];
+                }
+            })(), $this->giftElections->profile(['result' => $result]));
             $this->laterFunding->assertRevisionsUnused($supplierId, $periodId, array_values(array_filter([$previous, ['result' => $result]])));
             return $this->assessments->append($supplierId, $periodId, $previous,
                 'confirmed', $reason, $key, $requestHash, $snapshot, $assessment, $result, $actor);
@@ -77,6 +90,7 @@ final class NonprofitTaxAssessmentService
                 throw new NonprofitTaxAssessmentException('nonprofit_tax_assessment_changed', 'Potvrzené posouzení se změnilo nebo již bylo odvoláno.', 409);
             }
             $this->laterFunding->assertRevisionsUnused($supplierId, $periodId, [$previous]);
+            $this->giftElections->assertWithdrawable($supplierId, $previous);
             return $this->assessments->append($supplierId, $periodId, $previous, 'withdrawn', $reason, $key, $requestHash,
                 $previous['snapshot'], $previous['assessment'], $previous['result'], $actor);
         });
@@ -84,7 +98,10 @@ final class NonprofitTaxAssessmentService
 
     private function calculate(array $snapshot, array $assessment, bool $currentRead = false): array
     {
-        if ($snapshot['findings'] !== []) throw new NonprofitTaxAssessmentException('nonprofit_tax_sources_incomplete', 'Chybí průkazné sémantické členění nebo společná alokace účetních podkladů.');
+        foreach ($snapshot['findings'] as $finding) {
+            if (str_starts_with($finding['code'], 'fund_')) throw new NonprofitTaxAssessmentException('nonprofit_tax_sources_incomplete', NonprofitTaxAssessmentException::MSG_FUND_REQUIRES_PAGED);
+        }
+        if ($snapshot['findings'] !== []) throw new NonprofitTaxAssessmentException('nonprofit_tax_sources_incomplete', NonprofitTaxAssessmentException::MSG_SOURCES_INCOMPLETE);
         $result = $this->calculator->calculate($snapshot, $assessment);
         if ($result['accounting_result_cents'] !== $snapshot['accounting_result_cents']) {
             throw new NonprofitTaxAssessmentException('nonprofit_tax_reconciliation_failed', 'Posouzení nesouhlasí s výsledkem účetního deníku.');
@@ -112,47 +129,5 @@ final class NonprofitTaxAssessmentService
     {
         NonprofitTaxRules::evidence($reason);
         if (!preg_match('/^[a-zA-Z0-9_.:-]{1,80}$/D', $key) || $actor <= 0) NonprofitTaxRules::invalid('Potvrzení vyžaduje identitu uživatele a jednoznačný klíč požadavku.');
-    }
-
-    private function assertGiftElections(array $history, array $snapshot, array $assessment): void
-    {
-        $elections = [];
-        foreach ($history as $revision) {
-            if ($revision['status'] !== 'confirmed') continue;
-            // Stránkovaná revize nemá řádky v JSON; volbu z ní přečte stejná projekce jako financování.
-            foreach ($this->funding->resultPages($revision) as $rows) {
-                foreach ($rows as $row) {
-                    if (($row['decision']['title'] ?? '') !== 'gift') continue;
-                    $origin = (int) $row['origin']['line_id'];
-                    $choice = $row['decision']['facts']['claim_exemption'];
-                    if (isset($elections[$origin]) && $elections[$origin] !== $choice) $this->giftElectionLocked();
-                    $elections[$origin] = $choice;
-                }
-            }
-        }
-        $current = [];
-        foreach ($snapshot['sources'] as $source) {
-            $decision = $assessment['decisions'][$source['id']];
-            $origin = (int) $source['origin']['line_id'];
-            if (isset($elections[$origin]) && (($decision['title'] ?? '') !== 'gift'
-                || ($decision['facts']['claim_exemption'] ?? null) !== $elections[$origin])) $this->giftElectionLocked();
-            if (($decision['title'] ?? '') !== 'gift') continue;
-            $choice = $decision['facts']['claim_exemption'];
-            if (isset($current[$origin]) && $current[$origin] !== $choice) $this->inconsistentGiftElection();
-            $current[$origin] = $choice;
-        }
-        foreach ($snapshot['sources'] as $source) {
-            if (isset($current[(int) $source['origin']['line_id']]) && $assessment['decisions'][$source['id']]['title'] !== 'gift') $this->inconsistentGiftElection();
-        }
-    }
-
-    private function giftElectionLocked(): never
-    {
-        throw new NonprofitTaxAssessmentException('nonprofit_tax_gift_election_locked', 'Potvrzenou volbu osvobození daru nelze zpětně změnit.', 409);
-    }
-
-    private function inconsistentGiftElection(): never
-    {
-        NonprofitTaxRules::invalid('Části téhož daru musí mít shodnou volbu osvobození a právní titul.');
     }
 }

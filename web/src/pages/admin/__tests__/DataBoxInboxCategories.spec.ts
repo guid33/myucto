@@ -36,7 +36,7 @@ vi.mock('vue-router', async (importOriginal) => ({
   useRouter: () => ({ replace: m.replace }),
 }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'cs' }, t: (key: string) => key }) }))
-vi.mock('@/composables/useFormat', () => ({ formatUtcDateTime: (value: string) => value }))
+vi.mock('@/composables/useFormat', () => ({ formatDateTime: (value: string) => value, formatUtcDateTime: (value: string) => value }))
 vi.mock('@/api/errors', () => ({ apiErrorMessage: (error: unknown) => String(error) }))
 vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ success: m.toastSuccess, error: m.toastError, info: vi.fn() }),
@@ -44,6 +44,7 @@ vi.mock('@/composables/useToast', () => ({
 vi.mock('@/stores/supplier', () => ({
   useSupplierStore: () => ({ currentSupplier: { company_name: 'Testovací firma' } }),
 }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => true }) }))
 
 import DataBox from '../DataBox.vue'
 
@@ -131,6 +132,21 @@ describe('DataBox — kategorie, filtry a hledání příchozích zpráv', () =>
     m.unmatchedReceipts.mockResolvedValue([])
     m.inboxStorage.mockResolvedValue({ items: [], folders: [] })
     m.browseInbox.mockResolvedValue(page())
+  })
+
+  it('nabídne u ověřeného protokolu odkaz na správný měsíc JMHZ', async () => {
+    m.browseInbox.mockResolvedValue(page([message({
+      classification: 'cssz_protocol',
+      matched_payroll_submission_id: 73,
+      matched_payroll_period_start: '2026-07-01',
+    })]))
+    const wrapper = await mountInbox()
+    const links = wrapper.findAll('[data-test="inbox-matched-jmhz"] a')
+    expect(links.length).toBeGreaterThan(0)
+    for (const link of links) {
+      expect(link.text()).toContain('databox.inbox.matchedJmhz')
+    }
+    expect(wrapper.text()).not.toContain('databox.inbox.reprocess')
   })
 
   it('převezme filtry z URL a pošle je serveru', async () => {

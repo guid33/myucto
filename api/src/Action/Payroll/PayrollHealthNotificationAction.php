@@ -8,6 +8,7 @@ use MyInvoice\Http\Json;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Payroll\PayrollModuleAccess;
 use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceOverviewException;
 use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceSubmissionService;
@@ -29,6 +30,7 @@ final class PayrollHealthNotificationAction
     public function __construct(
         private readonly HealthInsuranceSubmissionService $service,
         private readonly PayrollModuleAccess $access,
+        private readonly ActivityLogger $logger,
     ) {}
 
     /** Schopnosti agendy: schémata, kanály po pojišťovnách, katalog povinností. */
@@ -44,6 +46,47 @@ final class PayrollHealthNotificationAction
             $response,
             $this->service->capability($this->currentSupplierId($request)),
         );
+    }
+
+    /**
+     * Formát přílohy datové zprávy pro jednu pojišťovnu.
+     *
+     * @param array{insurerCode:string} $args
+     */
+    public function saveIsdsFormat(
+        Request $request,
+        Response $response,
+        array $args,
+    ): Response {
+        if (!$this->guard($request, $response, AccessLevel::WRITE, $error)) {
+            return $this->guardFailure($error);
+        }
+        $body = $request->getParsedBody();
+        $format = is_array($body) && is_string($body['format'] ?? null) ? $body['format'] : '';
+        $supplierId = $this->currentSupplierId($request);
+
+        try {
+            $result = $this->service->saveIsdsAttachmentFormat(
+                $supplierId,
+                $args['insurerCode'],
+                $format,
+                $this->userId($request),
+            );
+        } catch (HealthNotificationException $exception) {
+            return Json::error($response, $exception->errorCode, $exception->getMessage(), 422);
+        }
+        $this->logger->log(
+            'payroll_health_isds_format_changed',
+            $this->userId($request),
+            'supplier',
+            $supplierId,
+            ['insurer_code' => $args['insurerCode'], 'from' => $result['previous'], 'to' => $format],
+            null,
+            null,
+            $supplierId,
+        );
+
+        return Json::ok($response, ['channel' => $result['channel']]);
     }
 
     /** @param array{employmentId:string} $args */
@@ -105,9 +148,13 @@ final class PayrollHealthNotificationAction
 
         $query = $request->getQueryParams();
         try {
+            $environment = $query['environment'] ?? 'production';
+            if (!in_array($environment, ['production', 'test'], true)) {
+                throw new \InvalidArgumentException('Neznámé prostředí podání.');
+            }
             $result = $this->service->dutiesForPeriod(
                 $this->currentSupplierId($request),
-                'production',
+                $environment,
                 $this->period($query),
                 [
                     'insurer_code' => $this->optionalString(
@@ -120,6 +167,8 @@ final class PayrollHealthNotificationAction
                         'kind',
                         '/^[a-z_]{1,64}$/D',
                     ),
+                    'employment_id' => ($id = $this->optionalString($query, 'employment_id', '/^[1-9][0-9]{0,15}$/D')) === null ? null : (int) $id,
+                    'employee_id' => ($id = $this->optionalString($query, 'employee_id', '/^[1-9][0-9]{0,15}$/D')) === null ? null : (int) $id,
                     'reported' => $this->optionalBool($query, 'reported'),
                     'undocumented_code_only' => $this->optionalBool(
                         $query,
@@ -319,6 +368,8 @@ final class PayrollHealthNotificationAction
                 $this->userId($request),
                 // Opravné HOZ (řádek X + P) jen na výslovné potvrzení účetní.
                 ($body['correction'] ?? false) === true,
+                $this->selectedDutyIds($body),
+                ($body['confirm_address_review'] ?? false) === true,
             );
         } catch (HealthNotificationException $exception) {
             return Json::error(
@@ -350,10 +401,17 @@ final class PayrollHealthNotificationAction
         }
 
         try {
+            $query = $request->getQueryParams();
+            $environment = $query['environment'] ?? 'production';
+            if (!in_array($environment, ['production', 'test'], true)) {
+                throw new \InvalidArgumentException('Neznámé prostředí podání.');
+            }
             $artifact = $this->service->bulkNotificationDownload(
                 $this->currentSupplierId($request),
                 (string) ($args['period'] ?? ''),
                 (string) ($args['insurerCode'] ?? ''),
+                $this->selectedDutyIds($query),
+                $environment,
             );
         } catch (HealthNotificationException $exception) {
             return Json::error(
@@ -385,6 +443,24 @@ final class PayrollHealthNotificationAction
             ->withHeader('Pragma', 'no-cache')
             ->withHeader('Content-Length', (string) strlen($bytes))
             ->withHeader('Content-SHA256', $artifact['sha256']);
+    }
+
+    /** @return list<string>|null */
+    private function selectedDutyIds(array $parameters): ?array
+    {
+        if (!array_key_exists('duty_ids', $parameters)) {
+            return null;
+        }
+        $ids = $parameters['duty_ids'];
+        if (!is_array($ids) || !array_is_list($ids) || count($ids) > 1000) {
+            throw new \InvalidArgumentException('Výběr událostí musí být seznam nejvýše 1 000 položek.');
+        }
+        foreach ($ids as $id) {
+            if (!is_string($id) || preg_match('/^payroll_health_notification:[1-9][0-9]{0,18}:[a-z_]{1,64}:\d{4}-\d{2}-\d{2}(?::outgoing)?$/D', $id) !== 1) {
+                throw new \InvalidArgumentException('Výběr obsahuje neplatný identifikátor události.');
+            }
+        }
+        return array_values(array_unique($ids));
     }
 
     /** @param array<string,mixed> $query */
@@ -475,7 +551,7 @@ final class PayrollHealthNotificationAction
         AccessLevel $minimum,
         ?Response &$error,
     ): bool {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             $error = Json::sessionRequired($response);
 
             return false;

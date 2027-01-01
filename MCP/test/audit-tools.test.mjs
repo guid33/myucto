@@ -53,6 +53,9 @@ const routes = [
   ['accounting_closing_status', { period_id: 5 }, '/accounting/periods/5/closing'],
   ['accounting_monthly_check', { period_id: 5 }, '/accounting/periods/5/monthly-check'],
   ['list_assets', {}, '/accounting/assets'],
+  ['list_accrual_items', {}, '/accounting/accruals'],
+  ['get_accrual_item', { id: 7 }, '/accounting/accruals/7'],
+  ['accrual_reconciliation', {}, '/accounting/accruals/reconciliation'],
   ['get_asset', { id: 9 }, '/accounting/assets/9'],
   ['asset_depreciation_plan', { id: 9 }, '/accounting/assets/9/depreciation-plan'],
   ['list_cash_registers', {}, '/accounting/cash-registers'],
@@ -70,7 +73,9 @@ const routes = [
   ['get_document_request', { id: 9 }, '/document-requests/9'],
   ['catalog_changes', {}, '/catalog/changes'],
   ['stock_sales_report', {}, '/stock/reports/sales'],
+  ['recycling_fee_summary', { date_from: '2026-01-01' }, '/invoices/recycling-fees'],
   ['intrastat_preview', { period: '2026-09', direction: 'arrival' }, '/stock/intrastat/preview', 'POST_READ'],
+  ['intrastat_threshold', { year: 2027 }, '/stock/intrastat/threshold'],
 ];
 
 test('nový katalog je pouze čtecí, uzavřený a má unikátní názvy', () => {

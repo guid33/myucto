@@ -13,6 +13,7 @@ use MyInvoice\Repository\Payroll\PayrollEmploymentTerminationRepository;
 use MyInvoice\Repository\Payroll\PayrollInputRepository;
 use MyInvoice\Repository\Payroll\PayrollLeaveRepository;
 use MyInvoice\Service\Payroll\Absence\LeaveCompensationCalculator;
+use MyInvoice\Service\Payroll\PayrollHourlyAverageFloorResolver;
 use MyInvoice\Service\Payroll\Calculation\PayrollWageRoundingPolicy;
 use MyInvoice\Service\Payroll\Document\AverageEarningsMonthlyConverter;
 use MyInvoice\Service\Payroll\Document\EmploymentExitReadinessException;
@@ -182,6 +183,8 @@ final class PayrollEmploymentTerminationService
                 'monthly_gross_minor' => $average['monthly_gross'],
                 'monthly_net_minor' => $average['monthly_net'],
             ],
+            'enforcement_cases' => $this->terminations
+                ->activeDeductions($supplierId, (int) $employment['employee_id'])['enforcement_cases'],
             'leave_settlement' => $leave,
             'severance' => $severance,
             'death' => $death,
@@ -340,6 +343,7 @@ final class PayrollEmploymentTerminationService
                 'amount_minor' => $plan['amount_minor'],
                 'rounding' => 'ceil-to-czk-on-total',
                 'entitlement_basis' => $kind === 'payout' ? 'zp-222-2+222-3' : 'zp-147-1-e',
+                ...(isset($average['hourly_average_floor']) ? ['hourly_average_floor' => [$average['hourly_average_floor']], 'hourly_average_segments' => [['local_date' => $employment['end_date'], 'eligible_minutes' => $minutes]]] : []),
             ]);
             $this->inputs->createApproved($supplierId, [
                 'employee_id' => $employment['employee_id'],
@@ -488,16 +492,16 @@ final class PayrollEmploymentTerminationService
             if ($plan['state'] !== 'ready' || $plan['kind'] !== 'severance') {
                 throw new \DomainException(
                     $plan['kind'] === 'work_injury_compensation'
-                        ? 'Jednorázovou náhradu podle § 271ca ZP založte tlačítkem Založit náhradu —'
+                        ? 'Jednorázovou náhradu podle § 271ca ZP založte tlačítkem Založit náhradu;'
                             . ' aplikace se zeptá, kdo ji vyplácí a kdy.'
-                        : 'Odstupné teď založit nelze — nejdřív odstraňte překážky uvedené u návrhu.',
+                        : 'Odstupné teď založit nelze; nejdřív odstraňte překážky uvedené u návrhu.',
                 );
             }
             $this->components->ensureDefaults($supplierId);
             $period = substr((string) $employment['end_date'], 0, 7) . '-01';
             $componentId = $this->terminations->componentId($supplierId, self::SEVERANCE_COMPONENT, $period)
                 ?? throw new \DomainException('Chybí účinná mzdová složka ODSTUPNE.');
-            $this->inputs->createApproved($supplierId, [
+            $createdInput = $this->inputs->createApproved($supplierId, [
                 'employee_id' => $employment['employee_id'],
                 'employment_id' => $employmentId,
                 'component_id' => $componentId,
@@ -507,7 +511,8 @@ final class PayrollEmploymentTerminationService
                 'quantity_milliunits' => ($garnishmentMultiple ?? (int) $plan['multiple']) * 1000,
                 'source_kind' => 'manual',
                 'external_id' => self::severanceExternalId($employmentId),
-            ], $userId);
+            ], $userId, false, false, true);
+            $this->writeFloorProof($supplierId, $employment, $createdInput, $average, $plan);
 
             return $this->overview($supplierId, $employmentId);
         });
@@ -570,14 +575,14 @@ final class PayrollEmploymentTerminationService
             }
             if ($plan['state'] !== 'ready') {
                 throw new \DomainException(
-                    'Náhradu teď založit nelze — nejdřív odstraňte překážky uvedené u návrhu'
+                    'Náhradu teď založit nelze; nejdřív odstraňte překážky uvedené u návrhu'
                     . ' (typicky chybějící průměrný výdělek).',
                 );
             }
             $endDate = (string) $employment['end_date'];
             if ($paidOn < $endDate) {
                 throw new \InvalidArgumentException(
-                    'Náhrada vzniká skončením pracovního poměru — den výplaty nemůže'
+                    'Náhrada vzniká skončením pracovního poměru; den výplaty nemůže'
                     . ' předcházet dni skončení (§ 271ca odst. 2 ZP).',
                 );
             }
@@ -602,7 +607,7 @@ final class PayrollEmploymentTerminationService
                 $this->components->ensureDefaults($supplierId);
                 $componentId = $this->terminations->componentId($supplierId, self::WORK_INJURY_COMPONENT, $period)
                     ?? throw new \DomainException('Chybí účinná mzdová složka NAHRADA_271CA.');
-                $this->inputs->createApproved($supplierId, [
+                $createdInput = $this->inputs->createApproved($supplierId, [
                     'employee_id' => $employment['employee_id'],
                     'employment_id' => $employmentId,
                     'component_id' => $componentId,
@@ -612,7 +617,8 @@ final class PayrollEmploymentTerminationService
                     'quantity_milliunits' => (int) $plan['multiple'] * 1000,
                     'source_kind' => 'manual',
                     'external_id' => self::workInjuryExternalId($employmentId),
-                ], $userId);
+                ], $userId, false, false, true);
+                $this->writeFloorProof($supplierId, $employment, $createdInput, $average, $plan);
             }
             $this->terminations->saveWorkInjuryCompensation(
                 $supplierId,
@@ -736,6 +742,13 @@ final class PayrollEmploymentTerminationService
             $result['issues'] = $issues;
 
             return $result;
+        }
+        $through = $this->terminations->automaticEntitlementThrough($supplierId, $employmentId, $year);
+        if ($through !== null && $through < (string) $employment['end_date']) {
+            $issues[] = self::issue('leave_entitlement_stale', 'warning', [
+                'through' => $through,
+                'end' => (string) $employment['end_date'],
+            ]);
         }
         $previous = $this->leave->balance($supplierId, $employmentId, $year - 1);
         if ($previous > 0 && !$this->hasCarryover($supplierId, $employmentId, $year)) {
@@ -1070,6 +1083,17 @@ final class PayrollEmploymentTerminationService
         ];
     }
 
+    /** @param array<string,mixed> $employment @param array<string,mixed> $input @param array<string,mixed> $average @param array<string,mixed> $plan */
+    private function writeFloorProof(int $supplierId, array $employment, array $input, array $average, array $plan): void
+    {
+        if (!isset($average['hourly_average_floor'])) return;
+        $snapshot = CanonicalJson::encode(['kind' => 'termination_hourly_average.v1', 'end_date' => $employment['end_date'],
+            'hourly_average_floor' => $average['hourly_average_floor'], 'average_snapshot_id' => $average['snapshot']['id'],
+            'monthly_average_minor' => $average['monthly_gross'], 'amount_minor' => $plan['amount_minor'], 'multiple' => $plan['multiple']]);
+        $this->db->pdo()->prepare('INSERT INTO payroll_termination_floor_proofs (supplier_id, employment_id, input_id, period_start, source_snapshot_json, source_snapshot_hash) VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$supplierId, $employment['id'], $input['id'], $input['period_start'], $snapshot, hash('sha256', $snapshot, true)]);
+    }
+
     /**
      * @param array<string,mixed> $employment
      * @return array{year:int,quarter:int,snapshot:?array<string,mixed>,monthly_gross:?int,monthly_net:?int,error:?string,net_error?:string}
@@ -1089,6 +1113,22 @@ final class PayrollEmploymentTerminationService
             'error' => null,
         ];
         if ($snapshot === null) {
+            return $result;
+        }
+        try {
+            $raw = $snapshot['average_hourly_minor'] ?? null;
+            if (is_int($raw) && $raw > 0) {
+                $intervals = (new PayrollHourlyAverageFloorResolver($this->db))->forMany($supplierId, [(int) $employment['id']], $end, $end, $lockTerms)[(int) $employment['id']] ?? [];
+                $applied = PayrollHourlyAverageFloorResolver::apply($intervals, $end, $raw);
+                if ($applied['hourly_proof'] !== null) {
+                    $snapshot['average_hourly_minor'] = $applied['hourly_minor'];
+                    $result['snapshot'] = $snapshot;
+                    $result['hourly_average_floor'] = $applied['hourly_proof'];
+                }
+            }
+        } catch (\InvalidArgumentException $e) {
+            $result['snapshot']['support_status'] = 'unsupported';
+            $result['error'] = $e->getMessage();
             return $result;
         }
         try {
@@ -1173,8 +1213,8 @@ final class PayrollEmploymentTerminationService
         return match ($plan['state']) {
             'nothing' => 'Zůstatek dovolené k datu skončení je nulový, není co proplatit ani srazit.',
             'not_recoverable' => 'Náhradu za přečerpanou dovolenou po úmrtí zaměstnance srazit nelze'
-                . ' (§ 328 odst. 2 ZP — peněžitá práva zaměstnavatele smrtí zanikají).',
-            default => 'Vyrovnání dovolené teď založit nelze — nejdřív odstraňte překážky uvedené u dovolené.',
+                . ' (§ 328 odst. 2 ZP; peněžitá práva zaměstnavatele smrtí zanikají).',
+            default => 'Vyrovnání dovolené teď založit nelze; nejdřív odstraňte překážky uvedené u dovolené.',
         };
     }
 

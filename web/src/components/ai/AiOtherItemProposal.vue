@@ -1,92 +1,63 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { aiErrorMessage, type AiOtherItem } from '@/api/aiAssistant'
 import { otherItemsApi } from '@/api/otherItems'
 import { otherItemPlansApi } from '@/api/otherItemPlans'
-import { documentsApi } from '@/api/documents'
-import { aiErrorMessage, type AiOtherItem } from '@/api/aiAssistant'
+import { useAiProposal, type AiProposalProps } from './useAiProposal'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
-import { useDemoMode } from '@/composables/useDemoMode'
 import { formatDate, formatMoney } from '@/composables/useFormat'
 import { ICONS, btnFilled, btnOutline, disabledTitle, BTN_DISABLED_NOTE } from '@/components/ui/buttonStyles'
 
-/**
- * Návrh ostatní pohledávky / závazku od AI. Zakládá se existující cestou
- * (POST /accounting/other-items) jako KONCEPT — nic se tím nezaúčtuje.
- */
-const props = withDefaults(defineProps<{
+const props = defineProps<AiProposalProps & {
   item: AiOtherItem
   linkDocumentIds?: number[]
-  /** Návrh už byl použit dřív (historie konverzace) — id vzniklého záznamu. */
-  appliedId?: number | null
-}>(), { linkDocumentIds: () => [], appliedId: null })
+}>()
 
 const emit = defineEmits<{ created: [itemId: number] }>()
 
 const { t } = useI18n()
 const auth = useAuthStore()
 const toast = useToast()
-const { blockDemoMutation } = useDemoMode()
-
-const creating = ref(false)
-const createdId = ref<number | null>(props.appliedId ?? null)
-watch(() => props.appliedId, v => { if (v) createdId.value = v })
+const { apply, busy: creating, canRetryAttachments, retryAttachments, targetId: createdId, unavailable } =
+  useAiProposal(props, 'other_item', id => emit('created', id), async () => {
+    const it = props.item
+    const created = await otherItemsApi.create({
+      side: it.side, kind: it.kind, title: it.title, partner_id: it.partner_id, partner_name: it.partner_name,
+      issued_on: it.issued_on, accounting_on: it.issued_on, due_on: it.due_on, currency: it.currency || 'CZK',
+      exchange_rate: it.exchange_rate ?? null, amount: Number(it.amount), variable_symbol: it.variable_symbol,
+      account_code: it.account_code, counter_account_code: it.counter_account_code, note: it.note,
+    })
+    const id = Number(created.id)
+    if (it.installments_valid && installments.value.length >= 2) {
+      try {
+        await otherItemPlansApi.setInstallments(id, installments.value)
+      } catch (e) {
+        toast.warning(aiErrorMessage(e, t('accounting.ai_assistant.other_item.installments_failed')))
+      }
+    }
+    return id
+  })
 
 const unknown = computed(() => props.item.unknown_accounts ?? [])
 const installments = computed(() => props.item.installments ?? [])
 const installmentsSum = computed(() => installments.value.reduce((s, i) => s + Number(i.amount || 0), 0))
+const installmentParts = ['principal', 'interest', 'fee'] as const
+const splitInstallments = computed(() => installments.value.some(row => row.principal_amount != null))
 const kindLabel = computed(() => {
   const key = `other_items.kind_by_side.${props.item.side}.${props.item.kind}`
   const v = t(key)
   return v === key ? props.item.kind : v
 })
 
-const blockReason = computed<string | null>(() =>
-  auth.canWrite('other_items') ? null : t('accounting.ai_assistant.other_item.no_permission'))
+const blockReason = computed(() => unavailable.value
+  ?? (auth.canWrite('other_items') ? null : t('accounting.ai_assistant.other_item.no_permission')))
 
-async function create() {
-  if (blockReason.value || creating.value || createdId.value) return
-  if (blockDemoMutation()) return
-  if (!window.confirm(t('accounting.ai_assistant.other_item.confirm'))) return
-  creating.value = true
-  try {
-    const it = props.item
-    const created = await otherItemsApi.create({
-      side: it.side,
-      kind: it.kind,
-      title: it.title,
-      partner_id: it.partner_id,
-      partner_name: it.partner_name,
-      issued_on: it.issued_on,
-      accounting_on: it.issued_on,
-      due_on: it.due_on,
-      currency: it.currency || 'CZK',
-      exchange_rate: null,
-      amount: Number(it.amount),
-      variable_symbol: it.variable_symbol,
-      account_code: it.account_code,
-      counter_account_code: it.counter_account_code,
-      note: it.note,
-    })
-    const newId = Number(created.id)
-    createdId.value = newId
-    if (installments.value.length >= 2 && it.installments_valid) {
-      try {
-        await otherItemPlansApi.setInstallments(newId, installments.value.map(i => ({ due_on: i.due_on, amount: Number(i.amount) })))
-      } catch (e) {
-        toast.warning(aiErrorMessage(e, t('accounting.ai_assistant.other_item.installments_failed')))
-      }
-    }
-    const links = await Promise.allSettled(props.linkDocumentIds.map(id => documentsApi.addLink(id, 'other_item', newId)))
-    if (links.some(r => r.status === 'rejected')) toast.warning(t('accounting.ai_assistant.other_item.link_failed'))
-    toast.success(t('accounting.ai_assistant.other_item.created', { id: newId }))
-    emit('created', newId)
-  } catch (e) {
-    toast.error(aiErrorMessage(e, t('common.error')))
-  } finally {
-    creating.value = false
-  }
+function create() {
+  if (blockReason.value) return
+  return apply('draft', t('accounting.ai_assistant.other_item.confirm'),
+    result => t('accounting.ai_assistant.other_item.created', { id: result.target_id }))
 }
 </script>
 
@@ -114,6 +85,16 @@ async function create() {
         <dt class="text-neutral-400 text-xs">{{ t('accounting.ai_assistant.other_item.due_on') }}</dt>
         <dd class="text-neutral-800">{{ formatDate(item.due_on) }}</dd>
       </div>
+      <template v-if="item.currency === 'EUR'">
+        <div>
+          <dt class="text-neutral-400 text-xs">{{ t('other_items.exchange_rate') }}</dt>
+          <dd class="text-neutral-800">{{ item.exchange_rate ?? '—' }}</dd>
+        </div>
+        <div>
+          <dt class="text-neutral-400 text-xs">{{ t('other_items.amount_czk') }}</dt>
+          <dd class="text-neutral-800">{{ item.amount_czk == null ? '—' : formatMoney(item.amount_czk, 'CZK') }}</dd>
+        </div>
+      </template>
       <div class="sm:col-span-2">
         <dt class="text-neutral-400 text-xs">{{ t('accounting.ai_assistant.other_item.accounts') }}</dt>
         <dd class="text-neutral-800 break-words">
@@ -140,6 +121,9 @@ async function create() {
           <tr>
             <th class="px-3 py-1.5 text-left font-medium w-12">{{ t('accounting.ai_assistant.other_item.installment_no') }}</th>
             <th class="px-3 py-1.5 text-left font-medium">{{ t('accounting.ai_assistant.other_item.installment_due') }}</th>
+            <template v-if="splitInstallments">
+              <th v-for="part in installmentParts" :key="part" class="px-3 py-1.5 text-right font-medium">{{ t(`other_items.loan_plan.${part}`) }}</th>
+            </template>
             <th class="px-3 py-1.5 text-right font-medium">{{ t('accounting.ai_assistant.other_item.installment_amount') }}</th>
           </tr>
         </thead>
@@ -147,20 +131,25 @@ async function create() {
           <tr v-for="(ins, i) in installments" :key="i" class="border-t border-neutral-100">
             <td class="px-3 py-1 text-neutral-500 tabular-nums">{{ i + 1 }}.</td>
             <td class="px-3 py-1 whitespace-nowrap">{{ formatDate(ins.due_on) }}</td>
+            <template v-if="splitInstallments">
+              <td v-for="part in installmentParts" :key="part" class="px-3 py-1 text-right tabular-nums whitespace-nowrap">
+                {{ ins[`${part}_amount`] == null ? '—' : formatMoney(ins[`${part}_amount`]!, item.currency || 'CZK') }}
+              </td>
+            </template>
             <td class="px-3 py-1 text-right tabular-nums whitespace-nowrap">{{ formatMoney(ins.amount, item.currency || 'CZK') }}</td>
           </tr>
         </tbody>
         <tfoot>
           <tr class="border-t border-neutral-200 font-medium">
-            <td class="px-3 py-1.5 text-neutral-500" colspan="2">{{ t('accounting.ai_assistant.other_item.installments_sum') }}</td>
+            <td class="px-3 py-1.5 text-neutral-500" :colspan="splitInstallments ? 5 : 2">{{ t('accounting.ai_assistant.other_item.installments_sum') }}</td>
             <td class="px-3 py-1.5 text-right tabular-nums whitespace-nowrap">{{ formatMoney(installmentsSum, item.currency || 'CZK') }}</td>
           </tr>
         </tfoot>
       </table>
     </div>
 
-    <div v-if="(installments.length && !item.installments_valid) || unknown.length" class="px-3 py-2 space-y-1 border-t border-neutral-100">
-      <p v-if="installments.length && !item.installments_valid" class="text-xs text-warning-700">{{ t('accounting.ai_assistant.other_item.installments_invalid') }}</p>
+    <div v-if="!item.installments_valid || unknown.length" class="px-3 py-2 space-y-1 border-t border-neutral-100">
+      <p v-if="!item.installments_valid" class="text-xs text-warning-700">{{ t('accounting.ai_assistant.other_item.installments_invalid') }}</p>
       <p v-if="unknown.length" class="text-xs text-danger-600">{{ t('accounting.ai_assistant.proposal.unknown_accounts', { codes: unknown.join(', ') }) }}</p>
     </div>
 
@@ -175,6 +164,10 @@ async function create() {
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye" /></svg>
             {{ t('accounting.ai_assistant.other_item.open') }}
           </RouterLink>
+          <button v-if="canRetryAttachments" type="button" :class="btnOutline('primary')" :disabled="creating" @click="retryAttachments">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.upload" /></svg>
+            {{ t('accounting.ai_assistant.apply.retry_attachments') }}
+          </button>
         </template>
         <button v-else type="button" :class="btnFilled('primary')" :disabled="!!blockReason || creating"
           :title="disabledTitle(!!blockReason, blockReason)" data-test="ai-other-item-create" @click="create">

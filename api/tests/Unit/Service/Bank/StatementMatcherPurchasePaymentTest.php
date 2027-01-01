@@ -35,12 +35,14 @@ final class StatementMatcherPurchasePaymentTest extends TestCase
                 rounding REAL DEFAULT 0, exchange_rate REAL, status TEXT DEFAULT 'received',
                 document_kind TEXT DEFAULT 'invoice', paid_at TEXT);
             CREATE TABLE bank_transactions (id INTEGER PRIMARY KEY, statement_id INTEGER DEFAULT 1, currency TEXT, amount REAL, card_last4 TEXT,
+                original_amount REAL, original_currency TEXT,
                 match_status TEXT DEFAULT 'unmatched', matched_at TEXT);
             INSERT INTO bank_transactions (id) VALUES (1);
-            CREATE TABLE bank_statements (id INTEGER PRIMARY KEY, currency TEXT DEFAULT 'CZK');
+            CREATE TABLE bank_statements (id INTEGER PRIMARY KEY, supplier_id INTEGER, currency TEXT DEFAULT 'CZK');
+            CREATE TABLE journal_entries (id INTEGER PRIMARY KEY, supplier_id INTEGER, source_type TEXT, source_id INTEGER, posted_at TEXT, reversed_by INTEGER); CREATE TABLE journal_entry_lines (id INTEGER PRIMARY KEY, entry_id INTEGER, supplier_id INTEGER, side TEXT, signed_amount REAL);
             INSERT INTO bank_statements (id) VALUES (1);
             CREATE TABLE cash_documents (id INTEGER PRIMARY KEY, supplier_id INTEGER, purchase_invoice_id INTEGER,
-                doc_type TEXT, status TEXT, total_amount REAL, currency_code TEXT DEFAULT 'CZK', amount_foreign REAL);
+                doc_type TEXT, status TEXT, total_amount REAL, currency_code TEXT DEFAULT 'CZK', amount_foreign REAL, settled_document_amount REAL);
             CREATE TABLE other_item_allocations (bank_transaction_id INTEGER);
             CREATE TABLE bank_transfer_matches (out_transaction_id INTEGER, in_transaction_id INTEGER);
             CREATE TABLE payment_matches (id INTEGER PRIMARY KEY, invoice_id INTEGER, supplier_id INTEGER, bank_transaction_id INTEGER,

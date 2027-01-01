@@ -8,6 +8,7 @@ import { apiErrorMessage } from '@/api/errors'
 import { useToast } from '@/composables/useToast'
 import { formatDate } from '@/composables/useFormat'
 import { ICONS, btnFilled } from '@/components/ui/buttonStyles'
+import { fiscalPeriodLabel } from '@/utils/accountingPeriod'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -24,7 +25,7 @@ const periodId = Number(route.params.id)
 const ALL_PARTS: ClosingPackagePart[] = [
   'balance_sheet', 'income_statement', 'statement_notes',
   'cash_flow', 'equity_changes',
-  'general_ledger', 'trial_balance', 'journal', 'balance_inventory',
+  'general_ledger', 'trial_balance', 'journal', 'balance_inventory', 'open_items',
   'dph_book', 'income_tax', 'income_tax_report', 'income_tax_advances',
   'asset_inventory', 'saldo_over_1y', 'accruals',
 ]
@@ -184,7 +185,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
         <h1 class="text-2xl font-semibold">{{ t('accounting.closing_package.title') }}</h1>
         <p class="text-sm text-neutral-500 mt-0.5">{{ t('accounting.closing_package.subtitle') }}</p>
         <p v-if="state" class="text-sm text-neutral-600 mt-1">
-          {{ state.period.fiscal_year }} · {{ formatDate(state.period.starts_on) }} – {{ formatDate(state.period.ends_on) }}
+          {{ fiscalPeriodLabel(state.period.fiscal_year) }} · {{ formatDate(state.period.starts_on) }} – {{ formatDate(state.period.ends_on) }}
         </p>
       </div>
       <RouterLink :to="{ name: 'accounting-period-closing', params: { id: periodId } }" class="text-sm text-neutral-500 hover:text-neutral-700">

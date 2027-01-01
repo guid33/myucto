@@ -4,9 +4,14 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Migration\Abra;
 
+use MyInvoice\Service\Migration\Shared\BankSymbols;
+
 /** Bankovní a pokladní pohyby a vazby úhrad z Flexi. */
 final class AbraPaymentMapper
 {
+    /** Šířka `bank_transactions.variable_symbol` (db/schema.snapshot.json); delší symbol se nezkracuje, zahodí se. */
+    private const BANK_VARIABLE_SYMBOL_LENGTH = 20;
+
     /** @param list<array<string,mixed>> $rows @return array<string,array<string,string>> */
     public static function bankAccountLookup(array $rows): array
     {
@@ -60,6 +65,32 @@ final class AbraPaymentMapper
         return $lookup;
     }
 
+    /**
+     * Účet protistrany z `buc`, jinak IBAN. `protiUcet` je ve Flexi protiúčet kontace (např. 321000),
+     * ne bankovní účet. Maskované číslo karty účtem není.
+     */
+    public static function counterpartyAccount(array $row): string
+    {
+        $number = trim((string) ($row['buc'] ?? ''));
+        if (preg_match('~^([0-9]{1,6}-)?[0-9]{1,10}(?:/[0-9]{4})?$~D', $number) === 1) {
+            return (string) preg_replace('~/[0-9]{4}$~D', '', $number);
+        }
+        $iban = strtoupper((string) preg_replace('/\s+/', '', (string) ($row['iban'] ?? '')));
+        return preg_match('/^[A-Z]{2}[0-9]{2}[0-9A-Z]{11,30}$/D', $iban) === 1 ? mb_substr($iban, 0, 40) : '';
+    }
+
+    public static function counterpartyBank(array $row): string
+    {
+        if (self::counterpartyAccount($row) === '') return '';
+        $number = trim((string) ($row['buc'] ?? ''));
+        if (preg_match('~/([0-9]{4})$~D', $number, $parts) === 1) return $parts[1];
+        $code = AbraSource::reference($row['smerKod'] ?? null);
+        if (preg_match('/^[0-9]{4}$/D', $code) === 1) return $code;
+        $iban = strtoupper((string) preg_replace('/\s+/', '', (string) ($row['iban'] ?? '')));
+        return preg_match('/^CZ[0-9]{2}([0-9]{4})[0-9]{16}$/D', $iban, $parts) === 1 && !str_starts_with(self::counterpartyAccount($row), 'CZ')
+            ? $parts[1] : '';
+    }
+
     /** @return array<string,mixed> */
     public function mapMovement(array $row, string $evidence, array $bankAccounts = []): array
     {
@@ -86,7 +117,10 @@ final class AbraPaymentMapper
         $accountNumber = $bankAccount['number'] ?? trim((string) ($row['bankaUcet'] ?? $row['cisUctu'] ?? $bankRelation['buc'] ?? ''));
         $blockers = [];
         $warnings = [];
-        if ($key === '' || $date === null || $amount === null || abs($amount) < 0.005) {
+        // Nulový pohyb (účetní ve Flexi duplicitní nebo chybný pohyb vynulovala místo smazání)
+        // nemá co převést; převod ho vynechá a uvede v protokolu.
+        $zeroAmount = $amount !== null && abs($amount) < 0.005;
+        if ($key === '' || $date === null || $amount === null) {
             $blockers[] = 'payment_movement_invalid';
         }
         if ($currency === '' || ($kind === 'cash' && $currency !== 'CZK')) {
@@ -118,6 +152,7 @@ final class AbraPaymentMapper
             'source_key' => $key,
             'source_hash' => AbraSource::movementHash($row),
             'storno' => AbraSource::bool($row['storno'] ?? null) === true,
+            'zero_amount' => $zeroAmount,
             'year' => $date !== null ? (int) substr($date, 0, 4) : 0,
             'date' => $date,
             'amount' => $amount !== null ? round($amount, 2) : 0.0,
@@ -137,11 +172,11 @@ final class AbraPaymentMapper
             'accounting_code' => $bankAccount['accounting_code'] ?? '',
             'posted' => AbraSource::bool($row['zuctovano'] ?? null),
             'document_no' => mb_substr(trim((string) ($row['kod'] ?? $row['vypisCisDokl'] ?? $key)), 0, 50),
-            'variable_symbol' => mb_substr(preg_replace('/\D+/', '', (string) ($row['varSym'] ?? '')) ?: '', 0, 20),
+            'variable_symbol' => BankSymbols::digitsSymbol((string) ($row['varSym'] ?? ''), self::BANK_VARIABLE_SYMBOL_LENGTH) ?? '',
             'constant_symbol' => mb_substr(preg_replace('/\D+/', '', (string) ($row['konSym'] ?? '')) ?: '', 0, 10),
             'specific_symbol' => mb_substr(preg_replace('/\D+/', '', (string) ($row['specSym'] ?? '')) ?: '', 0, 20),
-            'counterparty_account' => mb_substr(trim((string) ($row['protiUcet'] ?? $row['ucetProti'] ?? '')), 0, 40),
-            'counterparty_bank' => mb_substr(trim((string) ($row['protiKodBanky'] ?? '')), 0, 4),
+            'counterparty_account' => self::counterpartyAccount($row),
+            'counterparty_bank' => self::counterpartyBank($row),
             'counterparty_name' => mb_substr(trim((string) ($row['nazFirmy'] ?? $row['firmaNazev'] ?? '')), 0, 190),
             'description' => mb_substr(trim((string) ($row['popis'] ?? $row['poznam'] ?? 'Pohyb ABRA Flexi')), 0, 255),
             'blockers' => array_values(array_unique($blockers)),

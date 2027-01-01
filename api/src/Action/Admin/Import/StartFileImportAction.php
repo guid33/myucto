@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\Admin\Import;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Infrastructure\Config\RuntimePaths;
@@ -17,13 +16,14 @@ use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\BackgroundProcess;
 use MyInvoice\Service\Import\FileImportJobService;
+use MyInvoice\Service\Import\IssuedImportMode;
 use MyInvoice\Service\IpMatcher;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use Psr\Http\Message\UploadedFileInterface;
 
 /**
- * POST /api/admin/import/start?kind=auto|issued|purchase[&stage=1][&upload=<token>]
+ * POST /api/admin/import/start?kind=auto|issued|purchase[&mode=auto|strict][&stage=1][&upload=<token>]
  *   multipart/form-data: files[]
  *
  * Totéž co synchronní {@see \MyInvoice\Action\Admin\ImportAction}, ale na pozadí:
@@ -139,6 +139,10 @@ final class StartFileImportAction
             if (!in_array($kind, ['auto', 'issued', 'purchase'], true)) {
                 return Json::error($response, 'invalid_kind', "Neznámý kind '{$kind}', použij auto|issued|purchase.", 400);
             }
+            $mode = (string) ($query['mode'] ?? IssuedImportMode::AUTO);
+            if (!IssuedImportMode::isValid($mode)) {
+                return Json::error($response, 'invalid_mode', "Neznámý režim '{$mode}', použij auto|strict.", 400);
+            }
             if ($uploads === []) {
                 return Json::error($response, 'no_files', 'Nahrajte alespoň jeden soubor.', 400);
             }
@@ -162,6 +166,7 @@ final class StartFileImportAction
                 'user_id' => $userId,
                 'kind' => $kind,
                 'purchase_status' => ((string) ($query['purchase_status'] ?? 'received')) === 'draft' ? 'draft' : 'received',
+                'mode' => $mode,
                 'bytes' => 0,
                 'files' => [],
             ];
@@ -222,9 +227,11 @@ final class StartFileImportAction
 
         $kind = (string) $manifest['kind'];
         $purchaseStatus = (string) $manifest['purchase_status'];
+        $mode = IssuedImportMode::normalize($manifest['mode'] ?? null);
         $params = [
             'kind' => $kind,
             'purchase_status' => $purchaseStatus,
+            'mode' => $mode,
             'staging_dir' => $dir,
             'files' => $manifest['files'],
         ];
@@ -240,16 +247,14 @@ final class StartFileImportAction
                 'Chybí databázová migrace pro import na pozadí — spusťte `php api/bin/migrate.php`.', 500);
         }
 
-        BackgroundProcess::spawnPhp(
-            Bootstrap::rootDir() . '/api/bin/import-worker.php',
-            ['--job-id=' . $jobId],
-            RuntimePaths::log('import-worker.log'),
-            Bootstrap::rootDir(),
-        );
+        if (($failure = BackgroundProcess::startImportWorker($this->jobs, $jobId)) !== null) {
+            $this->purge($dir);
+            return $failure->respond($response);
+        }
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('import.file_started', $userId, 'import_job', $jobId,
-            ['files' => count($manifest['files']), 'kind' => $kind, 'purchase_status' => $purchaseStatus],
+            ['files' => count($manifest['files']), 'kind' => $kind, 'purchase_status' => $purchaseStatus, 'mode' => $mode],
             $ip, $request->getHeaderLine('User-Agent'));
 
         return Json::ok($response, [
@@ -273,7 +278,7 @@ final class StartFileImportAction
         return null;
     }
 
-    /** @return array{user_id:int,kind:string,purchase_status:string,bytes:int,files:array<int,array{name:string}>}|null */
+    /** @return array{user_id:int,kind:string,purchase_status:string,mode?:string,bytes:int,files:array<int,array{name:string}>}|null */
     private function readManifest(string $dir): ?array
     {
         $raw = @file_get_contents($dir . '/' . self::MANIFEST);

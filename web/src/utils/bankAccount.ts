@@ -39,3 +39,37 @@ export function formatAccountNumber(
   const code = inlineBank || (bankCode != null ? String(bankCode).trim() : '')
   return code !== '' ? `${num} / ${code}` : num
 }
+
+/**
+ * Tvar účtu protistrany před odesláním: český účet `[předčíslí-]číslo/kód banky`
+ * nebo IBAN (mezery se ignorují). Modulo 11 a kontrolní číslice IBANu ověří server.
+ */
+export function isCounterpartyAccountFormat(value: string): boolean {
+  const compact = value.replace(/\s+/g, '').toUpperCase()
+  return /^(\d{1,6}-)?\d{1,16}\/\d{4}$/.test(compact) || /^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(compact)
+}
+
+/** Uložený účet (`předčíslí-číslo` + kód banky, nebo IBAN) jako jeden vstup `číslo/kód`. */
+export function joinAccountBankCode(account: string | null | undefined, bankCode: string | null | undefined): string {
+  const number = (account ?? '').trim()
+  if (number === '') return ''
+  const code = (bankCode ?? '').trim()
+  return code !== '' ? `${number}/${code}` : number
+}
+
+/** Tuzemské číslo účtu, které neprojde kontrolou modulo 11. Zahraniční účet (podle IBANu) se nehodnotí. */
+export function isInvalidDomesticAccount(
+  account: string | null | undefined,
+  bankCode: string | null | undefined,
+  iban?: string | null,
+): boolean {
+  if (!/^\d{4}$/.test((bankCode ?? '').trim())) return false
+  if (iban && !/^(CZ|SK)/i.test(iban.trim())) return false
+  const match = /^(?:0*(\d{1,6})-)?0*(\d{2,10})$/.exec((account ?? '').replace(/\s+/g, ''))
+  if (!match) return false
+  const passes = (digits: string) => {
+    const weights = [1, 2, 4, 8, 5, 10, 9, 7, 3, 6]
+    return [...digits].reverse().reduce((sum, digit, index) => sum + Number(digit) * weights[index], 0) % 11 === 0
+  }
+  return !passes(match[1] ?? '0') || !passes(match[2])
+}

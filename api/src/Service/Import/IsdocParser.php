@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Import;
 
+use MyInvoice\Service\Invoice\InvoiceItemKind;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Export\IsdocExporter;
 use MyInvoice\Service\Invoice\TimeBilling;
 use MyInvoice\Service\Xml\SafeXmlLoader;
@@ -54,6 +56,9 @@ final class IsdocParser
      */
     private const RECAP_ABS_TOLERANCE = 0.05;
     private const RECAP_REL_TOLERANCE = 0.005;
+
+    /** Šířky platebních sloupců `purchase_invoices.payment_*` (db/schema.snapshot.json). */
+    private const PAYMENT_LENGTHS = ['account_number' => 34, 'bank_code' => 10, 'iban' => 34, 'bic' => 11];
 
     /**
      * @return array{supplier_ic:?string, invoices:list<array<string,mixed>>}
@@ -141,6 +146,10 @@ final class IsdocParser
         $issueDate = $this->text($xpath, 'i:IssueDate', $root);
         $taxDate   = $this->text($xpath, 'i:TaxPointDate', $root) ?: null;
         $dueDate   = $this->text($xpath, 'i:PaymentMeans/i:Payment/i:Details/i:PaymentDueDate', $root) ?: $issueDate;
+        $cardOnly = $xpath->evaluate(
+            'boolean(i:PaymentMeans/i:Payment) and not(i:PaymentMeans/i:Payment[count(i:PaymentMeansCode) != 1 or normalize-space(i:PaymentMeansCode) != "48"])',
+            $root,
+        );
 
         $localCur = strtoupper($this->text($xpath, 'i:LocalCurrencyCode', $root) ?: 'CZK');
         // Schema-validní ISDOC 6.0.2 používá <ForeignCurrencyCode>; starší soubory
@@ -177,6 +186,15 @@ final class IsdocParser
         // jsou pak nedaňové i všechny řádky → sazbu i rekapitulaci importujeme jako 0.
         // Chybějící element = daňový doklad (legacy, default true).
         $isTaxDocument = strtolower($this->text($xpath, 'i:VATApplicable', $root)) !== 'false';
+        // Příznak „nedaňový" si ale soubor sám vyvrací, když v rekapitulaci uvádí nenulovou
+        // DPH. mPOHODA takhle exportovala daňové doklady plátce (VATApplicable=false na
+        // dokladu i řádcích, přitom Percent 21 a TaxAmount vyplněné). Částky jsou silnější
+        // důkaz než příznak: nedaňový doklad DPH nemá. Bez téhle pojistky se doklad uložil
+        // s nulovou DPH a k úhradě jen základ.
+        $vatFlagContradicted = !$isTaxDocument && $this->declaresNonZeroTax($xpath, $root, $currency !== $localCur);
+        if ($vatFlagContradicted) {
+            $isTaxDocument = true;
+        }
 
         // Klient: AccountingCustomerParty/Party
         $partyEl = $xpath->query('i:AccountingCustomerParty/i:Party', $root)->item(0);
@@ -220,6 +238,12 @@ final class IsdocParser
         }
         // Nedaňový doklad (VATApplicable=false) DPH nepřiznává → prázdná rekapitulace.
         $recap = $isTaxDocument ? $this->parseTaxRecap($xpath, $root) : [];
+        $fileIssues = self::recapConflicts($items, $recap);
+        if ($vatFlagContradicted || in_array('percent_flag_contradicted', array_column($items, 'vat_rate_source'), true)) {
+            array_unshift($fileIssues, 'Doklad je v souboru označený jako nedaňový (VATApplicable=false), '
+                . 'ale zároveň uvádí sazbu a částku DPH. Importuje se jako daňový doklad se sazbami '
+                . 'z řádků, zkontrolujte DPH proti PDF.');
+        }
 
         return [
             'invoice_type'   => $invoiceType,
@@ -238,6 +262,7 @@ final class IsdocParser
             // Platební účet dodavatele z <PaymentMeans> — pro „Zaplatit pomocí QR"
             // u přijatých faktur (číslo účtu / IBAN / VS).
             'payment'        => $this->parsePayment($xpath, $root),
+            ...($cardOnly ? ['payment_method' => 'card'] : []),
             'items'          => $items,
             // Částka „k úhradě" z <LegalMonetaryTotal>/<PayableAmount> — už zahrnuje
             // <PayableRoundingAmount> (haléřové zaokrouhlení dodavatele). Mapper z ní
@@ -260,7 +285,7 @@ final class IsdocParser
             // override (PurchaseVatRecapSeeder), aby naše evidence seděla na doklad.
             'vat_recap'      => $recap,
             // Rozpory MEZI řádky a rekapitulací TÉHOŽ souboru (§ G2).
-            'file_issues'    => self::recapConflicts($items, $recap),
+            'file_issues'    => $fileIssues,
         ];
     }
 
@@ -322,7 +347,7 @@ final class IsdocParser
         }
 
         $itemBases = [];
-        foreach ($items as $item) {
+        foreach (InvoiceItemKind::amountLines($items) as $item) {
             if (($item['vat_rate'] ?? null) === null) {
                 return [];
             }
@@ -459,13 +484,20 @@ final class IsdocParser
         $bic     = strtoupper((string) preg_replace('/\s+/', '', $this->text($xpath, $base . 'i:BIC', $root)));
         $vs      = $this->text($xpath, $base . 'i:VariableSymbol', $root);
 
+        // Platební údaje jsou identifikátory, zkrátit je nejde: delší než sloupec není platný
+        // účet, IBAN ani BIC a zahodí se. Variabilní symbol posoudí sdílené pravidlo importů.
         return [
-            'account_number'  => $account !== '' ? $account : null,
-            'bank_code'       => $bank !== '' ? $bank : null,
-            'iban'            => $iban !== '' ? $iban : null,
-            'bic'             => $bic !== '' ? $bic : null,
-            'variable_symbol' => $vs !== '' ? $vs : null,
+            'account_number'  => self::paymentIdentifier($account, 'account_number'),
+            'bank_code'       => self::paymentIdentifier($bank, 'bank_code'),
+            'iban'            => self::paymentIdentifier($iban, 'iban'),
+            'bic'             => self::paymentIdentifier($bic, 'bic'),
+            'variable_symbol' => VariableSymbolNormalizer::importedPurchaseSymbol($vs),
         ];
+    }
+
+    private static function paymentIdentifier(string $value, string $field): ?string
+    {
+        return $value !== '' && mb_strlen($value) <= self::PAYMENT_LENGTHS[$field] ? $value : null;
     }
 
     /**
@@ -508,14 +540,26 @@ final class IsdocParser
     {
         $qtyEl = $xpath->query('i:InvoicedQuantity', $line)->item(0);
         $quantity = $qtyEl instanceof \DOMElement ? (float) $qtyEl->textContent : 1.0;
-        $unit = $qtyEl instanceof \DOMElement ? ($qtyEl->getAttribute('unitCode') ?: 'ks') : 'ks';
+        $unit = ImportedItemUnit::fit($qtyEl instanceof \DOMElement ? $qtyEl->getAttribute('unitCode') : null);
         $durationMinutes = $this->validExplicitDurationMinutes($explicitDurationMinutes, $quantity, $unit)
             ?? TimeBilling::inferDurationMinutes($quantity, $unit);
 
         $unitPriceLocalRaw = $this->text($xpath, 'i:UnitPrice', $line) ?: '0';
         $unitPriceLocal = (float) $unitPriceLocalRaw;
-        $preciseTimeRate = $durationMinutes !== null
-            || (TimeBilling::isHourUnit($unit) && self::hasSubcentPrecision($unitPriceLocalRaw));
+        $preciseUnitPrice = $durationMinutes !== null || self::hasSubcentPrecision($unitPriceLocalRaw);
+        $description = $this->text($xpath, 'i:Item/i:Description', $line);
+        if ($description !== '' && $durationMinutes === null && (!$qtyEl instanceof \DOMElement || $quantity === 0.0)
+            && $unitPriceLocal === 0.0) {
+            $amounts = $xpath->query('i:LineExtensionAmount|i:LineExtensionAmountCurr|i:LineExtensionAmountTaxInclusive|i:LineExtensionAmountTaxInclusiveCurr|i:LineExtensionTaxAmount|i:LineExtensionTaxAmountCurr|i:UnitPriceTaxInclusive', $line);
+            $hasValue = false;
+            foreach ($amounts ?: [] as $amount) {
+                $hasValue = $hasValue || (float) $amount->textContent !== 0.0;
+            }
+            if (!$hasValue) {
+                return InvoiceItemKind::normalize(['item_kind' => InvoiceItemKind::TEXT, 'description' => $description])
+                    + ['vat_rate' => 0.0];
+            }
+        }
 
         // <LineExtensionAmount> = celková částka řádku bez DPH PO slevě. ISDOC 6.0.x
         // nemá na řádce dedikovaný discount element — sleva se promítá jen tím, že
@@ -528,7 +572,7 @@ final class IsdocParser
         if ($hasForeignCurrency) {
             // <UnitPrice> je dle ISDOC vždy v lokální měně (CZK), ne v měně faktury.
             // Legacy cizoměnovou jednotkovou cenu po slevě odvodíme z
-            // <LineExtensionAmountCurr> / qty. Přesný časový řádek může mít Curr total
+            // <LineExtensionAmountCurr> / qty. Řádek s přesnou cenou může mít Curr total
             // zaokrouhlený na haléře, proto u něj obnovíme sazbu z lokální UnitPrice
             // a kurzu, ale jen pokud z ní vyjde stejný řádkový total bez slevy.
             // Fallback na <UnitPrice> drží pro nekonformní exporty cizích systémů,
@@ -537,7 +581,7 @@ final class IsdocParser
             $unitPrice = ($lineAmountCurr !== '' && $quantity > 0.0)
                 ? (float) $lineAmountCurr / $quantity
                 : $unitPriceLocal;
-            if ($preciseTimeRate && $lineAmountCurr !== '' && $quantity != 0.0
+            if ($preciseUnitPrice && $lineAmountCurr !== '' && $quantity != 0.0
                 && $exchangeRate !== null && $exchangeRate > 0.0
             ) {
                 $rateFromLocalUnitPrice = round($unitPriceLocal / $exchangeRate, 6);
@@ -556,10 +600,10 @@ final class IsdocParser
             if ($lineAmount !== '' && $quantity > 0.0) {
                 $effective = (float) $lineAmount / $quantity;
                 // Legacy toleranci porovnání jednotkových cen držíme beze změny.
-                // Jen přesný časový řádek smí místo ní porovnat zaokrouhlený total,
-                // protože dělení haléřové částky krátkým časem zničí hodinovou sazbu.
+                // Jen řádek s přesnou cenou (čas, cena pod haléř) smí místo ní porovnat
+                // zaokrouhlený total, protože dělení haléřové částky zničí přesnou cenu.
                 $isDiscounted = abs($effective - $unitPriceLocal) > 0.005;
-                if ($preciseTimeRate) {
+                if ($preciseUnitPrice) {
                     $expectedLineAmount = TimeBilling::invoiceAmount([
                         'quantity' => $quantity,
                         'duration_minutes' => $durationMinutes,
@@ -580,8 +624,12 @@ final class IsdocParser
         $lineVatApplicable = strtolower($this->text($xpath, 'i:ClassifiedTaxCategory/i:VATApplicable', $line));
         if (!$isTaxDocument) {
             [$vatRate, $rateSource] = [0.0, 'non_tax_document'];
-        } elseif ($lineVatApplicable === 'false') {
+        } elseif ($lineVatApplicable === 'false' && !$this->lineDeclaresTax($xpath, $line, $hasForeignCurrency)) {
             [$vatRate, $rateSource] = [0.0, 'non_tax_line'];
+        } elseif ($lineVatApplicable === 'false') {
+            // Řádek se prohlašuje za nedaňový, ale sám uvádí kladnou sazbu i nenulovou DPH
+            // (mPOHODA). Platí částky, příznak je vadný.
+            [$vatRate, $rateSource] = [(float) $this->text($xpath, 'i:ClassifiedTaxCategory/i:Percent', $line), 'percent_flag_contradicted'];
         } else {
             // Chybějící <Percent> naproti tomu prohlášení NENÍ — je to mlčení. Přetyp na
             // 0.0 z něj dělal osvobozené plnění, které invariant proti úniku cizí daně
@@ -593,9 +641,10 @@ final class IsdocParser
         }
 
         return [
-            'description'            => $this->text($xpath, 'i:Item/i:Description', $line),
+            'description'            => $description,
             // Kód položky prodávajícího: podle něj páruje pravidla výnosů vydaných faktur.
             'seller_item_code'       => $this->text($xpath, 'i:Item/i:SellersItemIdentification/i:ID', $line) ?: null,
+            'item_ean'               => $this->text($xpath, 'i:Item/i:CatalogueItemIdentification/i:ID', $line) ?: null,
             'quantity'               => $quantity,
             'duration_minutes'       => $durationMinutes,
             'unit'                   => $unit,
@@ -705,6 +754,47 @@ final class IsdocParser
         }
 
         return $out;
+    }
+
+    /**
+     * Uvádí rekapitulace dokladu nenulovou DPH? (`TaxTotal/TaxAmount` nebo součet
+     * `TaxSubTotal/TaxAmount`, u cizoměnového dokladu i `*Curr`.)
+     */
+    private function declaresNonZeroTax(\DOMXPath $xpath, \DOMElement $root, bool $foreignCurrency): bool
+    {
+        $exprs = ['i:TaxTotal/i:TaxAmount', 'i:TaxTotal/i:TaxSubTotal/i:TaxAmount'];
+        if ($foreignCurrency) {
+            $exprs[] = 'i:TaxTotal/i:TaxAmountCurr';
+            $exprs[] = 'i:TaxTotal/i:TaxSubTotal/i:TaxAmountCurr';
+        }
+        foreach ($exprs as $expr) {
+            foreach ($xpath->query($expr, $root) ?: [] as $el) {
+                $val = trim($el->textContent);
+                if (is_numeric($val) && abs((float) $val) > 0.005) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Uvádí řádek kladnou sazbu a zároveň nenulovou DPH řádku? Jen tehdy je jeho
+     * `VATApplicable=false` v rozporu s vlastními částkami.
+     */
+    private function lineDeclaresTax(\DOMXPath $xpath, \DOMElement $line, bool $foreignCurrency): bool
+    {
+        $percent = $this->text($xpath, 'i:ClassifiedTaxCategory/i:Percent', $line);
+        if (!is_numeric($percent) || (float) $percent <= 0.0) {
+            return false;
+        }
+        $tax = $foreignCurrency ? $this->text($xpath, 'i:LineExtensionTaxAmountCurr', $line) : '';
+        if ($tax === '') {
+            $tax = $this->text($xpath, 'i:LineExtensionTaxAmount', $line);
+        }
+
+        return is_numeric($tax) && abs((float) $tax) > 0.005;
     }
 
     private function text(\DOMXPath $xpath, string $expr, \DOMNode $context): string

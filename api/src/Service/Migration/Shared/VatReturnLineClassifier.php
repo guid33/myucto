@@ -17,7 +17,8 @@ namespace MyInvoice\Service\Migration\Shared;
  *   uskutečněná plnění   ř. 1 / 2 tuzemsko (kód podle sazby), + ř. 51 prodej majetku mimo
  *                        koeficient, 20 dodání zboží do EU, 21 služba do EU, 22 vývoz,
  *                        23 nový dopravní prostředek, 24 zasílání zboží, 25 tuzemský přenos
- *                        (dodavatel, § 92a), 26 plnění s místem mimo tuzemsko, 31 třístranný
+ *                        (dodavatel, § 92a), 26 plnění s místem mimo tuzemsko (u tuzemského
+ *                        odběratele § 71i, {@see saleCodeForCustomer()}), 31 třístranný
  *                        obchod, 50 osvobozené bez nároku, 50 + 51 osvobozené mimo koeficient
  *   přijatá plnění       ř. 40 / 41 tuzemský odpočet, + ř. 47 pořízení majetku;
  *                        samovyměření = výstupní řádek + odpočet ř. 43 / 44: 3/4 zboží z EU,
@@ -73,12 +74,21 @@ final class VatReturnLineClassifier
     public const DEFAULT_REVERSE_SUBJECT = '4';
 
     /** Uskutečněná plnění mimo tuzemský ř. 1/2: řádek → kód zařazení. */
-    private const SALE_CODES = [20 => '20', 21 => '22', 22 => '26', 23 => '23n', 24 => '24z', 25 => '25s', 26 => '26s', 31 => '31', 50 => '3'];
+    private const SALE_CODES = [20 => '20', 21 => '22', 22 => '26', 23 => '23n', 24 => '24z', 25 => '25s', 26 => self::OTHER_FOREIGN_SALE_CODE, 31 => '31', 50 => '3'];
+
+    /** Ř. 26 u zahraničního odběratele: služba s místem plnění mimo tuzemsko (§ 9 odst. 1). */
+    public const OTHER_FOREIGN_SALE_CODE = '26s';
+
+    /** Ř. 26 u tuzemského odběratele: osvobozené dodání s nárokem na odpočet podle § 71i. */
+    public const DOMESTIC_EXEMPT_WITH_CREDIT_CODE = '71i';
 
     private const DOMESTIC_REVERSE_SALE_LINE = 25;
 
-    /** Tuzemský přenos u dodavatele (ř. 25): kód předmětu plnění → kód zařazení. */
-    private const DOMESTIC_REVERSE_SALE = ['4' => '25s', '5' => '25s5', '3' => '25s3'];
+    /**
+     * Tuzemský přenos u dodavatele (ř. 25): kód předmětu plnění → kód zařazení. 19 a 20 je
+     * dodání elektřiny a plynu soustavou obchodníkovi (§ 92ea).
+     */
+    private const DOMESTIC_REVERSE_SALE = ['4' => '25s', '5' => '25s5', '3' => '25s3', '19' => '25s19', '20' => '25s20'];
 
     /** Výstupní řádky samovyměření → kód zařazení přijatého dokladu. */
     private const SELF_ASSESSMENT = [3 => '23', 4 => '23', 5 => '24e', 6 => '24e', 7 => '25', 8 => '25', 10 => '5', 11 => '5', 12 => '24', 13 => '24'];
@@ -86,7 +96,7 @@ final class VatReturnLineClassifier
     private const DOMESTIC_REVERSE_PURCHASE_CODE = '5';
 
     /** Tuzemský přenos u příjemce (ř. 10/11): kód předmětu plnění → kód zařazení. */
-    private const DOMESTIC_REVERSE_PURCHASE = ['4' => '5', '5' => '5c', '3' => '5d'];
+    private const DOMESTIC_REVERSE_PURCHASE = ['4' => '5', '5' => '5c', '3' => '5d', '19' => '5s19', '20' => '5s20'];
 
     /** Řádky přiznání v základní a ve snížené sazbě (výstup, samovyměření, odpočet). */
     private const BASE_LINES = [1, 3, 5, 7, 10, 12, 40, 43];
@@ -102,6 +112,46 @@ final class VatReturnLineClassifier
             return self::DOMESTIC_REVERSE_SALE[self::subject($subject)] ?? null;
         }
         return self::SALE_CODES[$line] ?? null;
+    }
+
+    /**
+     * Ř. 26 (pln_ost) nese dvě různá plnění: službu s místem plnění mimo tuzemsko (`26s`)
+     * a tuzemské dodání osvobozené s nárokem na odpočet podle § 71i (`71i`). Řádek přiznání
+     * je rozliší jen podle odběratele: tuzemský odběratel (CZ, nebo země neznámá) dostane
+     * `71i`, zahraniční `26s`. Výchozí klasifikace nové faktury
+     * ({@see \MyInvoice\Repository\InvoiceRepository::defaultSaleClassificationCode()}) dává
+     * `26s` také jen zahraničnímu odběrateli, tuzemské 0% položce ale kód 71i sama nevolí:
+     * převod ho odvozuje z ř. 26 zdroje, u nového dokladu ho účetní volí výslovně.
+     * Přiznání ani KH se tím nemění, obě klasifikace míří na ř. 26 bez oddílu KH.
+     *
+     * Jiné kódy vrací beze změny. Volají ho převody vydaných dokladů, jakmile znají zemi
+     * odběratele (ISO 3166-1 alpha-2, jak ji má karta klienta).
+     */
+    public static function saleCodeForCustomer(?string $code, ?string $customerCountry): ?string
+    {
+        if ($code !== self::OTHER_FOREIGN_SALE_CODE) {
+            return $code;
+        }
+        $country = strtoupper(trim((string) $customerCountry));
+        return $country === '' || $country === 'CZ' ? self::DOMESTIC_EXEMPT_WITH_CREDIT_CODE : $code;
+    }
+
+    /**
+     * Plnění s nárokem na odpočet mimo tuzemský ř. 1/2, které zdroj zároveň vylučuje
+     * z koeficientu § 76 odst. 4 (řádek plnění + ř. 51, v POHODĚ např. `UKSregEU` „služby do
+     * EU - nezapočítat do koeficientu"). Číselník MyÚčta má kód s ř. 51 jen pro tuzemský prodej
+     * majetku (`1m`/`2m`) a pro osvobozené plnění (`3m`), proto se plnění zařadí kódem svého
+     * řádku ({@see saleCode()}) a ř. 51 zůstane nevyplněný. Volající to má v protokolu ohlásit.
+     *
+     * @param list<int> $lines seřazené, bez duplicit
+     * @return int|null řádek plnění, null = jiná sada řádků
+     */
+    public static function outsideCoefficientSaleLine(array $lines): ?int
+    {
+        if (count($lines) !== 2 || $lines[1] !== self::OUTSIDE_COEFFICIENT || $lines[0] === self::EXEMPT) {
+            return null;
+        }
+        return isset(self::SALE_CODES[$lines[0]]) ? $lines[0] : null;
     }
 
     /** Prodej majetku mimo koeficient (ř. 1/2 + 51) podle sazby: jen aktuální 21 % / 12 %. */
@@ -227,6 +277,9 @@ final class VatReturnLineClassifier
         if (count($lines) === 1 && isset(self::SALE_CODES[$lines[0]])) {
             return ['in_return' => true, 'code' => self::saleCode($lines[0]), 'domestic' => false, 'asset_sale' => false];
         }
+        // Řádek plnění + ř. 51 ({@see outsideCoefficientSaleLine()}) zařazuje zatím jen POHODA,
+        // kde je to standardní členění (`UKSregEU`); PREMIER a Stereo NX ho nechávají k ruční
+        // kontrole, dokud se neověří na jejich datech.
         return null;
     }
 

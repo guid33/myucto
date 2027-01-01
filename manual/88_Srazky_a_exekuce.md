@@ -10,13 +10,13 @@
 <!-- cols: 34 40 26 -->
 | Situace | Co udělat | Kde v aplikaci |
 |---|---|---|
-| Přišel exekuční příkaz nebo usnesení o srážkách ze mzdy | Založit případ, pohledávky, ověřit podklady, zahájit srážení | `Mzdy → Srážky a exekuce`, [§ 88.3](#883-krok-za-krokem-nova-exekuce) |
+| Přišel exekuční příkaz nebo usnesení o srážkách ze mzdy | Založit případ, pohledávky, ověřit podklady, zahájit srážení | `Mzdy → Zaměstnanci → Srážky → Srážky a exekuce`, [§ 88.3](#883-krok-za-krokem-nova-exekuce) |
 | Máte ověřený účet exekutora nebo oprávněného | Povolit odesílání sražených částek | detail případu, [§ 88.4](#884-krok-za-krokem-odesilani-srazenych-castek-prijemci) |
 | Každý měsíc před schválením mzdy | Zkontrolovat měsíční podklady srážek | detail případu, [§ 88.5](#885-krok-za-krokem-mesicni-kontrola) |
-| Zahájené insolvenční řízení, schválené oddlužení | Zapsat režim oddlužení za měsíc | `Mzdy → Oddlužení`, [§ 88.6](#886-krok-za-krokem-oddluzeni-a-insolvence) |
+| Zahájené insolvenční řízení, schválené oddlužení | Zapsat režim oddlužení za měsíc | `Mzdy → Zaměstnanci → Srážky → Oddlužení`, [§ 88.6](#886-krok-za-krokem-oddluzeni-a-insolvence) |
 | Povinnému skončil pracovní poměr | Do týdne oznámit soudu nebo exekutorovi, ukončit případ u vás | detail případu, [§ 88.7](#887-krok-za-krokem-skonceni-pracovniho-pomeru-povinneho) |
 | Schválené oddlužení nebo konkurs po deponování | Vydat depozit insolvenčnímu správci | detail případu, [§ 88.8](#888-krok-za-krokem-vydani-depozita-insolvencnimu-spravci) |
-| Exekutor poslal dotaz XMLZAM do datové schránky | Připravit odpověď o příjmech a srážkách | `Mzdy → Součinnost exekutorům`, [§ 88.9](#889-krok-za-krokem-dotaz-exekutora-xmlzam) |
+| Exekutor poslal dotaz XMLZAM do datové schránky | Připravit odpověď o příjmech a srážkách | `Mzdy → Zaměstnanci → Srážky → Součinnost exekutorům`, [§ 88.9](#889-krok-za-krokem-dotaz-exekutora-xmlzam) |
 
 ## 88.2 Než začnete
 
@@ -35,7 +35,7 @@
 
 ## 88.3 Krok za krokem: nová exekuce
 
-1. Otevřete `Mzdy → Srážky a exekuce` a klikněte na **Nová exekuce nebo
+1. Otevřete `Mzdy → Zaměstnanci → Srážky → Srážky a exekuce` a klikněte na **Nová exekuce nebo
    dohoda**.
 2. Vyberte zaměstnance a **Právní titul** (zákonná srážka nebo exekuce)
    a případ uložte. Vznikne ve stavu **Přijato** (čeká na ověření).
@@ -45,6 +45,10 @@
    **Původní výše pohledávky (Kč)**, **Doručeno prvnímu plátci** a **Rozhodnutí
    vydáno**. Patří-li pohledávka ke stejnému příkazu jako jiná, vyberte ji
    v **Stejný exekuční příkaz jako**.
+   U exekuce, kterou už srážel předchozí program nebo plátce, zadejte místo
+   původní výše částku, která **zbývá srazit** k prvnímu měsíci zpracovanému
+   v MyÚčtu. Dřívější srážky aplikace nezná a sama je neodečte. Den doručení
+   prvnímu plátci zadejte původní, řídí se jím pořadí.
 5. V bloku **Strany případu a skladba pohledávky** uložte soud nebo exekutora,
    oprávněného a rozpad pohledávky na jistinu, úroky, náklady a výživné.
 6. Zkontrolujte **Vyživované osoby**. U manžela nebo partnera odpovězte, zda je
@@ -99,7 +103,7 @@ měsíční mzdu" a mzdový běh u zaměstnance nehlásí chybějící podklady 
 
 Oddlužení se vede za osobu a měsíc. Exekuční případ kvůli němu nezakládejte.
 
-1. Otevřete `Mzdy → Oddlužení`, vyberte zaměstnance a **Období**.
+1. Otevřete `Mzdy → Zaměstnanci → Srážky → Oddlužení`, vyberte zaměstnance a **Období**.
 2. Zvolte **Režim oddlužení**:
    - zahájené insolvenční řízení (srážet a deponovat),
    - **Schválené standardní oddlužení**,
@@ -158,7 +162,7 @@ je částka v **Vydáno insolvenčnímu správci** a **Drženo v depozitu** je n
 ## 88.9 Krok za krokem: dotaz exekutora (XMLZAM)
 
 1. Ručně načtěte datovou schránku (`Mzdy → Datová schránka`).
-2. Otevřete `Mzdy → Součinnost exekutorům`, vyberte doručený požadavek
+2. Otevřete `Mzdy → Zaměstnanci → Srážky → Součinnost exekutorům`, vyberte doručený požadavek
    a klikněte na **Ověřit a importovat**.
 3. Zkontrolujte spárovaného zaměstnance a příjemce. Vyberte **Exekuční případ
    zaměstnance** a pomocí **Přidat období** období se schválenými mzdami.
@@ -242,13 +246,15 @@ k ruční kontrole. Odeslané peníze eviduje samostatně platební vrstva, aby
 výpočet nemohl předstírat skutečnou úhradu.
 
 > [!WARNING]
-> **Rok 2025 se počítá jinou formulí než rok 2026**, nejen jinými čísly.
-> V roce 2025 se z rozhodné části srážely dvě třetiny a hranice plně
-> zabavitelného zbytku byla jedenapůlnásobek základní částky; od roku 2026 je
-> poměr 85/100, hranice 1,9násobek a k částce na bydlení přibyl paušál na
-> energie. Při opravě měsíce roku 2025 aplikace použije tehdy účinná pravidla,
-> takže se výsledek od dnešního zadání téhož případu správně liší (viz
-> [Legislativní pravidla mezd](92_Legislativni_pravidla_mezd.md#9281-ktere-roky-jsou-pokryte)).
+> **Rozhoduje rok výplaty.** Už pro mzdu za prosinec 2026 vyplacenou v lednu
+> 2027 platí nařízení vlády č. 595/2006 Sb. ve znění č. 297/2026 Sb.
+> Základ tvoří životní minimum 5 500 Kč, průměr normativního nájemného
+> 8 620,32 Kč a energetický paušál 2 300 Kč. Na povinného se započte 90 %
+> součtu a na každou uznanou vyživovanou osobu čtvrtina této částky.
+> Až celková nezabavitelná částka se zaokrouhlí nahoru na celé koruny.
+> Bez vyživovaných osob to je **14 779 Kč**, s jednou **18 473 Kč**.
+> Hranice plně zabavitelného zbytku činí **32 840,64 Kč**.
+> U starších výplat se použijí tehdejší [legislativní pravidla mezd](92_Legislativni_pravidla_mezd.md#9281-ktere-roky-jsou-pokryte).
 
 ### 88.12.3 Manžel a nezabavitelná částka: doložený důchod
 
@@ -304,7 +310,7 @@ Případ s historií smazat nejde, zastavte ho nebo uzavřete.
 
 ### 88.12.5 Insolvenční režimy
 
-V `Mzdy → Oddlužení` je u každého režimu popsán dopad na výpočet.
+V `Mzdy → Zaměstnanci → Srážky → Oddlužení` je u každého režimu popsán dopad na výpočet.
 
 - **Schválené standardní oddlužení** vypočte celou zabavitelnou část a po
   schválení mzdy z ní **Připravit závazky** vytvoří závazek na ověřený účet
@@ -411,7 +417,24 @@ a vyúčtování zahrnují i srážky z odstupného. Pokračující exekuce, doh
 o srážkách a insolvenci uveďte v zápočtovém listu, aby v nich další plátce
 pokračoval.
 
-### 88.12.10 Paušální náhrada plátce mzdy v účetnictví
+### 88.12.10 Paušální náhrada plátce mzdy
+
+Paušální náhradu nákladů plátce mzdy (50 Kč za měsíc, nejvýše třetina sražené
+částky) hradí povinný (§ 270 odst. 2 o. s. ř., § 87 odst. 3 exekučního řádu)
+a uspokojuje se z první třetiny před ostatními pohledávkami (§ 279 odst. 1).
+V běžném měsíci, kdy srážku omezuje třetina, ji plátce odečte ze sražené
+částky a oprávněný dostane o ni méně; pohledávka se umořuje jen tím, co
+oprávněnému došlo. Stačí-li třetina na víc (poslední měsíc exekuce, výživné
+kryté celé z druhé třetiny), srazí se náhrada navíc: při zbývajícím dluhu
+1 000 Kč se srazí 1 050 Kč, oprávněný dostane celý zbytek a exekuce skončí.
+Náhrada nikdy nespotřebuje celou srážku.
+
+**Běžné výživné** se sráží každý měsíc, evidence ale vede u pohledávky jednu
+částku. Do pohledávky zapište jednu měsíční dávku; částka za víc měsíců naráz
+by se srazila celá hned. Na další měsíc založte nový případ s pohledávkou
+běžného výživného a aktivujte ho, vyčerpaný případ po úhradě označte za
+uhrazený. Zapomenete-li, mzdový běh se před schválením zastaví varováním
+s odkazem na exekuce osoby.
 
 Plátce si ze sražené částky ponechá paušální náhradu nákladů (§ 270 odst. 2
 o. s. ř.) a oprávněnému pošle zbytek. Mzdový předpis proto sraženou částku
@@ -427,7 +450,7 @@ na závazku přeúčtujte jednorázově ručně.
 
 ### 88.12.11 Součinnost exekutorům
 
-Stránka `Mzdy → Součinnost exekutorům` importuje přesný požadavek XMLZAM
+Stránka `Mzdy → Zaměstnanci → Srážky → Součinnost exekutorům` importuje přesný požadavek XMLZAM
 z datové schránky. Zobrazí se jen dosud nezpracované XML přílohy; aplikace jim
 začne důvěřovat až po kontrole odesílatele, struktury a jednoznačném spárování
 zaměstnance. Částky v odpovědi pocházejí jen ze schválených neměnných revizí

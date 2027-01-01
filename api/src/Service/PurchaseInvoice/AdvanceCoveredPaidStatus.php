@@ -7,7 +7,9 @@ namespace MyInvoice\Service\PurchaseInvoice;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Accounting\DocumentPostingGroup;
 use MyInvoice\Service\Accounting\TakenOverRecord;
+use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Bank\FxPaymentSettlement;
+use MyInvoice\Service\Invoice\PaidWithoutPaymentRepair;
 use MyInvoice\Support\Sql\PurchaseSettledExpr;
 use PDO;
 
@@ -15,7 +17,8 @@ use PDO;
  * Stav „uhrazeno" přijatých dokladů, který plyne z evidovaných úhrad a ze zálohy.
  *
  * Týká se JEN záloh (`document_kind = 'advance'`) a jejich konečných faktur navázaných
- * přes `advance_purchase_invoice_id`. Běžná faktura se nemění: ruční „uhrazeno" i ruční
+ * přes `advance_purchase_invoice_id`, u faktury s víc zálohami řádky čerpání `document`
+ * ({@see PurchaseAdvanceLinks}). Běžná faktura se nemění: ruční „uhrazeno" i ruční
  * datum úhrady zůstávají a zrušení párování je nevrací.
  *
  * Dvě pravidla, obě odvozená od téže evidence úhrad ({@see PurchaseSettledExpr}):
@@ -30,7 +33,11 @@ use PDO;
  *      storno pokladny), vrací se konečná faktura do stavu před úhradou (zaúčtovaná →
  *      `booked`, jinak `received`), stejně jako po zrušení vlastní úhrady.
  *
- * Čerpání zálohy po dvojicích (`purchase_advance_deductions`, převod nebo Vyrovnat
+ * Uhradí-li se záloha až po propojení s konečnou fakturou, doplní se nejdřív konečné
+ * faktuře uhrazená záloha ({@see LinkedAdvanceAmount}); pravidlo 2 pak vidí její
+ * skutečnou zbývající částku.
+ *
+ * Čerpání zálohy po dvojicích (`purchase_advance_deductions` ze zdroje převod nebo Vyrovnat
  * v saldokontu) sem záměrně nepatří: nemění `advance_paid_amount` ani `amount_to_pay`
  * konečné faktury, takže úhradu faktury nekryje. Je to účetní přiřazení odpočtu na 314;
  * stav „uhrazeno" konečné faktury dál nese její vlastní úhrada nebo vazba na zálohu.
@@ -47,6 +54,12 @@ use PDO;
  */
 final class AdvanceCoveredPaidStatus
 {
+    /**
+     * Rozhodnutí o uhrazení převzaté faktury bez ohledu na úhradu zálohy: `to` = `paid` začalo platit (tak ji
+     * převzal převod), `open` skončilo (faktura se mezitím vrátila mezi neuhrazené).
+     */
+    public const PAID_DECISION_ACTION = 'purchase_invoice.paid_decision';
+
     public function __construct(private readonly Connection $db) {}
 
     /**
@@ -66,10 +79,34 @@ final class AdvanceCoveredPaidStatus
             if ($doc === null) {
                 continue;
             }
+            if ((string) $doc['document_kind'] === 'invoice') {
+                $this->expirePaidDecision($supplierId, $id);
+            }
+            // Záloha uhrazená až po propojení: konečná faktura ji dosud neodečítala.
             if ((string) $doc['document_kind'] === 'advance') {
+                // Po odpojení úhrady ještě vidíme fakturu původně celou krytou zálohou.
                 $this->syncFinalsOfAdvance($supplierId, $id);
-            } elseif ($doc['advance_purchase_invoice_id'] !== null) {
+                $this->fillFinals($supplierId, $id);
+            } elseif ((string) $doc['document_kind'] === 'tax_document') {
+                $this->fillFinals($supplierId, $id);
+            } elseif ($doc['advance_purchase_invoice_id'] !== null
+                || (new PurchaseAdvanceLinks($this->db))->isMulti($supplierId, $id)) {
                 $this->syncFinal($supplierId, $id, true);
+            }
+        }
+    }
+
+    /** Přepočte konečným fakturám uhrazenou zálohu a podle nového zbytku srovná jejich stav, i když mají vlastní úhradu. */
+    private function fillFinals(int $supplierId, int $advanceId): void
+    {
+        $covered = [];
+        foreach ($this->finalIds($supplierId, $advanceId) as $finalId) {
+            $covered[$finalId] = $this->coveredByOwnPayments($supplierId, $finalId);
+        }
+        foreach ((new LinkedAdvanceAmount($this->db))->fillFinalsOfAdvance($supplierId, $advanceId) as $finalId) {
+            $this->syncFinal($supplierId, $finalId);
+            if (isset($covered[$finalId])) {
+                $this->syncOwnPayments($supplierId, $finalId, $covered[$finalId]);
             }
         }
     }
@@ -138,34 +175,58 @@ final class AdvanceCoveredPaidStatus
         ?string $advancePaidAtOverride = null,
         bool $currentRead = false,
     ): ?array {
+        // Zálohy faktury: hlavička, nebo u faktury s víc zálohami všechny (PurchaseAdvanceLinks).
+        // Krytá je jen tehdy, když jsou to zálohové faktury a uhrazené jsou VŠECHNY; datem
+        // úhrady faktury je den úhrady poslední z nich.
+        $advanceIds = (new PurchaseAdvanceLinks($this->db))->advanceIds($supplierId, $finalId);
+        if ($advanceIds === []) {
+            return null;
+        }
         $settled = PurchaseSettledExpr::settled('f', currentRead: $currentRead);
         $stmt = $this->db->pdo()->prepare(
             "SELECT f.status, f.paid_at, f.amount_to_pay, f.total_with_vat, ({$settled}) AS own_settled,
-                    a.status AS advance_status, a.paid_at AS advance_paid_at
+                    a.document_kind AS advance_kind, a.status AS advance_status, a.paid_at AS advance_paid_at
                FROM purchase_invoices f
                JOIN purchase_invoices a
-                 ON a.id = f.advance_purchase_invoice_id AND a.supplier_id = f.supplier_id
-                AND a.document_kind = 'advance'
+                 ON a.id IN (" . implode(',', $advanceIds) . ") AND a.supplier_id = f.supplier_id
               WHERE f.id = ? AND f.supplier_id = ? AND f.document_kind = 'invoice'
-                AND f.status IN ('received', 'booked', 'paid')" . ($currentRead ? ' FOR UPDATE' : '')
+                AND f.status IN ('received', 'booked', 'paid')
+              ORDER BY a.id" . ($currentRead ? ' FOR UPDATE' : '')
         );
         $stmt->execute([$finalId, $supplierId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $row = $rows[0] ?? false;
         // Jen faktura krytá zálohou CELÁ a bez vlastní úhrady: zbytek k doplacení nebo
         // úhrada přímo na faktuře o stavu rozhodují samy (párování, pokladna).
+        // U převzaté faktury platí rozhodnutí uživatele i tady, stejně jako u částečného krytí ({@see syncOwnPayments()}).
         if ($row === false
+            || ($row['status'] === 'paid' && $this->paidByDecision($supplierId, $finalId) && (new TakenOverRecord($this->db))->isDocumentOrItsEntry($supplierId, 'purchase_invoice', $finalId))
             || abs((float) $row['amount_to_pay']) > 0.005
             || (float) $row['total_with_vat'] <= 0.0
             || abs((float) $row['own_settled']) >= 0.005) {
             return null;
         }
+        $advancesPaid = true;
+        $lastAdvancePaidAt = null;
+        foreach ($rows as $advance) {
+            if ((string) $advance['advance_kind'] !== 'advance') {
+                return null;
+            }
+            $advancePaidOn = $advance['advance_paid_at'] !== null ? substr((string) $advance['advance_paid_at'], 0, 10) : null;
+            if ((string) $advance['advance_status'] !== 'paid' || ($advancePaidOn === null && count($rows) > 1)) {
+                $advancesPaid = false;
+                continue;
+            }
+            if ($advancePaidOn !== null) {
+                $lastAdvancePaidAt = max($lastAdvancePaidAt ?? '', $advancePaidOn);
+            }
+        }
 
         $status = (string) $row['status'];
         $paidAt = $row['paid_at'] !== null ? substr((string) $row['paid_at'], 0, 10) : null;
-        $advancePaidAt = $advancePaidAtOverride
-            ?? ($row['advance_paid_at'] !== null ? substr((string) $row['advance_paid_at'], 0, 10) : null);
+        $advancePaidAt = $advancePaidAtOverride ?? $lastAdvancePaidAt;
 
-        if ((string) $row['advance_status'] === 'paid' && $advancePaidAt !== null) {
+        if ($advancesPaid && $advancePaidAt !== null) {
             if ($status === 'paid' && $paidAt === $advancePaidAt) {
                 return null;
             }
@@ -183,12 +244,116 @@ final class AdvanceCoveredPaidStatus
         }
         $restored = $this->hasLivePosting($supplierId, $finalId) ? 'booked' : 'received';
         if ($apply) {
-            $this->db->pdo()->prepare(
-                "UPDATE purchase_invoices SET status = ?, paid_at = NULL WHERE id = ? AND supplier_id = ? AND status = 'paid'"
-            )->execute([$restored, $finalId, $supplierId]);
+            $this->reopen($supplierId, $finalId);
         }
         return ['final_id' => $finalId, 'from_status' => $status, 'to_status' => $restored,
             'from_paid_at' => $paidAt, 'to_paid_at' => null];
+    }
+
+    /** Vrátí uhrazenou fakturu mezi neuhrazené (zaúčtovaná → `booked`, jinak `received`). */
+    public function reopen(int $supplierId, int $finalId): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE purchase_invoices SET status = ?, paid_at = NULL WHERE id = ? AND supplier_id = ? AND status = 'paid'"
+        )->execute([$this->hasLivePosting($supplierId, $finalId) ? 'booked' : 'received', $finalId, $supplierId]);
+    }
+
+    /** Kryjí fakturu celou její vlastní úhrady spolu se zálohou v hlavičce? */
+    public function coveredByOwnPayments(int $supplierId, int $finalId): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT 1 FROM purchase_invoices f JOIN currencies c ON c.id = f.currency_id
+              WHERE f.supplier_id = ? AND f.id = ? AND f.status IN ('received', 'booked', 'paid') AND ABS(" . PurchaseSettledExpr::settled('f') . ") >= 0.005
+                AND (" . PurchaseSettledExpr::unsettledAmount('f') . ") * (CASE WHEN c.code = 'CZK' THEN 1 ELSE COALESCE(NULLIF(f.exchange_rate, 0), 1) END) <= " . FxPaymentSettlement::AMOUNT_TOLERANCE
+        );
+        $stmt->execute([$supplierId, $finalId]);
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** Kryjí fakturu celou vlastní úhrady se zálohou, nebo jen odečtená záloha? */
+    public function covered(int $supplierId, int $finalId): bool
+    {
+        if ($this->coveredByOwnPayments($supplierId, $finalId)) {
+            return true;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT 1 FROM purchase_invoices WHERE supplier_id = ? AND id = ? AND total_with_vat > 0 AND advance_paid_amount > 0 AND ABS(amount_to_pay) <= 0.005'
+        );
+        $stmt->execute([$supplierId, $finalId]);
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** Odpojená záloha: faktuře, kterou bez ní už nic nekryje, vrátí stav před úhradou. `$covered` = {@see covered()} před odpojením. */
+    public function afterAdvanceUnlinked(int $supplierId, int $finalId, bool $covered): void
+    {
+        if ($covered && !$this->covered($supplierId, $finalId) && !$this->paidByDecision($supplierId, $finalId)) {
+            $this->reopen($supplierId, $finalId);
+        }
+    }
+
+    /**
+     * Stav faktury s vlastní úhradou po změně zálohy v hlavičce: přestala-li být krytá (`$covered` = byla
+     * před změnou), je znovu k úhradě, a naopak ({@see syncFinal()} takovou fakturu vynechává).
+     * Fakturu, kterou za uhrazenou označil uživatel nebo ji tak převzal převod, změna zálohy mezi neuhrazené nevrací.
+     *
+     * @return bool stala se tím uhrazenou
+     */
+    public function syncOwnPayments(int $supplierId, int $finalId, bool $covered): bool
+    {
+        $now = $this->coveredByOwnPayments($supplierId, $finalId);
+        if ($covered && !$now) {
+            if (!$this->paidByDecision($supplierId, $finalId)) {
+                $this->reopen($supplierId, $finalId);
+            }
+        } elseif (!$covered && $now) {
+            $stmt = $this->db->pdo()->prepare(
+                "UPDATE purchase_invoices f LEFT JOIN purchase_invoices a ON a.id = f.advance_purchase_invoice_id AND a.supplier_id = f.supplier_id
+                    SET f.status = 'paid', f.paid_at = COALESCE(?, a.paid_at) WHERE f.id = ? AND f.supplier_id = ? AND f.status IN ('received', 'booked')"
+            );
+            $stmt->execute([$this->lastPaymentDate($supplierId, $finalId), $finalId, $supplierId]);
+            if ($stmt->rowCount() > 0) {
+                return true;
+            }
+            // Uhrazená byla už předtím, i když ji evidované úhrady nekryly. Po zrušení úhrady zálohy se to jinak nepozná.
+            if (!$this->paidByDecision($supplierId, $finalId)) {
+                (new ActivityLogger($this->db))->log(self::PAID_DECISION_ACTION, null, 'purchase_invoice', $finalId, ['to' => 'paid', 'note' => 'Faktura byla uhrazená dřív než její záloha.'], null, null, $supplierId);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Kdo rozhodl, že je faktura `$alias` uhrazená: poslední změna stavu uživatelem, nebo úhrada převzatá ze zdroje,
+     * kterou zapamatovala {@see syncOwnPayments()}. Bez záznamu NULL.
+     */
+    public static function paidDecisionSql(string $alias): string
+    {
+        return "(SELECT JSON_VALUE(pd.payload, '$.to') FROM activity_log pd FORCE INDEX (idx_al_entity)
+                  WHERE pd.entity_type = 'purchase_invoice' AND pd.entity_id = {$alias}.id AND (pd.supplier_id IS NULL OR pd.supplier_id = {$alias}.supplier_id)
+                    AND pd.action IN ('" . PaidWithoutPaymentRepair::PURCHASE_AUDIT_ACTION . "', '" . self::PAID_DECISION_ACTION . "')
+                  ORDER BY pd.id DESC LIMIT 1)";
+    }
+
+    /**
+     * Vrátila-li se převzatá faktura nebo faktura se zálohou mezi neuhrazené (zrušené párování, zápočet, storno pokladny),
+     * dřívější rozhodnutí už pro další úhrady neplatí. Opravy dat a ruční přechod zapisují nový stav samy (`transitioned`).
+     */
+    public function expirePaidDecision(int $supplierId, int $finalId): void
+    {
+        $stmt = $this->db->pdo()->prepare("SELECT 1 FROM purchase_invoices f WHERE f.supplier_id = ? AND f.id = ? AND f.status IN ('received', 'booked') AND " . self::paidDecisionSql('f') . " = 'paid'");
+        $stmt->execute([$supplierId, $finalId]);
+        if ($stmt->fetchColumn() !== false
+            && ((new PurchaseAdvanceLinks($this->db))->advanceIds($supplierId, $finalId) !== []
+                || (new TakenOverRecord($this->db))->isDocumentOrItsEntry($supplierId, 'purchase_invoice', $finalId))) {
+            (new ActivityLogger($this->db))->log(self::PAID_DECISION_ACTION, null, 'purchase_invoice', $finalId, ['to' => 'open', 'note' => 'Faktura se vrátila mezi neuhrazené.'], null, null, $supplierId);
+        }
+    }
+
+    private function paidByDecision(int $supplierId, int $finalId): bool
+    {
+        $stmt = $this->db->pdo()->prepare("SELECT 1 FROM purchase_invoices f WHERE f.supplier_id = ? AND f.id = ? AND f.status = 'paid' AND " . self::paidDecisionSql('f') . " = 'paid'");
+        $stmt->execute([$supplierId, $finalId]);
+        return $stmt->fetchColumn() !== false;
     }
 
     /**
@@ -317,12 +482,13 @@ final class AdvanceCoveredPaidStatus
     private function finalIds(int $supplierId, int $advanceId): array
     {
         $stmt = $this->db->pdo()->prepare(
-            "SELECT id FROM purchase_invoices
-              WHERE supplier_id = ? AND advance_purchase_invoice_id = ? AND document_kind = 'invoice'
-                AND status IN ('received', 'booked', 'paid')
-              ORDER BY id"
+            'SELECT pi.id FROM (' . PurchaseAdvanceLinks::finalIdsSql('?', '?') . ") fx
+               JOIN purchase_invoices pi ON pi.id = fx.id
+              WHERE pi.supplier_id = ? AND pi.document_kind = 'invoice'
+                AND pi.status IN ('received', 'booked', 'paid')
+              ORDER BY pi.id"
         );
-        $stmt->execute([$supplierId, $advanceId]);
+        $stmt->execute([$supplierId, $advanceId, $supplierId, $advanceId, $supplierId]);
         return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN) ?: []);
     }
 

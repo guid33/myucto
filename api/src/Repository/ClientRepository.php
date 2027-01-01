@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Accounting\AdvancePaidAccount;
+use MyInvoice\Service\Accounting\PartnerSettlementAccount;
+use MyInvoice\Service\Client\ClientDisplayName;
 use MyInvoice\Service\Client\ClientFieldLimits;
 use MyInvoice\Service\Client\VendorDuplicateFinder;
 use MyInvoice\Service\Invoice\InvoiceNumberFormat;
@@ -14,6 +17,7 @@ use MyInvoice\Service\Oss\OssClientContext;
 use MyInvoice\Support\PaymentMethods;
 use PDO;
 use MyInvoice\Support\Sql\AdvanceSettledSql;
+use MyInvoice\Support\Sql\PurchaseCostSql;
 
 final class ClientRepository
 {
@@ -27,7 +31,8 @@ final class ClientRepository
     {
         $stmt = $this->db->pdo()->prepare(
             'SELECT c.*, co.iso2 AS country_iso2, co.is_eu AS country_is_eu,
-                    cur.code AS currency_default, pl.name AS price_level_name
+                    cur.code AS currency_default, pl.name AS price_level_name,
+                    ' . self::effectivePayableSql() . '
                FROM clients c
                JOIN countries co ON co.id = c.country_id
                JOIN currencies cur ON cur.id = c.currency_default_id
@@ -66,6 +71,44 @@ final class ClientRepository
             'is_customer'  => (bool) $r['is_customer'],
             'is_vendor'    => (bool) $r['is_vendor'],
         ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /**
+     * Rychlé hledání klientů ve více firmách naráz, když je aktivní firma nenašla.
+     * O tom, zda smí uživatel výsledek firmy vidět, rozhoduje VOLAJÍCÍ.
+     *
+     * Název se hledá jako podřetězec, IČ, DIČ a e-mail od začátku. Podřetězec index
+     * nevyužije, proto drží strop prohlížených řádků: u obřího adresáře se raději
+     * vrátí neúplný výběr, než aby každé písmeno procházelo klienty všech firem.
+     *
+     * @param list<int> $supplierIds
+     * @return list<array{id:int, supplier_id:int, company_name:string, main_email:?string, is_customer:bool, is_vendor:bool}>
+     */
+    public function searchQuickAcrossSuppliers(array $supplierIds, string $q, int $limit): array
+    {
+        $supplierIds = array_values(array_unique(array_filter($supplierIds, static fn (int $id): bool => $id > 0)));
+        $q = trim($q);
+        if ($q === '' || $supplierIds === []) return [];
+        $esc = addcslashes($q, '%_\\');
+        $in = implode(',', array_fill(0, count($supplierIds), '?'));
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT id, supplier_id, company_name, main_email, is_customer, is_vendor
+               FROM clients
+              WHERE supplier_id IN ($in) AND archived_at IS NULL AND is_walk_in = 0
+                AND (company_name LIKE ? OR main_email LIKE ? OR ic LIKE ? OR dic LIKE ?)
+              LIMIT " . max(1, min(100, $limit)) . ' ROWS EXAMINED 20000'
+        );
+        $stmt->execute([...$supplierIds, '%' . $esc . '%', $esc . '%', $esc . '%', $esc . '%']);
+        $rows = array_map(static fn (array $r) => [
+            'id'           => (int) $r['id'],
+            'supplier_id'  => (int) $r['supplier_id'],
+            'company_name' => (string) $r['company_name'],
+            'main_email'   => $r['main_email'] !== null ? (string) $r['main_email'] : null,
+            'is_customer'  => (bool) $r['is_customer'],
+            'is_vendor'    => (bool) $r['is_vendor'],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+        usort($rows, static fn (array $a, array $b): int => [$a['supplier_id'], mb_strtolower($a['company_name'])] <=> [$b['supplier_id'], mb_strtolower($b['company_name'])]);
+        return $rows;
     }
 
     public function list(array $filters = [], int $page = 1, int $perPage = 20, string $sort = 'name'): array
@@ -169,10 +212,11 @@ final class ClientRepository
         $sql = "SELECT c.id, c.supplier_id, c.company_name, c.ic, c.dic, c.tax_number, c.main_email, c.language,
                        c.currency_default_id, cur.code AS currency_default,
                        c.reverse_charge, c.is_vat_payer, c.is_customer, c.is_vendor, c.is_fuel_station,
-                       c.auto_send_reminders,
+                       c.simplified_only, c.auto_send_reminders,
                        c.payment_due_default, c.payment_due_unit, c.default_payment_method, c.hourly_rate,
                        c.default_expense_category_id, c.default_revenue_category_id,
                        c.price_level_id, pl.name AS price_level_name,
+                       c.payable_account_code, c.receivable_account_code, " . self::effectivePayableSql() . ",
                        c.archived_at, co.iso2 AS country_iso2, co.is_eu AS country_is_eu,
                        (SELECT COUNT(*) FROM projects p WHERE p.client_id = c.id AND p.status = 'active' AND p.archived_at IS NULL) AS active_projects_count,
                        COALESCE(crc.revenue, 0) AS revenue,
@@ -206,11 +250,12 @@ final class ClientRepository
                                      -- DDKP (daňový doklad k platbě) = jen odpočet DPH ze zálohy,
                                      -- nikdy náklad → bezpodmínečně ven (shoda s CRM/dashboard).
                                      AND COALESCE(pi.document_kind, '') <> 'tax_document',
-                                     pi.total_with_vat * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1),
+                                     -- Odpočet zálohy z DDKP na konečné faktuře nákladem není (PurchaseCostSql).
+                                     " . PurchaseCostSql::gross('pi') . " * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1),
                                      0)) AS costs,
                               SUM(IF(pi.status != 'cancelled', 1, 0)) AS purchase_count,
                               MAX(IF(pi.status != 'cancelled', pi.issue_date, NULL)) AS last_purchase_date
-                         FROM purchase_invoices pi
+                         FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', (int) ($filters['supplier_id'] ?? 0)) . "
                     LEFT JOIN currencies cur ON cur.id = pi.currency_id
                         WHERE pi.supplier_id = ?
                      GROUP BY pi.vendor_id
@@ -249,7 +294,7 @@ final class ClientRepository
 
     public function create(array $data, int $supplierId): int
     {
-        $data = ClientFieldLimits::fit($data);
+        $data = ClientFieldLimits::fit(ClientDisplayName::fill($data));
         $emailAttachIsdoc = ClientIsdocPreference::toDatabase($data['email_attach_isdoc'] ?? null);
         $countryId = $this->countryIdFromIso2((string) ($data['country_iso2'] ?? 'CZ'));
         $currencyId = $this->resolveCurrencyId($data, $supplierId);
@@ -274,8 +319,9 @@ final class ClientRepository
              auto_send_reminders, payment_due_default, payment_due_unit, default_payment_method, hourly_rate, note,
              default_expense_category_id, default_revenue_category_id,
              invoice_number_format, proforma_number_format, credit_note_number_format, invoice_number_period,
-             default_branding_profile_id, email_subject_format, email_attachment_name_format, email_attach_isdoc)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+             default_branding_profile_id, email_subject_format, email_attachment_name_format, email_attach_isdoc,
+             simplified_only)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
         $stmt = $this->db->pdo()->prepare($sql);
         $stmt->execute([
             $supplierId,
@@ -287,9 +333,9 @@ final class ClientRepository
             // Národní daňové číslo (#120) — SK DIČ / DE Steuernummer / PL NIP / HU Adószám;
             // `dic` u takových klientů nese VAT ID s prefixem (u SK = IČ DPH).
             $this->nullable($data, 'tax_number'),
-            (string) $data['street'],
-            (string) $data['city'],
-            (string) $data['zip'],
+            (string) ($data['street'] ?? ''),
+            (string) ($data['city'] ?? ''),
+            (string) ($data['zip'] ?? ''),
             $countryId,
             $this->nullable($data, 'main_email'),
             $this->nullable($data, 'phone'),
@@ -323,23 +369,37 @@ final class ClientRepository
             ClientEmailFormat::normalize($data['email_subject_format'] ?? null),
             ClientEmailFormat::normalize($data['email_attachment_name_format'] ?? null),
             $emailAttachIsdoc,
+            self::simplifiedOnlyFlag($data) ?? 0,
         ]);
         return (int) $this->db->pdo()->lastInsertId();
+    }
+
+    /**
+     * Kontakt je členem spolku (nonprofit_members) v této firmě: karta pak nepotřebuje adresu
+     * ({@see \MyInvoice\Service\Validation::client()}). Jeden dotaz přes uq_nm_client.
+     */
+    public function isNonprofitMember(int $clientId, int $supplierId): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT 1 FROM nonprofit_members WHERE supplier_id = ? AND client_id = ? LIMIT 1');
+        $stmt->execute([$supplierId, $clientId]);
+        return $stmt->fetchColumn() !== false;
     }
 
     /**
      * FR 2 (vendor bugreport 2026-08-06) — non-blocking guard při zakládání/editaci
      * karty: existuje už v tomtéž tenantovi karta se stejným IČO/DIČ po normalizaci
      * (bez mezer, bez úvodní nuly)? `$excludeClientId` vyřadí editovanou kartu samotnou.
+     * Porovnává i archivované karty (s příznakem `archived`), aby se nezakládala
+     * nová karta vedle archivované; karty sloučené do jiné karty duplicitou nejsou.
      *
-     * @return list<array{id:int, company_name:string, match_field:'ic'|'dic'}>
+     * @return list<array{id:int, company_name:string, match_field:'ic'|'dic', archived:bool}>
      */
     public function findDuplicateCandidates(int $supplierId, ?string $ic, ?string $dic, ?int $excludeClientId = null): array
     {
         if (($ic === null || trim($ic) === '') && ($dic === null || trim($dic) === '')) {
             return [];
         }
-        return VendorDuplicateFinder::findMatches($this->activeIdentityRows($supplierId), $ic, $dic, $excludeClientId);
+        return VendorDuplicateFinder::findMatches($this->identityRowsWithArchived($supplierId), $ic, $dic, $excludeClientId);
     }
 
     /**
@@ -347,11 +407,36 @@ final class ClientRepository
      * tenanta se shodným normalizovaným IČO nebo DIČ (typicky vzniklé PŘED opravou
      * BUG 2 — mezera v DIČ, chybějící úvodní nula IČO).
      *
-     * @return list<array{key_type:'ic'|'dic', key_value:string, clients:list<array{id:int, company_name:string, ic:?string, dic:?string}>}>
+     * @return list<array{key_type:'ic'|'dic', key_value:string, clients:list<array{id:int, company_name:string, ic:?string, dic:?string, archived:bool}>}>
      */
-    public function findDuplicateGroups(int $supplierId): array
+    public function findDuplicateGroups(int $supplierId, bool $includeArchived = false): array
     {
-        return VendorDuplicateFinder::findGroups($this->activeIdentityRows($supplierId));
+        if (!$includeArchived) {
+            return VendorDuplicateFinder::findGroups(array_map(
+                static fn (array $r): array => $r + ['archived' => false],
+                $this->activeIdentityRows($supplierId),
+            ));
+        }
+        // S archivovanými kartami (aby šla sloučit i archivovaná duplicita).
+        return VendorDuplicateFinder::findGroups($this->identityRowsWithArchived($supplierId));
+    }
+
+    /**
+     * Karty tenanta včetně archivovaných; karty už sloučené do jiné karty duplicitou nejsou.
+     *
+     * @return list<array{id:int, company_name:string, ic:?string, dic:?string, archived:bool}>
+     */
+    private function identityRowsWithArchived(int $supplierId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT id, company_name, ic, dic, archived_at IS NOT NULL AS archived FROM clients
+              WHERE supplier_id = ? AND is_walk_in = 0 AND merged_into_client_id IS NULL ORDER BY id'
+        );
+        $stmt->execute([$supplierId]);
+        return array_map(static function (array $r): array {
+            $r['archived'] = (int) $r['archived'] === 1;
+            return $r;
+        }, $stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     /**
@@ -468,6 +553,26 @@ final class ClientRepository
         return $id;
     }
 
+    /**
+     * Drobný zákazník (#310, migrace 2282): karta bez adresy, které lze vystavit jen
+     * zjednodušený daňový doklad (§ 30 ZDPH).
+     */
+    public function isSimplifiedOnly(int $clientId): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT simplified_only FROM clients WHERE id = ?');
+        $stmt->execute([$clientId]);
+        return (int) $stmt->fetchColumn() === 1;
+    }
+
+    /** Příznak drobného zákazníka z payloadu; `null` = klíč chybí, uložená hodnota se nemění. */
+    private static function simplifiedOnlyFlag(array $data): ?int
+    {
+        if (!array_key_exists('simplified_only', $data) || $data['simplified_only'] === null) {
+            return null;
+        }
+        return filter_var($data['simplified_only'], FILTER_VALIDATE_BOOLEAN) ? 1 : 0;
+    }
+
     public function isWalkInCustomer(int $clientId): bool
     {
         $stmt = $this->db->pdo()->prepare('SELECT is_walk_in FROM clients WHERE id = ?');
@@ -500,7 +605,7 @@ final class ClientRepository
         $stmt = $this->db->pdo()->prepare(
             "UPDATE clients SET dic = ?
               WHERE id = ?
-                AND LPAD(REGEXP_REPLACE(ic, '[^0-9]', ''), 8, '0') = ?
+                AND " . \MyInvoice\Support\CompanyIdNormalizer::icSql('ic') . " = ?
                 AND (dic IS NULL OR REGEXP_REPLACE(dic, '[^0-9]', '') IN ('', ?))"
         );
         $stmt->execute([$groupDic, $id, $icDigits, $icDigits]);
@@ -533,6 +638,7 @@ final class ClientRepository
             'invoice_number_format', 'proforma_number_format', 'credit_note_number_format',
             'invoice_number_period', 'related_party_type', 'related_party_note',
             'email_subject_format', 'email_attachment_name_format', 'email_attach_isdoc',
+            'simplified_only',
         ] as $key) {
             if (!array_key_exists($key, $data) && array_key_exists($key, $current)) {
                 $data[$key] = $current[$key];
@@ -558,7 +664,7 @@ final class ClientRepository
         if ($stored !== null) {
             $data = $this->mergeWithStored($stored, $data);
         }
-        $data = ClientFieldLimits::fit($data);
+        $data = ClientFieldLimits::fit(ClientDisplayName::fill($data));
 
         $emailAttachIsdoc = ClientIsdocPreference::toDatabase($data['email_attach_isdoc'] ?? null);
 
@@ -648,7 +754,8 @@ final class ClientRepository
                 -- Typ a doložení doplňuje mergeWithStored(), explicitní null je smaže.
                 related_party = COALESCE(?, related_party),
                 related_party_type = ?,
-                related_party_note = ?
+                related_party_note = ?,
+                simplified_only = COALESCE(?, simplified_only)
                 WHERE id = ?';
         $stmt = $pdo->prepare($sql);
         $stmt->execute([
@@ -658,9 +765,9 @@ final class ClientRepository
             $this->nullable($data, 'ic'),
             $this->nullable($data, 'dic'),
             $this->nullable($data, 'tax_number'),
-            (string) $data['street'],
-            (string) $data['city'],
-            (string) $data['zip'],
+            (string) ($data['street'] ?? ''),
+            (string) ($data['city'] ?? ''),
+            (string) ($data['zip'] ?? ''),
             $countryId,
             $this->nullable($data, 'main_email'),
             $this->nullable($data, 'phone'),
@@ -696,6 +803,7 @@ final class ClientRepository
             array_key_exists('related_party', $data) ? (int) (bool) $data['related_party'] : null,
             $this->nullable($data, 'related_party_type'),
             $this->nullable($data, 'related_party_note'),
+            self::simplifiedOnlyFlag($data),
             $id,
         ]);
 
@@ -831,6 +939,62 @@ final class ClientRepository
     }
 
     /** Cenová hladina odběratele (1833); platnost hladiny ověřuje StockPriceLevelService. */
+    /**
+     * Účty poskytnutých záloh z karty dodavatele ({@see AdvancePaidAccount}).
+     * `$codes` jsou už ověřené hodnoty, jen klíče, které se mění.
+     *
+     * @param array<string,?string> $codes
+     */
+    public function setAdvancePaidAccounts(int $id, int $supplierId, array $codes): void
+    {
+        $this->setAccountCodes($id, $supplierId, AdvancePaidAccount::FIELDS, $codes);
+    }
+
+    /**
+     * Účet závazku a pohledávky z karty partnera ({@see PartnerSettlementAccount}).
+     * `$codes` jsou už ověřené hodnoty, jen klíče, které se mění.
+     *
+     * @param array<string,?string> $codes
+     */
+    public function setPartnerSettlementAccounts(int $id, int $supplierId, array $codes): void
+    {
+        $this->setAccountCodes($id, $supplierId, PartnerSettlementAccount::FIELDS, $codes);
+    }
+
+    /**
+     * @param list<string> $fields povolené sloupce
+     * @param array<string,?string> $codes
+     */
+    private function setAccountCodes(int $id, int $supplierId, array $fields, array $codes): void
+    {
+        $sets = [];
+        $params = [];
+        foreach ($fields as $field) {
+            if (array_key_exists($field, $codes)) {
+                $sets[] = $field . ' = ?';
+                $params[] = $codes[$field];
+            }
+        }
+        if ($sets === []) {
+            return;
+        }
+        $params[] = $id;
+        $params[] = $supplierId;
+        $this->db->pdo()->prepare('UPDATE clients SET ' . implode(', ', $sets) . ' WHERE id = ? AND supplier_id = ?')
+            ->execute($params);
+    }
+
+    /**
+     * Závazek, který se u dokladů dodavatele použije bez protiúčtu řádku: karta, jinak účet
+     * firmy pro zahraniční dodavatele ({@see PartnerSettlementAccount::partnerPayableSql}).
+     * Editor přijatého dokladu ho ukazuje jako nápovědu bez dalšího dotazu.
+     */
+    private static function effectivePayableSql(): string
+    {
+        return '(SELECT ' . PartnerSettlementAccount::partnerPayableSql('c', 'eps')
+            . ' FROM supplier eps WHERE eps.id = c.supplier_id) AS effective_payable_account_code';
+    }
+
     public function setPriceLevel(int $id, int $supplierId, ?int $priceLevelId): void
     {
         $this->db->pdo()->prepare('UPDATE clients SET price_level_id = ? WHERE id = ? AND supplier_id = ?')
@@ -918,6 +1082,7 @@ final class ClientRepository
         if (array_key_exists('is_customer', $row)) $row['is_customer'] = (bool) $row['is_customer'];
         if (array_key_exists('is_vendor', $row))   $row['is_vendor']   = (bool) $row['is_vendor'];
         if (array_key_exists('is_walk_in', $row))  $row['is_walk_in']  = (bool) $row['is_walk_in'];
+        if (array_key_exists('simplified_only', $row)) $row['simplified_only'] = (bool) $row['simplified_only'];
         if (array_key_exists('is_fuel_station', $row)) $row['is_fuel_station'] = (bool) $row['is_fuel_station'];
         // Formulář čte příznak striktně (`=== true`); bez přetypování přišla `1`, checkbox
         // zůstal prázdný a uložení karty spojenou osobu i s typem vztahu tiše smazalo.

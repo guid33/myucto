@@ -43,28 +43,29 @@ nejbližší pracovní den.
 <!-- cols: 24 44 32 -->
 | Situace | Co podat a do kdy | Kde v aplikaci |
 |---|---|---|
-| Nástup | Přihláška na ČSSZ (PREZEC nebo REGZEC A1) před nástupem, nejdřív 8 dnů předem. Oznámení zdravotní pojišťovně (HOZ, kód `P`) do 8 dnů, u DPP a DPČ do 20. dne následujícího měsíce. | karta pracovního vztahu, část **Registrace vztahu na ČSSZ**; postup v [§ 85.5](#855-krok-za-krokem-nastup-zamestnance) |
+| Nástup | Přihláška na ČSSZ (PREZEC nebo REGZEC A1) před nástupem, nejdřív 8 dnů předem. Oznámení zdravotní pojišťovně (HOZ, kód `P`) do 8 dnů, u DPP a DPČ do 20. dne následujícího měsíce. | karta pracovního vztahu, část **Registrace vztahu na ČSSZ**, nebo hromadně **Přihlášky zaměstnanců (A1)**; postup v [§ 85.5](#855-krok-za-krokem-nastup-zamestnance) |
 | Zaměstnanec nenastoupil | Storno A8, nebo ukončení předregistrace P2, do 8 dnů od předpokládaného dne nástupu | karta pracovního vztahu, **Nová událost A2–A8** |
 | Změna údajů (adresa, jméno, pojišťovna, místo výkonu práce…) | Změna A3 do 8 dnů ode dne, kdy jste se o změně dozvěděli. Změna zdravotní pojišťovny navíc HOZ oběma pojišťovnám do 8 dnů. | karta pracovního vztahu, blok **Změny k ohlášení**; postup v [§ 85.8](#858-krok-za-krokem-zmena-udaju-zamestnance-a3) |
-| Nemoc přes 14 dnů, karanténa, ošetřování, dlouhodobá péče, mateřská, otcovská | NEMPRI v lhůtě, kterou ukáže aplikace u případu. Po návratu z nemoci HZUPN neprodleně. | **Mimořádná podání ▾ → Dávky nemocenského**; postup v [§ 85.6](#856-krok-za-krokem-nemoc-osetrovani-materska-a-otcovska) |
+| Nemoc přes 14 dnů, karanténa, ošetřování, dlouhodobá péče, mateřská, otcovská | NEMPRI v lhůtě, kterou ukáže aplikace u případu. Po návratu z nemoci HZUPN neprodleně. | **Další ▾ → Dávky nemocenského**; postup v [§ 85.6](#856-krok-za-krokem-nemoc-osetrovani-materska-a-otcovska) |
 | Mateřská a rodičovská | HOZ s kódem `M` na začátku mateřské a `U` na konci rodičovské, do 8 dnů | záložka **Zdravotní pojišťovny** |
 | Skončení vztahu | Odhláška A2 na ČSSZ. HOZ s kódem `O` do 8 dnů, u DPP a DPČ do 20. dne následujícího měsíce. | karta pracovního vztahu, **Nová událost A2–A8**; postup v [§ 85.7](#857-krok-za-krokem-odchod-zamestnance) |
-| Chcete uplatnit slevu na pojistném (OZUSPOJ) | Oznámení záměru nejdřív měsíc předem a ne dřív než v den podání přihlášky. Skončení do 8 dnů po skončení měsíce, ve kterém se sleva uplatnila naposledy. | **Mimořádná podání ▾ → Záměr slevy** |
-| Výzva ČSSZ k evidenčnímu listu | Evidenční list do 8 dnů od doručení výzvy (roky do 2026), za roky od 2027 v lhůtě z výzvy | **Mimořádná podání ▾ → Evidenční list DP**; postup v [§ 85.10](#8510-krok-za-krokem-evidencni-list-duchodoveho-pojisteni) |
-| Úmrtí zaměstnance | Evidenční list typu `03` do tří měsíců od úmrtí (jen v případech, kdy se list ještě vede) | **Mimořádná podání ▾ → Evidenční list DP** |
+| Chcete uplatnit slevu na pojistném (OZUSPOJ) | Oznámení záměru nejdřív měsíc předem a ne dřív než v den podání přihlášky. Skončení do 8 dnů po skončení měsíce, ve kterém se sleva uplatnila naposledy. | **Další ▾ → Záměr slevy** |
+| Výzva ČSSZ k evidenčnímu listu | Evidenční list do 8 dnů od doručení výzvy (roky do 2026), za roky od 2027 v lhůtě z výzvy | **Další ▾ → Evidenční list DP**; postup v [§ 85.10](#8510-krok-za-krokem-evidencni-list-duchodoveho-pojisteni) |
+| Úmrtí zaměstnance | Evidenční list typu `03` do tří měsíců od úmrtí (jen v případech, kdy se list ještě vede) | **Další ▾ → Evidenční list DP** |
 
 ### 85.1.3 Jednou ročně a výjimečně
 
 <!-- cols: 24 44 32 -->
 | Kdy | Co udělat | Kde v aplikaci |
 |---|---|---|
-| do 15. 2. | Zjistit, kdo žádá o roční zúčtování záloh | `Mzdy → Roční zúčtování` |
+| do 15. 2. | Zjistit, kdo žádá o roční zúčtování záloh | `Mzdy → Dokumenty a výstupy → Roční zúčtování` |
 | do 20. 3. (elektronicky) | Vyúčtování daně z příjmů ze závislé činnosti | `Mzdy → Přehled mezd`, panel **Roční vyúčtování daně**; viz [§ 85.14.23](#851423-vyuctovani-zalohove-a-srazkove-dane) |
-| do 31. 3. | Provést roční zúčtování; vyúčtování daně vybírané srážkou (tři měsíce po skončení roku) | `Mzdy → Roční zúčtování`; panel **Roční vyúčtování daně** |
+| do 31. 3. | Provést roční zúčtování; vyúčtování daně vybírané srážkou (tři měsíce po skončení roku) | `Mzdy → Dokumenty a výstupy → Roční zúčtování`; panel **Roční vyúčtování daně** |
 | do konce dubna | Vrátit přeplatek z ročního zúčtování se mzdou za březen | `Mzdy → Mzdové běhy` |
 | když bonusy převýší zálohy | Požádat finanční úřad o poukázání chybějící částky na daňovém bonusu | viz [§ 85.14.24](#851424-zadost-o-poukazani-chybejici-castky-na-danovem-bonusu) |
-| jednou při zavádění | Registrace zaměstnavatele (REGZEL), doplňující údaje | `Mzdy → Nastavení mezd`, záložka **Podání**; na stránce podání **Mimořádná podání ▾ → Registrace zaměstnavatele** |
-| jednou po převodu z jiného programu | Dohlášení údajů zaměstnanců přihlášených přes ONZ (A3) | **Mimořádná podání ▾ → Dohlášení údajů (A3)** |
+| jednou při zavádění | Registrace zaměstnavatele (REGZEL), doplňující údaje | `Mzdy → Nastavení mezd`, záložka **Podání**; na stránce podání **Další ▾ → Registrace zaměstnavatele** |
+| jednou po převodu z jiného programu | Dohlášení údajů zaměstnanců přihlášených přes ONZ (A3) | **Další ▾ → Dohlášení údajů (A3)** |
+| při nástupu více lidí najednou | Přihlášky zaměstnanců (A1) hromadně | **Přihlášky zaměstnanců (A1)** |
 
 ## 85.2 Než začnete
 
@@ -184,16 +185,23 @@ protože mzdy se podávají zpětně.
 | **Měsíc** | Co za zvolený měsíc podat, komu, jakou cestou a do kdy. Odtud se nejčastěji odesílá. |
 | **JMHZ** | Měsíční hlášení ČSSZ: akční karta, pod **Podrobnosti** potvrzení právních skutečností, test, náhledy a podání předchozím programem. |
 | **Zdravotní pojišťovny** | Přehledy o platbě pojistného po pojišťovnách a oznámení HOZ. |
-| **Roční vyúčtování daně** | Archiv vyúčtování daně (jen s oprávněním k sestavám). |
+| **Přihlášky zaměstnanců (A1)** | Nástupy a hromadná příprava přihlášek. Období odpovídá datu pracovního vztahu. |
 | **K odeslání** | Všechno připravené, co ještě neodešlo, napříč měsíci a agendami. |
 | **Odesláno** | Odeslaná podání ČSSZ, jejich protokoly, opravy a storna. |
-| **Mimořádná podání ▾** | **Přehled povinností**, **Registrace zaměstnavatele**, **Dohlášení údajů (A3)**, **Záměr slevy**, **Dávky nemocenského**, **Evidenční list DP**, **Ostatní**. |
-| **Další ▾** | **Inbox** (připomínky lhůt a problémů) a **Certifikát**. |
+| **Další ▾** | **Dávky nemocenského**, **Dohlášení údajů (A3)**, **Registrace zaměstnavatele**, **Záměr slevy**, **Evidenční list DP**, **Roční vyúčtování daně** (s oprávněním k sestavám), **Ostatní**, **Inbox** a **Certifikát**. |
+
+Tlačítko **Přehled povinností** najdete u výběru období na záložce **Měsíc**. **Datová schránka** je přímo v horní liště.
 
 Na úzkém displeji se záložky zalamují do dalšího řádku. Každá záložka má
 vlastní adresu, takže odkaz na ni můžete uložit nebo poslat.
 
 ## 85.3 Krok za krokem: měsíční hlášení JMHZ
+
+U podepsaného prohlášení poplatníka je od ledna 2027 v JMHZ povinné
+datum podpisu (10575). Z upozornění otevřete prohlášení konkrétního
+zaměstnance. U více chybějících dat použijte
+[**Doplnit data podpisu prohlášení**](86_Zamestnanci.md#8642-doplneni-data-na-podepsanych-prohlasenich).
+U schváleného běhu pak použijte opravnou revizi, aby si hlášení načetlo doplněné datum.
 
 Lhůta: 20. den následujícího měsíce (na pracovní den se posouvá).
 
@@ -209,23 +217,51 @@ Lhůta: 20. den následujícího měsíce (na pracovní den se posouvá).
 5. V panelu **Test měsíčního hlášení JMHZ** klikněte na **Otestovat XML**.
    Nic se neodesílá. U každého nálezu je tlačítko, které otevře místo opravy.
    Opravte data, případně přepočtěte mzdový běh, a test spusťte znovu.
+   Test jde spustit i před koncem měsíce: je-li obsah v pořádku, řekne to
+   a uvede den, od kdy půjde hlášení připravit.
 6. Jeden zaměstnanec s neúplnými daty nemusí blokovat ostatní: u jeho nálezu
-   klikněte na **Odložit z hlášení** a zadejte důvod (viz
-   [§ 85.14.10](#851410-odlozeni-vztahu-z-radneho-hlaseni)).
+   klikněte na **Odložit z hlášení** a zadejte důvod. Týká-li se nález víc
+   lidí, odložte je všechny jedním důvodem tlačítkem **Odložit všechny
+   dotčené (N)** (viz [§ 85.14.10](#851410-odlozeni-vztahu-z-radneho-hlaseni)).
 7. Přepněte na záložku **Měsíc**. U řádku JMHZ klikněte na **Připravit
    a odeslat**. Chcete-li hlášení jen zmrazit a odeslat později, klikněte na
-   **Jen připravit** a později na **Odeslat**. Všechna podání měsíce najednou
-   odešle **Připravit a odeslat vše**.
+   **Jen připravit** a později na **Odeslat**. Hromadně dostupná podání
+   zahrne **Připravit a odeslat podání**. **Jen připravit** sestaví XML ze
+   schválené mzdy, ověří ho a zmrazí jako podání k odeslání; úřadu se nic
+   nepošle. Odeslání se nedá vzít zpět.
 8. Potvrďte odeslání do ostrého prostředí. JMHZ odejde přes VREP ČSSZ hned,
    podepsané vaším certifikátem.
 9. Aplikace se ČSSZ na výsledek doptává sama. Stav sledujte na záložce
    **Odesláno**.
 
 Nejde-li hlášení při odeslání nebo zmrazení připravit, aplikace pod chybou
-vypíše nálezy seskupené podle důvodu a u každého jméno zaměstnance. Tlačítko
-**Opravit** otevře přímo pole, které chybí (karta zaměstnance, roční zúčtování,
-průměry). Na stránce otevřené tímto odkazem je nahoře tlačítko **Zpět na
-přípravu JMHZ**, které vás vrátí tam, kde jste skončili.
+vypíše nálezy seskupené podle důvodu a u každého jméno zaměstnance nebo název
+mzdové účtárny. Tlačítko **Opravit** otevře přímo místo, kde se údaj opravuje
+(karta zaměstnance, roční zúčtování, průměry, nastavení mezd). Na stránce
+otevřené tímto odkazem je nahoře tlačítko **Zpět na přípravu JMHZ**, které vás
+vrátí tam, kde jste skončili.
+
+**Údaj převzatý ze schváleného mzdového běhu.** Hlášení se sestavuje ze
+schválené mzdy. Část údajů do ní vstupuje při zamknutí vstupů: podmínky
+pracovního vztahu včetně pracoviště, zákonná evidence osoby a nároky na děti,
+průměrný výdělek, docházka, nepřítomnosti a variabilní symbol mzdové účtárny.
+U takového nálezu oprava údaje sama nestačí. Aplikace to u nálezu říká
+a nabízí tlačítko **Otevřít mzdový běh k opravě**: v běhu zvolte **Vyžádat
+opravu** a **Otevřít opravu**, mzdy přepočítejte, běh znovu schvalte a hlášení
+připravte znovu. Je-li údaj v evidenci už opravený, nález nese štítek
+**už opraveno, zbývá opravná revize**. Nejlevnější je tyhle údaje doplnit před
+výpočtem: kontrola před mzdovým během je hlásí předem, včetně neplatného
+variabilního symbolu účtárny a nezodpovězené otázky, zda děti vyživuje i jiná
+osoba. Údaje čtené až při přípravě hlášení (zařazení mzdových složek,
+identifikátory přidělené ČSSZ, roční údaje zaměstnavatele, žádost o roční
+zúčtování) opravnou revizi nepotřebují a projeví se při dalším pokusu.
+
+**Kdy hlášení připravit nejde.** Měsíční hlášení se podává až za uplynulý
+kalendářní měsíc. Před jeho koncem jsou tlačítka **Připravit a odeslat**
+a **Jen připravit** neaktivní a u řádku stojí den, od kdy to půjde. Stejně se
+chová období, jehož hlášení aplikace zatím neumí sestavit (hlášení za rok,
+pro který ještě nevyšel číselník obcí a států): u řádku je důvod, co dělat
+a termín podání.
 
 **Jak poznáte, že je hotovo:** Na záložce **Odesláno** má podání za období
 štítek **Přijato** a v panelu **Zákonné termíny** je JMHZ za měsíc **Splněno**.
@@ -240,8 +276,14 @@ podání opravit (viz [§ 85.9](#859-krok-za-krokem-oprava-nebo-storno-odeslaneh
 > Vyšší slevu po lhůtě ČSSZ neuzná.
 
 Druhé řádné hlášení za týž měsíc aplikace nepřipraví. Obsahuje-li hlášení
-vztah s právě přijatou změnou údajů (A3), připraví se nejdřív 48 hodin po jejím
-přijetí; hláška uvede, od kdy to jde.
+vztah s právě přijatou změnou údajů (A3) mladší než 48 hodin, příprava se
+zastaví s varováním: ČSSZ takové hlášení může zamítnout (chyba 243). Můžete ho
+**Připravit a odeslat i tak**, nebo dotčené vztahy **odložit** a doplnit je
+opravným hlášením po 48 hodinách.
+
+Má-li běh víc mzdových účtáren a jedné chybí variabilní symbol ČSSZ, hlášení
+za ostatní účtárny se připraví a přehled vypíše, za kterou se nepřipravilo.
+Po doplnění symbolu ho za ni připravte v `Mzdy → Podání a hlášení → JMHZ`.
 
 ## 85.4 Krok za krokem: přehledy o platbě pojistného zdravotním pojišťovnám
 
@@ -251,8 +293,8 @@ pojištěný aspoň jeden zaměstnanec.
 1. Otevřete `Mzdy → Podání a hlášení`, zvolte měsíc a záložku
    **Zdravotní pojišťovny**.
 2. Nahoře vidíte akční kartu s řádkem za každou pojišťovnu. Klikněte na
-   **Připravit a odeslat** (nebo vše najednou na záložce **Měsíc**
-   tlačítkem **Připravit a odeslat vše**).
+   **Připravit a odeslat** (nebo použijte **Připravit a odeslat podání**
+   na záložce **Měsíc**).
 3. Zprávy se zařadí do odchozí fronty datové schránky a pod tlačítkem se
    ukáže výběr, jak se k datové schránce přihlásíte. Všechny zprávy odejdou
    jedním přihlášením, každá do schránky své pojišťovny:
@@ -293,7 +335,7 @@ pojišťovně (HOZ).
    **Údaje pro registraci zaměstnance** datum a místo narození, stát
    narození, státní občanství, pohlaví a tituly.
 2. Na kartě pracovního vztahu otevřete část **Registrace vztahu na ČSSZ**.
-3. Pro plnou registraci klikněte v části **Autoritativní profil REGZEC A1**
+3. Pro plnou registraci klikněte v části **Údaje pro přihlášku k pojištění (REGZEC A1)**
    na **Doplnit profil**, projděte sekce formuláře a klikněte na **Uložit**.
    Tlačítko **Kontrola** ukáže, co ještě chybí.
 4. Klikněte na **Zjistit, co se podá**. Náhled ukáže druh přihlášky a lhůtu.
@@ -302,10 +344,33 @@ pojišťovně (HOZ).
 5. Klikněte na **Připravit podání**.
 6. Klikněte na **Odeslat do produkce** (nebo podání odešlete ze záložky
    **K odeslání**, kde jsou všechny připravené registrace pohromadě).
-7. Po převzetí klikněte na **Zjistit výsledek** a po načtení protokolu na
+7. Výsledek si aplikace po převzetí zjistí sama a transakci uzavře. Chcete-li
+   ho hned, klikněte na **Zjistit výsledek** a po načtení protokolu na
    **Uzavřít**.
 8. Podali-li jste částečné přihlášení P1, podejte plnou registraci A1 do
    8 dnů po nástupu stejným postupem.
+
+Nastupuje-li víc lidí najednou, připravte přihlášky A1 hromadně v
+**Přihlášky zaměstnanců (A1)** (viz
+[§ 85.14.16](#851416-registrace-zamestnance-prezec-a-regzec)). Profil A1
+(krok 3) nemusíte vyplňovat po jednom:
+
+- Dohody s údaji přihlášky naimportujte souborem (`Mzdy → Zaměstnanci → Importy → Dohody`,
+  viz [Nastavení mezd § 90.11.1](90_Nastaveni_mezd.md#90111-krok-za-krokem-import-dohod-bez-dochazky)).
+  Vyplněné sloupce šablony (adresa s číslem domu zvlášť, rodné příjmení, místo
+  a stát narození, občanství, CZ-ISCO, místo výkonu práce, režim práce,
+  nepřetržitý provoz, název pozice, vedoucí pozice) dají ověřený profil A1.
+- U neúplných profilů v období nabídne seznam přihlášek tlačítko **Nastavit
+  společné údaje A1**: režim práce, nepřetržitý provoz, vedoucí pozice, název
+  pozice a obec pracoviště se zapíší všem neúplným profilům v období najednou.
+  Vyplněné hodnoty se nepřepisují, pokud nezaškrtnete **Přepsat i údaje, které
+  už v profilu vyplněné jsou**. Volba **Číslo domu oddělit z ulice** rozdělí
+  ulici zapsanou v evidenci i s číslem („Dlouhá 12/3") na ulici, číslo popisné
+  a orientační. Profil se ukládá stejně jako formulář na kartě vztahu; co
+  zůstane neúplné, ukáže seznam u řádku.
+
+Odkaz na seznam může nést období: `?period=2026-12` (celý měsíc) nebo
+`?from=2026-12-01&to=2026-12-15`.
 
 **Oznámení zdravotní pojišťovně** (do 8 dnů, u DPP a DPČ do 20. dne
 následujícího měsíce):
@@ -359,8 +424,8 @@ kryje náhrada mzdy.
 1. Schvalte nepřítomnost v `Mzdy → Absence a dovolená`, záložce **Absence**.
    Případ dávky se založí sám a nad seznamem se objeví odkaz
    **Otevřít případy dávek**.
-2. Na stránce `Mzdy → Podání a hlášení` otevřete
-   **Mimořádná podání ▾ → Dávky nemocenského**.
+2. U schválené absence klikněte na **Podání k nepřítomnosti**. Celý seznam
+   případů je v `Mzdy → Podání a hlášení → Další → Dávky nemocenského`.
 3. U případu klikněte na **Upravit** a doplňte číslo rozhodnutí, potvrzení
    zaměstnavatele, rozhodné období a kontaktního pracovníka. U ošetřovného,
    otcovské a mateřské opište údaje ze žádosti zaměstnance. Klikněte na
@@ -368,7 +433,10 @@ kryje náhrada mzdy.
 4. Klikněte na **Připravit NEMPRI**. Aplikace ověří úplnost a napíše, který
    údaj chybí nebo přebývá.
 5. Klikněte na **Odeslat NEMPRI datovou schránkou** (nebo podání odešlete
-   ze záložky **K odeslání**).
+   ze záložky **K odeslání**). U případu pak vidíte, že podání odešlo,
+   a odkaz na zprávu v datové schránce. Srážky, které zaměstnanci evidujete
+   (exekuce, oddlužení), se do případu převezmou při jeho založení;
+   zkontrolujte je.
 6. Po doručení vyplňte u případu **Den doručení ČSSZ** a klikněte na
    **Zapsat přijetí NEMPRI**. Při odmítnutí vyplňte důvod a klikněte na
    **Zapsat odmítnutí**.
@@ -386,6 +454,15 @@ dál.
 > Doručenku nebo protokol uložte jako firemní dokument do DMS.
 > Odeslání samo povinnost nesplní, splní ji až doručení územní správě
 > sociálního zabezpečení.
+
+> [!NOTE]
+> **Rozhodné období a JMHZ.** Příjmy a vyloučené dny rozhodného období zákon
+> v oznámení vyžaduje u sociální události vzniklé do 31. 3. 2027 a dál vždy,
+> když rozhodné období začíná před 1. 4. 2026 (Čl. XXV bod 1 zákona
+> č. 360/2025 Sb.). Pokrývá-li celé rozhodné období JMHZ, bere si je ČSSZ
+> z měsíčních hlášení a seznam případů to u případu napíše. Oznámení NEMPRI
+> se přesto podává ve stejné lhůtě (sdělení zaměstnance, způsob výplaty)
+> a věta NEMPRI25 rozhodné období nese dál, protože ho vyžaduje.
 
 ## 85.7 Krok za krokem: odchod zaměstnance
 
@@ -421,8 +498,12 @@ vztahy než státních zaměstnanců pokračují.
 
 > [!WARNING]
 > Příprava A2 prověří všechna období od ledna 2026 do měsíce
-> skončení. Chybí-li u opraveného měsíce přijaté opravné JMHZ, odhláška se
-> nepřipraví a hláška uvede konkrétní období (viz
+> skončení, ve kterých opravná revize běhu vztahu něco změnila. Za doklad se
+> počítá přijaté opravné i řádné JMHZ připravené z té opravné revize; měsíc,
+> kde se vztahu oprava netýká, se neprověřuje. Chybí-li doklad, schválení se
+> zastaví s konkrétním obdobím. ČSSZ pořadí nehlídá, proto můžete odhlášku
+> **Schválit s výjimkou** s uvedením důvodu; opravné hlášení pak
+> pošlete bez odkladu (viz
 > [§ 85.14.16](#851416-registrace-zamestnance-prezec-a-regzec)).
 
 ## 85.8 Krok za krokem: změna údajů zaměstnance (A3)
@@ -462,12 +543,18 @@ podání A3 má stav přijato podle protokolu ČSSZ.
 2. Na stránce `Mzdy → Podání a hlášení` otevřete záložku **Odesláno**.
 3. U platné karty období klikněte na **Opravit hodnoty hlášení**.
 4. Vyberte **Aktuální příprava JMHZ** (jediná se vybere sama) a klikněte na
-   **Načíst výsledky formulářů**.
-5. Vyberte zaměstnance, jejichž údaje se mění. Tlačítko **Vybrat označené
-   protokolem** vybere ty, u kterých protokol hlásil chybu.
+   **Načíst výsledky formulářů**. Není-li žádná úplná aktuální příprava,
+   klikněte na **Připravit z aktuální revize**; aplikace připraví hlášení
+   ze schválené revize běhu a výběr načte znovu.
+5. Aplikace vybere všechny změněné, chybějící a neporovnatelné formuláře,
+   aby odpovídaly souhrnu a PVPOJ. Můžete přidat další vztahy ručně nebo
+   tlačítkem **Vybrat označené protokolem**.
 6. Potvrďte dopad a klikněte na **Připravit obsahovou opravu**.
 7. Opravné hlášení odešlete v oddílu **Připravená podání čekají na
    odeslání** tlačítkem **Odeslat přes VREP** (nebo **Odeslat přes ISDS**).
+   Pokud už jedna oprava čeká na odeslání, tlačítko **Otevřít připravenou
+   opravu** vás přesune přímo na její kartu. Před další opravou nejprve
+   dokončete tuto opravu a vyčkejte na výsledek od ČSSZ.
 
 **Storno** (hlášení se má zrušit celé, nebo jen u některých zaměstnanců):
 
@@ -512,7 +599,7 @@ za období před rokem 2026, u zaměstnání skončených před 1. 4. 2026 a na 
 ČSSZ.
 
 1. Otevřete `Mzdy → Podání a hlášení`,
-   **Mimořádná podání ▾ → Evidenční list DP**.
+   **Další ▾ → Evidenční list DP**.
 2. Vyberte **Osoba**, **Pracovní vztah** a **Rok**. Nad formulářem si
    přečtěte, jestli se list za zvolený rok vyhotovuje.
 3. Jde-li o výzvu, zaškrtněte **Evidenční list se sestavuje na výzvu
@@ -543,7 +630,9 @@ protokol do MyÚčta nedorazil, nebo ČSSZ hlášení v aplikaci ČSSZ upravila.
 4. Vyplňte **Interní poznámka (povinná)**: co jste v aplikaci ČSSZ viděli
    a kdo to ověřil. Volitelně vyplňte **Datum přijetí podle ČSSZ
    (nepovinné)** a přiložte snímek nebo PDF.
-5. Klikněte na **Označit jako přijaté**.
+5. U podání, které ČSSZ odmítla nebo vrátila k opravě, zaškrtněte **V aplikaci ČSSZ je podání
+   vedené jako přijaté**. Pokud to tak není, okno zavřete, opravte údaje a podejte hlášení znovu.
+6. Klikněte na **Označit jako přijaté**.
 
 **Jak poznáte, že je hotovo:** U podání je štítek **Přijato ručně** a povinnost
 za měsíc je splněná. Pokud později dorazí ověřený protokol, který s ručním
@@ -575,6 +664,11 @@ Přehled pojišťovně odeslaný mimo aplikaci, u kterého chybí doručenka,
 uzavřete u řádku tlačítkem **Označit za vyřízené** s poznámkou, čím je
 doručení doložené.
 
+Je-li po termínu víc povinností, ke kterým v aplikaci žádné podání nevzniklo
+(typicky přihlášky dohod podané dřív jiným programem), ukáže záložka **Měsíc**
+i přehledy agend upozornění s odkazem do panelu **Zákonné termíny**. Tam je
+označíte jako vyřízené mimo aplikaci hromadně.
+
 **Jak poznáte, že je hotovo:** Povinnost je **Splněno** a v historii je
 výslovně zapsané, že podání proběhlo jinudy a kdy.
 
@@ -585,6 +679,7 @@ výslovně zapsané, že podání proběhlo jinudy a kdy.
 |---|---|---|
 | Protokol ČSSZ hlásí chybu 103 (chybí pověření k e-službě) | U OSSZ není v registru podávajících zapsané pověření k e-službě (NEMPRI a HZUPN, nebo OZUSPOJ), nebo tam chybí certifikát, kterým je podání podepsané. Nejde o vadu podání. | Nechte pověření nebo certifikát zapsat na OSSZ ([§ 85.2.1](#8521-podani-pres-vrep-zmocneni-a-registrace-certifikatu)). Pak na záložce **K odeslání** klikněte na **Zahodit a podat znovu**. |
 | Podání zůstává **Převzato, čeká na protokol** a odpověď nepřichází | ČSSZ zprávu převzala, ale zpracovat ji odmítla (typicky certifikát není v registru podávajících) | Záložka **K odeslání**, **Zahodit a podat znovu** s odpovědí úřadu jako důvodem ([§ 85.14.4](#85144-fronta-k-odeslani)). |
+| **Zahodit a podat znovu** hlásí, že ČSSZ potvrdila převzetí a výsledek není doložený | ČSSZ JMHZ převzala, ale protokol do aplikace nedorazil. Bez něj se neví, jestli hlášení u ČSSZ neleží. | Stáhněte protokol z datové schránky nebo z ePortálu ČSSZ a na záložce **Odesláno** ho načtěte tlačítkem **Načíst protokol z datové schránky**. Dokládá-li zamítnutí, podání zahoďte a podejte znovu. Pokud ČSSZ hlášení přijala, použijte **Označit jako přijaté ručně** ([§ 85.11](#8511-krok-za-krokem-rucni-potvrzeni-prijeti-jmhz)). |
 | Pokus má stav **Možná doručeno** a **Odeslat** je nedostupné | Požadavek odešel, ale odpověď nedorazila; nedá se poznat, jestli ji ČSSZ převzala | Dohledejte protokol (**Otevřít datovou schránku**, ePortál) a načtěte ho tlačítkem **Načíst protokol**. Jen když nikde není, klikněte na **Potvrdit opakování**. |
 | U pokusu je **Originál podání je u ČSSZ** | ČSSZ na opakované odeslání odpověděla chybou 20022, shodné podání už má | Znovu neodesílejte. Doložte nebo načtěte protokol originálu. |
 | Červený štítek **Rozpor s protokolem** | Ověřený protokol ČSSZ nesouhlasí s ručním potvrzením přijetí | Zkontrolujte hlášení podle protokolu; stav podání se řídí protokolem. |
@@ -739,10 +834,12 @@ neodškrtne.
 
 **Připravit a odeslat.** Příprava zmrazí podání ze schválené revize mzdového
 běhu a přehled zůstane na místě; připravený řádek pak nabídne **Odeslat**.
-Tlačítko **Připravit a odeslat vše** nad seznamem pokryje všechny řádky
-měsíce, které jde připravit nebo odeslat. Nepřipravené se nejdřív připraví,
-pak se v ostrém prostředí ukáže jedno potvrzení se seznamem *co → komu →
-jakou cestou*. Po potvrzení:
+Tlačítko **Připravit a odeslat podání** nad seznamem zahrne položky, které
+lze hromadně připravit nebo odeslat. U ostatních přehled ukáže, co ještě
+vyžaduje vaši akci nebo čeká na výsledek. Nepřipravené položky se nejprve
+připraví. V ostrém prostředí pak uvidíte, co se chystáte odeslat, komu
+a jakou cestou. Při zrušení potvrzení zůstanou nově připravená podání
+k pozdějšímu odeslání. Po potvrzení:
 
 - **JMHZ** odejde přes VREP ČSSZ (podepsané certifikátem) hned, pokud je pro
   firmu a prostředí zvolený podpisový certifikát. Bez něj odejde datovou
@@ -760,6 +857,11 @@ jakou cestou*. Po potvrzení:
   jedna zpráva selže, ostatní odejdou a chyba se ukáže u jejího řádku.
 - **Odesílací brána** schvaluje v datové schránce každý koncept zvlášť, proto
   se nabízí, jen když odchází jediná zpráva.
+
+V souhrnu se samostatně počítá předání přes VREP, zprávy připravené
+k odeslání datovou schránkou, odeslané datové zprávy a chyby. Během čekání
+se přehled průběžně obnovuje. JMHZ poslané certifikátem získá výsledek
+přes VREP i bez načítání příchozí pošty z datové schránky.
 
 Kontrola slevy po lhůtě (kontrola 290) se při přípravě ptá u konkrétního
 řádku a čeká na vědomé potvrzení. Druhé řádné JMHZ za týž měsíc aplikace
@@ -800,7 +902,7 @@ lhůty za každý rok:
   s přeplatkem, který ještě nevyplatil žádný mzdový běh; termínem je konec
   dubna, kdy je nejpozději splatná mzda za březen.
 
-Odkaz vede na `Mzdy → Roční zúčtování` rovnou na daný rok a osobu.
+Odkaz vede na `Mzdy → Dokumenty a výstupy → Roční zúčtování` rovnou na daný rok a osobu.
 
 **Konec platnosti povolení cizince** (povolení k pobytu nebo k zaměstnání
 zapsané na kartě osoby) se připomíná u lidí s trvajícím vztahem, dokud k němu
@@ -819,6 +921,23 @@ Podání a odvody jsou za firmu. Jednotlivá povinnost je rovnou odkaz na
 obrazovku, kde se řeší, a víc povinností stejného druhu (třeba odvody více
 pojišťovnám) se rozbalí do řádků pod skupinou.
 
+Měsíční hlášení JMHZ panel ukazuje i za měsíc, ve kterém je mzdový běh
+schválený a hlášení ještě není připravené, stejně jako Měsíční přehled
+(**Nepřipraveno**). Hlášení podané mimo MyÚčto, které je v historii podání
+předchozím programem nebo je ručně potvrzené, se nepřipomíná.
+
+Odeslané podání, ke kterému aplikace ještě nemá výsledek (protokol nebo
+doručenku), je ve fázi **Čeká na výsledek**, i když lhůta mezitím uplynula.
+U podání odeslaného po lhůtě to řádek uvádí textem **odesláno po termínu**.
+Pokud podání odešlo datovou schránkou, řádek navede na stažení zpráv na
+stránce **Datová schránka**. Zprávy se stahují ručně, protože vyzvednutím je
+zpráva doručená a od doručení běží lhůty.
+
+Oznámení zdravotní pojišťovně o jednotlivé události (nástup, skončení) se
+podává hromadným oznámením za měsíc. Jakmile hromadné oznámení, které událost
+obsahuje, odejde, panel ani Měsíční přehled ji už samostatně nepřipomínají;
+připomíná se jen hromadné oznámení, dokud pojišťovna nevyřídí.
+
 Skupina lhůt u lidí se po rozbalení zobrazí jako seznam osob po stránkách
 s hledáním podle jména nebo osobního čísla (na velikosti písmen ani
 diakritice nezáleží). U každé osoby je termín, počet dnů po termínu a odkaz na
@@ -835,13 +954,26 @@ exekucí a insolvence. Tyto položky se nezapočítávají do fáze **Po termín
 ani do ostatních počtů termínů; skupiny jsou seřazené od největší
 a rozbalují se stejně jako ostatní.
 
+Do sekce **Bez termínu** patří i položky checklistu, jejichž lhůta uplynula
+dřív, než jste mzdy v MyÚčtu aktivovali. Typicky firma, která modul zapne
+v říjnu, mzdy vede od ledna a lidi doplní importem registrací nebo exportu
+zaměstnanců z ePortálu ČSSZ: smlouvy, prohlášení a oznámení pojišťovně
+u jarních nástupů a odchodů tehdy v aplikaci nikdo hlídat nemohl. U osoby je
+místo počtu dnů po termínu uvedeno **lhůta … uplynula před aktivací mezd**.
+Co vyřídil předchozí program nebo jste vyřídili mimo aplikaci, označte po
+rozbalení skupiny hromadně. Lhůta, která uplynula až po aktivaci mezd,
+zůstává ve fázi **Po termínu**.
+
 Povinnosti z doby **před začátkem vedení mezd v MyÚčtu** (nástup, změna nebo
 skončení vztahu před prvním mzdovým obdobím v nastavení mezd) vyřídil
 předchozí program. Import ani převod mezd je nezakládá, a pokud už na vztahu
 jsou, karta vztahu je ukazuje jako **Vyřízeno předchozím programem**.
 V přehledu termínů, ve varováních mzdového běhu ani mezi nesplněnými
 povinnostmi se neobjeví. Změní-li se začátek vedení mezd, pravidlo se
-přepočítá samo.
+přepočítá samo. Totéž platí pro přihlášku či odhlášku ČSSZ a oznámení
+pojišťovně, které si za takovou událost v MyÚčtu připravíte: dokud z MyÚčta
+neodejde, panel ani Měsíční přehled ji jako zmeškanou nehlásí. Když ji přesto
+odešlete, hlídá se její výsledek jako u ostatních podání.
 
 #### Hromadné označení jako splněné
 
@@ -900,7 +1032,8 @@ se zařadí do její odchozí fronty a fronta hned nabídne výběr způsobu
 přihlášení (Mobilní klíč, jméno a heslo, jméno, heslo a SMS kód, systémový
 certifikát, u jediné zprávy i odesílací bránu); vybraná podání odejdou jedním
 přihlášením. Zpráva, která v odchozí frontě datové schránky čeká na
-přihlášení, má u řádku tlačítko **Odeslat datovkou**.
+přihlášení, má u řádku tlačítko **Odeslat datovkou**. Když čekající zprávu
+v odchozí frontě zrušíte, podání zůstane připravené a jde zařadit znovu.
 
 **Proč podání nejde odeslat.** Fronta ukazuje i podání, která odeslat nejde,
 a u každého uvádí důvod: typicky že podání ještě není zmrazené, že už bylo
@@ -912,6 +1045,27 @@ v testovacím prostředí ve frontě zobrazí jako neodeslatelné.
 Fronta je druhá cesta k témuž: odesílací tlačítka na kartě pracovního vztahu,
 na záložce **Odesláno**, na kartě nemocenského případu i ve zdravotním panelu
 fungují dál a odesílají stejnou cestou.
+
+#### Kontrola a nahrazení připravené přihlášky REGZEC A1
+
+U přihlášky ve frontě otevřete **Co se odesílá → Zobrazit přihlášku**. Opis
+zobrazuje údaje z uloženého XML, verzi datové věty, datum sestavení a stav
+podání. **Porovnat s aktuálními údaji** načte současný náhled z karty vztahu
+a zvýrazní rozdíly vedle původních údajů. Při opravách na kartě se připravená
+věta sama nepřepisuje. Tlačítkem **Tisk / uložit jako PDF** otevřete tisk
+kontrolního opisu původní věty. V tiskovém dialogu můžete zvolit uložení do
+PDF. Náhled ani tisk nemění stav podání a nic neodesílá. K podání slouží
+uložené XML.
+
+Na kartě vztahu u připravené přihlášky klikněte na **Otevřít ve frontě**.
+Otevře se fronta ve stejném prostředí, ve kterém jste přihlášku připravili.
+Změnily-li se údaje před prvním odesláním, použijte u A1 **Zrušit přípravu**
+a uveďte důvod. Potvrzujete, že jste přihlášku nepodali ani mimo aplikaci
+ze staženého XML. Připravené podání s původním XML zůstane v historii.
+Na kartě pracovního vztahu potom připravte novou A1 z opravených údajů.
+Jakmile existuje pokus o přenos nebo se podání odesílá, nejdřív
+ověřte výsledek v historii přenosu. Změny již podané přihlášky řešte
+příslušnou událostí REGZEC.
 
 #### Kontrola změn u všech zaměstnanců
 
@@ -1013,9 +1167,25 @@ Jsou na to tři cesty a liší se tím, co po nich zůstane:
 <!-- cols: 26 26 48 -->
 | Akce | Kde | Co udělá |
 |---|---|---|
-| **Zahodit a podat znovu** | u podání na záložce **K odeslání** | Pokus dostane konečný stav a přestane blokovat další odeslání. V historii zůstane i s tím, co úřad odpověděl. |
+| **Zahodit a podat znovu** | u podání na záložce **K odeslání** | Pokus přestane blokovat další odeslání a v historii zůstane i s tím, co úřad odpověděl. Zamítnuté hlášení JMHZ dostane nový GUID (rozdělené do balíků ve všech balících naráz) a jde poslat přes VREP i datovou schránkou, i když původní zpráva už byla doručená. |
 | **Smazat pokus** | u pokusu v historii na záložce **Odesláno** | Řádek z historie zmizí úplně. Zůstane po něm jen záznam v auditním logu. |
 | **Potvrdit opakování** | u pokusu „Možná doručeno“ (fronta i **Odesláno**) | Po dohledání protokolu uvolní odeslání téhož dokumentu se stejným GUID. Pokus zůstane v historii i s důvodem. |
+
+**Schválení opravné revize.** Neodeslaná JMHZ a přehledy zdravotních pojišťoven
+ze starších revizí stejného běhu se při schválení opravy automaticky zruší.
+Zůstávají v historii ve stavu **Včas zrušeno** a nelze je odeslat. Připravte je
+znovu z opraveného běhu. Podání, která už byla odeslána, mají pokus o odeslání
+nebo čekají v odchozí frontě datové schránky, se tím nemění. Zrušení se eviduje
+v historii mzdového běhu.
+
+**Zrušit přípravu.** Připravené řádné měsíční hlášení (i ročníku 2027),
+přehled o platbě pojistného a oznámení HOZ, které se ještě neodesílaly, mají na záložce
+**K odeslání** tlačítko **Zrušit přípravu**. Přípravu tak můžete
+zrušit i ručně. Aplikace se zeptá na důvod
+a zrušením potvrzujete, že hlášení neodešlo ani ručně přes ePortál ČSSZ ze
+staženého souboru (druhé řádné hlášení za totéž období by úřad odmítl). Zrušené
+hlášení i s důvodem zůstane v historii. Odeslané hlášení zrušit nejde; změny se
+pak posílají opravným hlášením.
 
 Zahození je běžná cesta; historie pokusů je záměrně úplná, aby šlo dohledat,
 co se kdy komu odeslalo. Smazání je pro záznam, který **nic nedokládá**
@@ -1200,7 +1370,7 @@ navazující samostatný tok a její chybějící účet nesmí blokovat zákonn
 podání. Viditelné označení **Pouze kontrolní náhled** znamená, že nejde
 o úplné XML JMHZ, připravené podání ani důkaz odeslání nebo přijetí.
 
-Záložka **Ostatní** (v nabídce **Mimořádná podání ▾**) je záchytná. Zobrazí
+Záložka **Ostatní** (v nabídce **Další ▾**) je záchytná. Zobrazí
 evidované povinnosti, jejichž agendu aplikace nezná, typicky zadané ručně
 nebo importované. Nic se tak neztratí z dohledu; přípravu ani odeslání pro ně
 aplikace nenabízí.
@@ -1326,13 +1496,36 @@ Co odložení znamená:
   pojistná část, souhrn nebo mzdová složka se odložením jednoho vztahu
   nevyřeší.
 
+**Víc lidí najednou.** Zastaví-li zmrazení hlášení nález u víc osob (typicky
+brigádníci bez adresy), nabídne seznam nálezů v přehledu podání i v odeslání
+JMHZ tlačítko **Odložit všechny dotčené (N)**. Jeden důvod platí pro všechny;
+odloží se každá osoba s nálezem, který odložit jde. Totéž tlačítko je i v testu
+hlášení. Odložit jde i vztah s přijatou změnou údajů (A3) mladší než 48 hodin.
+
+**Osoba vyřazená z mzdového běhu.** Vyřadíte-li osobu z běhu (kap. 80) a běh
+schválíte bez ní, příprava JMHZ za měsíc ji odloží sama. Důvod odložení je
+„Vyřazena z mzdového běhu:“ a důvod vyřazení, nález **Osoba vyřazená
+z mzdového běhu**. Řádné hlášení za ostatní pak jde zmrazit a vazba na něj
+zůstane jako nesplněná povinnost. Až osobu doplatíte opravou běhu (opravná
+revize ji zase obsahuje) a ČSSZ řádné hlášení přijme, doplňte ji tlačítkem
+**Doplnit všechny odložené jedním opravným hlášením (N)**.
+
+**Oprava běhu před podáním.** Odložení patří k revizi běhu. Opravíte-li běh
+dřív, než řádné hlášení zmrazíte, nabídne seznam **Odložené vztahy**
+tlačítko **Převzít trvající odložení do aktuální revize (N)**. Převezmou se
+jen vztahy, které nález stále mají; důvod dostane poznámku, ze které revize
+pochází.
+
 Odložené vztahy běhu jsou vidět v seznamu **Odložené vztahy** pod testem se
 stavem a lhůtou. Dokud řádné hlášení nezmrazíte, můžete odložení zrušit (opět
 s důvodem). Po přijetí řádného hlášení doplňte data vztahu, případně opravte
 a znovu schvalte mzdový běh, a zvolte **Doplnit opravným hlášením**. Aplikace
 připraví hlášení nad aktuální revizí a zmrazí opravné hlášení, které formulář
 odloženého vztahu doplní. Odešlete ho na záložce **Odesláno** jako každé
-jiné. Když data vztahu ještě nejsou úplná, řekne přesně, co chybí.
+jiné. Když data vztahu ještě nejsou úplná, řekne přesně, co chybí. Čeká-li na
+doplnění víc vztahů, **Doplnit všechny odložené jedním opravným hlášením (N)**
+připraví jedno opravné hlášení za každou registraci; vztahy, kterým data dál
+chybí, zůstanou odložené.
 
 ### 85.14.11 Zmrazení, odeslání a protokol JMHZ
 
@@ -1363,7 +1556,7 @@ mzdy, den odvodu sociálního a den odvodu zdravotního pojištění. Zadává s
 po úhradě v panelu právních skutečností přímo u vztahu (**Potvrdit výdělek
 OZP**); nesmí být v budoucnu ani před začátkem vykazovaného měsíce a bez něj
 se hlášení nepřipraví. Srážky se odvodí ze schválené revize: počítají se jen
-dohody o srážkách, u kterých je v `Mzdy → Dohody o srážkách` (sekce
+dohody o srážkách, u kterých je v `Mzdy → Zaměstnanci → Srážky → Dohody o srážkách` (sekce
 **Měsíční hlášení JMHZ**) uvedeno, že
 věřitelem je zaměstnavatel, a podle zvoleného zařazení (10350 plnění podle
 občanského zákoníku, 10351 náhrada škody, 10352 závodní stravování, 10353 jiný
@@ -1379,15 +1572,36 @@ pojištění**. V panelu u vztahu vyplňte všechna tři data; bez dnů odvodů 
 výdělek OZP za rok 2027 nepotvrdí.
 
 **Počet směn při rizikové práci (od ledna 2027).** U vztahu s prací zařazenou
-do kategorie 4 uvádí hlášení počet směn odpracovaných v měsíci. Mzdy směny
-neevidují, proto se vztah v panelu právních skutečností zastaví a počet směn
-zadáte přímo u něj (**Potvrdit počet směn**).
+do kategorie 4 s odpracovanými hodinami rizikové práce můžete před přípravou
+hlášení v panelu právních skutečností zadat počet směn a zvolit **Potvrdit počet směn**.
+Pokud pole necháte prázdné, hlášení se připraví bez tohoto údaje.
 
 **Úhrn měsíčních bonusů za minulý rok (leden od roku 2027).** Lednové hlášení
 uvádí úhrn měsíčních daňových bonusů vyplacených za předchozí rok. Bere se
 z roční kumulace daně (počáteční stav a schválené měsíce), stejně jako
-v ročním zúčtování; ručně se nezadává. Chybí-li počáteční stav roku, hlášení
-se zastaví.
+v ročním zúčtování. Úhrn se ručně nezadává. Pokud chybí, otevřete z nálezu
+**Počáteční stavy** zaměstnance a zkontrolujte předchozí rok i jednotlivé
+schválené měsíce. Po opravě připravte lednové hlášení znovu.
+
+U pracoviště v ČR vás nález dovede k chybějícímu číslu popisnému nebo PSČ
+v podmínkách vztahu. Pokud v aplikaci chybí platný číselník, správnou adresu
+neměňte. Ověření zopakujte po aktualizaci číselníku.
+
+**Součet záloh v hlášení.** V roce 2026 zůstává srážková daň mimo úhrn
+záloh. Od ledna 2027 zahrnuje úhrn záloh po slevách (10034) i zálohy ze
+samostatného základu (10309). Například při běžné záloze 4 818 Kč a zálohách
+z dohod 1 875 Kč a 750 Kč zkontrolujte v souhrnu částku 7 443 Kč.
+
+**Roční limit spoření (kontrola 370 od roku 2027).** MyÚčto přičítá vykázaný
+příspěvek k čerpání ze všech vztahů dané osoby za předchozí měsíce roku,
+včetně převzatých měsíců. Limit ověří i při opravě s nulovou nebo zápornou
+částkou. Při anulaci vztahu zkontroluje i ostatní osoby v hlášení. Pokud
+od února nelze limit ověřit, zkontrolujte OIČ a úplnost převzatých měsíců
+u osoby uvedené v nálezu.
+
+**Kontroly 168, 170 a 270.** Místní test ověřuje toleranci pojistného a slevy.
+Dodatečné dolní meze v popisu kontrol by odmítly i některé správně
+zaokrouhlené částky. Po podání proto ověřte výsledek v protokolu ČSSZ.
 
 **Sleva po splatnosti (kontrola 290).** Hlášení, které se podává **po
 splatnosti pojistného** a uplatňuje **slevu na pojistném zaměstnavatele**,
@@ -1410,7 +1624,8 @@ další kliknutí proto nevytvoří jiné podání pod stejnou identitou. Ostré
 podání je zablokované do začátku zákonné lhůty, testovací prostředí lze
 použít k bezpečnému testu celého toku.
 
-- **Odeslat přes ISDS** připraví datovou zprávu pro doloženou schránku ČSSZ.
+- **Připravit zprávu do datové schránky** hlášení zmrazí a připraví datovou
+  zprávu pro doloženou schránku ČSSZ. Potvrzením se úřadu nic neposílá.
   Je-li aktivní odesílací brána, MyÚčto před přesměrováním vysvětlí
   přihlášení a pošle uživatele přímo do ISDS. Přihlašovací údaje aplikace
   nevidí ani neukládá a zpráva odejde až po schválení konceptu uživatelem
@@ -1434,6 +1649,23 @@ protokol, který k žádnému podání jednoznačně přiřadit nejde. **Opravit
 hodnoty hlášení** a **Stornovat podání** nabízí jen platná karta období.
 Aplikace se ČSSZ na výsledek doptává sama a po dotažení protokolu sama uzavře
 transakci; tlačítka **Zjistit stav** a **Uzavřít** jsou pro ruční zásah.
+Při kontrole už odeslaného hlášení se variabilní symbol převezme z jeho
+uložené datové věty.
+
+ČSSZ vrací výsledek jednotlivého podání odeslaného certifikátem přes VREP.
+Samostatný protokol o kompletnosti celého měsíce může dorazit do datové
+schránky. Jakmile MyÚčto ověří jeho původ a jednoznačnou vazbu, v příchozí
+zprávě nabídne odkaz na příslušné JMHZ. U dříve stažené zprávy použijte
+**Zpracovat znovu**. Aplikace použije uložený originál a případnou existující
+vazbu ukáže rovnou. Z měsíčního přehledu otevřete **Sledovat výsledek JMHZ**
+přímo u čekajícího podání. U dokončeného hlášení vede na stejné místo volba
+**Zobrazit výsledek JMHZ**. Načtený protokol můžete otevřít i z karty podání.
+Výsledek VREP se aktualizuje na pozadí. Originál z datové schránky se připojí
+po jejím potvrzeném vyzvednutí. Pokud protokolu odpovídá více odeslání a
+zpráva jednoznačně neodkazuje na jedno z nich, vyžaduje ruční kontrolu.
+Doručenka odeslané zprávy sama nepotvrzuje výsledek zpracování JMHZ.
+U nejasného odeslání nabízí karta krok **Ověřit, zda podání dorazilo**.
+Podrobnosti VREP zůstávají dostupné i po uzavření transakce.
 
 Stav podání převezme aplikace jen z protokolu, jehož podpis ČSSZ ověřila.
 Protokol, který ověřením neprošel, zůstane u podání uložený jako neověřený
@@ -1525,7 +1757,12 @@ zablokuje; revizi přepočtěte opravným během po schválení nemoci.
 **Pracující důchodce** nemá v hlášení údaje pro evidenční list (třída, dny
 a vyměřovací základ ELDP), vyloučené dny podle § 18 ale nese dál. Za
 pracujícího důchodce aplikace považuje zaměstnance s ověřenou slevou
-pracujícího důchodce v zákonné evidenci osoby.
+pracujícího důchodce v zákonné evidenci osoby. Měsíc, od kterého mu náleží
+výplata starobního důchodu v plné výši, ale hlášení ještě vykazuje s údaji
+pro evidenční list, i když v něm sleva už náleží (důchod od 1. dne měsíce):
+údaje se vyplňují do tohoto měsíce včetně, stejně jako roční evidenční list.
+Jen interval pojištění s nulou dnů se hlásí až od následujícího měsíce. Měsíc
+výplaty aplikace bere ze sekce **Pobíraný důchod** zákonné evidence osoby.
 
 **Zaměstnanec po dosažení důchodového věku** bez ověřené slevy pracujícího
 důchodce: kód ELDP v hlášení nese druhý znak `D` (například `1D+`) od dne
@@ -1620,6 +1857,31 @@ JMHZ po opravě mzdových údajů a vytvoří skutečné obsahové opravné hlá
 Aplikace vytvoří nový neměnný artefakt s vazbou na původní podání. Chybně
 uplatněné slevy za období lze opravit jen do 20. dne následujícího měsíce.
 
+**Oprava měsíce podaného předchozím programem.** Opravné hlášení se váže na
+řádné: nese stejný GUID podání a každý opravený formulář GUID formuláře, ve
+kterém byl vztah nahlášen poprvé (Pravidla podání JMHZ). Řádné hlášení za
+měsíc, který podal jiný program, proto nejdřív převezměte. Na stránce
+`Mzdy → Podání a hlášení`, záložka **JMHZ**, rozbalte **Podrobnosti** a
+v oddílu **Oprava měsíce podaného předchozím programem** klikněte na **Navázat
+opravu**. Vyberte schválený mzdový běh za měsíc a jeden ze dvou způsobů:
+
+- **Nahrát původní XML** řádného hlášení. Aplikace ověří XSD ČSSZ, že jde
+  o řádné hlášení (typ R), že období odpovídá běhu a variabilní symbol
+  registraci účtárny. Datová věta JMHZ IČO nenese, zaměstnavatele určuje
+  právě variabilní symbol. Formuláře se párují se vztahy podle ID PPV.
+- **Zadat GUID** podání a GUID formulářů vztahů, které v původním hlášení byly
+  (najdete je v protokolu ČSSZ). Je potřeba potvrdit, že vztahy v hlášení
+  byly. Bez původního XML aplikace údaje nemůže porovnat, proto oprava
+  zahrne všechny vztahy z aktuální přípravy. Už přijaté opravy se při
+  dalších opravách dají porovnat podle uloženého XML.
+
+Do poznámky uveďte, čím je podání a jeho přijetí doložené. Aplikace podání
+převezme jako přijaté řádné hlášení (nic neodešle) a otevře ho v přehledu.
+Opravu pak připravíte běžně tlačítkem **Opravit hodnoty hlášení**: opravený
+formulář má typ O a GUID původního formuláře, vztah, který v původním hlášení
+nebyl, se doplní řádným formulářem. Druhé řádné hlášení za takový měsíc
+aplikace nezaloží.
+
 Příprava storna ani opravy sama nic neodešle. Nový artefakt se na záložce
 **Odesláno** ukáže v oddílu **Připravená podání čekají na odeslání** se svým
 přesným číslem, druhem a vazbou na původní hlášení. Odtud jej odešlete
@@ -1673,7 +1935,7 @@ Firma, která do MyÚčta přešla z jiného mzdového programu, má na záložc
 s podáními, která za ni podal předchozí program: měsíční hlášení JMHZ
 a registrace zaměstnanců převzaté převodem z PAMICA
 ([§ 108.12](108_Prechod_z_PAMICA.md#108912-odeslana-hlaseni-jmhz-a-registrace))
-a měsíční hlášení nahraná jako XML v `Mzdy → Importy`, záložce **JMHZ**.
+a měsíční hlášení nahraná jako XML v `Mzdy → Podání a hlášení → Import podání ČSSZ`.
 Oddíl je rozdělený na **měsíční hlášení JMHZ** (seskupená po období)
 a **registrace zaměstnanců** (seskupené po měsíci odeslání). U každého
 podání je druh, stav, akce s počtem formulářů (u registrací *A1 přihláška*,
@@ -1690,8 +1952,32 @@ vždy. Firma bez převodu tenhle oddíl nevidí.
 **Měsíc, za který řádné hlášení odešlo, MyÚčto znovu nepodá.** Druhé řádné
 hlášení za stejný měsíc ČSSZ zamítne jako duplicitní (kontrola č. 22
 katalogu kontrol), proto se ani nepřipraví: příprava skončí hláškou, který
-program a kdy hlášení podal, a odkazem na tento oddíl. Opravu takového měsíce
-pošlete jako opravné podání z programu, který řádné hlášení podal.
+program a kdy hlášení podal, a odkazem na tento oddíl. Opravu můžete
+navázat v MyÚčtu, pokud pro měsíc existuje vlastní schválený vypočtený běh
+s revizí; postup je níže. U pouze převzatých historických měsíců bez
+vypočtené revize použijte původní program nebo portál ČSSZ.
+
+#### 85.14.14.1 Navázání opravy na řádné podání z jiného programu
+
+1. Na záložce **JMHZ** rozbalte **Podrobnosti** a najděte panel
+   **Oprava měsíce podaného předchozím
+   programem** a klikněte na **Navázat opravu**. Potřebujete právo zápisu
+   do mzdových podání.
+2. Vyberte běh ve stavu **Schváleno** s vypočtenou revizí za opravovaný měsíc.
+3. Máte-li **Původní XML**, nahrajte řádné hlášení, nejvýše 30 MB. Aplikace
+   ověří XSD, typ R, období, variabilní symbol zaměstnavatele a vazbu
+   formulářů na ID pojistných vztahů aktuálního běhu.
+4. Alternativou je režim **GUID**: zadejte GUID původního podání a GUID
+   formulářů vybraných vztahů. Výslovně potvrďte, že tyto vztahy byly součástí
+   původního hlášení. GUID formulářů se nesmějí opakovat ani shodovat s GUID podání.
+5. Zapište poznámku alespoň o 10 znacích a klikněte na **Převzít podání**.
+6. Otevřete převzaté podání a pokračujte akcí **Opravit hodnoty hlášení**
+   podle [§ 85.14.13](#851413-storno-a-obsahova-oprava-jmhz).
+
+**Převzetí nic neodesílá.** Uloží externí řádné hlášení jako přijatý výchozí
+podklad pro opravu. Přebírejte proto jen skutečně přijaté hlášení
+s doloženými identifikátory. Nejde o nový výpočet převzatých historických
+mezd ani o automatické ověření přijetí u ČSSZ.
 
 **Zrušené a zamítnuté hlášení měsíc nepodalo.** Řádné nebo opravné hlášení,
 které zrušilo nahrané stornující podání téhož programu (storno nese GUID
@@ -1701,14 +1987,19 @@ hlášení s novým GUID připraví a měsíc se v oddílu i v hlídači termín
 hlásí jako nepodaný, dokud ho nikdo nepodá.
 
 **Neodeslaný měsíc je upozornění.** Když předchozí program hlášení za měsíc
-připravil, ale neodeslal, oddíl na to upozorní: ČSSZ ho nemá a je potřeba ho
-podat.
+připravil, ale nemá záznam o jeho odeslání ani doručenku, oddíl na to upozorní.
+Předchozí program neví o hlášení, které se podalo mimo něj (typicky XML
+nahrané na ePortál ČSSZ). Než hlášení podáte, ověřte na ePortálu ČSSZ nebo
+v datové schránce, zda ho ČSSZ nemá; druhé řádné hlášení zamítne. Bylo-li
+podané, u převzatého měsíce použijte v upozornění **Potvrdit podání mimo
+MyÚčto**. Jinak hlášení podejte z předchozího programu.
 
 **Převzaté měsíce bez hlášení v historii.** Měsíce, které zpracoval
 předchozí program a za které v historii není žádné hlášení JMHZ, oddíl
 vypíše v jednom upozornění (například *duben–červenec 2026*). Hlášení JMHZ se
 podává za období od ledna 2026; leden až březen 2026 se hlásil zpětně do
-30. 6. 2026. Měsíce roku 2025 a starší proto upozornění nikdy neobsahuje.
+30. 6. 2026. Soubor JMHZ za rok 2025 nebo dřívější období import odmítne.
+Měsíce před lednem 2026 se neobjevují ani v upozornění.
 
 **Potvrzení podání mimo MyÚčto.** Podal-li hlášení předchozí program nebo
 portál ČSSZ, ale doklad v MyÚčtu není, použijte **Potvrdit podání mimo
@@ -1719,8 +2010,8 @@ přestane se hlásit jako nepodaný v oddílu, na záložce **Měsíc** i v hlí
 termínů a MyÚčto za něj nepřipraví druhé řádné hlášení. Potvrzení jde vzít
 zpět akcí **Vzít potvrzení zpět** u záznamu v historii; měsíc se pak znovu
 objeví mezi nepodanými. Potvrzení i jeho zpětvzetí se zapisuje do auditního
-logu. Potvrdit jde jen v ostrém prostředí a jen měsíc, který oddíl právě
-hlásí jako nepodaný.
+logu. Potvrdit jde jen v ostrém prostředí a jen převzatý měsíc, který oddíl
+právě hlásí jako nepodaný nebo neodeslaný.
 
 **Záznam, který převod převzal chybně, jde odebrat.** Volba **Odebrat
 z historie** je v nabídce **…** u podání. Dialog vysvětlí, kdy odebrání
@@ -1734,9 +2025,8 @@ s oprávněním zápisu podání (`payroll.submissions`).
 ### 85.14.15 Registrace zaměstnavatele (REGZEL)
 
 V `Mzdy → Nastavení mezd`, záložce **Podání**, nejprve potvrďte evidenční
-profil pro REGZEL. Zadejte čtyřmístný kód finančního úřadu `kodFU`
-z číselníku finanční správy a čtyřmístný kód jeho územního pracoviště
-`kodPracovisteFU`. Kód pracoviště smí zůstat prázdný jen u Specializovaného
+profil pro REGZEL. Vyberte finanční úřad (`kodFU`) a jeho územní pracoviště
+(`kodPracovisteFU`). Pracoviště smí zůstat prázdné jen u Specializovaného
 finančního úřadu (`kodFU` 4000). Nejde o tříčíselný kód EPO, například 451;
 aplikace tyto dva číselníky záměrně neslučuje. Pokud správce daně firmě
 přidělil vlastní číslo plátce (VČP), zadejte jeho devět číslic začínajících
@@ -1747,24 +2037,32 @@ na chráněném trhu práce. Potvrzení se vztahuje i na nezaškrtnuté hodnoty;
 při každém uložení je proto nutné znovu výslovně potvrdit, že byly ověřeny
 kódy, případné VČP i všechny tři příznaky.
 
-Na stránce `Mzdy → Podání a hlášení`, v nabídce **Mimořádná podání ▾ →
+Na stránce `Mzdy → Podání a hlášení`, v nabídce **Další ▾ →
 Registrace zaměstnavatele**, lze připravit doplňující údaje zaměstnavatele
-REGZELDOPL25 podle lokálně připnutého oficiálního XSD. Vyberte produkční
-nebo testovací prostředí a konkrétní aktivní mzdovou účtárnu. Prostředí jsou
+REGZELDOPL25 podle lokálně připnutého oficiálního XSD.
+
+> [!IMPORTANT]
+> ČSSZ přijímá REGZELDOPL jen do 31. 12. 2026. Od 1. 1. 2027 podání odmítá
+> a záložka **Registrace zaměstnavatele** nabídne přímý odkaz na
+> [formulář ZREZAM na ePortálu ČSSZ](https://eportal.cssz.gov.cz/tiskopis-zrezam).
+> Doplnění a změny údajů můžete podat také datovou schránkou. Dříve
+> připravené soubory REGZELDOPL zůstávají v historii ke stažení.
+
+Při přípravě do konce roku 2026 vyberte produkční nebo testovací
+prostředí a aktivní mzdovou účtárnu. Prostředí jsou
 striktně oddělená: test vyžaduje fiktivní desetimístný variabilní symbol
-začínající `999`, zatímco produkce jej odmítne. Před každou přípravou XML
-znovu potvrďte aktuálnost prostředí, účtárny, identifikátorů i evidenčních
-příznaků.
+začínající `999`, zatímco produkce jej odmítne. Před přípravou zkontrolujte
+prostředí, účtárnu, identifikátory a evidenční příznaky. Evidenční údaje
+potvrzujete při uložení profilu zaměstnavatele v nastavení mezd.
 
 Příprava vytvoří neměnný šifrovaný snapshot a XML ověří proti lokálně
 připnutému oficiálnímu XSD. Historie se filtruje podle právě vybraného
 prostředí a XML lze znovu stáhnout. Při stažení aplikace ověří šifrovaný
 zdroj, tenant, prostředí, XSD i kryptografický otisk výsledného XML.
 
-Tato funkce XML pouze připraví a stáhne. Neodesílá je a neoznačuje
-registraci za přijatou. Prvotní registrace zaměstnavatele, přidání nebo
-ukončení účtárny a opravné scénáře nejsou bez odpovídajícího oficiálního XSD
-dostupné.
+Odeslání připraveného XML a ověření výsledku u ČSSZ provádíte samostatně.
+Pro prvotní registraci nebo odhlášení zaměstnavatele a pro změny mzdových
+účtáren použijte příslušný formulář [ePortálu ČSSZ](https://eportal.cssz.gov.cz/tiskopisy).
 
 Kód správy sociálního zabezpečení v nastavení zaměstnavatele musí být kód
 okresní správy ČSSZ z jejího číselníku (89 hodnot, například 110 pro
@@ -1774,6 +2072,17 @@ a obec sídla z profilu firmy („Firma s.r.o., Obec“), jak to chtějí zásad
 REGZEC.
 
 ### 85.14.16 Registrace zaměstnance PREZEC a REGZEC
+
+**Koho registrovat.** Do evidence zaměstnanců u ČSSZ se přihlašuje každá DPP
+a DPČ, i když v ní nevzniká účast na pojištění (dohoda pod rozhodným příjmem,
+cizinec pojištěný v jiném státě s A1). Za každý měsíc, kdy přihlášená dohoda
+trvá a nebyl zúčtován příjem, se podává řádný formulář s nulovými hodnotami:
+pojištění od 1. do posledního dne měsíce, počet dnů důchodového pojištění 0,
+vyměřovací základ 0 a bez kódu ELDP. Chybějící registraci dohody ohlásí mzdový
+běh i kontrola před během jako varování. Povinnou výjimku před schválením
+vyžaduje jen u vztahu s účastí na pojištění; dohoda bez účasti schválení
+nezastaví (viz
+[§ 86.12.14](86_Zamestnanci.md#861214-checklist-a-casova-osa)).
 
 **Zdroj osobních údajů.** Test registrace zaměstnance čte identitu z osobní
 karty účinnou přesně k datu nástupu pracovního vztahu. V `Mzdy →
@@ -1847,18 +2156,42 @@ předpokládaném dni nástupu z P1; nastoupí-li zaměstnanec později, aplikac
 nepřipraví a vede k podání P2 a nového přihlášení s novým předpokládaným
 dnem. Cizinec se přihlašuje vždy plnou registrací před zahájením práce, volba
 se u něj neukazuje. Dřív než osm dnů před nástupem aplikace přihlášku
-nepřipraví a napíše, od kterého dne to jde.
+nepřipraví, částečnou ani plnou, a napíše jediný den, od kterého to jde. Do té
+doby můžete vyplnit a uložit profil A1, podání se pak jen připraví a odešle.
+Vztah je s tímto dnem vidět i v **Přihlášky zaměstnanců (A1)**, kde se k přípravě
+nabídne, až se okno otevře. Volba částečné nebo plné registrace zůstane po
+ruce, i když náhled neprojde.
 
 **Události od 1. 1. 2027 (REGZEC27).** Ročník formuláře REGZEC určuje
-rozhodné datum události, ne den odeslání: nástup (A1), skončení (A2), skončení
-uvedené ve změně nebo opravě (A3, A4) a den platnosti (A5 až A7) od 1. 1. 2027
-se hlásí formulářem REGZEC27, dřívější události dál formulářem REGZEC25, i když
-je podáváte v roce 2027. Ostrá ČSSZ přijímá REGZEC27 až od 1. 1. 2027, proto
-plnou registraci s nástupem v prvních dnech ledna 2027 aplikace připraví
-nejdřív 1. 1. 2027. Částečné přihlášení PREZEC se ročníkem nemění a zaměstnance
-s českým občanstvím s nástupem v lednu 2027 jím přihlásíte už v prosinci, osm
-dnů před nástupem. U cizince ze státu mimo EHP chce REGZEC27 navíc platnost
-pobytu (od a do) a číslo orientační má u všech adres nejvýš čtyři znaky.
+rozhodné datum události: nástup (A1), skončení (A2) a den platnosti (A5 až A7)
+od 1. 1. 2027 se hlásí formulářem REGZEC27, dřívější události dál formulářem
+REGZEC25, i když je podáváte v roce 2027. U změny a opravy (A3, A4) rozhoduje
+jen datum skončení pracovního vztahu: u vztahu skončeného do 31. 12. 2026 jde
+REGZEC25, u trvajícího vztahu nebo skončeného později REGZEC27, a to i tehdy,
+když změna platí už od roku 2026. Ostrá ČSSZ přijímá REGZEC27 od 24. 12. 2026;
+změnu trvajícího vztahu připravenou dřív proto aplikace pošle ještě jako
+REGZEC25, od 24. 12. 2026 jako REGZEC27. Takovou změnu nebo opravu připravenou
+ve formátu REGZEC25, která do 23. 12. 2026 neodešla, aplikace od 24. 12. 2026
+neodešle: v kartě podání místo tlačítka odeslání nabídne **Připravit znovu**,
+které ze stejné schválené události připraví REGZEC27 a původní podání zruší.
+
+Změna i oprava u vztahu, který už skončil, nese datum skončení, jinak by ji
+ČSSZ předala k ručnímu zpracování. Datum musí být stejné jako to, které vede
+ČSSZ: aplikace ho bere z odeslané odhlášky (A2), a jen když žádná odhláška
+z aplikace neodešla, z karty pracovního vztahu. Liší-li se datum na kartě od
+odeslané odhlášky, změnu ani opravu neschválí; datum na kartě opravte. Opravu
+samotného data skončení (s písemným vysvětlením) aplikace nepodává, vyřiďte ji
+s ČSSZ. Oprava (A4) běžného pracovního vztahu s datem skončení nese navíc údaj
+o skončení úmrtím a podklady pro podporu v nezaměstnanosti; aplikace je převezme
+ze schválené odhlášky. Bez schválené odhlášky aplikace opravu skončeného
+vztahu odmítne a napíše proč.
+
+Plnou registraci
+s nástupem v lednu 2027 aplikace připraví nejdřív 24. 12. 2026 a vždy nejvýš
+osm dnů před nástupem; platí pozdější z obou dnů, u nástupu 1. 1. 2027 tedy
+24. 12. 2026. Částečné přihlášení PREZEC se ročníkem nemění.
+U cizince ze státu mimo EHP chce REGZEC27 navíc platnost pobytu (od a do)
+a číslo orientační má u všech adres nejvýš čtyři znaky.
 
 **Nástup v jiný den (oprava A4).** Byla-li přihláška podaná s předpokládaným
 dnem nástupu a zaměstnanec nastoupil jindy, podejte opravu A4. Opravu
@@ -1959,23 +2292,63 @@ nemá pole pro stát narození, proto se u osoby narozené mimo ČR píše stát
 název obce („Bratislava, Slovensko“); k tomu je potřeba mít na kartě osoby
 vyplněný stát narození. Místo narození smí mít i se státem nejvýš 50 znaků.
 
+#### Hromadná příprava přihlášek A1
+
+Při soubězích počítejte pracovní vztahy. Například 200 lidí a jedna další
+dohoda může znamenat 201 přihlášek. Příprava A1 i dohlášení A3 rozděluje
+výběr do dávek po nejvýše 200 vztazích. Po přerušení obnovte seznam,
+opravte chybějící údaje na kartách a pokračujte zbývajícími vztahy.
+Po změně firmy, prostředí či rozsahu ověřte nový výběr. Příprava sama
+podání neodesílá. U nenastoupení P2 vycházejte z nástupu ohlášeného v P1,
+i když jste mezitím na kartě datum posunuli.
+
+Na stránce `Mzdy → Podání a hlášení` v **Přihlášky zaměstnanců (A1)** je seznam vztahů, které ve zvoleném období (**Období od**,
+**Období do**; výchozí je tento a příští měsíc) trvají nebo začnou a přihlášku
+ještě potřebují. Seznam vynechá vztahy, které už mají v daném prostředí
+ID PPV, mají přihlášku připravenou ve frontě nebo odeslanou, nebo je přihlásil
+předchozí program (podání v historii předchozího programu nebo nástup před
+začátkem vedení mezd v MyÚčtu). Vztah s přijatým částečným přihlášením P1
+v seznamu zůstává, protože plná přihláška A1 je jeho další krok.
+
+U každého vztahu seznam ukáže:
+
+- stav profilu A1: **Úplný**, **Neúplný** s výčtem chybějících údajů (stejným,
+  jaký ukáže **Kontrola** na kartě), nebo **Chybí**, a odkaz **Otevřít kartu
+  vztahu**,
+- lhůtu přihlášky (den nástupu, po přijatém P1 osmý den po nástupu); po lhůtě
+  je zvýrazněná,
+- varování, má-li osoba jinou otevřenou DPP, která už ID PPV má. Takový vztah
+  je nejspíš založený dvakrát a místo nové přihlášky je lepší vztahy sloučit.
+
+Zaškrtněte vztahy s úplným profilem a klikněte na **Připravit vybrané**.
+Každému se připraví plná přihláška A1 stejnou cestou jako tlačítkem
+**Připravit podání** na kartě vztahu, i před nástupem. Vztah s neúplným
+profilem, s ID PPV nebo s už existující přihláškou se přeskočí a pod hlášením
+o výsledku je u něj důvod. Opakované stisknutí druhou přihlášku nezaloží.
+Připravené přihlášky pak odešlete v záložce **K odeslání**.
+
 #### Odeslání registrace přes VREP
 
 Po přípravě registrace zůstává na kartě pracovního vztahu přesně zmrazené
 XML. Prostředí (test nebo produkce) zvolte ještě před přípravou a pak
 stiskněte **Odeslat do testu** nebo **Odeslat do produkce**. Každé stisknutí
-založí jeden doložitelný pokus; aplikace jej sama neopakuje ani se sama
-neptá na stav.
+založí jeden doložitelný pokus; aplikace registraci sama neodesílá ani
+odeslání neopakuje.
 
-Po převzetí bránou klikněte ručně na **Zjistit výsledek**. Potvrzení
-o převzetí není přijetí registrace; rozhoduje až protokol ČSSZ. Protokol se
+Na výsledek se aplikace ptá sama: úloha na pozadí, která dotahuje protokoly
+JMHZ, se v rozvrhu brány ptá i na odeslané registrace a po načtení protokolu
+transakci sama uzavře. Tlačítka **Zjistit výsledek** a **Uzavřít** zůstávají
+pro případ, kdy nechcete čekat na další běh, nebo kdy se automatice nedaří;
+když protokol nedorazí ani po stropu dotazů, podání se objeví k ruční kontrole.
+Potvrzení o převzetí není přijetí registrace; rozhoduje až protokol ČSSZ.
+Protokol se
 k podání uloží a podle výsledku formuláře se podání vede jako přijaté,
 částečně přijaté nebo odmítnuté; u odmítnutí je u podání kód a text chyby od
 ČSSZ. Uvádí-li protokol k přijaté přihlášce A1 OIČ a ID PPV, aplikace je
 zapíše do identifikátorů osoby a pracovního vztahu s doloženým původem
 „protokol ČSSZ“. Protokol, ve kterém čísla zatím chybí (ČSSZ je přiděluje
-dodatečně), přijetí potvrdí, ale čísla nezapíše. Až je protokol načtený,
-stiskněte **Uzavřít**, aby se dokončila transakce u brány. Neuzavírejte
+dodatečně), přijetí potvrdí, ale čísla nezapíše. Po načtení protokolu se
+transakce u brány uzavírá (automaticky, nebo tlačítkem **Uzavřít**). Neuzavírejte
 přenos během čekání na protokol, jinak by nebylo možné výsledek bezpečně
 načíst. Testovací a produkční pokusy jsou oddělené; pracovní vztah není
 přihlášený, dokud přijetí nepotvrdí ČSSZ.
@@ -2008,7 +2381,7 @@ jiný vztah firmy; druhý zápis téhož čísla aplikace odmítne.
 ### 85.14.17 Profil REGZEC A1
 
 Úplný podklad zadáte na kartě pracovního vztahu v části **Registrace vztahu
-na ČSSZ → Autoritativní profil REGZEC A1**, tlačítkem **Doplnit profil**.
+na ČSSZ → Údaje pro přihlášku k pojištění (REGZEC A1)**, tlačítkem **Doplnit profil**.
 Profil obsahuje rozhodné datum a druh činnosti, trvalou adresu, variantní
 údaje pracovního místa a podle situace také daňovou rezidenci, zdravotní
 pojišťovnu, vzdělání, důchodové skutečnosti a údaje cizince. Vyplňujte pouze
@@ -2061,19 +2434,20 @@ registr přitom není totéž co sleva ZTP/P z daňových nároků; aplikace je
 vědomě nezaměňuje.
 
 > [!WARNING]
-> Uložení profilu samo nic nezapíše do karty osoby ani do karty
-> pracovního vztahu. Profil je snímek k datu registrace, ne editor kmenových
-> dat, a sám se neaktualizuje, když se kmenová data později změní.
+> Rozpracovaný profil je snímek k datu registrace. Když se karta zaměstnance
+> později změní, profil se sám neaktualizuje.
 
-Má-li formulář nějaký údaj jinak než kmenová data, ukáže blok **Formulář má
-tyhle údaje jinak než kmenová data** s výpisem „ve snímku X, v kmenových
-datech Y“. Opravu, kterou jste udělali v profilu (například adresu), přenesete
-do evidence osoby a pracovního vztahu tlačítkem **Zapsat do kmenových dat**
-u položky, nebo všechny najednou. Údaj, který kmenová data nevedou, tlačítko
-nemá a místo něj je uvedeno proč. Odešla-li už registrace na ČSSZ, úřad má
-u těchto údajů starou hodnotu; zápis do kmenových dat ji nezmění, změnu musíte
-ohlásit změnovým podáním A3. Tlačítkem **Vrátit návrh z kmenových dat** se
-formulář vrátí k předvyplněnému stavu.
+Údaj, který v profilu změníte, se při uložení propíše i do karty osoby nebo
+pracovního vztahu. Nemá-li se karta měnit, vypněte u tlačítka **Uložit** volbu
+**Moje opravy zapsat i do karty zaměstnance**.
+
+Má-li karta některý údaj jinak, ukáže formulář blok **Karta zaměstnance má
+některé údaje jinak**. Je-li správně karta, použijte **Převzít z karty** a profil
+uložte. Je-li správně formulář, použijte **Zapsat do karty**. Obojí jde i pro
+všechny položky najednou. U údaje, který se na kartě nevede, je uvedeno proč.
+Odešla-li už registrace na ČSSZ, úřad má u těchto údajů starou hodnotu a změnu
+je potřeba ohlásit změnovým podáním A3. Tlačítkem **Vyplnit znovu podle karty**
+se celý formulář vrátí k předvyplněnému stavu.
 
 ### 85.14.18 Hlášení změn do registru pojištěnců (A3)
 
@@ -2233,7 +2607,7 @@ odhláška A2 v [§ 85.14.16](#851416-registrace-zamestnance-prezec-a-regzec)).
 Postup u jednoho zaměstnance:
 
 1. Na kartě pracovního vztahu otevřete **Registrace vztahu na ČSSZ →
-   Autoritativní profil REGZEC A1**, doplňte ho a uložte (tlačítko
+   Údaje pro přihlášku k pojištění (REGZEC A1)**, doplňte ho a uložte (tlačítko
    **Kontrola** ukáže, co chybí).
 2. Klikněte na **Dohlásit údaje (A3)**. Formulář předvyplní dnešní den; do
    údaje „platnost od“ patří u dohlášení den, kdy podání odchází, a hlásí se
@@ -2246,7 +2620,7 @@ Postup u jednoho zaměstnance:
    podání** a odešlete jako každé jiné registrační podání.
 
 Hromadně to jde na stránce `Mzdy → Podání a hlášení` v nabídce
-**Mimořádná podání ▾ → Dohlášení údajů (A3)**. Seznam ukazuje vztahy
+**Další ▾ → Dohlášení údajů (A3)**. Seznam ukazuje vztahy
 s přiděleným ID PPV, za které aplikace nepodávala přihlášku A1 a které trvaly
 v roce 2026, spolu se stavem profilu A1 a stavem dohlášení. Vybrat jde jen
 vztahy s ověřeným profilem; u ostatních je tlačítko **Otevřít profil
@@ -2273,7 +2647,7 @@ vyžaduje.
 ### 85.14.19 Záměr uplatňovat slevu na pojistném (OZUSPOJ)
 
 Záměry se vedou na stránce `Mzdy → Podání a hlášení` v nabídce
-**Mimořádná podání ▾ → Záměr slevy** (tlačítka **Založit záměr**,
+**Další ▾ → Záměr slevy** (tlačítka **Založit záměr**,
 **Připravit oznámení**, **Zadat den skončení**, **Připravit oznámení
 o skončení**, **Připravit storno**, **Zapsat přijetí**, **Zapsat odmítnutí**).
 
@@ -2287,6 +2661,14 @@ protože takovou slevu by ČSSZ mohla doměřit. Nezná-li den podání přihlá
 záměr na to na záložce záměrů slevy upozorní; byla-li přihláška podána až po
 lhůtě oznámení, záměr od zvoleného dne oznámit nelze a hláška vyzve ke
 zvolení pozdějšího dne.
+
+**Převzetí už přijatého záměru.** Pokud podával jiný program, otevřete
+**Převzít přijaté OZUSPOJ** nebo **Mzdy → Importy → JMHZ**. Nahrajte XML
+přijatého oznámení, vyberte správné prostředí a zadejte den doručení podle
+protokolu ČSSZ. Po kontrole osoby a vztahu potvrďte import. Podání se znovu
+neodesílá. K převzetí potřebujete právo zapisovat osoby i podání. Samotné
+převzetí přihlášky ani měsíčního hlášení přijetí záměru nedokládá.
+Tlačítko **Zapsat přijetí** patří k záměru ve stavu **Podáno**.
 
 **Odeslání OZUSPOJ.** Připravené oznámení jde v testovacím prostředí ČSSZ
 odeslat z fronty podání přes VREP (podepsané certifikátem jako JMHZ). Do
@@ -2336,7 +2718,9 @@ nese nález a výsledek vyřešíte ručně.
 ### 85.14.20 Podání zdravotním pojišťovnám
 
 Záložka **Zdravotní pojišťovny** začíná akční kartou a kartami pojišťoven za
-období: co se podává, kolik a jak je na tom úhrada. Karta už podané
+období: co se podává, kolik a jak je na tom úhrada. Seznam všech podání
+pojišťovnám s podrobnostmi je sbalený pod nimi v oddílu **Evidence podání
+pojišťovnám a historie**. Karta už podané
 pojišťovny nenabízí **Podat datovkou** znovu (druhé podání by u pojišťovny
 založilo duplicitu), ukáže **Podáno** s datem a nechá jen stažení. Stav úhrady
 pojistného rozlišuje:
@@ -2379,9 +2763,19 @@ nebo s víc než 99 účtárnami dostává od VZP zvláštní číslo plátce ve
 vyplněného IČO. Chybějící IČO zastaví podání jen tehdy, když číslo plátce
 z účtu pojišťovny převzít nejde.
 
-**HOZ.** Aplikace povinnosti odvodí, sestaví z nich datovou větu XML i PDF
-a obojí zmrazí. Připravený soubor není odeslaný; odeslání datovou schránkou
-musíte potvrdit sami. Komu se oznámení týká, rozhodují pravidla
+**HOZ.** V přehledu oznámení za období vyberte pojišťovnu a označte konkrétní
+řádky. Můžete označit všechny nabízené události, jen přihlášky nebo jen
+odhlášky. Odkaz z karty pracovního vztahu otevře přehled pro tento vztah,
+kde výběr ještě potvrdíte. U řádku uvidíte, jestli je zatím jen připravený,
+už odeslaný nebo přijatý. Z připraveného oznámení stáhnete uložené XML i PDF
+se stejným výběrem. Odeslání datovou schránkou musíte potvrdit sami. Oznámíte-li
+už jednu část událostí z měsíce, další můžete poslat v samostatné dávce.
+
+V PDF se u čitelné adresy z karty osoby vytiskne ulice, číslo domu, obec a PSČ.
+Pokud se číslo domu nepodaří bezpečně rozlišit, aplikace před sestavením
+oznámení zobrazí dotčené osoby. Na kartě osoby opravte adresu platnou ke dni
+změny, nebo potvrďte tisk celého adresního řádku v poli Ulice.
+Komu se oznámení týká, rozhodují pravidla
 **zdravotního** pojištění, ne pravidla ČSSZ (§ 5 písm. a) zákona č. 48/1997
 Sb.):
 
@@ -2470,28 +2864,80 @@ pojmenuje; uvidíte ho u výsledku sestavení (**Vyplněn úřední tiskopis**,
 nebo **Vlastní čitelná sestava**) i v patce vytištěného dokumentu, nikdy se
 nezamlčí.
 
-Formát připravené přílohy se řídí pojišťovnou a obdobím:
+XML pro HOZ u VZP (111) připravuje MyÚčto od 1. 1. 2027 ve verzi 4.0,
+i pro prosincové události, které se teprve budou podávat. Do datové schránky
+VZP ale dál odchází PDF. XML stáhnete tlačítkem **Stáhnout XML** a nahrajete
+ho sami ve VZP Pointu. Podejte vždy jen jednou z těchto cest.
+
+HOZ v PDF připravené v prosinci pro VZP, VoZP (201) nebo ZPŠ (209) můžete
+odeslat i v lednu. Kdyby příprava byla ve formátu, který pojišťovna už
+nepřijímá, aplikace ji neodešle a vyzve k nové.
+[Metodika VZP k předávání dat](https://www.vzp.cz/platci/informace/povinnosti-platcu-metodika/3-8-predavani-dat-pres-portal-vzp)
+
+HOZ i PPZ se podávají přímo zdravotní pojišťovně i po zavedení JMHZ. Tento
+postup platí i v roce 2027. Formát připravené přílohy se řídí pojišťovnou
+a datem přípravy. [Stanovisko VZP k JMHZ, HOZ a PPZ](https://www.vzp.cz/o-nas/tiskove-centrum/otazky-tydne/podani-prehledu-o-platbe-pojistneho-a-hromadne-oznameni-zamestnavatele)
 
 <!-- cols: 12 28 60 -->
 | Kód | Pojišťovna | Formát připravený pro ISDS |
 |---|---|---|
-| 111 | VZP ČR | strojově čitelné PDF do 31. 12. 2026, od 1. 1. 2027 jednotné XML |
-| 201 | VoZP ČR | strojově čitelné PDF do 31. 12. 2026, od 1. 1. 2027 jednotné XML |
-| 205 | ČPZP | XML podle zveřejněného schématu |
-| 207 | OZP | XML podle zveřejněného schématu |
-| 209 | ZPŠ | strojově čitelné PDF do 31. 12. 2026, od 1. 1. 2027 jednotné XML |
-| 211 | ZP MV ČR | strojově čitelné PDF; nový XML/B2B kanál je oddělený |
-| 213 | RBP | XML podle zveřejněného schématu |
+| 111 | VZP ČR | strojově čitelné PDF. Od 1. 1. 2027 lze zvolit PDF i XML |
+| 201 | VoZP ČR | PDF do 31. 12. 2026, od 1. 1. 2027 PDF i XML. Lze zvolit jen PDF nebo jen XML |
+| 205 | ČPZP | jen XML podle zveřejněného schématu, bez dalších příloh |
+| 207 | OZP | jen XML, od 1. 1. 2027 HOZ 4.0 a PPZ 11.0 |
+| 209 | ZPŠ | PDF do 31. 12. 2026, od 1. 1. 2027 PDF i XML. Lze zvolit jen PDF nebo jen XML |
+| 211 | ZP MV ČR | jen strojově čitelné PDF; nový XML/B2B kanál je oddělený |
+| 213 | RBP | XML podle zveřejněného schématu. Lze zvolit PDF nebo PDF i XML |
 
-ZP MV ČR plánuje nový XML/B2B kanál od 1. 10. 2026, ale pro ISDS výslovně
-zůstává podporované strojově čitelné PDF i od roku 2027; MyÚčto proto ISDS
-automaticky na XML nepřepíná. RBP připouští XML i vytěžitelné PDF a MyÚčto
-volí XML. U VZP, VoZP a ZPŠ rozhoduje den přípravy přílohy, ne vykazovaný
-měsíc: přehled připravený od 1. 1. 2027 (i za prosinec 2026) dostane XML. U VZP a VoZP je XDP šablona pomůcka pro hromadné vyplnění PDF,
-nikoli soubor, který by se přikládal k datové zprávě. XSD se rovněž
-neodesílá: slouží jen jako schéma, proti kterému aplikace kontroluje XML.
-Tato matice popisuje formát zvolený aplikací pro ISDS, nikoli neveřejná
-portálová nebo B2B rozhraní pojišťoven.
+**Změna formátu.** Na záložce **Zdravotní pojišťovny** klikněte vpravo
+nahoře na **Formát příloh pro pojišťovny**. Přehled ukáže u každé pojišťovny,
+co se posílá, a pole **Příloha datové zprávy** pro změnu. Volba platí pro celou
+firmu a pro nově připravená podání. Pokud začne platit až později, je u ní
+datum a uložit ji můžete předem. Kde pojišťovna jinou možnost nepřipouští,
+pole chybí a přehled uvádí důvod. Formát změňte, když vám pojišťovna sama
+sdělí, který chce.
+
+Při volbě **PDF i XML v jedné zprávě** je PDF hlavní příloha a XML druhá.
+Obě mají stejný obsah. Posíláte-li zprávu ručně, stáhněte z fronty oba
+soubory a přiložte je k téže zprávě.
+
+VZP v pokynech e-Podatelny doporučuje pro PPZ i HOZ dokument PDF. Přijetí XML
+datovou schránkou nezveřejnila, od roku 2027 ho uvádí pro VZP Point.
+[e-Podatelna VZP](https://www.vzp.cz/e-vzp/epodatelna) VoZP a ZPŠ závazný
+formát pro rok 2027 jednoznačně neuvádějí, proto k nim odchází obojí.
+[Elektronická komunikace s VoZP](https://www.vozp.cz/elektronicka-komunikace), [ZPŠ pro zaměstnavatele](https://www.zpskoda.cz/zamestnavatele-zamestnanci)
+
+ZP MV ČR pro datovou schránku v roce 2027 uvádí PDF. Nová datová věta XML,
+ruční eKomunikace a přímé B2B mají vlastní postupy. [Pokyny ZP MV ČR od 1. 1. 2027](https://www.zpmvcr.cz/o-nas/aktuality/aktualni-informace-pro-zamestnavatele-a-osvc-prechod-na-nove-elektronicke-formaty)
+
+OZP zveřejňuje XML formuláře HOZ 4.0 a PPZ 11.0. V MyÚčtu se použijí pro
+novou přípravu od ledna 2027, včetně podání za starší období. Už podané
+dokumenty si v historii ponechávají původní verzi. Pokud rozpracované HOZ
+čeká ve frontě, zrušte neodeslanou zprávu a připravte oznámení znovu ze stejných
+událostí. [Formuláře OZP](https://www.ozp.cz/formulare/platci), [Pokyny OZP pro rok 2027](https://benefity.ozp.cz/aktuality/aktualita-platba-a-sazby-pojistneho-v-roce-2027)
+
+U VZP použije MyÚčto formát podle dne přípravy i tehdy, když v lednu
+připravujete prosincový PPZ. Neodeslanou přípravu ve starém formátu nahradí
+nová příprava sama; původní zůstane v historii jako **Včas zrušeno**. Čeká-li
+přehled ve frontě datové schránky, nejdřív tam neodeslanou zprávu zrušte.
+Přehled, který už odešel, se znovu nepřipravuje a tlačítko pro stažení vrátí
+soubor, který pojišťovna dostala. Má-li sídlo jen číslo popisné bez ulice,
+odešlete VZP datovou schránkou PDF. Nové XML ulici vyžaduje, ve VZP Pointu
+proto v takovém případě použijte webový formulář.
+
+Pro oznámení zaměstnavatele (HOZ) VoZP používá MyÚčto schránku ústředí
+`p3aaext`. Pro přehled o platbě pojistného (PPZ) používá schránku pobočky
+Olomouc `uhff5yj`. Vlastní nastavení příjemce firmy má přednost. Už připravené
+zprávy ve Frontě podání mají původního příjemce. Pokud zpráva ještě neodešla
+a potřebujete změnit adresáta, nejprve ji zrušte ve frontě a pak ji zařaďte
+znovu z přehledu podání. [Pokyny pro HOZ na Portálu veřejné správy](https://portal.gov.cz/sluzby-vs/oznameni-zamestnavatele-o-nastupu-zamestnance-do-zamestnani-S686), [Pokyny VoZP pro PPZ](https://www.vozp.cz/formulare-zamestnavatele)
+
+U ZPŠ je pro HOZ a PPZ doložený Portál ZP. [ZPŠ](https://www.zpskoda.cz/povinna-elektronicka-podani-od-1-1-2026)
+
+XDP slouží k vyplnění PDF a XSD ke kontrole struktury XML. K datové zprávě
+přiložte pouze hotový formulář. U ČPZP posílejte každý formulář zvlášť jako
+jedinou XML přílohu a předmět zprávy s měsíčním přehledem označte slovem
+PPPZ. [Pokyny ČPZP](https://www.cpzp.cz/zamestnavatele-mohou-nove-podavat-pppz-v-xml-formatu-pres-e-prepazku)
 
 Pokud panel u PPZ nabídne odeslání přes ISDS (**Připravit do ISDS**),
 adresát musí pocházet ze stejného centrálního katalogu pojišťoven jako
@@ -2502,7 +2948,7 @@ pojišťovny.
 
 ### 85.14.21 Nemocenské a další zákonné povinnosti
 
-Nabídka **Mimořádná podání ▾ → Přehled povinností** ukazuje pro vybraný
+Nabídka **Měsíc → Přehled povinností** ukazuje pro vybraný
 měsíc přesnou matici toho, co MyÚčto umí a co musí zůstat ruční. NEMPRI je po
 zavedení JMHZ nahrazené jen částečně a HZUPN zůstává samostatným hlášením.
 
@@ -2777,7 +3223,7 @@ hlášení. Měsíc se bere z tohoto zdroje, v tomto pořadí:
 
 Chybí-li k měsíci podklad, příprava se zastaví s výčtem měsíců. U měsíců,
 které počítá MyÚčto, mzdu spočítejte a schvalte; převzatou mzdu doplňte
-v `Mzdy → Importy`, záložce **Převzaté mzdy**. Měsíc můžete vždy zadat
+v `Mzdy → Nastavení mezd → Přechod z jiného programu`, záložce **Převzaté mzdy**. Měsíc můžete vždy zadat
 i ručně. Částky jdou do věty v celých korunách, haléře se zaokrouhlí nahoru.
 
 U převzatých měsíců se vyloučené dny berou z údaje hlášení o vyloučených
@@ -2987,7 +3433,7 @@ Přejdete-li na MyÚčto uprostřed roku, chybí za měsíce vedené původním
 programem mzdová revize. Evidenční list se v takovém roce sestaví ze **dvou
 zdrojů**: z měsíců spočítaných v MyÚčtu a z převzatých mzdových měsíců, které
 jste naplnili převodem z původního systému nebo importem tabulky
-v `Mzdy → Importy`, záložce **Převzaté mzdy**. Převzatá část je vidět přímo
+v `Mzdy → Nastavení mezd → Přechod z jiného programu`, záložce **Převzaté mzdy**. Převzatá část je vidět přímo
 v panelu, vypsaná po měsících, se zdrojem a s otiskem převzatého řádku,
 a tentýž otisk je součástí zmrazeného podkladu listu. Údaje z původního
 programu se tedy nikdy nevydávají za vlastní výpočet.
@@ -3029,7 +3475,7 @@ do 31. 12. jen tehdy, když to dokládá měsíc následujícího období: přev
 měsíc téhož vztahu s odpracovanou dobou nebo dobou pojištění (případně se
 skončením až po 31. 12.), nebo schválený mzdový běh, ve kterém vztah do konce
 roku neskončil. List je pak roční za celý rok. Bez takového dokladu zůstane
-list zablokovaný, dokud datum v převzatých mzdách (`Mzdy → Importy`, záložka
+list zablokovaný, dokud datum v převzatých mzdách (`Mzdy → Nastavení mezd → Přechod z jiného programu`, záložka
 **Převzaté mzdy**) nedoplníte. Stejně zablokovaný zůstane převzatý měsíc, který nese vyměřovací
 základ až po skončení vztahu: dodatečně zúčtovaný příjem (řádek „P+“)
 z převzatých dat aplikace nedoloží a list s ním podejte mimo aplikaci.
@@ -3051,33 +3497,28 @@ ve stavu připraveno a nikdy se nevykazuje jako odeslané.
 
 ### 85.14.23 Vyúčtování zálohové a srážkové daně
 
-Za uplynulý rok podává plátce správci daně dvě samostatná vyúčtování, ne
-jedno se dvěma přílohami:
+Za rok 2026 se posuzují dvě samostatná vyúčtování. **DPZVD6** pro zálohovou
+daň (25 5459) má lhůtu dva měsíce po skončení roku, elektronicky do 20. března.
+**DPSVD2** pro daň vybíranou srážkou (25 5466) má lhůtu tři měsíce po skončení
+roku. Přehled mzdových termínů připomíná srážkovou daň podle uskutečněných srážek.
 
-- **Vyúčtování daně z příjmů ze závislé činnosti** (§ 38j odst. 4 ZDP,
-  tiskopis 25 5459). Lhůta jsou dva měsíce po skončení roku, elektronicky do
-  20. března.
-- **Vyúčtování daně vybírané srážkou podle zvláštní sazby** (§ 38d ZDP,
-  tiskopis 25 5466). Lhůta jsou tři měsíce po skončení roku.
-
-Ani jednu lhůtu nelze prodloužit. Aplikace je vypisuje jako text; do daňového
-kalendáře ani do přehledu mzdových termínů se nepromítají.
-
-> [!TIP]
-> Za rok 2026 se obojí podává běžným způsobem. Za období 2027 a dál aplikace
-> vyúčtování nesestaví ani nepřipomene: vyúčtování zálohové daně nahradilo
-> hlášení k záloze v měsíčním hlášení a srážková daň ze mzdy zanikla (příjmy
-> podle § 6 odst. 4 se daní zálohou).
+Za rok 2027 se zálohy hlásí v JMHZ. **Prosincová DPP 2026 vyplacená v lednu 2027**
+může přesto založit povinnost podat DPSVD2 za rok 2027. Měsíc srážky se odvozuje
+z data výplaty ve schváleném běhu. U převzatých měsíců bez data výplaty
+porovnejte původní evidenci s podkladem a případnou odchylku před podáním
+upravte v EPO. Sloupec 6 uvádí příslušnou daň při dodatečném podpisu
+z dokončeného ročního zúčtování. Částka se z povinnosti znovu neodečítá.
 
 **Kde to je.** Na `Mzdy → Přehled mezd`, panel **Roční vyúčtování daně**,
 pod ročním zúčtováním a roční uzávěrkou. Vybíráte rok (výchozí je loňský)
 a typ vyúčtování: řádné, řádné opravné, dodatečné nebo dodatečné opravné.
 U obou dodatečných variant se navíc zadává datum zjištění důvodů (§ 141
-odst. 5 daňového řádu). Víc se ručně vyplnit nedá: **žádnou částku ani řádek
-nelze přepsat**, podklad je průmět schválených mzdových běhů a v roce
+odst. 5 daňového řádu). Kromě srážkové daně z mezd vyplacených mimo aplikaci
+(viz níže) se víc ručně vyplnit nedá: **žádnou částku ani řádek nelze
+přepsat**, podklad je průmět schválených mzdových běhů a v roce
 přechodu i počátečních stavů za převzaté měsíce.
 
-Panel ukazuje tři dlaždice (zálohy, které měly být sraženy, skutečně
+Pokud jsou dostupné oba tiskopisy, panel ukazuje tři dlaždice (zálohy, které měly být sraženy, skutečně
 odvedeno finančnímu úřadu, srážková daň celkem), tabulku po měsících, přílohu
 č. 1 se seznamem obcí místa výkonu práce a blok varování. Nejsou v něm žádná
 jména ani osobní identifikátory. Měsíc bez schváleného mzdového běhu **není
@@ -3093,6 +3534,16 @@ a počáteční stav za ten měsíc chybí, vyúčtování se nesestaví: panel 
 komu a za které měsíce chybí, s odkazem na kartu zaměstnance. Jak převzaté
 měsíce doplnit, popisuje kapitola
 [Přechod mezd v průběhu roku](113_Prechod_mezd_v_prubehu_roku.md).
+
+**Srážková daň ze mzdy vyplacené mimo MyÚčto.** Srážková daň patří do měsíce
+výplaty. Začnete-li v MyÚčtu lednovou mzdou, prosincová mzda vyplacená v lednu
+z předchozího programu v podkladu chybí a panel na to upozorní. Doplňte pod
+tabulkou měsíc výplaty a sraženou daň a klikněte na **Doplnit do vyúčtování**.
+Pokud daň sražena nebyla, zadejte nulu. Částka se uvede i jako odvedená, proto
+ji ověřte proti osobnímu daňovému účtu. Údaj platí pro zobrazený náhled
+a stažené XML DPSVD2 a neukládá se. Při dalším stažení, třeba opravného
+vyúčtování, ho zadejte znovu. Je-li předchozí měsíc v MyÚčtu zpracovaný,
+doplnění se nenabízí.
 
 Podklad je vždy zmrazený výsledek schválených revizí nebo uložené počáteční
 stavy, nikdy nový výpočet. Do přílohy č. 1 se počítají zaměstnanci podle obce
@@ -3116,13 +3567,15 @@ obcí, a co číselník nepokrývá, zůstane prázdné.
 - **Řádky „finanční úřad na žádost vrátil, převedl nebo použil“** podle § 35d
   odst. 5 a 9 zůstávají nulové ze stejného důvodu.
 - **Rozdíl u dodatečného vyúčtování** se nepočítá: musel by být znám obsah
-  původního podání jako celku, ne jen dnešní stav mezd. U dodatečné varianty
+  původního podání jako celku, ne jen dnešní stav mezd. V XML je u něj nula
+  a panel na to upozorní, před podáním rozdíl doplňte v EPO (DPZVD6
+  sloupec 10, DPSVD2 sloupec 9). U dodatečné varianty
   se navíc vynechává část II. a dva sloupce části I.
 
-**Výstup.** Dvě samostatná tlačítka stáhnou dvě XML pro EPO. Každé stažení
+**Výstup.** Každý dostupný tiskopis má vlastní tlačítko pro stažení XML pro EPO. Každé stažení
 se archivuje s otiskem a najdete ho v přehledu daňových podání ve složce
 „Vyúčtování daně ze závislé činnosti“; na stránce `Mzdy → Podání a hlášení`
-je archiv na záložce **Roční vyúčtování daně**. Stažení nikdy neposune daňový
+je archiv v nabídce **Další → Roční vyúčtování daně**. Stažení nikdy neposune daňový
 zámek. Odtud pokračujete asistovaným nebo přímým podáním na EPO stejně jako
 u ostatních daňových písemností, viz
 [EPO podání, archív a daňová rekonciliace](49_Archiv_podani_a_rekonciliace.md).
@@ -3133,6 +3586,12 @@ spárované platby finančnímu úřadu, opravte je dřív. Varování se zobraz
 i tehdy, když je příloha č. 1 prázdná, když firma nemá vyplněný finanční úřad
 (dosadí se FÚ pro Prahu 1 a je potřeba ho ověřit), a když zaokrouhlení na
 celé koruny zbylo přes.
+
+**Zástupce.** Je-li ke dni vytvoření XML v evidenci zastoupení platný zástupce
+(`Nastavení → Daně a účetnictví`, část **Zastoupení a podepisující osoba**), vyplní se
+do obou vyúčtování jako podepisující osoba, stejně jako u přiznání DPH a daně
+z příjmů. Lhůtu vyúčtování ale neprodlužuje žádný zástupce, ani daňový poradce
+s kódem 4b nebo 4c, a aplikace proto u vyúčtování na kód zástupce neupozorňuje.
 
 ### 85.14.24 Žádost o poukázání chybějící částky na daňovém bonusu
 
@@ -3159,9 +3618,17 @@ Podklad je zmrazený výsledek schválených mzdových revizí za daný měsíc,
 sečtený přes všechny mzdové účtárny firmy; žádost jde na jeden finanční úřad
 za celou firmu. Druhý výpočet nevzniká. Rozdělení mezi obě žádosti
 potřebovalo pravidlo, které zákon nedává, a je zvolené takto: **sražené
-zálohy kryjí nejdřív měsíční bonusy, zbytek doplatky**. Obě žádosti musí dát
+zálohy kryjí nejdřív měsíční bonusy, pak doplatek na bonusu a nakonec
+přeplatek na dani**. Od roku 2027 se k zálohám počítají i zálohy ze
+samostatného základu podle § 6 odst. 4.
+
+**Přeplatek na dani z ročního zúčtování do žádosti nepatří.** Aplikace ho
+v náhledu uvede zvlášť. Přesáhne-li zálohy měsíce, odečtěte ho od dalších
+odvodů záloh, nejdéle do konce roku, nebo požádejte finanční úřad o vrácení
+přeplatku (§ 38ch odst. 5). Obě žádosti a nezapočtený přeplatek musí dát
 dohromady přesně tu částku, kterou aplikace zaúčtovala jako pohledávku za
-finančním úřadem; nesouhlas by podání zastavil. V jedenácti měsících v roce,
+finančním úřadem; nesouhlas by podání zastavil. Zastaví ho i neshoda mezi
+doplatkem ve mzdě a provedeným ročním zúčtováním. V jedenácti měsících v roce,
 kdy se roční zúčtování nevyplácí, na pořadí stejně nezáleží.
 
 Vyžaduje se zapnuté vedení mezd, oprávnění ke mzdovým sestavám a k exportu.
@@ -3182,6 +3649,8 @@ musíte vrátit sami.
 
 Výstupem je XML pro EPO. Archivuje se se stejným otiskem jako ostatní daňová
 podání a v přehledu podání je najdete ve složce „Daňové bonusy“.
+Zástupce platný ke dni vytvoření XML se do žádosti vyplní jako podepisující
+osoba stejně jako u vyúčtování.
 S [Vyúčtováním daně](#851423-vyuctovani-zalohove-a-srazkove-dane) nemá
 žádost společný formulář ani přílohu; jsou to samostatná podání, byť se
 stejnými částkami vyplacených bonusů v pozadí.

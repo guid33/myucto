@@ -6,9 +6,12 @@ namespace MyInvoice\Service\Migration\MoneyS3;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\MoneyS3ImportRepository;
+use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Migration\OssMigrationPolicy;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyDecision;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyTakeover;
+use MyInvoice\Service\Migration\Shared\MigratedClientCountry;
 use MyInvoice\Service\Migration\Shared\MigratedDocumentItem;
 use MyInvoice\Service\Migration\Shared\MigratedDocumentWriter;
 use MyInvoice\Service\Migration\Shared\MigratedIssuedDocument;
@@ -17,6 +20,7 @@ use MyInvoice\Service\Migration\Shared\MigrationHomeCurrency;
 use MyInvoice\Service\Migration\Shared\MigrationVatRateLookup;
 use MyInvoice\Service\Migration\Shared\VatReturnLineClassifier;
 use MyInvoice\Service\Stats\StatsRecomputer;
+use MyInvoice\Service\Vat\VatRateResolver;
 
 /**
  * Přijaté (`PFaktury`) a vydané (`VFaktury`) faktury.
@@ -60,6 +64,13 @@ final class InvoiceImporter
 
     private readonly ForeignCurrencyTakeover $foreignCurrency;
 
+    private readonly MigratedClientCountry $clientCountry;
+
+    private readonly DocumentRefresh $documentRefresh;
+
+    /** @var \WeakMap<ImportContext,array<string,mixed>>|null doklady Money pro krok deníku ({@see moneyDocuments()}) */
+    private ?\WeakMap $moneyDocuments = null;
+
     public function __construct(
         private readonly Connection $db,
         private readonly MoneyS3ImportRepository $map,
@@ -70,6 +81,8 @@ final class InvoiceImporter
     ) {
         $this->rates = new MigrationVatRateLookup($db);
         $this->foreignCurrency = new ForeignCurrencyTakeover($db);
+        $this->clientCountry = new MigratedClientCountry($db);
+        $this->documentRefresh = new DocumentRefresh($db);
     }
 
     public function importPurchases(ImportContext $ctx): void
@@ -78,25 +91,45 @@ final class InvoiceImporter
         $pdo = $this->db->pdo();
         $currencyId = $this->homeCurrency->id($ctx->supplierId);
         $existing = $this->map->all($ctx->supplierId, MoneyS3ImportRepository::KIND_PURCHASE_INVOICE);
+        $refresh = $this->refreshState($ctx, false, $existing);
         $claimShifts = $this->claimShifts($ctx);
         $selfAssessed = $this->selfAssessments($ctx);
         $usedSelfAssessments = [];
+        $purchaseNumbers = [];
+        if ($selfAssessed !== []) {
+            foreach ($ctx->backup->rowsAcrossYears('PFaktury', ['Doklad']) as $r) {
+                $purchaseNumbers[mb_strtoupper(preg_replace('/\s+/u', '', (string) ($r['Doklad'] ?? '')) ?? '')] = true;
+            }
+        }
         $duplicate = $pdo->prepare(
             'SELECT 1 FROM purchase_invoices
               WHERE supplier_id = ? AND vendor_id = ? AND vendor_invoice_number = ? AND issue_date = ? LIMIT 1'
         );
+        if (!$ctx->taxRecords) {
+            foreach (OpeningDocuments::plan($ctx, $pdo, false, self::STEP_PURCHASE, $existing) as $key => $id) {
+                $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_PURCHASE_INVOICE, $key, $id, $ctx->runId);
+                $existing[$key] = $id;
+            }
+        }
 
-        foreach ($ctx->backup->rowsAcrossYears('PFaktury') as $r) {
+        foreach (self::sourceInvoices($ctx->backup, false, onlyDirs: $ctx->dirYears + $ctx->openingDocumentDirs) as [$r, $sourceItems]) {
             $year = $ctx->yearOf($r);
+            // Doklad z let před prvním převáděným rokem, otevřený k jeho začátku ({@see OpeningDocuments}).
+            $opening = $year === null && ($year = OpeningDocuments::yearOf($ctx, $r, false)) !== null;
             $docNo = trim((string) ($r['Doklad'] ?? ''));
             if ($year === null || $docNo === '') {
                 continue;
             }
-            $key = $year . '|' . $docNo;
+            $key = self::documentKey($year, $docNo);
+            if (isset($existing[$key]) && $opening) {
+                $ctx->openingPurchases[$key] = $existing[$key];
+                $p->count(self::STEP_PURCHASE, 'opening_existing');
+                continue;
+            }
             if (isset($existing[$key])) {
                 $ctx->purchaseInvoices[$key] = $existing[$key];
                 $p->count(self::STEP_PURCHASE, 'existing');
-                $this->reportChangedInMoney($ctx, self::STEP_PURCHASE, 'purchase_invoices', $existing[$key], $docNo, $year, $r);
+                $this->refreshExisting($ctx, false, $refresh, $key, $existing[$key], $docNo, $year, $r, $sourceItems);
                 continue;
             }
             if ($ctx->skipsNew(self::STEP_PURCHASE)) {
@@ -134,12 +167,17 @@ final class InvoiceImporter
             }
             $class = self::classify($r, false, $amounts['vat']);
             $review = $class['reasons'] !== [];
+            if ($opening && ($review || $class['kind'] !== 'invoice')) {
+                // Doklad počátečního stavu nese jen zůstatek závazku, ke kontrole se nezakládá.
+                $p->count(self::STEP_PURCHASE, 'opening_review_skipped');
+                continue;
+            }
             if ($review && self::historicalUnposted($ctx, $year, 'FP', $docNo)) {
                 $p->count(self::STEP_PURCHASE, 'unposted_review_skipped');
                 continue;
             }
             $taxDate = self::date($r, ['PlnenoDPH']) ?? $issue;
-            $selfAssessment = $review ? null : self::pickSelfAssessment($selfAssessed, $docNo, $year, (string) ($r['PrijatDokl'] ?? ''), $usedSelfAssessments);
+            $selfAssessment = $review ? null : self::pickSelfAssessment($selfAssessed, $docNo, $year, (string) ($r['PrijatDokl'] ?? ''), $usedSelfAssessments, $purchaseNumbers);
             if (!$review && $selfAssessment === null && (int) ($r['RevCH'] ?? 0) === 1) {
                 // Přenesená povinnost bez dohledaného samovyměření by v přiznání skončila
                 // jako plnění bez daně (ř. 40 s nulovou daní, bez ř. 10 a 43).
@@ -164,9 +202,19 @@ final class InvoiceImporter
                     $p->count(self::STEP_PURCHASE, 'self_assessed');
                 }
             }
-            $paidAt = self::date($r, ['Uhrazeno']);
+            // Daňová evidence: zaplaceno až podle navázaných úhrad z peněžního deníku
+            // ({@see TaxRecordsImporter::payments()}). Doklad označený zaplaceným bez vazby
+            // na pohyb by peněžní deník MyÚčta započetl jako virtuální výdaj podruhé.
+            // Úhrada po konci převáděných období do převodu nepatří ({@see ImportContext::paidWithin()}).
+            $paidAt = $ctx->taxRecords ? null : $ctx->paidWithin(self::date($r, ['Uhrazeno']));
             // Zálohovou fakturu Money neúčtuje — v MyÚčtu je přijatá, ne zaúčtovaná.
-            $unbooked = $review || $class['kind'] === 'advance';
+            // Daňová evidence doklady neúčtuje vůbec.
+            $unbooked = $review || $class['kind'] === 'advance' || $ctx->taxRecords;
+            // Konečná faktura s plnými sazbami a odečtenou zálohou (`SumZaloha`): zálohu
+            // zaplatil doklad zálohy, faktura ji má jako uhrazenou zálohu.
+            $advancePaid = $ctx->taxRecords && (float) ($r['SumZaloha'] ?? 0) < 0
+                && abs(round((float) ($r['CelkemSDPH'] ?? 0), 2) - $amounts['total']) < 0.005
+                ? min(round(-(float) $r['SumZaloha'], 2), $amounts['total']) : 0.0;
             // Odpočet, který Money přesunulo do pozdějšího období (§ 73), se uplatní ke dni
             // z Money — stejně jako ručně zadané datum přijetí dokladu.
             $claimDate = $claimShifts[$key] ?? null;
@@ -208,7 +256,8 @@ final class InvoiceImporter
                     noteAboveItems: mb_substr(trim((string) ($r['Popis'] ?? '')), 0, 255) ?: null,
                     noteBelowItems: self::note($docNo, $class['reasons'], $fx),
                     createdBy: $ctx->userId,
-                    paymentVariableSymbol: mb_substr(trim((string) ($r['VarSymbol'] ?? '')), 0, 20) ?: null,
+                    advancePaidAmount: $advancePaid,
+                    paymentVariableSymbol: VariableSymbolNormalizer::importedPurchaseSymbol((string) ($r['VarSymbol'] ?? '')),
                     paymentMethod: self::paymentMethod((string) ($r['Uhrada'] ?? '')),
                     paidAt: $paidAt,
                     bookedAt: $unbooked ? null : (self::date($r, ['DatUcPr']) ?? $issue) . ' 00:00:00',
@@ -225,22 +274,27 @@ final class InvoiceImporter
                 $p->warn(self::STEP_PURCHASE, 'insert_conflict', "Faktura {$docNo} ({$year}) koliduje s existujícím dokladem firmy, nepřevzata.", ['document_no' => $docNo, 'year' => $year]);
                 continue;
             }
-            $items = [];
-            foreach ($amounts['items'] as $i => $item) {
-                $items[$i] = MigratedDocumentItem::purchase(
-                    trim((string) ($r['Popis'] ?? '')) ?: 'Převzato z Money S3',
-                    1.0, 'ks', $item['base'], $item['rate_id'], $item['rate'],
-                    $item['base'], $item['vat'], round($item['base'] + $item['vat'], 2),
-                    $item['code'] ?? $class['code'],
-                    $assets[$i],
-                );
-            }
+            $items = self::purchaseItems($r, $amounts, $class, $assets, self::lineDescriptions($sourceItems));
             $this->writer->insertPurchaseItems($id, $items);
+            $split = $review || $reverseCharge ? [] : self::deductionSplit($class, $amounts, $sourceItems, $r);
+            if ($split !== []) {
+                $this->writeDeductionSplit($ctx, $id, $docNo, $year, $class, $split);
+            }
+            $refresh['fingerprints'][$key] = [$id, DocumentRefresh::fingerprint(DocumentRefresh::sourceHash($r),
+                DocumentRefresh::stateHash($issue, $taxDate, $amounts['base'], $amounts['vat'], $amounts['total'], self::itemAmounts($items)))];
+            if ($ctx->taxRecords) {
+                $this->applyTaxRecordsDeductibility($ctx, $id, $r, $docNo, $year);
+            }
             ForeignCurrencyTakeover::report($p, self::STEP_PURCHASE, $docNo, $fx);
             if ($claimDate !== null) {
                 $p->count(self::STEP_PURCHASE, 'claim_shifted');
             }
             $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_PURCHASE_INVOICE, $key, $id, $ctx->runId);
+            if ($opening) {
+                $ctx->openingPurchases[$key] = $id;
+                $p->count(self::STEP_PURCHASE, 'opening_documents');
+                continue;
+            }
             $ctx->purchaseInvoices[$key] = $id;
             $p->count(self::STEP_PURCHASE, 'created');
             $this->reportNumberAndReview($ctx, self::STEP_PURCHASE, $docNo, $year, $number, $class['reasons']);
@@ -255,6 +309,7 @@ final class InvoiceImporter
                 }
             }
         }
+        $this->finishRefresh($ctx, self::STEP_PURCHASE, MoneyS3ImportRepository::KIND_PURCHASE_INVOICE, $refresh);
         $unlinked = array_values($unlinked);
         if ($unlinked !== []) {
             $p->warn(self::STEP_PURCHASE, 'self_assessment_unlinked', count($unlinked) . ' interních dokladů se samovyměřením DPH nejde přiřadit k převedené faktuře ('
@@ -268,25 +323,33 @@ final class InvoiceImporter
         $p = $ctx->protocol;
         $currencyId = $this->homeCurrency->id($ctx->supplierId);
         $existing = $this->map->all($ctx->supplierId, MoneyS3ImportRepository::KIND_INVOICE);
-        $itemCodes = [];
-        foreach ($ctx->backup->rowsAcrossYears('VFaktPol', ['Cislo', 'SazbaDPH', 'KodDPH', 'Cena', 'PocetMJ']) as $item) {
-            if (round((float) ($item['Cena'] ?? 0), 2) !== 0.0) {
-                $itemCodes[$item['__dir'] . '|' . (int) ($item['Cislo'] ?? 0)][] = $item;
+        $refresh = $this->refreshState($ctx, true, $existing);
+        if (!$ctx->taxRecords) {
+            foreach (OpeningDocuments::plan($ctx, $this->db->pdo(), true, self::STEP_ISSUED, $existing) as $key => $id) {
+                $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_INVOICE, $key, $id, $ctx->runId);
+                $existing[$key] = $id;
             }
         }
-
         $clients = [];
-        foreach ($ctx->backup->rowsAcrossYears('VFaktury') as $r) {
+        $taxPayments = $ctx->taxRecords ? TaxRecordsImporter::issuedPaymentKeys($ctx) : [];
+        foreach (self::sourceInvoices($ctx->backup, true, onlyDirs: $ctx->dirYears + $ctx->openingDocumentDirs) as [$r, $sourceItems]) {
             $year = $ctx->yearOf($r);
+            // Doklad z let před prvním převáděným rokem, otevřený k jeho začátku ({@see OpeningDocuments}).
+            $opening = $year === null && ($year = OpeningDocuments::yearOf($ctx, $r, true)) !== null;
             $docNo = trim((string) ($r['Doklad'] ?? ''));
             if ($year === null || $docNo === '') {
                 continue;
             }
-            $key = $year . '|' . $docNo;
+            $key = self::documentKey($year, $docNo);
+            if (isset($existing[$key]) && $opening) {
+                $ctx->openingIssued[$key] = $existing[$key];
+                $p->count(self::STEP_ISSUED, 'opening_existing');
+                continue;
+            }
             if (isset($existing[$key])) {
                 $ctx->issuedInvoices[$key] = $existing[$key];
                 $p->count(self::STEP_ISSUED, 'existing');
-                $this->reportChangedInMoney($ctx, self::STEP_ISSUED, 'invoices', $existing[$key], $docNo, $year, $r);
+                $this->refreshExisting($ctx, true, $refresh, $key, $existing[$key], $docNo, $year, $r, $sourceItems);
                 continue;
             }
             if ($ctx->skipsNew(self::STEP_ISSUED)) {
@@ -322,17 +385,40 @@ final class InvoiceImporter
                 $this->skipUnknownRate($ctx, self::STEP_ISSUED, $docNo, $year, $e);
                 continue;
             }
-            [$class, $amounts] = self::classifyLines($r, true, $amounts, self::lineCodes($r, $itemCodes[$r['__dir'] . '|' . (int) ($r['Cislo'] ?? 0)] ?? []));
+            [$class, $amounts] = self::classifyLines($r, true, $amounts, self::lineCodes($r, $sourceItems), $ctx->vatSubjects());
+            // Ř. 26 (`19Ř26`) u tuzemského odběratele je § 71i, ne služba mimo tuzemsko.
+            $class['code'] = $this->clientCountry->saleCode($class['code'], $ctx->supplierId, $clientId);
+            foreach ($amounts['items'] as $i => $item) {
+                if (array_key_exists('code', $item)) {
+                    $amounts['items'][$i]['code'] = $this->clientCountry->saleCode($item['code'], $ctx->supplierId, $clientId);
+                }
+            }
             $review = $class['reasons'] !== [];
+            if ($opening && ($review || $class['kind'] !== 'invoice')) {
+                // Doklad počátečního stavu nese jen zůstatek pohledávky, ke kontrole se nezakládá.
+                $p->count(self::STEP_ISSUED, 'opening_review_skipped');
+                continue;
+            }
             if ($review && self::historicalUnposted($ctx, $year, 'FV', $docNo)) {
                 $p->count(self::STEP_ISSUED, 'unposted_review_skipped');
                 continue;
             }
             // Zálohovou fakturu Money neúčtuje — v MyÚčtu je vystavená, ne zaúčtovaná.
-            $unbooked = $review || $class['kind'] === 'proforma';
-            $paidAt = self::date($r, ['Uhrazeno']);
+            // Daňová evidence doklady neúčtuje vůbec.
+            $unbooked = $review || $class['kind'] === 'proforma' || $ctx->taxRecords;
+            // Daňová evidence: úhrady z peněžního deníku ({@see TaxRecordsImporter::payments()}).
+            // Úhrada po konci převáděných období (faktura 2026 zaplacená v lednu 2027, kterou
+            // Money už zná) se nepřevezme: doklad zůstane neuhrazený a lednovou platbu spáruje
+            // uživatel v MyÚčtu. Uhrazenou částku z `Uhrazeno` do konce převáděných období
+            // doplní evidovaná platba ({@see DocumentLinker::matchPayments()}).
+            $paidAt = $ctx->taxRecords ? null : $ctx->paidWithin(self::date($r, ['Uhrazeno']));
             // Money vede úhradu jen jako datum (celá, nebo žádná) - částečná úhrada doklad neblokuje.
-            $fx = $this->takeOverCurrency($ctx, $r, $amounts, null);
+            $units = (float) ($r['PocetJedn'] ?? 0);
+            $paymentKey = 'FV|' . $r['__dir'] . '|' . (int) ($r['Cislo'] ?? 0);
+            $blocked = $ctx->taxRecords && (isset($taxPayments[$paymentKey]) || self::date($r, ['Uhrazeno']) !== null)
+                ? 'převod úhrad v daňové evidenci vyžaduje doložené párování v Kč' : null;
+            $fx = $this->foreignCurrency->decideIssued($ctx->supplierId, self::currency($r), (float) ($r['Kurs'] ?? 0),
+                $units > 0.0 ? $units : 1.0, $amounts, blocked: $blocked);
             try {
                 $id = $this->writer->insertIssued(new MigratedIssuedDocument(
                     supplierId: $ctx->supplierId,
@@ -363,6 +449,7 @@ final class InvoiceImporter
                     bookedAt: $unbooked ? null : (self::date($r, ['DatUcPr']) ?? $issue) . ' 00:00:00',
                     bookedBy: $unbooked || $ctx->userId <= 0 ? null : $ctx->userId,
                     vatClassificationCode: $class['code'],
+                    czkSnapshot: $amounts['snapshot'] ?? [],
                 ));
             } catch (\PDOException $e) {
                 if ((string) $e->getCode() !== '23000') {
@@ -372,17 +459,22 @@ final class InvoiceImporter
                 continue;
             }
             $clients[$clientId] = $clientId;
-            $items = [];
-            foreach ($amounts['items'] as $i => $item) {
-                $items[$i] = self::issuedItem($r, $item['base'], $item['vat'], $item['rate_id'], $item['rate'], array_key_exists('code', $item) ? $item['code'] : $class['code']);
-            }
+            $items = self::issuedItems($r, $amounts, $class, self::lineDescriptions($sourceItems));
             $this->writer->insertIssuedItems($id, $items);
+            $refresh['fingerprints'][$key] = [$id, DocumentRefresh::fingerprint(DocumentRefresh::sourceHash($r),
+                DocumentRefresh::stateHash($issue, self::date($r, ['PlnenoDPH']) ?? $issue, $amounts['base'], $amounts['vat'], $amounts['total'], self::itemAmounts($items)))];
             ForeignCurrencyTakeover::report($p, self::STEP_ISSUED, $docNo, $fx);
             $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_INVOICE, $key, $id, $ctx->runId);
+            if ($opening) {
+                $ctx->openingIssued[$key] = $id;
+                $p->count(self::STEP_ISSUED, 'opening_documents');
+                continue;
+            }
             $ctx->issuedInvoices[$key] = $id;
             $p->count(self::STEP_ISSUED, 'created');
             $this->reportNumberAndReview($ctx, self::STEP_ISSUED, $docNo, $year, $number, $class['reasons']);
         }
+        $this->finishRefresh($ctx, self::STEP_ISSUED, MoneyS3ImportRepository::KIND_INVOICE, $refresh);
         $this->importOtherReceivables($ctx, $currencyId, $clients);
         $ctx->statsClients = array_values(array_unique(array_merge($ctx->statsClients, array_values($clients))));
         // Doklady deníku potřebují jen přijaté a vydané faktury; další kroky už ne.
@@ -406,7 +498,7 @@ final class InvoiceImporter
         foreach ($ctx->backup->rowsAcrossYears('KnihPohl') as $r) {
             $year = $ctx->yearOf($r);
             $docNo = trim((string) ($r['Doklad'] ?? ''));
-            $resolved = Ms3VatCode::resolve((string) ($r['Cleneni'] ?? ''), true);
+            $resolved = Ms3VatCode::resolve((string) ($r['Cleneni'] ?? ''), true, $ctx->vatSubjects());
             if ($year === null || $docNo === '' || (int) ($r['Storno'] ?? 0) === 1 || $resolved === null || !$resolved['in_return']) {
                 continue;
             }
@@ -466,7 +558,8 @@ final class InvoiceImporter
                 'country' => trim((string) ($r['AdStat'] ?? '')),
             ];
             $clientId = $this->codebooks->resolvePartner($ctx, $snapshot);
-            $paidAt = self::date($r, ['UhDatum']);
+            $resolved['code'] = $this->clientCountry->saleCode($resolved['code'], $ctx->supplierId, $clientId);
+            $paidAt = $ctx->taxRecords ? null : $ctx->paidWithin(self::date($r, ['UhDatum']));
             $id = $this->writer->insertIssued(new MigratedIssuedDocument(
                 supplierId: $ctx->supplierId,
                 invoiceType: $total < 0 ? 'credit_note' : 'invoice',
@@ -490,14 +583,14 @@ final class InvoiceImporter
                 createdBy: $ctx->userId > 0 ? $ctx->userId : null,
                 paidTotal: $paidAt !== null ? $total : 0.0,
                 paidAt: $paidAt,
-                bookedAt: (self::date($r, ['DatUcPr']) ?? $issue) . ' 00:00:00',
-                bookedBy: $ctx->userId > 0 ? $ctx->userId : null,
+                bookedAt: $ctx->taxRecords ? null : (self::date($r, ['DatUcPr']) ?? $issue) . ' 00:00:00',
+                bookedBy: !$ctx->taxRecords && $ctx->userId > 0 ? $ctx->userId : null,
                 vatClassificationCode: $resolved['code'],
             ));
             foreach ($items as $i => $item) {
                 $this->writer->insertIssuedItem(
                     $id,
-                    self::issuedItem($r, $item['base'], $item['vat'], $item['rate_id'], $item['rate'], $resolved['code']),
+                    self::issuedItem(self::headerDescription($r), $item['base'], $item['vat'], $item['rate_id'], $item['rate'], $resolved['code']),
                     $i,
                 );
             }
@@ -505,6 +598,35 @@ final class InvoiceImporter
             $ctx->otherReceivables[$year . '|' . $docNo] = $id;
             $clients[$clientId] = $clientId;
             $p->count(self::STEP_ISSUED, 'other_receivables');
+        }
+    }
+
+    /**
+     * Daňová uznatelnost přijatého dokladu v daňové evidenci podle předkontace daňové
+     * evidence Money (`PredKontac` → pohyb → sloupec peněžního deníku,
+     * {@see Ms3CashBook::ruleBucket()}). Doklad s nedaňovým výdajem (nedaňové výdaje,
+     * investiční majetek, osobní spotřeba) je daňově neuznatelný; doklad bez předkontace
+     * zůstává uznatelný jako jinde v MyÚčtu.
+     *
+     * @param array<string,mixed> $r
+     */
+    private function applyTaxRecordsDeductibility(ImportContext $ctx, int $id, array $r, string $docNo, int $year): void
+    {
+        $rule = trim((string) ($r['PredKontac'] ?? ''));
+        $book = $ctx->cashBooks[(string) ($r['__dir'] ?? '')] ?? null;
+        if ($rule === '' || $book === null) {
+            return;
+        }
+        $bucket = $book->ruleBucket($rule);
+        if ($bucket === null) {
+            $ctx->protocol->warn(self::STEP_PURCHASE, 'tax_records_rule_unknown', "Faktura {$docNo} ({$year}): předkontaci daňové evidence „{$rule}“ převod nezná, "
+                . 'doklad zůstává daňově uznatelný, zkontrolujte ho.', ['document_no' => $docNo, 'year' => $year]);
+            return;
+        }
+        if (!in_array($bucket, ['expense_taxable', Ms3CashBook::VAT], true)) {
+            $this->db->pdo()->prepare('UPDATE purchase_invoices SET tax_deductible = 0 WHERE id = ? AND supplier_id = ?')
+                ->execute([$id, $ctx->supplierId]);
+            $ctx->protocol->count(self::STEP_PURCHASE, 'tax_non_deductible');
         }
     }
 
@@ -525,6 +647,11 @@ final class InvoiceImporter
         $this->stats->recomputeMany($ctx->statsClients);
     }
 
+    public static function isAdvance(string $kind): bool
+    {
+        return in_array(strtoupper(trim($kind)), self::ADVANCE_KINDS, true);
+    }
+
     /**
      * Daňová povaha dokladu z Money. Vrací důvody, proč doklad NEJDE převzít bez ruční
      * kontroly (prázdné = jde), druh dokladu v MyÚčtu, nárok na odpočet a kód zařazení
@@ -540,9 +667,10 @@ final class InvoiceImporter
      * @param array<string,mixed> $r
      * `fixed_asset` = odpočet u pořízení majetku (ř. 47, členění Money s příponou M/P/MK/PK).
      *
+     * @param array<string,string> $subjects kód předmětu plnění z číselníku agendy ({@see ImportContext::vatSubjects()})
      * @return array{reasons:list<string>,vat_deduction:string,code:?string,kind:string,fixed_asset:bool}
      */
-    public static function classify(array $r, bool $issued, float $vat): array
+    public static function classify(array $r, bool $issued, float $vat, array $subjects = []): array
     {
         $reasons = [];
         $deduction = 'full';
@@ -550,7 +678,7 @@ final class InvoiceImporter
         $asset = false;
         $kind = 'invoice';
         $druh = strtoupper(trim((string) ($r['Druh'] ?? '')));
-        $advance = in_array($druh, self::ADVANCE_KINDS, true);
+        $advance = self::isAdvance($druh);
         if ($druh === 'D') {
             $kind = 'tax_document';
         } elseif ($advance) {
@@ -576,7 +704,7 @@ final class InvoiceImporter
         }
 
         $code = trim((string) ($r['KodDPH'] ?? ''));
-        $resolved = $code === '' ? null : Ms3VatCode::resolve($code, $issued);
+        $resolved = $code === '' ? null : Ms3VatCode::resolve($code, $issued, $subjects);
         $hasVat = abs($vat) >= 0.005;
         if ($code === '') {
             if ($hasVat) {
@@ -618,6 +746,9 @@ final class InvoiceImporter
         $header = trim((string) ($r['KodDPH'] ?? ''));
         $byRate = [];
         foreach ($items as $item) {
+            if (round((float) ($item['Cena'] ?? 0), 2) === 0.0) {
+                continue;
+            }
             $code = trim((string) ($item['KodDPH'] ?? '')) ?: $header;
             $byRate[self::rateKey((float) ($item['SazbaDPH'] ?? 0))][$code] = true;
         }
@@ -640,18 +771,19 @@ final class InvoiceImporter
      * @param array<string,mixed> $r
      * @param array{items:list<array<string,mixed>>,base:float,vat:float,total:float,rounding:float} $amounts
      * @param array<string,string> $codes
+     * @param array<string,string> $subjects {@see classify()}
      * @return array{0:array{reasons:list<string>,vat_deduction:string,code:?string,kind:string,fixed_asset:bool},1:array{items:list<array<string,mixed>>,base:float,vat:float,total:float,rounding:float}}
      */
-    private static function classifyLines(array $r, bool $issued, array $amounts, array $codes): array
+    private static function classifyLines(array $r, bool $issued, array $amounts, array $codes, array $subjects = []): array
     {
         if ($codes === []) {
-            return [self::classify($r, $issued, $amounts['vat']), $amounts];
+            return [self::classify($r, $issued, $amounts['vat'], $subjects), $amounts];
         }
         $header = null;
         $reasons = [];
         foreach ($amounts['items'] as $i => $item) {
             $code = $codes[self::rateKey((float) $item['rate'])] ?? null;
-            $line = self::classify(($code !== null ? ['KodDPH' => $code] : []) + $r, $issued, (float) $item['vat']);
+            $line = self::classify(($code !== null ? ['KodDPH' => $code] : []) + $r, $issued, (float) $item['vat'], $subjects);
             $reasons = array_merge($reasons, $line['reasons']);
             $amounts['items'][$i]['code'] = $line['code'];
             if ($header === null || (abs((float) $item['vat']) >= 0.005 && $header['taxed'] === false)) {
@@ -659,16 +791,192 @@ final class InvoiceImporter
             }
         }
         if ($header === null) {
-            return [self::classify($r, $issued, $amounts['vat']), $amounts];
+            return [self::classify($r, $issued, $amounts['vat'], $subjects), $amounts];
         }
         unset($header['taxed']);
         $header['reasons'] = array_values(array_unique($reasons));
         return [$header, $amounts];
     }
 
-    private static function rateKey(float $rate): string
+    /**
+     * Rozpis nároku na odpočet přijaté faktury, jejíž položky jedné sazby mají v Money různé
+     * tuzemské členění (část `19Ř40,41 K` krácená § 76, část `19Ř40,41` plná). Položky
+     * převodu vznikají po sazbách a nárok drží hlavička, takže bez rozpisu by celá sazba
+     * dostala nárok hlavičky. Části s jiným nárokem než hlavička se spočtou z položek Money
+     * (cena bez daně × množství, daň ze základu), zbytek sazby připadne nároku hlavičky.
+     * Prázdné pole = rozpis není potřeba nebo ho z položek nejde spolehlivě spočítat.
+     *
+     * @param array<string,mixed> $class {@see classify()}
+     * @param array{items:list<array<string,mixed>>} $amounts
+     * @param list<array<string,mixed>> $sourceItems
+     * @param array<string,mixed> $r
+     * @return list<array{rate:float,base:float,vat:float,deduction:string,description:string}>
+     */
+    public static function deductionSplit(array $class, array $amounts, array $sourceItems, array $r): array
     {
-        return rtrim(rtrim(number_format($rate, 2, '.', ''), '0'), '.');
+        if ($sourceItems === [] || !in_array($class['kind'], ['invoice', 'credit_note', 'tax_document'], true)) {
+            return [];
+        }
+        $header = trim((string) ($r['KodDPH'] ?? ''));
+        $groups = [];
+        foreach ($sourceItems as $item) {
+            $price = (float) ($item['Cena'] ?? 0);
+            if (round($price, 2) === 0.0) {
+                continue;
+            }
+            $resolved = Ms3VatCode::resolve(trim((string) ($item['KodDPH'] ?? '')) ?: $header, false);
+            if ($resolved === null || !$resolved['in_return'] || $resolved['code'] !== null) {
+                return [];
+            }
+            $rate = self::rateKey((float) ($item['SazbaDPH'] ?? 0));
+            $groups[$rate][$resolved['deduction']][] = $item;
+        }
+        $totals = [];
+        foreach ($amounts['items'] as $item) {
+            $rate = self::rateKey((float) $item['rate']);
+            $totals[$rate] = [round(($totals[$rate][0] ?? 0.0) + (float) $item['base'], 2), round(($totals[$rate][1] ?? 0.0) + (float) $item['vat'], 2)];
+        }
+        $out = [];
+        foreach ($groups as $rate => $byDeduction) {
+            if (count($byDeduction) < 2 || !isset($totals[$rate]) || (float) $rate <= 0.0) {
+                continue;
+            }
+            [$restBase, $restVat] = $totals[$rate];
+            $parts = [];
+            foreach ($byDeduction as $deduction => $items) {
+                if ($deduction === $class['vat_deduction']) {
+                    continue;
+                }
+                $base = 0.0;
+                foreach ($items as $item) {
+                    // Jen cena bez daně (CenaTyp 0); cenu s daní nebo odpočet zálohy převod nerozpočítá.
+                    if ((int) ($item['CenaTyp'] ?? 0) !== 0) {
+                        return [];
+                    }
+                    $base += (float) $item['Cena'] * (((float) ($item['PocetMJ'] ?? 0)) ?: 1.0);
+                }
+                $base = round($base, 2);
+                $vat = round($base * (float) $rate / 100, 2);
+                $parts[] = ['rate' => (float) $rate, 'base' => $base, 'vat' => $vat, 'deduction' => (string) $deduction,
+                    'description' => self::splitDescription($items)];
+                $restBase = round($restBase - $base, 2);
+                $restVat = round($restVat - $vat, 2);
+            }
+            $headerItems = $byDeduction[$class['vat_deduction']] ?? [];
+            if ($parts === [] || $headerItems === [] || $restBase * $totals[$rate][0] < 0 || $restVat * $totals[$rate][1] < 0) {
+                return [];
+            }
+            array_unshift($parts, ['rate' => (float) $rate, 'base' => $restBase, 'vat' => $restVat, 'deduction' => (string) $class['vat_deduction'],
+                'description' => self::splitDescription($headerItems)]);
+            array_push($out, ...$parts);
+        }
+        return $out;
+    }
+
+    /** @param list<array<string,mixed>> $items */
+    private static function splitDescription(array $items): string
+    {
+        $texts = array_values(array_unique(array_filter(array_map(static fn (array $i): string => trim((string) ($i['Popis'] ?? '')), $items))));
+        return mb_substr(implode('; ', $texts) ?: 'Převzato z Money S3', 0, 190);
+    }
+
+    /**
+     * Zapíše rozpis nároku ({@see deductionSplit()}) jako rozpis DPH dokladu; prázdný rozpis
+     * smaže rozpis z dřívějšího převodu. Účet části je nákladový účet výchozí předkontace
+     * přijaté faktury, aby případné zaúčtování z dokladu účtovalo stejně jako bez rozpisu.
+     *
+     * @param array<string,mixed> $class
+     * @param list<array{rate:float,base:float,vat:float,deduction:string,description:string}> $split
+     */
+    private function writeDeductionSplit(ImportContext $ctx, int $id, string $docNo, int $year, array $class, array $split): void
+    {
+        if ($split === []) {
+            $this->writer->replacePurchaseVatAllocations($ctx->supplierId, $id, []);
+            return;
+        }
+        $account = $this->defaultExpenseAccount($ctx->supplierId);
+        if ($account === null) {
+            $ctx->protocol->warn(self::STEP_PURCHASE, 'deduction_split_account', "Faktura {$docNo} ({$year}) má v Money část s plným a část s kráceným nárokem na odpočet, ale firma nemá nákladový účet pro rozpis DPH. Rozpis doplňte ručně.", ['document_no' => $docNo, 'year' => $year]);
+            return;
+        }
+        $this->writer->replacePurchaseVatAllocations($ctx->supplierId, $id, array_map(static fn (array $part): array => $part + [
+            'account_code' => $account,
+            'vat_classification_code' => $class['code'],
+        ], $split));
+        $ctx->protocol->count(self::STEP_PURCHASE, 'deduction_split');
+    }
+
+    private function defaultExpenseAccount(int $supplierId): ?string
+    {
+        $rule = (new \MyInvoice\Repository\PostingRuleRepository($this->db))->resolve($supplierId, \MyInvoice\Service\Accounting\PostingService::DEFAULT_RECEIVED_RULE_KEY);
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT account_code FROM chart_of_accounts
+              WHERE supplier_id = ? AND (account_code = ? OR account_code LIKE ?)
+              ORDER BY account_code = ? DESC, account_code LIMIT 1'
+        );
+        $preferred = (string) ($rule['debit_account_code'] ?? '518');
+        $stmt->execute([$supplierId, $preferred, substr($preferred, 0, 3) . '%', $preferred]);
+        $code = $stmt->fetchColumn();
+        return $code === false ? null : (string) $code;
+    }
+
+    public static function rateKey(float $rate): string
+    {
+        return VatRateResolver::rateKey($rate);
+    }
+
+    public static function documentKey(int $year, string $docNo): string
+    {
+        return $year . '|' . $docNo;
+    }
+
+    /**
+     * @param array<string,int> $onlyDirs rok podle adresáře
+     * @param list<string>|null $fields pole hlavičky
+     * @return \Generator<int,array{array<string,mixed>,list<array<string,mixed>>}>
+     */
+    public static function sourceInvoices(Ms3Backup $backup, bool $issued, array $onlyDirs, ?array $fields = null): \Generator
+    {
+        $itemFields = ['Cislo', 'Popis', 'SazbaDPH', 'Poradi', 'CisloPoloz', 'KodDPH', 'Cena', 'CenaTyp', 'PocetMJ'];
+        foreach ($backup->yearDirs() as $path) {
+            $dir = basename($path);
+            if (!isset($onlyDirs[$dir])) {
+                continue;
+            }
+            $sourceItems = [];
+            foreach ($backup->table($issued ? 'VFaktPol' : 'PFaktPol', $path)?->rows($itemFields) ?? [] as $item) {
+                $sourceItems[(int) ($item['Cislo'] ?? 0)][] = $item;
+            }
+            foreach ($backup->table($issued ? 'VFaktury' : 'PFaktury', $path)?->rows($fields) ?? [] as $r) {
+                $r['__dir'] = $dir;
+                yield [$r, $sourceItems[(int) ($r['Cislo'] ?? 0)] ?? []];
+            }
+        }
+    }
+
+    /**
+     * @param list<array<string,mixed>> $items
+     * @return array<int|string,string> sazba => popis z položek Money
+     */
+    public static function lineDescriptions(array $items): array
+    {
+        usort($items, static fn (array $a, array $b): int =>
+            [(int) ($a['Poradi'] ?? $a['CisloPoloz'] ?? 0), (int) ($a['CisloPoloz'] ?? 0)]
+            <=> [(int) ($b['Poradi'] ?? $b['CisloPoloz'] ?? 0), (int) ($b['CisloPoloz'] ?? 0)]);
+        $byRate = [];
+        foreach ($items as $item) {
+            $description = trim((string) ($item['Popis'] ?? ''));
+            if ($description !== '') {
+                $byRate[self::rateKey((float) ($item['SazbaDPH'] ?? 0))][$description] = $description;
+            }
+        }
+        return array_map(static fn (array $descriptions): string => mb_strcut(implode('; ', $descriptions), 0, 65535, 'UTF-8'), $byRate);
+    }
+
+    /** @param array<string,mixed> $r */
+    private static function headerDescription(array $r): string
+    {
+        return trim((string) ($r['Popis'] ?? '')) ?: 'Převzato z Money S3';
     }
 
     /**
@@ -726,7 +1034,7 @@ final class InvoiceImporter
      * „PDP k FP 241001", „Přiznání daně z 241003") nebo z čísla dokladu dodavatele, které
      * interní doklad přebírá z faktury ({@see selfAssessmentKeys()}).
      *
-     * @return array<string,array<int,list<array{key:string,doc:string,date:?string,lines:list<array{base:float,rate:float,code:string}>,deduction:string,fixed_asset:bool,error:?string}>>>
+     * @return array<string,array<int,list<array{key:string,doc:string,date:?string,ref:?string,lines:list<array{base:float,rate:float,code:string}>,deduction:string,fixed_asset:bool,error:?string}>>>
      *   klíč faktury => rok interního dokladu => samovyměření (jeden doklad pod více klíči)
      */
     private function selfAssessments(ImportContext $ctx): array
@@ -759,7 +1067,9 @@ final class InvoiceImporter
             if ($output === []) {
                 continue;
             }
+            $keys = self::selfAssessmentKeys((string) ($h['Popis'] ?? ''), (string) ($h['PrijatDokl'] ?? ''));
             $entry = ['key' => $year . '|' . $docNo, 'doc' => $docNo, 'date' => self::date($h, ['DatUplDPH', 'DatPln', 'DatUcPr']),
+                'ref' => $keys[0] !== '' && $keys[0][0] !== '@' ? $keys[0] : null,
                 'lines' => [], 'deduction' => 'full', 'fixed_asset' => false, 'error' => null];
             foreach ($output as $l) {
                 $resolved = Ms3VatCode::reverseCharge((string) $l['Cleneni'], $mirror, (string) ($l['PredmPln'] ?? ''));
@@ -775,7 +1085,7 @@ final class InvoiceImporter
                 $entry['deduction'] = $resolved['deduction'];
                 $entry['fixed_asset'] = $resolved['fixed_asset'];
             }
-            foreach (self::selfAssessmentKeys((string) ($h['Popis'] ?? ''), (string) ($h['PrijatDokl'] ?? '')) as $ref) {
+            foreach ($keys as $ref) {
                 $out[$ref][$year][] = $entry;
             }
         }
@@ -808,15 +1118,20 @@ final class InvoiceImporter
      * Samovyměření k faktuře: interní doklad z roku faktury, z následujícího (faktura
      * z prosince samovyměřená v lednu) nebo z předchozího. Hledá se podle čísla faktury,
      * pak podle jeho číslic a nakonec podle čísla dokladu dodavatele; doklad už přiřazený
-     * jiné faktuře se přeskočí.
+     * jiné faktuře se přeskočí. Podle číslic ani dokladu dodavatele se nepřiřadí interní
+     * doklad, jehož popis jmenuje jiný doklad z `PFaktury` („PDP k PF260029" nepatří
+     * k dokladu k platbě DPP260029, i když ten je převáděný dřív nebo PF260029 už převzatý
+     * minulým převodem).
      *
      * @param array<string,array<int,list<array<string,mixed>>>> $selfAssessed
      * @param array<string,bool> $used
+     * @param array<string,bool> $purchaseNumbers čísla všech přijatých dokladů agendy (velkými písmeny bez mezer)
      * @return array<string,mixed>|null
      */
-    private static function pickSelfAssessment(array $selfAssessed, string $docNo, int $year, string $vendorDocument = '', array $used = []): ?array
+    private static function pickSelfAssessment(array $selfAssessed, string $docNo, int $year, string $vendorDocument = '', array $used = [], array $purchaseNumbers = []): ?array
     {
-        $keys = [mb_strtoupper(preg_replace('/\s+/u', '', $docNo) ?? '')];
+        $own = mb_strtoupper(preg_replace('/\s+/u', '', $docNo) ?? '');
+        $keys = [$own];
         $digits = preg_replace('/\D+/', '', $docNo) ?? '';
         if (strlen($digits) >= 4) {
             $keys[] = '#' . $digits;
@@ -825,15 +1140,19 @@ final class InvoiceImporter
         if ($vendor !== '') {
             $keys[] = '@' . $vendor;
         }
-        foreach ($keys as $key) {
+        foreach ($keys as $i => $key) {
             if ($key === '' || !isset($selfAssessed[$key])) {
                 continue;
             }
             foreach ([$year, $year + 1, $year - 1] as $y) {
                 foreach ($selfAssessed[$key][$y] ?? [] as $sa) {
-                    if (!isset($used[$sa['key']])) {
-                        return $sa;
+                    if (isset($used[$sa['key']])) {
+                        continue;
                     }
+                    if ($i > 0 && ($sa['ref'] ?? null) !== null && $sa['ref'] !== $own && isset($purchaseNumbers[$sa['ref']])) {
+                        continue;
+                    }
+                    return $sa;
                 }
             }
         }
@@ -939,24 +1258,380 @@ final class InvoiceImporter
      *
      * @param array<string,mixed> $r
      */
-    private function reportChangedInMoney(ImportContext $ctx, string $step, string $table, int $id, string $docNo, int $year, array $r): void
+    /**
+     * Liší se celkem dokladu z Money od převzatého dokladu (doklad převedený před otisky)?
+     *
+     * @param array<string,mixed> $r
+     */
+    private function changedInMoney(ImportContext $ctx, string $table, int $id, array $r): bool
     {
         if (!array_key_exists('CelkemSDPH', $r)) {
-            return;
+            return false;
         }
-        // Doklad převzatý v cizí měně se porovná v Kč přepočtený kurzem dokladu.
-        $stmt = $this->db->pdo()->prepare('SELECT ' . ForeignCurrencyTakeover::homeAmountSql('total_with_vat', 'exchange_rate') . " FROM {$table} WHERE id = ? AND supplier_id = ?");
+        $stmt = $this->homeTotalQuery($table);
+        $stmt->execute([$id, $ctx->supplierId]);
+        $stored = $stmt->fetchColumn();
+        return $stored !== false && abs((float) $stored - self::expectedTotal($r)) >= 0.005;
+    }
+
+    private function reportChangedInMoney(ImportContext $ctx, string $step, string $table, int $id, string $docNo, int $year, array $r): bool
+    {
+        if (!array_key_exists('CelkemSDPH', $r)) {
+            return false;
+        }
+        $stmt = $this->homeTotalQuery($table);
         $stmt->execute([$id, $ctx->supplierId]);
         $stored = $stmt->fetchColumn();
         $money = self::expectedTotal($r);
         if ($stored === false || abs((float) $stored - $money) < 0.005) {
-            return;
+            return false;
         }
         $ctx->protocol->count($step, 'changed');
         $ctx->protocol->warn($step, 'changed_in_money', sprintf(
             'Doklad %s (%d) se v Money od převodu změnil (celkem %s → %s). V MyÚčtu zůstává beze změny, upravte ho ručně.',
             $docNo, $year, number_format((float) $stored, 2, ',', ' '), number_format($money, 2, ',', ' ')
         ), ['document_no' => $docNo, 'year' => $year, 'id' => $id]);
+        return true;
+    }
+
+    private function homeTotalQuery(string $table): \PDOStatement
+    {
+        $home = ForeignCurrencyTakeover::homeAmountSql('d.total_with_vat', 'd.exchange_rate');
+        $total = $table === 'invoices' ? IssuedCzkAmounts::grossSql('d', $home) : $home;
+        return $this->db->pdo()->prepare("SELECT {$total} FROM {$table} d WHERE id = ? AND supplier_id = ?");
+    }
+
+    /**
+     * Stav pro aktualizaci převzatých dokladů ({@see DocumentRefresh}) v letech, do kterých
+     * převod zapisuje: uložené otisky, dnešní stav dokladů a doklady se zásahem uživatele.
+     *
+     * @param array<string,int> $existing klíč mapy => id dokladu
+     * @return array{issued:bool,stored:array<string,?string>,states:array<int,array<string,mixed>>,touched:array<int,true>,fingerprints:array<string,array{0:int,1:string}>,updated:list<string>,kept:list<string>}
+     */
+    private function refreshState(ImportContext $ctx, bool $issued, array $existing): array
+    {
+        $kind = $issued ? MoneyS3ImportRepository::KIND_INVOICE : MoneyS3ImportRepository::KIND_PURCHASE_INVOICE;
+        $ids = [];
+        if (!$ctx->options->relinkOnly && !$ctx->taxRecords) {
+            foreach ($existing as $key => $id) {
+                if ($ctx->yearWritable((int) explode('|', (string) $key, 2)[0])) {
+                    $ids[] = (int) $id;
+                }
+            }
+        }
+        return [
+            'issued' => $issued,
+            'stored' => $ids === [] ? [] : $this->map->fingerprints($ctx->supplierId, $kind),
+            'states' => $ids === [] ? [] : $this->documentRefresh->states($ctx->supplierId, $issued, $ids),
+            'touched' => $ids === [] ? [] : $this->documentRefresh->touched($ctx->supplierId, $issued, $ids, $ctx->keptEntries),
+            'fingerprints' => [],
+            'updated' => [],
+            'kept' => [],
+        ];
+    }
+
+    /**
+     * Převzatý doklad při opakovaném převodu. V roce, do kterého převod zapisuje, se doklad,
+     * který Money změnilo, aktualizuje podle Money ({@see DocumentRefresh}); s dokladem, se
+     * kterým se v MyÚčtu pracovalo, nebo se změnou druhu, členění DPH či měny převod nic
+     * nedělá a změnu ohlásí. V uzavřeném roce a u dokladu převedeného před zavedením otisků
+     * změnu jen ohlásí.
+     *
+     * @param array<string,mixed> $refresh {@see refreshState()}
+     * @param array<string,mixed> $r
+     * @param list<array<string,mixed>> $sourceItems položky faktury Money
+     */
+    private function refreshExisting(ImportContext $ctx, bool $issued, array &$refresh, string $key, int $id, string $docNo, int $year, array $r, array $sourceItems): void
+    {
+        $step = $issued ? self::STEP_ISSUED : self::STEP_PURCHASE;
+        $table = $issued ? 'invoices' : 'purchase_invoices';
+        $current = $refresh['states'][$id] ?? null;
+        if ($current === null) {
+            $this->reportChangedInMoney($ctx, $step, $table, $id, $docNo, $year, $r);
+            return;
+        }
+        $source = DocumentRefresh::sourceHash($r);
+        $stored = $refresh['stored'][$key] ?? null;
+        if ($stored === null) {
+            // Převedený před zavedením otisků: změnu jen ohlásit, shodný doklad dostane otisk.
+            if (!$this->reportChangedInMoney($ctx, $step, $table, $id, $docNo, $year, $r)) {
+                $refresh['fingerprints'][$key] = [$id, DocumentRefresh::fingerprint($source, $current['state'])];
+            }
+            return;
+        }
+        if (substr($stored, 0, 32) === $source) {
+            return;
+        }
+        $label = "{$docNo} ({$year})";
+        // Změnu čísla dokladu dodavatele, doručení, symbolu, zaúčtování, zálohy či druhu
+        // aktualizace nepřenese - doklad se ponechá a ohlásí.
+        $updated = !DocumentRefresh::otherFieldsChanged($stored, $source)
+            && substr($stored, 32) === $current['state'] && !isset($refresh['touched'][$id])
+            && $this->updateDocument($ctx, $issued, $id, $r, $current, $sourceItems);
+        if (!$updated) {
+            $refresh['kept'][] = $label;
+            $ctx->protocol->count($step, 'changed');
+            return;
+        }
+        $refresh['updated'][] = $label;
+        $ctx->protocol->count($step, 'updated');
+        $refresh['fingerprints'][$key] = [$id, DocumentRefresh::fingerprint($source, $this->documentRefresh->states($ctx->supplierId, $issued, [$id])[$id]['state'] ?? '')];
+    }
+
+    /**
+     * Přepíše doklad podle Money ({@see prepareUpdate()}); false = doklad převod nezmění.
+     *
+     * @param array<string,mixed> $r
+     * @param array<string,mixed> $current {@see DocumentRefresh::states()}
+     * @param list<array<string,mixed>> $sourceItems
+     */
+    private function updateDocument(ImportContext $ctx, bool $issued, int $id, array $r, array $current, array $sourceItems): bool
+    {
+        $prepared = $this->prepareUpdate($ctx, $issued, $r, $current, $sourceItems);
+        if ($prepared === null) {
+            return false;
+        }
+        $this->documentRefresh->update($ctx->supplierId, $issued, $id, $prepared['header'], $prepared['items'], $this->writer);
+        if ($issued) {
+            $ctx->refreshedInvoices[] = $id;
+        } else {
+            $this->writeDeductionSplit($ctx, $id, trim((string) ($r['Doklad'] ?? '')), (int) $ctx->yearOf($r), $prepared['class'], $prepared['split']);
+        }
+        return true;
+    }
+
+    /**
+     * Nový stav dokladu podle Money, pokud ho aktualizace umí zapsat: změnily se jen částky,
+     * data a položky, doklad je v CZK bez přenesené povinnosti, ve stavu, který převod
+     * založil, v zapisovatelném období bez podaného přiznání DPH a jeho druh i členění DPH
+     * zůstávají. Jinak null - doklad se nemění.
+     *
+     * @param array<string,mixed> $r
+     * @param array<string,mixed> $current {@see DocumentRefresh::states()}
+     * @param list<array<string,mixed>> $sourceItems
+     * @return array{header:array{issue_date:string,tax_date:string,due_date:string,base:float,vat:float,total:float,rounding:float},items:list<MigratedDocumentItem>,class:array<string,mixed>,split:list<array<string,mixed>>}|null
+     */
+    private function prepareUpdate(ImportContext $ctx, bool $issued, array $r, array $current, array $sourceItems, bool $quiet = false): ?array
+    {
+        $issue = self::date($r, ['Vystaveno', 'DatUcPr']);
+        if ($issue === null || !in_array($current['status'], $issued ? ['issued', 'sent', 'reminded', 'paid'] : ['received', 'booked', 'paid'], true)
+            || $current['reverse_charge'] || $current['currency'] !== 'CZK' || !in_array(self::currency($r), ['', 'CZK'], true)) {
+            return null;
+        }
+        $taxDate = self::date($r, ['PlnenoDPH']) ?? $issue;
+        if (!$ctx->writable($taxDate) || !$ctx->writable($issue) || !$ctx->writable($current['tax_date'] ?? $current['issue_date']) || !$ctx->writable($current['issue_date'])) {
+            return null;
+        }
+        // Doklad v období s podaným přiznáním DPH, kontrolním nebo OSS hlášením (staré i nové
+        // datum plnění, u přijatého dokladu i den nároku na odpočet) převod nepřepisuje.
+        if ($this->documentRefresh->filedPeriod($ctx->supplierId, [$current['tax_date'] ?? $current['issue_date'], $taxDate, $current['received_at']]) !== null) {
+            return null;
+        }
+        $step = $issued ? self::STEP_ISSUED : self::STEP_PURCHASE;
+        try {
+            $amounts = $this->amounts($ctx, $step, trim((string) ($r['Doklad'] ?? '')), $r, $taxDate, $quiet);
+        } catch (MoneyS3Exception) {
+            return null;
+        }
+        if ($issued) {
+            [$class, $amounts] = self::classifyLines($r, true, $amounts, self::lineCodes($r, $sourceItems), $ctx->vatSubjects());
+            if ($current['client_id'] !== null) {
+                $class['code'] = $this->clientCountry->saleCode($class['code'], $ctx->supplierId, $current['client_id']);
+                foreach ($amounts['items'] as $i => $item) {
+                    if (array_key_exists('code', $item)) {
+                        $amounts['items'][$i]['code'] = $this->clientCountry->saleCode($item['code'], $ctx->supplierId, $current['client_id']);
+                    }
+                }
+            }
+            if ($class['reasons'] !== [] || $class['kind'] !== $current['invoice_type'] || $class['code'] !== $current['vat_classification_code']) {
+                return null;
+            }
+            $items = self::issuedItems($r, $amounts, $class, self::lineDescriptions($sourceItems));
+        } else {
+            $class = self::classify($r, false, $amounts['vat']);
+            if ($class['reasons'] !== [] || (int) ($r['RevCH'] ?? 0) === 1 || $class['kind'] !== $current['document_kind'] || $class['code'] !== $current['vat_classification_code']) {
+                return null;
+            }
+            $assets = array_map(static fn (array $item): bool => MigratedDocumentItem::fixedAssetLine($class['fixed_asset'], $item['rate'], $item['vat'],
+                ($item['code'] ?? null) === VatReturnLineClassifier::PURCHASE_OUTSIDE_SCOPE_CODE ? null : ($item['code'] ?? null)), $amounts['items']);
+            $items = self::purchaseItems($r, $amounts, $class, $assets, self::lineDescriptions($sourceItems));
+        }
+        return ['header' => [
+            'issue_date' => $issue, 'tax_date' => $taxDate, 'due_date' => self::date($r, ['Splatno']) ?? $issue,
+            'base' => $amounts['base'], 'vat' => $amounts['vat'], 'total' => $amounts['total'], 'rounding' => $amounts['rounding'],
+        ], 'items' => $items, 'class' => $class, 'split' => $issued ? [] : self::deductionSplit($class, $amounts, $sourceItems, $r)];
+    }
+
+    /**
+     * Smí krok deníku přepsat zápis dokladu podle Money? Jen když doklad zůstane se zápisem
+     * v souladu: Money ho nezměnilo, nebo ho krok dokladů podle Money aktualizuje stejnými
+     * pravidly ({@see refreshExisting()}, {@see prepareUpdate()}). Doklad, který převod
+     * nezmění (zásah uživatele, změna členění DPH, druhu, měny, přenesené povinnosti, podané
+     * období, doklad převedený před otisky se změnou), drží i svůj zápis.
+     *
+     * @param 'invoice'|'purchase_invoice' $docType
+     */
+    public function documentFollowsEntry(ImportContext $ctx, string $docType, int $docId): bool
+    {
+        $issued = $docType === 'invoice';
+        $kind = $issued ? MoneyS3ImportRepository::KIND_INVOICE : MoneyS3ImportRepository::KIND_PURCHASE_INVOICE;
+        $key = $this->moneyDocumentKeys($ctx, $issued)[$docId] ?? null;
+        $source = $key !== null ? $this->moneyDocuments($ctx, $issued, (int) explode('|', $key, 2)[0]) : ['rows' => [], 'codes' => []];
+        $r = $key !== null ? ($source['rows'][$key] ?? null) : null;
+        $current = $this->documentRefresh->states($ctx->supplierId, $issued, [$docId])[$docId] ?? null;
+        if ($key === null || $current === null) {
+            return $current === null;
+        }
+        if ($r === null) {
+            return false;
+        }
+        $stored = $this->map->fingerprints($ctx->supplierId, $kind, $key)[$key] ?? null;
+        $hash = DocumentRefresh::sourceHash($r);
+        if ($stored === null) {
+            return !$this->changedInMoney($ctx, $issued ? 'invoices' : 'purchase_invoices', $docId, $r);
+        }
+        if (substr($stored, 0, 32) === $hash) {
+            return true;
+        }
+        return !DocumentRefresh::otherFieldsChanged($stored, $hash)
+            && substr($stored, 32) === $current['state']
+            && $this->documentRefresh->touched($ctx->supplierId, $issued, [$docId], $ctx->keptEntries) === []
+            && $this->prepareUpdate($ctx, $issued, $r, $current, $source['codes'][$r['__dir'] . '|' . (int) ($r['Cislo'] ?? 0)] ?? [], true) !== null;
+    }
+
+    /**
+     * Klíč mapy převodu podle id dokladu (jednou za běh).
+     *
+     * @return array<int,string>
+     */
+    private function moneyDocumentKeys(ImportContext $ctx, bool $issued): array
+    {
+        $this->moneyDocuments ??= new \WeakMap();
+        $cached = $this->moneyDocuments[$ctx] ?? [];
+        if (!isset($cached['keys'][(int) $issued])) {
+            $kind = $issued ? MoneyS3ImportRepository::KIND_INVOICE : MoneyS3ImportRepository::KIND_PURCHASE_INVOICE;
+            $cached['keys'][(int) $issued] = array_map('strval', array_flip($this->map->all($ctx->supplierId, $kind)));
+            $this->moneyDocuments[$ctx] = $cached;
+        }
+        return $cached['keys'][(int) $issued];
+    }
+
+    /**
+     * Doklady Money jednoho roku (adresáře roku podle rozvrhu) pro krok deníku, po letech
+     * - krok deníku zná rozvrh jen do roku, který právě převádí: `rows` klíč => řádek Money,
+     * `codes` členění řádků vydaných dokladů. Zapisovatelnost roku posoudí až
+     * {@see prepareUpdate()}.
+     *
+     * @return array{rows:array<string,array<string,mixed>>,codes:array<string,list<array<string,mixed>>>}
+     */
+    private function moneyDocuments(ImportContext $ctx, bool $issued, int $year): array
+    {
+        $this->moneyDocuments ??= new \WeakMap();
+        $cached = $this->moneyDocuments[$ctx] ?? [];
+        if (isset($cached['years'][(int) $issued][$year])) {
+            return $cached['years'][(int) $issued][$year];
+        }
+        $rows = [];
+        $codes = [];
+        foreach ($ctx->dirYears as $dir => $dirYear) {
+            if ($dirYear !== $year) {
+                continue;
+            }
+            $path = $ctx->backup->dir() . DIRECTORY_SEPARATOR . $dir;
+            foreach ($ctx->backup->table($issued ? 'VFaktury' : 'PFaktury', $path)?->rows() ?? [] as $r) {
+                $docNo = trim((string) ($r['Doklad'] ?? ''));
+                if ($docNo !== '') {
+                    $rows[self::documentKey($year, $docNo)] = ['__dir' => (string) $dir] + $r;
+                }
+            }
+            if ($issued) {
+                foreach ($ctx->backup->table('VFaktPol', $path)?->rows(['Cislo', 'SazbaDPH', 'KodDPH', 'Cena', 'PocetMJ']) ?? [] as $item) {
+                    if (round((float) ($item['Cena'] ?? 0), 2) !== 0.0) {
+                        $codes[$dir . '|' . (int) ($item['Cislo'] ?? 0)][] = $item;
+                    }
+                }
+            }
+        }
+        $cached['years'][(int) $issued][$year] = ['rows' => $rows, 'codes' => $codes];
+        $this->moneyDocuments[$ctx] = $cached;
+        return $cached['years'][(int) $issued][$year];
+    }
+
+    /**
+     * Otisky zapsaných dokladů do mapy převodu a protokol aktualizace převzatých dokladů.
+     *
+     * @param array<string,mixed> $refresh {@see refreshState()}
+     */
+    private function finishRefresh(ImportContext $ctx, string $step, string $kind, array $refresh): void
+    {
+        if ($refresh['fingerprints'] !== []) {
+            $this->map->setFingerprints($ctx->supplierId, $kind, $refresh['fingerprints']);
+        }
+        $list = static fn (array $docs): string => implode(', ', array_slice($docs, 0, 20)) . (count($docs) > 20 ? ', …' : '');
+        if ($refresh['updated'] !== []) {
+            $ctx->protocol->info($step, 'documents_refreshed', sprintf(
+                '%d dokladů Money od minulého převodu změnilo; v MyÚčtu se s nimi nepracovalo, převod je aktualizoval podle Money (částky, data, položky): %s.',
+                count($refresh['updated']), $list($refresh['updated']),
+            ), ['documents' => array_slice($refresh['updated'], 0, ImportProtocol::LIST_LIMIT)]);
+        }
+        if ($refresh['kept'] !== []) {
+            $ctx->protocol->warn($step, 'changed_in_money', sprintf(
+                '%d dokladů Money od minulého převodu změnilo, převod je ale nezměnil: v MyÚčtu se s nimi už pracovalo (úhrada, párování, odeslání, úprava, navázaný doklad nebo zápis), leží v uzavřeném nebo zamčeném období či v období s podaným přiznáním DPH nebo kontrolním hlášením, nebo se změnilo, co převod nepřenese (druh dokladu, členění DPH, měna, číslo dokladu dodavatele, doručení, symbol, záloha). Upravte je ručně podle Money: %s.',
+                count($refresh['kept']), $list($refresh['kept']),
+            ), ['documents' => array_slice($refresh['kept'], 0, ImportProtocol::LIST_LIMIT)]);
+        }
+    }
+
+    /**
+     * Položky přijatého dokladu ze sazeb ({@see amounts()}).
+     *
+     * @param array{items:list<array<string,mixed>>} $amounts
+     * @param array<string,mixed> $class
+     * @param array<int,bool> $assets
+     * @param array<int|string,string> $descriptions
+     * @return list<MigratedDocumentItem>
+     */
+    private static function purchaseItems(array $r, array $amounts, array $class, array $assets, array $descriptions): array
+    {
+        $items = [];
+        foreach ($amounts['items'] as $i => $item) {
+            $items[$i] = MigratedDocumentItem::purchase(
+                $descriptions[self::rateKey($item['rate'])] ?? self::headerDescription($r),
+                1.0, 'ks', $item['base'], $item['rate_id'], $item['rate'],
+                $item['base'], $item['vat'], round($item['base'] + $item['vat'], 2),
+                $item['code'] ?? $class['code'],
+                $assets[$i],
+            );
+        }
+        return $items;
+    }
+
+    /**
+     * Položky vydaného dokladu ze sazeb ({@see amounts()}).
+     *
+     * @param array{items:list<array<string,mixed>>} $amounts
+     * @param array<string,mixed> $class
+     * @param array<int|string,string> $descriptions
+     * @return list<MigratedDocumentItem>
+     */
+    private static function issuedItems(array $r, array $amounts, array $class, array $descriptions): array
+    {
+        $items = [];
+        foreach ($amounts['items'] as $i => $item) {
+            $items[$i] = self::issuedItem($descriptions[self::rateKey($item['rate'])] ?? self::headerDescription($r),
+                $item['base'], $item['vat'], $item['rate_id'], $item['rate'], array_key_exists('code', $item) ? $item['code'] : $class['code'],
+                $item['home_base'] ?? null, $item['home_vat'] ?? null);
+        }
+        return $items;
+    }
+
+    /**
+     * @param list<MigratedDocumentItem> $items
+     * @return list<array{0:float,1:float}>
+     */
+    private static function itemAmounts(array $items): array
+    {
+        return array_map(static fn (MigratedDocumentItem $i): array => [$i->totalWithoutVat, $i->totalVat], array_values($items));
     }
 
     /**
@@ -1027,7 +1702,7 @@ final class InvoiceImporter
      * @param array<string,mixed> $r
      * @return array{items:list<array{base:float,rate:float,vat:float,rate_id:int}>,base:float,vat:float,total:float,rounding:float}
      */
-    private function amounts(ImportContext $ctx, string $step, string $docNo, array $r, string $taxDate): array
+    private function amounts(ImportContext $ctx, string $step, string $docNo, array $r, string $taxDate, bool $quiet = false): array
     {
         $items = [];
         foreach (self::rateLines($r) as $line) {
@@ -1050,19 +1725,22 @@ final class InvoiceImporter
         }
         $total = round($sumBase + $sumVat, 2);
         $rounding = 0.0;
+        $summaryMismatch = false;
         if ($moneyTotal !== null && abs($moneyTotal - $total) >= 0.005) {
             $diff = round($moneyTotal - $total, 2);
-            if (abs($diff) <= self::ROUNDING_LIMIT) {
+            $summaryMismatch = abs($diff) > self::ROUNDING_LIMIT;
+            if (!$summaryMismatch) {
                 $rounding = $diff;
                 $total = $moneyTotal;
-            } else {
+            } elseif (!$quiet) {
                 $ctx->protocol->warn($step, 'total_mismatch', sprintf(
                     'Doklad %s: součet sazeb %s nesedí na celkem %s z Money.',
                     $docNo, number_format($total, 2, ',', ' '), number_format($moneyTotal, 2, ',', ' ')
                 ), ['document_no' => $docNo]);
             }
         }
-        return ['items' => $items, 'base' => $sumBase, 'vat' => $sumVat, 'total' => $total, 'rounding' => $rounding];
+        return ['items' => $items, 'base' => $sumBase, 'vat' => $sumVat, 'total' => $total,
+            'rounding' => $rounding, 'summary_mismatch' => $summaryMismatch];
     }
 
     /**
@@ -1118,8 +1796,8 @@ final class InvoiceImporter
     /** Cizí měna dokladu Money (`Mena`), prázdné = Kč. @param array<string,mixed> $r */
     private static function currency(array $r): string
     {
-        $currency = strtoupper(trim((string) ($r['Mena'] ?? '')));
-        return in_array($currency, ['', 'CZK', 'KČ', 'KC'], true) ? '' : $currency;
+        $currency = MoneyS3Currency::code($r['Mena'] ?? null);
+        return $currency === 'CZK' ? '' : $currency;
     }
 
     private function rateId(float $rate, string $date): int
@@ -1139,7 +1817,7 @@ final class InvoiceImporter
         }
         $rate = (float) ($e->context['rate'] ?? 0);
         $ctx->protocol->difference($step, 'unknown_vat_rate', sprintf(
-            'Doklad %s (%d): sazba DPH %s %% není v číselníku sazeb firmy, nepřevzat. Založte ji v Nastavení → Číselníky → DPH sazby a převod zopakujte.',
+            'Doklad %s (%d): sazba DPH %s %% není v číselníku sazeb firmy, nepřevzat. Založte ji v Systém → Sazby a číselníky → Sazby DPH a převod zopakujte.',
             $docNo, $year, rtrim(rtrim(number_format($rate, 2, ',', ''), '0'), ','),
         ), ['document_no' => $docNo, 'year' => $year, 'rate' => $rate]);
     }
@@ -1153,17 +1831,17 @@ final class InvoiceImporter
      * {@see OssMigrationPolicy} - Pohoda na rozdíl od Money nese na položce sazbu státu
      * spotřeby i měrnou jednotku, takže je z čeho rozhodovat. Sjednotit to jde teprve
      * tehdy, až půjde z Money zjistit totéž.
-     *
-     * @param array<string,mixed> $r
      */
-    private static function issuedItem(array $r, float $base, float $vat, int $rateId, float $rate, ?string $code): MigratedDocumentItem
+    private static function issuedItem(string $description, float $base, float $vat, int $rateId, float $rate, ?string $code, ?float $homeBase = null, ?float $homeVat = null): MigratedDocumentItem
     {
         return MigratedDocumentItem::issued(
-            trim((string) ($r['Popis'] ?? '')) ?: 'Převzato z Money S3',
+            $description,
             1.0, 'ks', $base, $rateId, $rate,
             $base, $vat, round($base + $vat, 2),
             $code,
             OssMigrationPolicy::DOMESTIC_COLUMNS,
+            importTaxBaseCzk: $homeBase,
+            importTaxVatCzk: $homeVat,
         );
     }
 

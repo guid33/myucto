@@ -6,10 +6,29 @@ namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Auth\SecretEncryption;
+use MyInvoice\Service\Mail\Imap\ImapAuthSettings;
 use MyInvoice\Service\Bank\AccountNumberNormalizer;
+use MyInvoice\Service\Bank\EmailNotice\BankEmailTextPreview;
+use MyInvoice\Support\ColumnText;
 
 final class BankEmailNoticeRepository
 {
+    /** Šířky textových sloupců záznamu zprávy (`bank_email_processed_messages`): text z e-mailu se zkrátí. */
+    private const MESSAGE_TEXT_LIMITS = ['sender' => 255, 'subject' => 500, 'error_message' => 1000];
+
+    /** Šířky sloupců `bank_transactions` pro volný text avíza: zkrátí se. */
+    private const NOTICE_TEXT_LIMITS = ['counterparty_name' => 190, 'description' => 255];
+
+    /**
+     * Šířky sloupců `bank_transactions` pro identifikátory z avíza. Delší hodnota (typicky
+     * vlastní vzor avíza zachytil víc textu) není platný symbol ani účet: vynechá se, zkrácená
+     * by párovala na jiný doklad. Pohyb vznikne bez ní a text zůstane v popisu.
+     */
+    private const NOTICE_IDENTIFIER_LIMITS = [
+        'variable_symbol' => 20, 'constant_symbol' => 10, 'counterparty_account' => 40,
+        'counterparty_bank' => 4, 'bank_ref' => 40,
+    ];
+
     public function __construct(
         private readonly Connection $db,
         private readonly SecretEncryption $secrets,
@@ -73,10 +92,41 @@ final class BankEmailNoticeRepository
      */
     public function saveImapAccount(int $supplierId, array $body, ?int $id = null, ?int $distributeUserId = null): array
     {
-        $current = $id !== null ? $this->imapAccountRaw($supplierId, $id) : null;
+        $pdo = $this->db->pdo();
+        $ownsTransaction = !$pdo->inTransaction();
+        if ($ownsTransaction) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $account = $this->persistImapAccount($supplierId, $body, $id, $distributeUserId);
+            if ($ownsTransaction) {
+                $pdo->commit();
+            }
+            return $account;
+        } catch (\Throwable $error) {
+            if ($ownsTransaction && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $error;
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $body
+     * @return array<string,mixed>
+     */
+    private function persistImapAccount(int $supplierId, array $body, ?int $id, ?int $distributeUserId): array
+    {
+        $current = $id !== null ? $this->imapAccountRaw($supplierId, $id, true) : null;
         if ($id !== null && $current === null) {
             throw new \RuntimeException('IMAP účet nebyl nalezen.');
         }
+        // Chybějící klíč v těle znamená v obou režimech přihlášení „ponechat uloženou
+        // hodnotu“. Tajemství se ze sloučeného řádku nepřebírají: uložený řádek nese
+        // jen zašifrované sloupce a ty se níže řeší zvlášť.
+        $draft = array_replace($current ?? [], $body);
+        $auth = ImapAuthSettings::normalize($draft, $current ?? []);
+        $body = array_replace($draft, $auth);
         // Rozdělování do dalších firem platí v rozsahu oprávnění uživatele, který ho
         // zapnul. Ten se mění jen zapnutím: běžná úprava účtu jiným adminem rozsah
         // firem tiše nepřesune na jeho oprávnění.
@@ -93,22 +143,25 @@ final class BankEmailNoticeRepository
                 throw new \RuntimeException('Rozdělování do více firem potřebuje uživatele, v jehož rozsahu oprávnění poběží.');
             }
         }
-        $passwordEnc = $current['password_enc'] ?? null;
+        $passwordEnc = $auth['auth_mode'] === ImapAuthSettings::PASSWORD ? ($current['password_enc'] ?? null) : null;
+        $reusesStoredPassword = $passwordEnc !== null;
         if (array_key_exists('password', $body) && trim((string) $body['password']) !== '') {
             $passwordEnc = $this->secrets->encrypt((string) $body['password']);
+            $reusesStoredPassword = false;
         }
         $name = trim((string) ($body['name'] ?? ($current['name'] ?? 'Výchozí IMAP účet')));
         if ($name === '') {
             throw new \RuntimeException('Název IMAP účtu je povinný.');
         }
 
+        $encryption = $body['encryption'] ?? 'ssl';
         $data = [
             'supplier_id' => $supplierId,
             'name' => $name,
             'enabled' => !empty($body['enabled']) ? 1 : 0,
             'host' => trim((string) ($body['host'] ?? '')),
             'port' => max(1, min(65535, (int) ($body['port'] ?? 993))),
-            'encryption' => in_array($body['encryption'] ?? 'ssl', ['ssl', 'tls', 'none'], true) ? (string) $body['encryption'] : 'ssl',
+            'encryption' => in_array($encryption, ['ssl', 'tls', 'none'], true) ? $encryption : 'ssl',
             'validate_cert' => array_key_exists('validate_cert', $body) ? (int) (bool) $body['validate_cert'] : 1,
             // Fail-closed default: ověření autenticity (DKIM/DMARC) je u NOVÉHO účtu
             // ZAPNUTÉ, stejně jako DB default. Chybí-li klíč v payloadu u existujícího
@@ -143,6 +196,12 @@ final class BankEmailNoticeRepository
             'email_auth_serv_id' => $this->nullable($body['email_auth_serv_id'] ?? null),
             'username' => trim((string) ($body['username'] ?? '')),
             'password_enc' => $passwordEnc,
+            'auth_mode' => $auth['auth_mode'],
+            'oauth_tenant_id' => $auth['oauth_tenant_id'],
+            'oauth_client_id' => $auth['oauth_client_id'],
+            'oauth_client_secret_enc' => $id === null ? null : ImapAuthSettings::encryptedSecret(
+                $this->secrets, $auth, $supplierId, $id, ImapAuthSettings::INCOMING,
+            ),
             'folder' => trim((string) ($body['folder'] ?? 'INBOX')) ?: 'INBOX',
             'max_messages_per_run' => max(1, min(500, (int) ($body['max_messages_per_run'] ?? 50))),
             'process_from_date' => $this->dateOrNull($body['process_from_date'] ?? null),
@@ -155,6 +214,9 @@ final class BankEmailNoticeRepository
             'retry_failed' => !empty($body['retry_failed']) ? 1 : 0,
             'max_attempts' => max(1, min(20, (int) ($body['max_attempts'] ?? 3))),
         ];
+        if ($reusesStoredPassword) {
+            ImapAuthSettings::assertPasswordTargetUnchanged($current ?? [], $data);
+        }
 
         if ($id !== null) {
             $data['id'] = $id;
@@ -169,6 +231,8 @@ final class BankEmailNoticeRepository
                            distribute_user_id = :distribute_user_id,
                            forwarded_from = :forwarded_from,
                            email_auth_serv_id = :email_auth_serv_id, username = :username, password_enc = :password_enc,
+                           auth_mode = :auth_mode, oauth_tenant_id = :oauth_tenant_id, oauth_client_id = :oauth_client_id,
+                           oauth_client_secret_enc = :oauth_client_secret_enc,
                            folder = :folder, max_messages_per_run = :max_messages_per_run,
                            process_from_date = :process_from_date, success_action = :success_action,
                            success_flag = :success_flag, success_move_folder = :success_move_folder,
@@ -182,17 +246,26 @@ final class BankEmailNoticeRepository
 
         $sql = 'INSERT INTO bank_email_imap_settings
                   (supplier_id, name, enabled, host, port, encryption, validate_cert, require_email_auth, allow_forwarded, ingest_notices, mark_seen_after_import, ingest_pdf_invoices, ingest_pdf_statements, distribute_to_suppliers, distribute_user_id, forwarded_from, email_auth_serv_id,
-                   username, password_enc, folder,
+                   username, password_enc, auth_mode, oauth_tenant_id, oauth_client_id, oauth_client_secret_enc, folder,
                    max_messages_per_run, process_from_date, success_action, success_flag, success_move_folder,
                    failure_action, failure_flag, failure_move_folder, retry_failed, max_attempts)
                 VALUES
                   (:supplier_id, :name, :enabled, :host, :port, :encryption, :validate_cert, :require_email_auth, :allow_forwarded, :ingest_notices, :mark_seen_after_import, :ingest_pdf_invoices, :ingest_pdf_statements, :distribute_to_suppliers, :distribute_user_id, :forwarded_from, :email_auth_serv_id,
-                   :username, :password_enc, :folder,
+                   :username, :password_enc, :auth_mode, :oauth_tenant_id, :oauth_client_id, :oauth_client_secret_enc, :folder,
                    :max_messages_per_run, :process_from_date, :success_action, :success_flag, :success_move_folder,
                    :failure_action, :failure_flag, :failure_move_folder, :retry_failed, :max_attempts)';
         $this->db->pdo()->prepare($sql)->execute($data);
 
-        return $this->imapAccount($supplierId, (int) $this->db->pdo()->lastInsertId()) ?? $this->emptyImapAccount($supplierId);
+        $id = (int) $this->db->pdo()->lastInsertId();
+        if ($auth['auth_mode'] === ImapAuthSettings::MICROSOFT) {
+            $this->db->pdo()->prepare(
+                'UPDATE bank_email_imap_settings SET oauth_client_secret_enc = ? WHERE supplier_id = ? AND id = ?'
+            )->execute([
+                ImapAuthSettings::encryptedSecret($this->secrets, $auth, $supplierId, $id, ImapAuthSettings::INCOMING),
+                $supplierId, $id,
+            ]);
+        }
+        return $this->imapAccount($supplierId, $id) ?? $this->emptyImapAccount($supplierId);
     }
 
     public function deleteImapAccount(int $supplierId, int $id): bool
@@ -466,7 +539,7 @@ final class BankEmailNoticeRepository
      */
     public function knownMessage(int $supplierId, ?int $imapAccountId, ?string $messageId, string $fallbackHash): ?array
     {
-        $sql = 'SELECT * FROM bank_email_processed_messages WHERE supplier_id = ? AND imap_account_id = ? AND (fallback_hash = ?';
+        $sql = 'SELECT id FROM bank_email_processed_messages WHERE supplier_id = ? AND imap_account_id = ? AND (fallback_hash = ?';
         $params = [$supplierId, $imapAccountId, $fallbackHash];
         if ($messageId !== null && $messageId !== '') {
             $sql .= ' OR message_id = ?';
@@ -484,27 +557,38 @@ final class BankEmailNoticeRepository
      */
     public function recordMessage(array $data): int
     {
+        $supplierId = (int) $data['supplier_id'];
+        $target = (int) ($data['target_supplier_id'] ?? 0);
+        $fallbackHash = (string) $data['fallback_hash'];
+        $preview = BankEmailTextPreview::limit($target === 0 || $target === $supplierId ? (string) ($data['preview_text'] ?? '') : '');
+        $ciphertext = null;
+        if ($preview['text'] !== null) {
+            try {
+                $ciphertext = $this->secrets->encryptFor($preview['text'], self::previewContext($supplierId, $fallbackHash));
+            } catch (\RuntimeException) {
+                $preview['truncated'] = false;
+            }
+        }
         $stmt = $this->db->pdo()->prepare(
             'INSERT INTO bank_email_processed_messages
                 (supplier_id, target_supplier_id, imap_account_id, imap_uid, message_id, fallback_hash, message_date, sender, subject,
                  provider_id, provider_code, status, attempts, parsed_payload, bank_statement_id,
-                 bank_transaction_id, matched_invoice_id, error_message)
+                 bank_transaction_id, matched_invoice_id, error_message, preview_ciphertext, preview_truncated)
              VALUES
                 (:supplier_id, :target_supplier_id, :imap_account_id, :imap_uid, :message_id, :fallback_hash, :message_date, :sender, :subject,
                  :provider_id, :provider_code, :status, :attempts, :parsed_payload, :bank_statement_id,
-                 :bank_transaction_id, :matched_invoice_id, :error_message)'
+                 :bank_transaction_id, :matched_invoice_id, :error_message, :preview_ciphertext, :preview_truncated)'
         );
-        $target = isset($data['target_supplier_id']) ? (int) $data['target_supplier_id'] : 0;
         $stmt->execute([
-            'supplier_id' => (int) $data['supplier_id'],
-            'target_supplier_id' => $target > 0 && $target !== (int) $data['supplier_id'] ? $target : null,
+            'supplier_id' => $supplierId,
+            'target_supplier_id' => $target > 0 && $target !== $supplierId ? $target : null,
             'imap_account_id' => $data['imap_account_id'] ?? null,
             'imap_uid' => $data['imap_uid'] ?? null,
-            'message_id' => $this->nullable($data['message_id'] ?? null),
-            'fallback_hash' => (string) $data['fallback_hash'],
+            'message_id' => $this->clip($this->nullable($data['message_id'] ?? null), 255),
+            'fallback_hash' => $fallbackHash,
             'message_date' => $data['message_date'] ?? null,
-            'sender' => $this->nullable($data['sender'] ?? null),
-            'subject' => $this->nullable($data['subject'] ?? null),
+            'sender' => ColumnText::fit($this->nullable($data['sender'] ?? null), self::MESSAGE_TEXT_LIMITS['sender']),
+            'subject' => ColumnText::fit($this->nullable($data['subject'] ?? null), self::MESSAGE_TEXT_LIMITS['subject']),
             'provider_id' => $data['provider_id'] ?? null,
             'provider_code' => $this->nullable($data['provider_code'] ?? null),
             'status' => (string) $data['status'],
@@ -513,7 +597,9 @@ final class BankEmailNoticeRepository
             'bank_statement_id' => $data['bank_statement_id'] ?? null,
             'bank_transaction_id' => $data['bank_transaction_id'] ?? null,
             'matched_invoice_id' => $data['matched_invoice_id'] ?? null,
-            'error_message' => $this->nullable($data['error_message'] ?? null),
+            'error_message' => ColumnText::fit($this->nullable($data['error_message'] ?? null), self::MESSAGE_TEXT_LIMITS['error_message']),
+            'preview_ciphertext' => $ciphertext,
+            'preview_truncated' => (int) $preview['truncated'],
         ]);
         return (int) $this->db->pdo()->lastInsertId();
     }
@@ -530,7 +616,11 @@ final class BankEmailNoticeRepository
         // (a případný link na přijatou fakturu z payment_matches). Sloupec `status`
         // zůstává věrným záznamem výsledku skenu; pro zobrazení řídí `effective_status`.
         $stmt = $this->db->pdo()->prepare(
-            "SELECT pm.*, im.name AS imap_account_name, i.varsymbol AS matched_varsymbol,
+            "SELECT pm.id, pm.supplier_id, pm.target_supplier_id, pm.imap_account_id, pm.imap_uid,
+                    pm.message_id, pm.fallback_hash, pm.message_date, pm.sender, pm.subject,
+                    pm.provider_id, pm.provider_code, pm.status, pm.attempts, pm.parsed_payload,
+                    pm.bank_statement_id, pm.bank_transaction_id, pm.matched_invoice_id, pm.error_message,
+                    pm.processed_at, pm.updated_at, im.name AS imap_account_name, i.varsymbol AS matched_varsymbol,
                     bt.match_status AS tx_match_status,
                     COALESCE(NULLIF(target.display_name, ''), target.company_name) AS target_supplier_name,
                     (SELECT recv.purchase_invoice_id
@@ -596,9 +686,161 @@ final class BankEmailNoticeRepository
         return (int) $stmt->fetchColumn();
     }
 
+    /** @return array{sender:?string,subject:?string,message_date:?string,text:?string,truncated:bool}|null */
+    public function processedMessagePreview(int $supplierId, int $id): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT sender, subject, message_date, fallback_hash, target_supplier_id, preview_ciphertext, preview_truncated
+               FROM bank_email_processed_messages WHERE supplier_id = ? AND id = ?'
+        );
+        $stmt->execute([$supplierId, $id]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false) return null;
+
+        $text = null;
+        if ($row['target_supplier_id'] === null && $row['preview_ciphertext'] !== null
+            && $this->secrets->keyIdOf($row['preview_ciphertext']) !== null) {
+            try {
+                $text = $this->secrets->decryptFor($row['preview_ciphertext'], self::previewContext($supplierId, $row['fallback_hash']));
+            } catch (\RuntimeException) {
+                $text = null;
+            }
+        }
+        return [
+            'sender' => $row['sender'], 'subject' => $row['subject'], 'message_date' => $row['message_date'],
+            'text' => $text, 'truncated' => $text !== null && (bool) $row['preview_truncated'],
+        ];
+    }
+
+    private static function previewContext(int $supplierId, string $fallbackHash): string
+    {
+        return "bank_email_processed_messages:{$supplierId}:{$fallbackHash}";
+    }
+
     public function deleteProcessedMessage(int $supplierId, int $id): bool
     {
         $stmt = $this->db->pdo()->prepare('DELETE FROM bank_email_processed_messages WHERE supplier_id = ? AND id = ?');
+        $stmt->execute([$supplierId, $id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Zapamatuje si zprávu, kterou skener kvůli velikosti nestáhl. Zprávu pozná podle
+     * UID v rámci UIDVALIDITY složky, nebo podle Message-ID (to přežije i přestavbu
+     * schránky). Tělo se neukládá, jen údaje z hlavičky jako u ostatních zpráv.
+     *
+     * @param array<string,mixed> $data
+     * @return bool true = zpráva už byla zapamatovaná dřív (nebo zpracovaná jinak)
+     */
+    public function rememberOversizedMessage(array $data): bool
+    {
+        $supplierId = (int) $data['supplier_id'];
+        $accountId = (int) $data['imap_account_id'];
+        $uid = (int) $data['imap_uid'];
+        $uidValidity = isset($data['imap_uidvalidity']) ? (int) $data['imap_uidvalidity'] : null;
+        $messageId = $this->nullable($data['message_id'] ?? null);
+
+        $conditions = [];
+        $params = [$supplierId, $accountId];
+        if ($uidValidity !== null) {
+            $conditions[] = '(imap_uidvalidity = ? AND imap_uid = ?)';
+            array_push($params, $uidValidity, $uid);
+        }
+        if ($messageId !== null) {
+            $conditions[] = 'message_id = ?';
+            $params[] = $messageId;
+        }
+        if ($conditions === []) {
+            return false;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT id, status, imap_uidvalidity, imap_uid FROM bank_email_processed_messages
+              WHERE supplier_id = ? AND imap_account_id = ? AND (' . implode(' OR ', $conditions) . ')
+              ORDER BY id LIMIT 1'
+        );
+        $stmt->execute($params);
+        $known = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($known !== false) {
+            // Stejná zpráva (Message-ID) pod novým UID nebo UIDVALIDITY: záznam ukazuje
+            // na aktuální umístění, aby ji další běh poznal i bez hlavičky.
+            if ((string) $known['status'] === 'too_large' && $uidValidity !== null
+                && ((int) $known['imap_uidvalidity'] !== $uidValidity || (int) $known['imap_uid'] !== $uid)) {
+                $this->db->pdo()->prepare(
+                    'UPDATE bank_email_processed_messages SET imap_uidvalidity = ?, imap_uid = ? WHERE supplier_id = ? AND id = ?'
+                )->execute([$uidValidity, $uid, $supplierId, (int) $known['id']]);
+            }
+            return true;
+        }
+
+        try {
+            $this->db->pdo()->prepare(
+                'INSERT INTO bank_email_processed_messages
+                    (supplier_id, imap_account_id, imap_uid, imap_uidvalidity, message_size, message_id, fallback_hash,
+                     message_date, sender, subject, status, attempts, error_message)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)'
+            )->execute([
+                $supplierId,
+                $accountId,
+                $uid,
+                $uidValidity,
+                isset($data['message_size']) ? (int) $data['message_size'] : null,
+                $this->clip($messageId, 255),
+                hash('sha256', 'imap-too-large:' . $accountId . ':' . ($uidValidity ?? 'mid:' . $messageId) . ':' . $uid),
+                $data['message_date'] ?? null,
+                $this->clip($this->nullable($data['sender'] ?? null), 255),
+                $this->clip($this->nullable($data['subject'] ?? null), 500),
+                'too_large',
+                $this->clip($this->nullable($data['error_message'] ?? null), 1000),
+            ]);
+        } catch (\PDOException $e) {
+            // Souběžný běh skenu ji právě zapsal.
+            if ((int) ($e->errorInfo[1] ?? 0) === 1062) {
+                return true;
+            }
+            throw $e;
+        }
+        return false;
+    }
+
+    /**
+     * Příliš velké zprávy, které uživatel ještě nevyřídil.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function oversizedMessages(int $supplierId, int $limit = 50): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT pm.id, pm.imap_account_id, im.name AS imap_account_name, pm.imap_uid, pm.message_size,
+                    pm.message_date, pm.sender, pm.subject, pm.processed_at
+               FROM bank_email_processed_messages pm
+          LEFT JOIN bank_email_imap_settings im ON im.id = pm.imap_account_id AND im.supplier_id = pm.supplier_id
+              WHERE pm.supplier_id = ? AND pm.status = 'too_large' AND pm.dismissed_at IS NULL
+           ORDER BY pm.processed_at DESC, pm.id DESC
+              LIMIT ?"
+        );
+        $stmt->bindValue(1, $supplierId, \PDO::PARAM_INT);
+        $stmt->bindValue(2, max(1, min(200, $limit)), \PDO::PARAM_INT);
+        $stmt->execute();
+        return array_map(static fn (array $row): array => [
+            'id' => (int) $row['id'],
+            'imap_account_id' => $row['imap_account_id'] !== null ? (int) $row['imap_account_id'] : null,
+            'imap_account_name' => $row['imap_account_name'],
+            'imap_uid' => $row['imap_uid'] !== null ? (int) $row['imap_uid'] : null,
+            'message_size' => $row['message_size'] !== null ? (int) $row['message_size'] : null,
+            'message_date' => $row['message_date'],
+            'sender' => $row['sender'],
+            'subject' => $row['subject'],
+            'processed_at' => $row['processed_at'],
+        ], $stmt->fetchAll(\PDO::FETCH_ASSOC));
+    }
+
+    /** Skryje přeskočenou velkou zprávu jako vyřízenou. Záznam zůstává, aby ji sken dál přeskakoval. */
+    public function dismissOversizedMessage(int $supplierId, int $id): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "UPDATE bank_email_processed_messages SET dismissed_at = NOW()
+              WHERE supplier_id = ? AND id = ? AND status = 'too_large' AND dismissed_at IS NULL"
+        );
         $stmt->execute([$supplierId, $id]);
         return $stmt->rowCount() > 0;
     }
@@ -621,11 +863,10 @@ final class BankEmailNoticeRepository
         // takže parser defaultuje na CZK. Cílový účet je ale už vyřešený na currencies row,
         // jejíž kód (EUR…) přicházi jako $accountCurrency. Parserem defaultovaná měna
         // zůstává jen poslední fallback (např. nemapovaná auto-detekce bez měny účtu).
-        $currency = strtoupper(
-            $accountCurrency !== null && trim($accountCurrency) !== ''
-                ? trim($accountCurrency)
-                : $notice->currency
-        );
+        // Výslovně uvedenou cizí měnu ale měnou účtu přepsat nelze (#390): z 18 EUR by
+        // vzniklo 18 Kč. Avízo bez částky v měně účtu proto pohyb nezaloží.
+        $resolved = \MyInvoice\Service\Bank\EmailNotice\NoticeAccountAmount::resolve($notice, $accountCurrency);
+        $currency = $resolved->currency;
 
         // Měsíční výpis: avíza pro stejný účet/měnu/měsíc se sbírají do jednoho
         // bank_statements (source=email_notice), ať seznam výpisů nezaplaví 1 řádek/avízo.
@@ -708,29 +949,32 @@ final class BankEmailNoticeRepository
 
         $pdo->prepare(
             'INSERT INTO bank_transactions
-                (source, source_ref, statement_id, posted_at, amount, balance, currency, variable_symbol, constant_symbol,
+                (source, source_ref, statement_id, posted_at, amount, balance, currency, original_amount, original_currency,
+                 variable_symbol, constant_symbol,
                  counterparty_account, counterparty_bank, counterparty_name, card_last4, description, bank_ref, match_tolerance)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
         )->execute([
             'email_notice',
             $transactionSourceRef,
             $statementId,
             $notice->postedAt,
-            $notice->amount,
+            $resolved->amount,
             $notice->balance,
             $currency,
+            $resolved->originalAmount,
+            $resolved->originalCurrency,
             // Avízo bez VS (odchozí platba, poplatek, karetní transakce) ukládáme jako
             // NULL, ne jako prázdný řetězec — sloupec je nullable a párování i sestavy
             // testují „VS není". Parsery vracejí '' a bez tohohle převodu by v DB vznikly
             // dvě různé reprezentace téhož „nemá VS" (#45).
-            $notice->variableSymbol !== '' ? $notice->variableSymbol : null,
-            $notice->constantSymbol,
-            $notice->counterpartyAccount,
-            $notice->counterpartyBank,
-            $notice->counterpartyName,
+            self::noticeIdentifier('variable_symbol', $notice->variableSymbol !== '' ? $notice->variableSymbol : null),
+            self::noticeIdentifier('constant_symbol', $notice->constantSymbol),
+            self::noticeIdentifier('counterparty_account', $notice->counterpartyAccount),
+            self::noticeIdentifier('counterparty_bank', $notice->counterpartyBank),
+            ColumnText::fit($notice->counterpartyName, self::NOTICE_TEXT_LIMITS['counterparty_name']),
             \MyInvoice\Service\Bank\Card\CardNumberMask::last4FromText($notice->counterpartyName, $notice->message),
-            $notice->message,
-            $notice->bankRef,
+            ColumnText::fit($notice->message, self::NOTICE_TEXT_LIMITS['description']),
+            self::noticeIdentifier('bank_ref', $notice->bankRef),
             $tolerance,
         ]);
         $transactionId = (int) $pdo->lastInsertId();
@@ -758,9 +1002,13 @@ final class BankEmailNoticeRepository
     /**
      * @return array<string,mixed>|null
      */
-    private function imapAccountRaw(int $supplierId, int $id): ?array
+    private function imapAccountRaw(int $supplierId, int $id, bool $lock = false): ?array
     {
-        $stmt = $this->db->pdo()->prepare('SELECT * FROM bank_email_imap_settings WHERE supplier_id = ? AND id = ?');
+        $pdo = $this->db->pdo();
+        $lock = $lock && $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME) === 'mysql';
+        $stmt = $pdo->prepare(
+            'SELECT * FROM bank_email_imap_settings WHERE supplier_id = ? AND id = ?' . ($lock ? ' FOR UPDATE' : '')
+        );
         $stmt->execute([$supplierId, $id]);
         $row = $stmt->fetch(\PDO::FETCH_ASSOC);
         return $row ?: null;
@@ -805,6 +1053,10 @@ final class BankEmailNoticeRepository
             'retry_failed' => false,
             'max_attempts' => 3,
             'has_password' => false,
+            'auth_mode' => ImapAuthSettings::PASSWORD,
+            'oauth_tenant_id' => null,
+            'oauth_client_id' => null,
+            'has_oauth_client_secret' => false,
         ];
     }
 
@@ -917,6 +1169,10 @@ final class BankEmailNoticeRepository
         $row['retry_failed'] = (bool) $row['retry_failed'];
         $row['max_attempts'] = (int) $row['max_attempts'];
         $row['has_password'] = !empty($row['password_enc']);
+        $row['has_oauth_client_secret'] = !empty($row['oauth_client_secret_enc']);
+        if (!$includeSecret) {
+            unset($row['oauth_client_secret_enc']);
+        }
         if ($includeSecret && !empty($row['password_enc'])) {
             $row['password'] = $this->secrets->decrypt((string) $row['password_enc']);
         }
@@ -1033,6 +1289,17 @@ final class BankEmailNoticeRepository
     {
         $value = trim((string) ($value ?? ''));
         return $value !== '' ? $value : null;
+    }
+
+    /** Identifikátor z avíza beze změny, nebo null, když je delší než sloupec (viz NOTICE_IDENTIFIER_LIMITS). */
+    private static function noticeIdentifier(string $column, ?string $value): ?string
+    {
+        return $value !== null && mb_strlen($value) > self::NOTICE_IDENTIFIER_LIMITS[$column] ? null : $value;
+    }
+
+    private function clip(?string $value, int $length): ?string
+    {
+        return $value === null ? null : mb_substr($value, 0, $length);
     }
 
     private function dateOrNull(mixed $value): ?string

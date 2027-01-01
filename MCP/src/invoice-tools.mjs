@@ -16,9 +16,12 @@
  * (CONFIRM) jsou v `tool-shared.mjs`, který nic dalšího neimportuje.
  */
 
-import { CONFIRM, requireConfirm, confirmed, changed, merged, seg } from './tool-shared.mjs';
+import { NOT_IN_CLIENT_CATALOG } from './api-contracts.mjs';
 import {
-  invoiceLines, loadDraftInvoice, lineForPut, draftPayload, draftResult,
+  CONFIRM, PAYMENT_METHODS, PAYMENT_METHOD_HELP, requireConfirm, confirmed, changed, seg,
+} from './tool-shared.mjs';
+import {
+  loadDraftInvoice, draftResult,
 } from './tools.mjs';
 
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
@@ -70,6 +73,23 @@ const invoiceSummary = (inv) => ({
 const getInvoice = (c, invoiceId, tool) => c.get(`/invoices/${seg(invoiceId)}`, null, tool);
 
 const ISSUED = ['issued', 'sent', 'reminded', 'paid'];
+
+/**
+ * Doklad má živý zápis v deníku, nebo zaúčtovaný pokladní doklad hotovostního vyrovnání.
+ * Storno by takový zápis stornovalo a to je účetní úkon, který token dělat nesmí.
+ */
+const hasJournalWrite = (inv) => Boolean(
+  inv?.booked_at || inv?.locked?.journal_entry_id || inv?.locked?.booked_at
+  || (inv?.cash_documents ?? []).some((doc) => doc?.status === 'posted'),
+);
+
+function refuseJournalWrite(inv, fallbackId, what) {
+  if (!hasJournalWrite(inv)) return;
+  throw new Error(
+    `NEPROVEDENO: ${invoiceLabel(inv, fallbackId)} je zaúčtovaná. ${what} by změnilo zápis v účetním deníku `
+    + 'a účetní deník je přes MCP jen ke čtení. Proveďte to v aplikaci (detail faktury).',
+  );
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Rozpis plateb platebního kalendáře (§ 31 a § 31a ZDPH)
@@ -233,20 +253,8 @@ const RECURRING_FIELDS = [
   'revenue_category_id', 'payment_due_days', 'payment_due_unit', 'tax_date_mode',
   'draft_open_mode', 'reminder_days_before', 'note_above_items', 'note_below_items',
   'increment_month_in_descriptions', 'auto_issue', 'auto_send_email', 'payment_variable_symbol',
+  'invoice_description',
 ];
-
-/** Pole řádku šablony, která server při náhradě položek ukládá. */
-const RECURRING_ITEM_FIELDS = [
-  'price_list_item_id', 'catalog_policy', 'description_source', 'catalog_price_source',
-  'catalog_source_currency_code', 'catalog_source_unit_price', 'catalog_exchange_rate',
-  'catalog_exchange_rate_date', 'description', 'quantity', 'duration_minutes', 'unit',
-  'unit_price_without_vat', 'vat_rate_id', 'vat_classification_code', 'order_index',
-  'oss_applicable', 'oss_consumer_country', 'oss_rate_type', 'oss_supply_type',
-];
-
-const recurringLine = (item) => Object.fromEntries(
-  RECURRING_ITEM_FIELDS.filter((key) => item[key] !== undefined).map((key) => [key, item[key]]),
-);
 
 const RECURRING_ITEMS = {
   type: 'array',
@@ -260,12 +268,16 @@ const RECURRING_ITEMS = {
     unit: str('Měrná jednotka, výchozí „ks".'),
     unit_price_without_vat: num('Jednotková cena (bez DPH, u šablony s `prices_include_vat` s DPH).'),
     vat_rate_id: int('ID sazby DPH, viz `list_vat_rates`. Sazbu nehádej.'),
+    revenue_account_code: str('Účet položky na vygenerované faktuře (`chart_of_accounts`). Bez zadání výchozí.', { maxLength: 10 }),
+    vat_classification_code: str('Kód členění DPH (`list_vat_classifications`, strana `sale`). Jen na výslovný pokyn.'),
+    stock_item_id: int('Vazba na skladovou kartu; generovaná faktura z ní vydá zboží.'),
+    warehouse_id: int('Sklad k výdeji; jen spolu se `stock_item_id`.'),
   }, ['description', 'quantity', 'unit_price_without_vat', 'vat_rate_id']),
 };
 
 const RECURRING_INPUT = {
   client_id: int('ID odběratele (`search_clients`).'),
-  name: str('Název šablony.', { maxLength: 190 }),
+  name: str('Název šablony.', { maxLength: 200 }),
   frequency: str('Periodicita.', { enum: ['monthly', 'quarterly', 'semi_annually', 'annually'] }),
   anchor_date: date('Datum první faktury; od něj se počítá rozvrh.'),
   end_date: date('Poslední den platnosti šablony; bez zadání neomezeně.'),
@@ -275,7 +287,8 @@ const RECURRING_INPUT = {
   invoice_type: str('Typ generovaného dokladu.', { enum: ['invoice', 'proforma'] }),
   project_id: int('Zakázka; musí patřit odběrateli. 0 zakázku ze šablony odebere.', { minimum: 0 }),
   language: str('Jazyk dokladů.', { enum: ['cs', 'en'] }),
-  payment_method: str('Způsob úhrady.', { enum: ['bank_transfer', 'card', 'cash', 'other'] }),
+  payment_method: str(PAYMENT_METHOD_HELP, { enum: PAYMENT_METHODS }),
+  branding_profile_id: int('Brandingový profil generovaných faktur (`list_branding_profiles`). 0 = výchozí identita firmy.', { minimum: 0 }),
   payment_due_days: int('Splatnost ve dnech (výchozí 14).', { minimum: 0, maximum: 365 }),
   payment_due_unit: str('Jednotka splatnosti.', { enum: ['days', 'month'] }),
   tax_date_mode: str(
@@ -291,10 +304,16 @@ const RECURRING_INPUT = {
   prices_include_vat: bool('Ceny položek jsou včetně DPH.'),
   reverse_charge: bool('Přenesená daňová povinnost.'),
   discount_percent: num('Sleva z celé faktury v procentech (0–100).', { minimum: 0, maximum: 100 }),
-  revenue_category_id: int('Pevná kategorie tržby.'),
+  revenue_category_id: int('Pevná kategorie tržby (`list_revenue_categories`).'),
   note_above_items: str('Poznámka nad položkami.'),
   note_below_items: str('Poznámka pod položkami.'),
   payment_variable_symbol: str('Pevný variabilní symbol pro platbu (jen číslice, max 10).'),
+  invoice_description: str(
+    'Popis vygenerovaných faktur pro přehled v seznamu, na PDF se netiskne. Podporuje zástupné symboly '
+    + 'období jako popisy položek, např. `Hosting {MMMM} {YYYY}` nebo `Podpora {BOM} – {EOM}`. Neznámý symbol '
+    + 'server odmítne. Prázdný text popis odebere.',
+    { maxLength: 255 },
+  ),
   increment_month_in_descriptions: bool('Posouvat měsíc v textech položek podle období.'),
   auto_issue: bool(
     'Faktury se budou VYSTAVOVAT automaticky, bez kontroly konceptu. Zapínej jen na výslovný pokyn.',
@@ -319,6 +338,7 @@ function recurringLabel(tpl, fallbackId) {
 const recurringInput = (a) => {
   const body = changed(a, RECURRING_FIELDS);
   if (body.project_id === 0) body.project_id = null;
+  if (body.branding_profile_id === 0) body.branding_profile_id = null;
   if (a.items !== undefined) body.items = a.items.map((item, index) => ({ unit: 'ks', ...item, order_index: index }));
   return body;
 };
@@ -329,6 +349,10 @@ export const INVOICE_TOOLS = [
   // ── Smazání, storno, dobropis ────────────────────────────────────────────
   {
     name: 'delete_invoice_draft',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['DELETE', '/api/invoices/{id}'],
+    ],
     title: 'Smazat koncept faktury',
     description:
       'Nevratně smaže KONCEPT vydaného dokladu i s položkami a výkazem práce. Vystavený '
@@ -351,12 +375,17 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'cancel_invoice',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['POST', '/api/invoices/{id}/cancel'],
+    ],
     title: 'Stornovat fakturu nebo založit dobropis',
     description:
       'Zruší VYSTAVENÝ doklad. NEVRATNÝ KROK S DAŇOVÝM DOPADEM: jen na výslovný pokyn uživatele.\n\n'
       + '`mode: "internal"` = interní storno chybně vystaveného dokladu, který odběratel '
-      + 'nepřevzal. Doklad dostane stav stornovaný a vypadne z evidence DPH i tržeb, zaúčtovaný '
-      + 'zápis se stornuje. V uzavřeném nebo uzamčeném období (podané DPH) ho aplikace odmítne.\n'
+      + 'nepřevzal. Doklad dostane stav stornovaný a vypadne z evidence DPH i tržeb. Jen u NEZAÚČTOVANÉHO '
+      + 'dokladu: zaúčtovaný (i se zaúčtovaným pokladním dokladem) nástroj odmítne, storno zápisu v deníku '
+      + 'dělá účetní v aplikaci. V uzavřeném nebo uzamčeném období (podané DPH) ho aplikace odmítne.\n'
       + '`mode: "credit_note"` = opravný daňový doklad (dobropis) k dokladu, který odběratel už má. '
       + 'Vznikne KONCEPT dobropisu se zápornými položkami a dnešním datem; ten je potřeba '
       + 'zkontrolovat a vystavit (`issue_invoice`). Dobropis sám jde stornovat jen interně.\n\n'
@@ -381,6 +410,7 @@ export const INVOICE_TOOLS = [
       if (invoice.invoice_type === 'credit_note' && a.mode !== 'internal') {
         throw new Error('Dobropis lze stornovat pouze interně (`mode: "internal"`).');
       }
+      if (a.mode === 'internal') refuseJournalWrite(invoice, a.id, 'Interní storno');
       requireConfirm(
         a,
         a.mode === 'internal' ? 'Interně stornovat se má' : 'K dokladu se má založit dobropis',
@@ -393,10 +423,13 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'uncancel_invoice',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Zrušit interní storno',
     description:
       'Vrátí omylem interně stornovanou fakturu nebo zálohu do stavu před stornem. Doklad se '
-      + 'vrací do evidence DPH svého původního období a podle nastavení firmy se znovu zaúčtuje. '
+      + 'vrací do evidence DPH svého původního období. Jen u faktury, která nebyla zaúčtovaná: '
+      + 'zrušení storna zaúčtované faktury maže zápisy v deníku a dělá ho účetní v aplikaci. '
       + 'Nejde, když byl doklad zrušen vystaveným dobropisem, ani v uzavřeném nebo uzamčeném období.\n\n'
       + 'Daňový dopad: jen na výslovný pokyn. Bez `confirm: true` nic neprovede a jen vypíše doklad.',
     inputSchema: schema({ id: id('ID stornované faktury nebo zálohy.'), confirm: CONFIRM }, ['id']),
@@ -407,6 +440,7 @@ export const INVOICE_TOOLS = [
       if (invoice?.status !== 'cancelled' || !['invoice', 'proforma'].includes(invoice?.invoice_type)) {
         throw new Error(`${invoiceLabel(invoice, a.id)}: zrušit storno lze jen u stornované faktury nebo zálohy.`);
       }
+      refuseJournalWrite(invoice, a.id, 'Zrušení storna');
       requireConfirm(a, 'Zrušit storno a obnovit se má', invoiceLabel(invoice, a.id));
       return { invoice: invoiceSummary(invoice), result: await c.post(`/invoices/${seg(a.id)}/uncancel`, {}, tool) };
     },
@@ -415,6 +449,9 @@ export const INVOICE_TOOLS = [
   // ── Kopie a záloha ───────────────────────────────────────────────────────
   {
     name: 'clone_invoice',
+    api: [
+      ['POST', '/api/invoices/{id}/clone'],
+    ],
     title: 'Kopie dokladu jako nový koncept',
     description:
       'Založí nový KONCEPT jako kopii existujícího dokladu (odběratel, zakázka, položky). Nic '
@@ -434,6 +471,9 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'create_final_invoice_from_proforma',
+    api: [
+      ['POST', '/api/invoices/{id}/issue-final'],
+    ],
     title: 'Finální faktura ze zálohy',
     description:
       'Ze zaplacené (i částečně) zálohové faktury založí KONCEPT finálního daňového dokladu: '
@@ -455,46 +495,234 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'list_invoice_advance_drawdown_candidates',
-    title: 'Zálohy k postupnému čerpání',
+    api: [
+      ['GET', '/api/invoices/{id}/advance-drawdown'],
+    ],
+    title: 'Zálohy k čerpání na faktuře',
     description:
       'Ke KONCEPTU faktury vrátí zálohové faktury téhož odběratele a měny, které mají vystavený '
-      + 'daňový doklad k platbě, s dosud nevyčerpanou částkou (`available`, s DPH). Čerpá se přes '
-      + '`apply_invoice_advance_drawdown`.',
+      + 'daňový doklad k platbě, s dosud nevyčerpanou částkou (`available` s DPH, `available_base` '
+      + 'bez DPH, bez čerpání tohoto konceptu) a s částkou, kterou z nich koncept čerpá teď (`drawn`, '
+      + '`drawn_base`). Faktura může čerpat víc záloh najednou; plnění faktury a čerpání po zálohách '
+      + 'ukazuje `advance_drawdown` v detailu faktury. Čerpá se přes `apply_invoice_advance_drawdown`, '
+      + 'celé zbytky záloh přes `apply_invoice_advance_drawdown_full`.\n\n'
+      + '`payment_variable_symbol` je platební VS zálohy; `vs_match` = VS zálohy (platební, jinak její číslo) '
+      + 'se shoduje s VS faktury, takové zálohy jsou v seznamu první. `suggested` = návrh k odečtení: shoda VS, '
+      + 'zaúčtovaná úhrada (`receipt_posted`), faktura ji ještě nečerpá, má nevyčerpanou částku a je vystavená '
+      + 'nejpozději k DUZP faktury (souhrn návrhu vrací `get_invoice_advance_drawdown_suggestions`). '
+      + '`saldo_blocked` = zálohu čerpá konečná faktura v saldokontu (`saldo_drawn` Kč, převod nebo Vyrovnat), '
+      + 'nebo faktura sama čerpá zálohu v saldokontu; odečíst ji nejde, zbytek se vyrovná v saldokontu.',
     inputSchema: schema({ id: id('ID konceptu faktury.') }, ['id']),
     write: false,
     run: (c, a, tool) => c.get(`/invoices/${seg(a.id)}/advance-drawdown`, null, tool),
   },
   {
-    name: 'apply_invoice_advance_drawdown',
-    title: 'Odečíst část zálohy na faktuře',
+    name: 'get_invoice_advance_drawdown_suggestions',
+    api: [
+      ['GET', '/api/invoices/{id}/advance-drawdown/suggestions'],
+    ],
+    title: 'Návrh záloh k odečtení podle VS',
     description:
-      'Postupné čerpání zálohy (smlouva s milníky): na KONCEPT běžné faktury s vlastními položkami '
-      + 'doplní záporné odpočtové řádky § 37a ZDPH na `amount` (s DPH) z dané zálohy a naváže fakturu '
-      + 'na zálohu. Záloha musí mít vystavený daňový doklad k platbě. Opakované volání odpočet '
-      + 'nahradí. Na rozdíl od `create_final_invoice_from_proforma` nekopíruje položky zálohy a jednu '
-      + 'zálohu může čerpat víc faktur, dokud se nevyčerpá.',
+      'K faktuře navrhne zálohy téhož odběratele se shodným variabilním symbolem (typicky roční vyúčtování, '
+      + 'kde měsíční zálohy i vyúčtování nesou stejný platební VS): `suggested_ids` a jejich nevyčerpaný součet '
+      + 's DPH `suggested_gross`. `header_advance_paid` je odpočet záloh v hlavičce faktury (převzaté „zahrnuté '
+      + 'zálohy“), `header_advance_matches` říká, jestli se rovná součtu návrhu (null = hlavička zálohy '
+      + 'neodečítá). `other_clients` upozorní na zálohy se stejným VS na kartě JINÉHO odběratele téže firmy '
+      + '(zdvojená karta zákazníka); ty čerpat nejde, je třeba sjednotit karty. Nic nemění. Navržené zálohy '
+      + 'odečte `apply_invoice_advance_drawdown_full`.',
+    inputSchema: schema({ id: id('ID faktury.') }, ['id']),
+    write: false,
+    run: (c, a, tool) => c.get(`/invoices/${seg(a.id)}/advance-drawdown/suggestions`, null, tool),
+  },
+  {
+    name: 'apply_invoice_advance_drawdown',
+    api: [
+      ['POST', '/api/invoices/{id}/advance-drawdown'],
+    ],
+    title: 'Odečíst zálohu na faktuře',
+    description:
+      'Čerpání zálohy na KONCEPTU běžné faktury s vlastními položkami: doplní záporné odpočtové '
+      + 'řádky § 37a ZDPH z dané zálohy (`proforma_id`) po sazbách jejího daňového dokladu k platbě. '
+      + 'Faktura může čerpat víc záloh: volání přidá zálohu, nebo nahradí čerpání téže zálohy, '
+      + 'čerpání ostatních záloh na faktuře zůstává. Částka je `amount` (v měně dokladu, `basis` '
+      + '`gross` = s DPH, výchozí, nebo `net` = bez DPH), nebo `percent` = procento plnění faktury '
+      + '(součtu jejích řádků mimo odpočty záloh, typicky 30). Záloha musí mít vystavený daňový doklad '
+      + 'k platbě; jednu zálohu může čerpat víc faktur, dokud se nevyčerpá. Odpočty smí převýšit plnění '
+      + 'faktury jen tehdy, když se každá čerpaná záloha odečítá celým zbytkem: faktura pak skončí přeplatkem '
+      + '(záporné `amount_to_pay`) k vrácení odběrateli. Částečné čerpání nad plnění faktury server odmítne; '
+      + 'celé zbytky záloh odečte `apply_invoice_advance_drawdown_full`. Na rozdíl od '
+      + '`create_final_invoice_from_proforma` nekopíruje položky zálohy.',
     inputSchema: schema({
       id: id('ID konceptu faktury.'),
       proforma_id: id('ID zálohové faktury.'),
-      amount: num('Čerpaná částka zálohy s DPH v měně dokladu.', { exclusiveMinimum: 0 }),
-    }, ['id', 'proforma_id', 'amount']),
+      amount: num('Čerpaná částka zálohy v měně dokladu (podle `basis`). Zadejte `amount`, nebo `percent`.', { exclusiveMinimum: 0 }),
+      percent: num('Čerpaná část jako procento plnění faktury (s DPH). Zadejte `amount`, nebo `percent`.', { exclusiveMinimum: 0, maximum: 100 }),
+      basis: str('Základ částky `amount`: `gross` = s DPH (výchozí), `net` = bez DPH.', { enum: ['gross', 'net'] }),
+    }, ['id', 'proforma_id']),
     write: true,
+    // Právě jedno z `amount` a `percent` hlídá API (400 invalid_input), tady se jen přepošle.
     run: (c, a, tool) => c.post(
       `/invoices/${seg(a.id)}/advance-drawdown`,
-      { proforma_id: a.proforma_id, amount: a.amount },
+      { proforma_id: a.proforma_id, ...changed(a, ['amount', 'percent', 'basis']) },
       tool,
     ),
   },
   {
-    name: 'remove_invoice_advance_drawdown',
-    title: 'Odebrat čerpání zálohy z faktury',
-    description: 'Z KONCEPTU faktury odebere odpočtové řádky zálohy i vazbu na zálohovou fakturu.',
-    inputSchema: schema({ id: id('ID konceptu faktury.') }, ['id']),
+    name: 'apply_invoice_advance_drawdown_full',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['POST', '/api/invoices/{id}/advance-drawdown/full'],
+    ],
+    title: 'Odečíst celé zálohy na faktuře',
+    description:
+      'Odečte na faktuře celý nevyčerpaný zbytek každé zálohy z `proforma_ids` v jedné transakci (buď všechny, '
+      + 'nebo žádnou). Funguje na KONCEPTU i na VYSTAVENÉ faktuře; vystavenou jednou přeúčtuje (potřebuje '
+      + 'právo upravit vystavenou fakturu i „Zaúčtovat doklad“, v podaném období DPH správce firmy). Odpočty '
+      + 'smí převýšit plnění faktury: faktura pak skončí přeplatkem (záporné `amount_to_pay`), který se '
+      + 'odběrateli vrací, a páruje se k ní odchozí platba. Přeplatek musí firma povolovat (volba „Povolit '
+      + 'vyúčtování s částkou k vyplacení“, `refund_allowed` v návrhu), jinak server vrátí 409 `refund_not_allowed`. Zálohy typicky vybere '
+      + '`get_invoice_advance_drawdown_suggestions` (`suggested_ids`).\n\n'
+      + '`replace_header_advance: true` nahradí odpočet záloh v hlavičce faktury (`advance_paid_amount`, převzaté '
+      + '„zahrnuté zálohy“) odpočtovými řádky; jen když se rovná součtu vybraných záloh, jinak server čerpání '
+      + 'odmítne. Bez `confirm: true` nic neodečte a jen popíše fakturu a zálohy.',
+    inputSchema: schema({
+      id: id('ID faktury (koncept nebo vystavená).'),
+      proforma_ids: {
+        type: 'array',
+        description: 'ID zálohových faktur téhož odběratele a měny, nejvýš 200.',
+        items: { type: 'integer', minimum: 1 },
+        minItems: 1,
+        maxItems: 200,
+        uniqueItems: true,
+      },
+      replace_header_advance: bool('Nahradit odpočet záloh v hlavičce faktury odpočtovými řádky.'),
+      confirm: CONFIRM,
+    }, ['id', 'proforma_ids']),
     write: true,
-    run: (c, a, tool) => c.del(`/invoices/${seg(a.id)}/advance-drawdown`, tool),
+    destructive: true,
+    run: async (c, a, tool) => {
+      const ids = [...new Set((a.proforma_ids ?? []).map(Number))];
+      if (ids.length === 0 || ids.length > 200) throw new Error('Zadejte 1 až 200 ID záloh.');
+      const invoice = await getInvoice(c, a.id, tool);
+      requireConfirm(
+        a,
+        `Odečíst se mají celé zbytky záloh ${ids.map((pid) => `#${pid}`).join(', ')}`
+          + (a.replace_header_advance ? ' místo odpočtu záloh v hlavičce' : ''),
+        invoiceLabel(invoice, a.id),
+      );
+      return c.post(
+        `/invoices/${seg(a.id)}/advance-drawdown/full`,
+        { proforma_ids: ids, ...changed(a, ['replace_header_advance']) },
+        tool,
+      );
+    },
+  },
+  {
+    name: 'remove_invoice_advance_drawdown',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['DELETE', '/api/invoices/{id}/advance-drawdown'],
+    ],
+    title: 'Odebrat čerpání zálohy z faktury',
+    description:
+      'Z KONCEPTU faktury odebere odpočtové řádky zálohy `proforma_id` (ostatní zálohy zůstanou), '
+      + 'bez `proforma_id` odpočty všech záloh i vazbu na zálohovou fakturu. Vyžaduje `confirm: true`.',
+    inputSchema: schema({
+      id: id('ID konceptu faktury.'),
+      proforma_id: id('ID zálohové faktury, jejíž čerpání se odebere. Bez něj se odeberou všechny zálohy.'),
+      confirm: CONFIRM,
+    }, ['id']),
+    write: true,
+    destructive: true,
+    run: async (c, a, tool) => {
+      const invoice = await loadDraftInvoice(c, a.id, tool);
+      requireConfirm(
+        a,
+        a.proforma_id ? `Odebrat se mají odpočtové řádky zálohy #${a.proforma_id}` : 'Odebrat se mají odpočtové řádky všech záloh i vazba na zálohu',
+        invoiceLabel(invoice, a.id),
+      );
+      return c.del(`/invoices/${seg(a.id)}/advance-drawdown`, tool, a.proforma_id ? { proforma_id: a.proforma_id } : undefined);
+    },
+  },
+  {
+    name: 'preview_invoice_advance_drawdown_by_vs',
+    api: [
+      ['POST', '/api/invoices/advance-drawdown/by-vs/preview'],
+    ],
+    title: 'Náhled hromadného odečtení záloh podle VS',
+    description:
+      'Pro vybrané faktury (nejvýš 50) ukáže, které zálohy téhož odběratele se shodným variabilním symbolem by '
+      + 'se odečetly celé (`advances`, `advances_gross`), částku k úhradě po odečtení (`amount_to_pay_after`, '
+      + 'záporná = přeplatek k vrácení, `overpayment`) a u faktur, které se přeskočí, důvod (`ready: false`, '
+      + '`reason`, `message`: např. `no_match`, `receipt_not_posted`, `saldo_drawn`, `already_drawn`, `header_advance_mismatch`, '
+      + '`period_closed`, `period_filed`). `other_clients` upozorní na zálohy se stejným VS na kartě jiného '
+      + 'odběratele. Nic nemění, server ale vyžaduje právo zápisu faktur. Provede se přes '
+      + '`apply_invoice_advance_drawdown_by_vs`.',
+    inputSchema: schema({
+      invoice_ids: {
+        type: 'array',
+        description: 'ID faktur, nejvýš 50.',
+        items: { type: 'integer', minimum: 1 },
+        minItems: 1,
+        maxItems: 50,
+        uniqueItems: true,
+      },
+    }, ['invoice_ids']),
+    write: true,
+    mutatesData: false,
+    run: (c, a, tool) => {
+      const ids = [...new Set((a.invoice_ids ?? []).map(Number))];
+      if (ids.length === 0 || ids.length > 50) throw new Error('Zadejte 1 až 50 ID faktur.');
+      return c.post('/invoices/advance-drawdown/by-vs/preview', { invoice_ids: ids }, tool);
+    },
+  },
+  {
+    name: 'apply_invoice_advance_drawdown_by_vs',
+    api: [
+      ['POST', '/api/invoices/advance-drawdown/by-vs/preview'],
+      ['POST', '/api/invoices/advance-drawdown/by-vs/apply'],
+    ],
+    title: 'Hromadně odečíst zálohy podle VS',
+    description:
+      'Na vybraných fakturách (nejvýš 50) odečte celé zbytky záloh téhož odběratele se shodným variabilním '
+      + 'symbolem, každou fakturu zvlášť (vystavenou přeúčtuje). Faktura smí skončit přeplatkem k vrácení '
+      + 'odběrateli. Faktury, které nejsou připravené (viz `preview_invoice_advance_drawdown_by_vs`), se '
+      + 'přeskočí; výsledek je po fakturách (`applied`, `amount_to_pay_after`, `overpayment`, u chyby `reason` '
+      + 'a `message`). Nejdřív ukaž náhled z `preview_invoice_advance_drawdown_by_vs`. Bez `confirm: true` nic '
+      + 'neodečte a jen shrne náhled.',
+    inputSchema: schema({
+      invoice_ids: {
+        type: 'array',
+        description: 'ID faktur, nejvýš 50.',
+        items: { type: 'integer', minimum: 1 },
+        minItems: 1,
+        maxItems: 50,
+        uniqueItems: true,
+      },
+      confirm: CONFIRM,
+    }, ['invoice_ids']),
+    write: true,
+    destructive: true,
+    run: async (c, a, tool) => {
+      const ids = [...new Set((a.invoice_ids ?? []).map(Number))];
+      if (ids.length === 0 || ids.length > 50) throw new Error('Zadejte 1 až 50 ID faktur.');
+      const preview = await c.post('/invoices/advance-drawdown/by-vs/preview', { invoice_ids: ids }, tool);
+      const sum = preview?.summary ?? {};
+      requireConfirm(
+        a,
+        'Zálohy podle VS se mají odečíst',
+        `připraveno ${sum.ready ?? 0} z ${sum.invoices ?? ids.length} faktur, ${sum.advances ?? 0} záloh za `
+          + `${Number(sum.advances_gross ?? 0).toFixed(2)} s DPH, přeplatek u ${sum.overpayments ?? 0} faktur, `
+          + `přeskočí se ${sum.skipped ?? 0}`,
+      );
+      return c.post('/invoices/advance-drawdown/by-vs/apply', { invoice_ids: ids }, tool);
+    },
   },
   {
     name: 'list_invoice_advance_candidates',
+    api: [
+      ['GET', '/api/invoices/{id}/advance-candidates'],
+    ],
     title: 'Zálohy k propojení s fakturou',
     description:
       'K faktuře vrátí nespárované zálohové faktury téhož odběratele (nejdřív stejná měna '
@@ -505,6 +733,9 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'list_proforma_final_candidates',
+    api: [
+      ['GET', '/api/invoices/{id}/final-candidates'],
+    ],
     title: 'Faktury k propojení se zálohou',
     description:
       'K zálohové faktuře vrátí nepropojené faktury téhož odběratele. Propojení pak udělá '
@@ -515,6 +746,9 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'link_invoice_advance',
+    api: [
+      ['POST', '/api/invoices/{id}/link-advance'],
+    ],
     title: 'Propojit fakturu se zálohou',
     description:
       'Ručně propojí fakturu se zálohovou fakturou téhož odběratele a měny. Nemá-li faktura '
@@ -530,19 +764,33 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'unlink_invoice_advance',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['DELETE', '/api/invoices/{id}/link-advance'],
+    ],
     title: 'Zrušit propojení faktury se zálohou',
     description:
       'Zruší propojení faktury se zálohovou fakturou. Odečtená záloha (`advance_paid_amount`) '
       + 'na faktuře zůstane, případně ji uprav. Nejde u daňového dokladu k platbě ani u finálu '
-      + 's odpočty záloh podle § 37a ZDPH.',
-    inputSchema: schema({ id: id('ID faktury.') }, ['id']),
+      + 's odpočty záloh podle § 37a ZDPH. Bez `confirm: true` pouze ukáže dotčený doklad a ponechanou zálohu.',
+    inputSchema: schema({ id: id('ID faktury.'), confirm: CONFIRM }, ['id']),
     write: true,
-    run: (c, a, tool) => c.del(`/invoices/${seg(a.id)}/link-advance`, tool),
+    destructive: true,
+    run: async (c, a, tool) => {
+      const invoice = await getInvoice(c, a.id, tool);
+      if (!invoice?.parent_invoice_id) throw new Error(`Faktura ${invoiceLabel(invoice, a.id)} nemá vazbu na zálohu.`);
+      requireConfirm(a, 'Zrušit se má vazba na zálohu',
+        `${invoiceLabel(invoice, a.id)}; odečtená záloha ${money(invoice.advance_paid_amount, invoice.currency)} na faktuře zůstane`);
+      return c.del(`/invoices/${seg(a.id)}/link-advance`, tool);
+    },
   },
 
   // ── Penále ───────────────────────────────────────────────────────────────
   {
     name: 'preview_invoice_penalty',
+    api: [
+      ['GET', '/api/invoices/{id}/penalty/preview'],
+    ],
     title: 'Výpočet úroku z prodlení',
     description:
       'Spočítá zákonný úrok z prodlení (NV č. 351/2013 Sb.) k vystavené faktuře po splatnosti: '
@@ -557,6 +805,8 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'create_invoice_penalty',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Založit penalizační fakturu',
     description:
       'Založí KONCEPT penalizační faktury na úrok z prodlení (mimo předmět DPH) k vystavené '
@@ -574,6 +824,9 @@ export const INVOICE_TOOLS = [
   // ── Úhrady ───────────────────────────────────────────────────────────────
   {
     name: 'add_invoice_payment',
+    api: [
+      ['POST', '/api/invoices/{id}/payments'],
+    ],
     title: 'Zaevidovat úhradu (i částečnou)',
     description:
       'Zaeviduje úhradu dokladu v jeho měně, i částečnou. Když platby pokryjí celou částku, '
@@ -600,11 +853,17 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'delete_invoice_payment',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['DELETE', '/api/invoices/{id}/payments/{item_id}'],
+      ['GET', '/api/invoices/{id}/payments'],
+    ],
     title: 'Smazat úhradu',
     description:
       'Nevratně smaže evidovanou úhradu dokladu (ID z `list_invoice_payments`). Když pak doklad '
       + 'přestane být pokrytý, vrátí se ze stavu zaplaceno. Platba spárovaná z banky se ruší '
-      + 'zrušením spárování ve výpisu, platba s vystaveným daňovým dokladem až po jeho stornu.\n\n'
+      + 'zrušením spárování ve výpisu, platba s vystaveným daňovým dokladem až po jeho stornu. '
+      + 'Úhradu převzatou z POHODY bez protějšku v MyÚčtu (`taken_over_locked`) smazat nejde.\n\n'
       + 'Bez `confirm: true` nic nesmaže a jen vypíše platbu a doklad.',
     inputSchema: schema({
       id: id('ID faktury.'),
@@ -632,11 +891,15 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'create_payment_tax_document',
+    api: [
+      ['POST', '/api/invoices/{id}/payments/{payment_id}/tax-document'],
+    ],
     title: 'Daňový doklad k přijaté platbě',
     description:
       'K přijaté platbě zálohové faktury založí KONCEPT daňového dokladu k přijaté úplatě '
       + '(§ 28 ZDPH, DUZP = den platby). Opakované volání vrátí už existující doklad. '
-      + 'Daňový dopad nastane až vystavením (`issue_invoice`).',
+      + 'Daňový dopad nastane až vystavením (`issue_invoice`). Číslo dostane při vystavení z výchozí řady '
+      + 'daňových dokladů k přijaté platbě, má-li ji firma, jinak z řady faktur.',
     inputSchema: schema({
       id: id('ID zálohové faktury.'),
       payment_id: id('ID platby z `list_invoice_payments`.'),
@@ -646,11 +909,16 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'unmark_invoice_paid',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['POST', '/api/invoices/{id}/unmark-paid'],
+    ],
     title: 'Zrušit úhradu dokladu',
     description:
       'Vrátí zaplacený doklad do stavu vystaveno nebo odesláno a SMAŽE všechny jeho evidované '
       + 'úhrady. Jen pro administrátora firmy. Nejde, je-li doklad spárovaný s bankovním pohybem '
-      + '(to se ruší ve výpisu) nebo k platbě existuje daňový doklad.\n\n'
+      + '(to se ruší ve výpisu) nebo k platbě existuje daňový doklad. Úhrada převzatá z POHODY '
+      + 'bez protějšku v MyÚčtu (`taken_over_locked`) zůstává; hradí-li doklad celý, vrátit ho nejde.\n\n'
       + 'Bez `confirm: true` nic nezmění a jen vypíše doklad.',
     inputSchema: schema({ id: id('ID zaplaceného dokladu.'), confirm: CONFIRM }, ['id']),
     write: true,
@@ -665,9 +933,44 @@ export const INVOICE_TOOLS = [
     },
   },
 
+  // ── Pozastávka ───────────────────────────────────────────────────────────
+  {
+    name: 'set_invoice_retention',
+    api: [
+      ['GET', '/api/invoices/{id}'],
+      ['PUT', '/api/invoices/{id}/retention'],
+    ],
+    title: 'Splatnost pozastávky vystavené faktury',
+    description:
+      'U VYSTAVENÉ faktury s pozastávkou doplní nebo změní splatnost pozastávky (typicky datum '
+      + 'dokončení díla) a poznámku k ní. Výše pozastávky se po vystavení nemění; u konceptu se '
+      + 'pozastávka nastavuje přes `update_invoice`. Zápis ani DPH dokladu se nemění, PDF se přegeneruje.\n\n'
+      + 'Splatnost musí být nejdříve den splatnosti faktury. Prázdný text `retention_due_date` = do dokončení '
+      + 'díla (bez splatnosti, pozastávka pak nikdy není po splatnosti).',
+    inputSchema: schema({
+      id: id('ID vystavené faktury s pozastávkou.'),
+      retention_due_date: str('Splatnost pozastávky (RRRR-MM-DD); prázdný text = do dokončení díla.'),
+      retention_note: str('Poznámka k pozastávce; prázdný text ji smaže.', { maxLength: 255 }),
+    }, ['id']),
+    write: true,
+    run: async (c, a, tool) => {
+      const invoice = await getInvoice(c, a.id, tool);
+      if (!invoice?.retention_state) {
+        throw new Error(`${invoiceLabel(invoice, a.id)}: doklad nemá pozastávku.`);
+      }
+      const body = changed(a, ['retention_due_date', 'retention_note']);
+      for (const key of Object.keys(body)) {
+        if (body[key] === '') body[key] = null;
+      }
+      return c.put(`/invoices/${seg(a.id)}/retention`, body, tool);
+    },
+  },
+
   // ── Platební kalendář ────────────────────────────────────────────────────
   {
     name: 'set_invoice_payment_schedule',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Rozpis plateb kalendáře',
     description:
       'Nastaví rozpis plateb KONCEPTU kalendáře: `rent_calendar` je splátkový kalendář k nájmu '
@@ -707,13 +1010,7 @@ export const INVOICE_TOOLS = [
         );
       }
 
-      // Položky jdou zpět všechny i se skrytými poli: PUT je nahrazuje celé.
-      const lines = invoiceLines(invoice).map((item) => lineForPut(item));
-      const saved = await c.put(
-        `/invoices/${seg(invoiceId)}`,
-        { ...draftPayload(invoice, {}, lines), payment_schedule: rows },
-        tool,
-      );
+      const saved = await c.put(`/invoices/${seg(invoiceId)}`, { payment_schedule: rows }, tool);
       return draftResult(invoiceId, {
         payment_schedule: rows,
         previous_payment_schedule: invoice.payment_schedule ?? [],
@@ -724,6 +1021,9 @@ export const INVOICE_TOOLS = [
   // ── Export a odeslání ────────────────────────────────────────────────────
   {
     name: 'get_invoice_isdoc',
+    api: [
+      ['GET', '/api/invoices/{id}/isdoc'],
+    ],
     title: 'ISDOC vystavené faktury',
     description:
       'Vrátí ISDOC XML vystaveného dokladu jako text (strojově čitelný formát pro účetní '
@@ -738,6 +1038,9 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'get_invoice_recipients',
+    api: [
+      ['GET', '/api/invoices/{id}/recipients'],
+    ],
     title: 'Příjemci dokladu',
     description:
       'Komu by aplikace doklad poslala: adresy To/Cc/Bcc z kontaktů odběratele a zakázky '
@@ -751,6 +1054,8 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'send_invoice_reminders_bulk',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
     title: 'Hromadně poslat upomínky',
     description:
       'Pošle upomínky k více fakturám po splatnosti naráz (nejvýš 50). Každá upomínka je e-mail '
@@ -786,9 +1091,239 @@ export const INVOICE_TOOLS = [
     },
   },
 
+  {
+    name: 'set_invoice_project',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Zařadit vydanou fakturu k zakázce',
+    description:
+      'Přiřadí vydanou fakturu k zakázce, nebo ji z ní vyřadí (`project_id: 0`), i když už je vystavená nebo '
+      + 'zaúčtovaná: zakázka je jen analytický údaj pro marži zakázky, účty ani částky se nemění. Zakázka musí '
+      + 'patřit odběrateli faktury. U konceptu jde zakázka měnit i přes `update_invoice`.',
+    inputSchema: schema({
+      id: id('ID faktury.'),
+      project_id: int('ID zakázky (`list_projects`); 0 zakázku odebere.', { minimum: 0 }),
+    }, ['id', 'project_id']),
+    write: true,
+    run: (c, a, tool) => c.post(`/invoices/${seg(a.id)}/project`, {
+      project_id: Number(a.project_id) > 0 ? a.project_id : null,
+    }, tool),
+  },
+  {
+    name: 'set_invoice_texts',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Nastavit popis nebo interní poznámku vydané faktury',
+    description:
+      'Změní popis faktury (`invoice_description`) nebo interní poznámku (`internal_note`), i když už je '
+      + 'faktura vystavená nebo zaúčtovaná. Popis je krátký text pro přehled: v seznamu faktur se ukazuje pod '
+      + 'odběratelem místo zakázky. Interní poznámka je delší text jen pro firmu. Podle obou se v seznamu hledá. '
+      + 'Na PDF, do e-mailu ani do ISDOC nejdou, účty, částky ani DPH se nemění. Mění se jen zadaná pole, prázdný '
+      + 'text pole vymaže. U konceptu jdou obě pole měnit i přes `update_invoice`.',
+    inputSchema: schema({
+      id: id('ID faktury.'),
+      invoice_description: str('Popis faktury, nejvýše 255 znaků.', { maxLength: 255 }),
+      internal_note: str('Interní poznámka, nejvýše 5000 znaků.', { maxLength: 5000 }),
+    }, ['id']),
+    write: true,
+    run: async (c, a, tool) => {
+      const body = {};
+      for (const key of ['invoice_description', 'internal_note']) {
+        if (a[key] !== undefined) body[key] = a[key] === '' ? null : a[key];
+      }
+      if (Object.keys(body).length === 0) {
+        throw new Error('Zadejte `invoice_description` nebo `internal_note`.');
+      }
+      return c.post(`/invoices/${seg(a.id)}/texts`, body, tool);
+    },
+  },
+  {
+    name: 'set_invoice_tags',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Nastavit interní štítky vydané faktury',
+    description:
+      'Nahradí interní štítky vydané faktury celou novou sadou (prázdné pole `tags` je odebere), i když už je '
+      + 'vystavená nebo zaúčtovaná: štítky jsou jen interní třídění firmy, účty, částky ani DPH se nemění '
+      + 'a zákazník je nevidí. Neexistující název se ve firemním seznamu založí, velikost písmen se sjednotí '
+      + 's existujícím štítkem.',
+    inputSchema: schema({
+      id: id('ID faktury.'),
+      tags: {
+        type: 'array',
+        description: 'Úplná sada názvů štítků (nejvýše 64, každý nejvýše 64 znaků); prázdné pole štítky odebere.',
+        items: { type: 'string', minLength: 1, maxLength: 64 },
+        maxItems: 64,
+      },
+    }, ['id', 'tags']),
+    write: true,
+    run: (c, a, tool) => c.post(`/invoices/${seg(a.id)}/tags`, { tags: a.tags }, tool),
+  },
+
+  // ── Zápočet dobropisu, vratka, výkaz práce ───────────────────────────────
+  {
+    name: 'get_invoice_credit_note_offset',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Zápočet dobropisu s fakturou',
+    description:
+      'Zápočty, kterých se vydaný doklad účastní (jako dobropis i jako opravovaná faktura), a u dobropisu '
+      + 'bez zápočtu, jestli ho jde započíst (`can_offset`, `reason`). Zápočet sníží „zbývá uhradit" '
+      + 'opravované faktury o celý dobropis; do deníku ani evidence DPH nic nezapisuje.',
+    inputSchema: schema({ id: id('ID dobropisu nebo faktury.') }, ['id']),
+    write: false,
+    run: (c, a, tool) => c.get(`/invoices/${seg(a.id)}/credit-note-offset`, null, tool),
+  },
+  {
+    name: 'set_invoice_credit_note_offset',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Započíst nebo zrušit zápočet dobropisu',
+    description:
+      '`action: "apply"` započte VYSTAVENÝ dobropis (`id`) proti faktuře, kterou opravuje: faktura pak '
+      + 'k úhradě ukáže jen rozdíl. Jde jen v plné výši dobropisu a jen když ho zbytek faktury pokryje; jinak '
+      + 'server vrátí důvod (`credit_note_offset_*`). Při vystavení dobropisu se to obvykle stane samo.\n'
+      + 'Podle dohody o zápočtu jde v podvojném účetnictví dobropis započíst proti JINÉ otevřené faktuře téhož '
+      + 'odběratele ve stejné měně (`target_invoice_id`, nabídku vrací `get_invoice_credit_note_offset` v `targets`) '
+      + 'k datu účinnosti dohody (`offset_on`, nesmí být v uzavřeném období). Vazba na opravovanou fakturu zůstává. '
+      + 'Se zadaným cílem nebo datem vyžaduje `confirm: true`.\n'
+      + '`action: "revert"` zápočty dokladu zruší (odběratel přesto zaplatil celou fakturu); vyžaduje `confirm: true`.',
+    inputSchema: schema({
+      id: id('ID dobropisu (u `revert` i opravované faktury).'),
+      action: str('Započíst (`apply`), nebo zápočet zrušit (`revert`).', { enum: ['apply', 'revert'] }),
+      target_invoice_id: id('Jen `apply`: cílová faktura téhož odběratele podle dohody o zápočtu (výchozí opravovaná).'),
+      offset_on: date('Jen `apply`: datum účinnosti dohody o zápočtu (výchozí datum vystavení dobropisu).'),
+      confirm: CONFIRM,
+    }, ['id', 'action']),
+    write: true,
+    destructive: true,
+    run: async (c, a, tool) => {
+      const path = `/invoices/${seg(a.id)}/credit-note-offset`;
+      if (a.action === 'apply') {
+        const body = {};
+        if (a.target_invoice_id !== undefined && a.target_invoice_id !== null) body.target_invoice_id = a.target_invoice_id;
+        if (a.offset_on) body.offset_on = a.offset_on;
+        if (Object.keys(body).length > 0) {
+          requireConfirm(a, 'Dobropis se má započíst podle dohody o zápočtu',
+            `#${a.id}${body.target_invoice_id ? ` proti faktuře #${body.target_invoice_id}` : ''}${body.offset_on ? ` k ${body.offset_on}` : ''}`);
+        }
+        return c.post(path, body, tool);
+      }
+      requireConfirm(a, 'Zrušit se má zápočet dobropisu u dokladu', `#${a.id}`);
+      return c.del(path, tool);
+    },
+  },
+  {
+    name: 'prefill_invoice_refund_order',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Podklady k vratce odběrateli',
+    description:
+      'K dokladu, který máme odběrateli vyplatit (přeplatek, dobropis k zaplacené faktuře), vrátí částku, '
+      + 'variabilní symbol, známé účty odběratele a účty firmy, ze kterých lze platit (`payer_accounts`). '
+      + 'Vratku pak založí `create_invoice_refund_order`.',
+    inputSchema: schema({ id: id('ID dokladu k vyplacení.') }, ['id']),
+    write: false,
+    run: (c, a, tool) => c.get(`/invoices/${seg(a.id)}/refund-order/prefill`, null, tool),
+  },
+  {
+    name: 'create_invoice_refund_order',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Vratka odběrateli (příkaz k úhradě)',
+    description:
+      'Připraví příkaz k úhradě s jednou platbou, kterou firma vrací odběrateli peníze k dokladu (přeplatek, '
+      + 'dobropis). NIC NEODESÍLÁ DO BANKY: soubor pro banku stáhne a odešle uživatel v aplikaci. Účet '
+      + 'odběratele a účet firmy vezmi z `prefill_invoice_refund_order`. Změna účtu příjemce je častý podvod, '
+      + 'proto vyžaduje `confirm: true`.',
+    inputSchema: schema({
+      id: id('ID dokladu k vyplacení.'),
+      payer_currency_id: id('Účet firmy, ze kterého se platí (`payer_accounts[].id`).'),
+      account_number: str('Číslo účtu odběratele (u českého účtu i s předčíslím); s `bank_code`, nebo místo nich `iban`.'),
+      bank_code: str('Kód banky, 4 číslice.'),
+      iban: str('IBAN odběratele (zahraniční účet).'),
+      payment_date: date('Požadované datum splatnosti příkazu; výchozí dnes.'),
+      save_to_client: bool('Uložit účet na kartu odběratele.'),
+      note: str('Poznámka k příkazu.'),
+      confirm: CONFIRM,
+    }, ['id', 'payer_currency_id']),
+    write: true,
+    destructive: true,
+    run: async (c, a, tool) => {
+      requireConfirm(a, `Vratka k dokladu #${a.id} se má poslat na účet`,
+        a.iban ? `IBAN ${a.iban}` : `${a.account_number ?? '?'}/${a.bank_code ?? '?'}`);
+      return c.post(`/invoices/${seg(a.id)}/refund-order`, changed(a, [
+        'payer_currency_id', 'account_number', 'bank_code', 'iban', 'payment_date', 'save_to_client', 'note',
+      ]), tool);
+    },
+  },
+  {
+    name: 'preview_work_report_billing',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Cenová rekapitulace výkazu práce',
+    description:
+      'Spočítá z výkazu práce konceptu faktury položky podle cenového ujednání (paušál, pásma hodin) a vrátí, '
+      + 'co by `transfer_work_report_billing` na fakturu zapsal. Nic neukládá.',
+    inputSchema: schema({ id: id('ID konceptu faktury s výkazem práce.') }, ['id']),
+    write: false,
+    run: (c, a, tool) => c.get(`/invoices/${seg(a.id)}/work-report/billing-preview`, null, tool),
+  },
+  {
+    name: 'transfer_work_report_billing',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Přenést výkaz práce do položek faktury',
+    description:
+      'Přenese cenovou rekapitulaci výkazu práce do položek KONCEPTU faktury: nahradí položky navázané na '
+      + 'paušál a pásma výkazu, ostatní položky zachová. Nástroj si nejdřív spočítá aktuální náhled '
+      + '(`preview_work_report_billing`) a přenese přesně ten. Starší souhrnnou položku výkazu nahradí '
+      + '`legacy_item_id`.',
+    inputSchema: schema({
+      id: id('ID konceptu faktury s výkazem práce.'),
+      legacy_item_id: id('ID staré souhrnné položky výkazu, kterou má přenos nahradit.'),
+    }, ['id']),
+    write: true,
+    run: async (c, a, tool) => {
+      const preview = await c.get(`/invoices/${seg(a.id)}/work-report/billing-preview`, null, tool);
+      if (typeof preview?.fingerprint !== 'string') {
+        throw new Error('Výkaz nemá cenové ujednání, ze kterého by šlo položky spočítat. Nastavte ho v aplikaci.');
+      }
+      return c.post(`/invoices/${seg(a.id)}/work-report/billing-transfer`, {
+        fingerprint: preview.fingerprint, ...changed(a, ['legacy_item_id']),
+      }, tool);
+    },
+  },
+  {
+    name: 'get_invoice_posting',
+    api: false,
+    apiReason: NOT_IN_CLIENT_CATALOG,
+    title: 'Zaúčtování faktury (zápis nebo náhled)',
+    description:
+      'Kontace vydané (`document_type: "invoices"`) nebo přijaté (`"purchase-invoices"`) faktury v podvojném '
+      + 'účetnictví. Zaúčtovaná faktura vrátí své zápisy v deníku (`posted: true`, i storna). Nezaúčtovaná vrátí '
+      + 'NÁHLED zápisu, jak by ho zaúčtování vytvořilo (`posted: false`): účty MD a Dal, částky a co je určilo. '
+      + 'Hodí se před přijetím nebo vystavením ke kontrole účtů, předkontací a střediska. Nic nezapisuje.',
+    inputSchema: schema({
+      document_type: str('Vydaná (`invoices`) nebo přijatá (`purchase-invoices`) faktura.', { enum: ['invoices', 'purchase-invoices'] }),
+      id: id('ID faktury.'),
+    }, ['document_type', 'id']),
+    write: false,
+    run: async (c, a, tool) => {
+      const doc = seg(a.document_type);
+      const posted = await c.get(`/accounting/journal/for-document/${doc}/${seg(a.id)}`, null, tool);
+      const entries = posted?.items ?? [];
+      if (entries.length > 0) return { posted: true, entries };
+      return { posted: false, preview: await c.get(`/accounting/journal/posting-preview/${doc}/${seg(a.id)}`, null, tool) };
+    },
+  },
+
   // ── Pravidelná fakturace ─────────────────────────────────────────────────
   {
     name: 'create_recurring_invoice',
+    api: [
+      ['POST', '/api/recurring'],
+    ],
     title: 'Založit pravidelnou fakturaci',
     description:
       'Založí šablonu pravidelné fakturace: z ní aplikace podle rozvrhu generuje faktury. '
@@ -802,28 +1337,22 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'update_recurring_invoice',
+    api: [['PUT', '/api/recurring/{id}']],
     title: 'Upravit pravidelnou fakturaci',
     description:
-      'Změní šablonu pravidelné fakturace. Zadaná pole se změní, ostatní zůstanou; nástroj '
-      + 'si šablonu načte a pošle ji celou. `items` NAHRADÍ všechny položky šablony; bez nich '
-      + 'zůstanou stávající položky beze změny. Už vystavené faktury se nemění. Stav (pozastavení) '
-      + 'mění `pause_recurring_invoice` a `resume_recurring_invoice`, termín příští faktury '
-      + '`reschedule_recurring_invoice`.',
+      'Změní zadaná pole šablony pravidelné fakturace. Pole `items` nahradí všechny položky šablony. '
+      + 'Stav mění `pause_recurring_invoice` a `resume_recurring_invoice`, termín příští faktury '
+      + '`reschedule_recurring_invoice`. Už vystavené faktury se nemění.',
     inputSchema: schema({ id: id('ID šablony.'), ...RECURRING_INPUT }, ['id']),
     write: true,
-    run: async (c, a, tool) => {
-      const current = await c.get(`/recurring/${seg(a.id)}`, null, tool);
-      const changes = recurringInput(a);
-      const body = merged(current, changes, RECURRING_FIELDS);
-      // Den v měsíci a „poslední den měsíce" se vylučují; platí to, co uživatel zadal.
-      if (changes.end_of_month === true) body.day_of_month = null;
-      if (changes.day_of_month !== undefined) body.end_of_month = false;
-      body.items = changes.items ?? (current?.items ?? []).map(recurringLine);
-      return c.put(`/recurring/${seg(a.id)}`, body, tool);
-    },
+    run: (c, a, tool) => c.put(`/recurring/${seg(a.id)}`, recurringInput(a), tool),
   },
   {
     name: 'delete_recurring_invoice',
+    api: [
+      ['GET', '/api/recurring/{id}'],
+      ['DELETE', '/api/recurring/{id}'],
+    ],
     title: 'Smazat pravidelnou fakturaci',
     description:
       'Nevratně smaže šablonu pravidelné fakturace; další faktury z ní už nevzniknou. Už '
@@ -844,6 +1373,9 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'pause_recurring_invoice',
+    api: [
+      ['POST', '/api/recurring/{id}/pause'],
+    ],
     title: 'Pozastavit pravidelnou fakturaci',
     description: 'Pozastaví šablonu; dokud se neobnoví, žádné faktury z ní nevzniknou.',
     inputSchema: schema({ id: id('ID šablony.') }, ['id']),
@@ -852,6 +1384,9 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'resume_recurring_invoice',
+    api: [
+      ['POST', '/api/recurring/{id}/resume'],
+    ],
     title: 'Obnovit pravidelnou fakturaci',
     description:
       'Obnoví pozastavenou šablonu. Příští faktura vznikne v den `next_run_date` ze šablony; '
@@ -862,6 +1397,10 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'reschedule_recurring_invoice',
+    api: [
+      ['GET', '/api/recurring/{id}'],
+      ['POST', '/api/recurring/{id}/reschedule'],
+    ],
     title: 'Přeplánovat příští fakturu',
     description:
       'Posune datum příští faktury ze šablony (`next_run_date`). Datum musí být od dneška '
@@ -881,6 +1420,10 @@ export const INVOICE_TOOLS = [
   },
   {
     name: 'run_recurring_invoice_now',
+    api: [
+      ['GET', '/api/recurring/{id}'],
+      ['POST', '/api/recurring/{id}/run-now'],
+    ],
     title: 'Vygenerovat fakturu ze šablony hned',
     description:
       'Vygeneruje fakturu ze šablony hned, mimo rozvrh, a standardně posune rozvrh na další '

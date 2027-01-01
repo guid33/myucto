@@ -1,3 +1,4 @@
+import VatClassificationSelect from '@/components/ui/VatClassificationSelect.vue'
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import type { PurchaseInvoice, PurchaseInvoiceItem } from '@/api/purchaseInvoices'
@@ -16,6 +17,12 @@ vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { id: '302' }, query: {} }),
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   RouterLink: { name: 'RouterLink', props: ['to'], template: '<a><slot /></a>' },
+}))
+
+vi.mock('@/composables/useUserPrefs', () => ({
+  ensurePrefsLoaded: () => Promise.resolve(),
+  getPagePrefs: () => ({ value: {} }),
+  patchPagePrefs: vi.fn(),
 }))
 
 vi.mock('vue-i18n', () => ({
@@ -50,6 +57,7 @@ vi.mock('@/api/accounting', () => ({ accountingApi: { listAccounts: vi.fn().mock
   { id: 4, account_code: '378', name: 'Jiné pohledávky', is_active: true },
   { id: 5, account_code: '602', name: 'Tržby', is_active: true },
   { id: 6, account_code: '518.900', name: 'Neaktivní náklad', is_active: false },
+  { id: 7, account_code: '321', name: 'Dodavatelé', is_active: true },
 ]) } }))
 vi.mock('@/api/codebooks', () => ({
   codebooksApi: {
@@ -215,13 +223,13 @@ describe('InvoiceEditor.vue — návrh časového rozlišení z textu položky',
     expect(m.update.mock.calls[0][1].items.map((row: PurchaseInvoiceItem) => row.expense_account_code)).toEqual(['518.100', '518.200'])
   })
 
-  it('nabízí pro službu pouze aktivní náklady na desktopu i mobilu', async () => {
+  it('nabízí pro službu aktivní účty mimo saldokontní jako položka vydané faktury na desktopu i mobilu', async () => {
     const wrapper = await mountEditor([{ ...item(1, 'Hosting'), expense_kind: 'service' }])
     await openItemDetails(wrapper)
     const selects = wrapper.findAll('select[aria-label="purchase_invoice.items.expense_account"]')
     expect(selects).toHaveLength(2)
     for (const select of selects) {
-      expect(select.findAll('option').slice(1).map(option => option.attributes('value'))).toEqual(['518.100', '518.200'])
+      expect(select.findAll('option').slice(1).map(option => option.attributes('value'))).toEqual(['042', '378', '518.100', '518.200', '602'])
     }
   })
 
@@ -233,8 +241,20 @@ describe('InvoiceEditor.vue — návrh časového rozlišení z textu položky',
     await openItemDetails(wrapper)
     const selects = wrapper.findAll('select[aria-label="purchase_invoice.items.expense_account"]')
     expect(selects[0].findAll('option').slice(1).map(option => option.attributes('value'))).toEqual(['042'])
-    expect(selects[1].findAll('option').slice(1).map(option => option.attributes('value'))).toEqual(['131', '518.100', '518.200'])
+    expect(selects[1].findAll('option').slice(1).map(option => option.attributes('value'))).toEqual(['131', '042', '378', '518.100', '518.200', '602'])
     expect((selects[1].element as HTMLSelectElement).value).toBe('131')
+  })
+
+  it('kód zboží dodavatele nebo EAN označí detail položky jako vyplněný', async () => {
+    const wrapper = await mountEditor([
+      { ...item(1, 'Šroub'), seller_item_code: 'SR-10' },
+      { ...item(2, 'Matice'), item_ean: '4006381333931' },
+      item(3, 'Podložka'),
+    ])
+    const toggles = wrapper.findAll('[data-test="item-details-toggle"]')
+    expect(toggles[0].classes()).toContain('bg-primary-50')
+    expect(toggles[1].classes()).toContain('bg-primary-50')
+    expect(toggles[2].classes()).not.toContain('bg-primary-50')
   })
 
   it('změní členění DPH jen u vybrané položky (issue #150)', async () => {
@@ -250,13 +270,66 @@ describe('InvoiceEditor.vue — návrh časového rozlišení z textu položky',
     expect(wrapper.find('[data-test="items-differ-from-header"]').exists()).toBe(true)
 
     await openItemDetails(wrapper)
-    await wrapper.findAll('[data-test="item-vat-classification"]')[0].setValue('24e')
+    await wrapper.findAll('[data-test="item-vat-classification"]')[0].get('input').trigger('focus')
+    await wrapper.findAll('[data-test="item-vat-classification"]')[0].get('input').setValue('24e')
+    await wrapper.findAll('[data-test="item-vat-classification"]')[0].get('input').trigger('keydown', { key: 'Enter' })
     await wrapper.find('form').trigger('submit')
     await flushPromises()
     const payload = m.update.mock.calls[0][1]
     expect(payload.vat_classification_code).toBe('24e')
     expect(payload.items.map((row: PurchaseInvoiceItem) => row.vat_classification_code)).toEqual(['24e', '23'])
     expect(payload.items.map((row: PurchaseInvoiceItem) => row.unit_price_without_vat)).toEqual([100, 100])
+  })
+
+  it('identifikovaná osoba: Členění DPH bez kódů odpočtu a bez varování o rozporu', async () => {
+    m.vatClassifications.mockResolvedValueOnce([
+      { id: 1, code: '40', label: 'Odpočet', supplier_id: null, is_reverse_charge: false, dphdp3_line: '40', kh_section: 'B.2' },
+      { id: 2, code: '41', label: 'Odpočet snížená', supplier_id: null, is_reverse_charge: false, dphdp3_line: '41', kh_section: 'B.2' },
+      { id: 3, code: 'mimo', label: 'Mimo', supplier_id: null, is_reverse_charge: false, dphdp3_line: null, kh_section: null },
+      { id: 4, code: '24e', label: 'Přijetí služby z EU', supplier_id: null, is_reverse_charge: true, dphdp3_line: '5', kh_section: 'A.2' },
+    ])
+    const wrapper = await mountEditor([
+      { ...item(1, 'Nákup'), vat_classification_code: '40' },
+      { ...item(2, 'Služba'), vat_classification_code: null },
+    ], {
+      vat_deduction: 'none',
+      vat_treatment: { source: 'header', effective: 'none', parts: [], items: [], warnings: [], tenant_is_vat_payer: false },
+    } as unknown as Partial<PurchaseInvoice>)
+    await openItemDetails(wrapper)
+    const options = wrapper.findAllComponents(VatClassificationSelect).filter(c => c.attributes('data-test') === 'item-vat-classification')[1].props('classifications').map(c => c.code)
+    expect(options).toEqual(['40', 'mimo', '24e'])
+    expect(wrapper.find('[data-test="item-vat-conflict"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="items-conflict-with-header"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="header-vat-deduction-non-payer"]').exists()).toBe(true)
+  })
+
+  it('kód zboží a EAN jdou v detailu položky opravit a chybný EAN se ohlásí', async () => {
+    const wrapper = await mountEditor([{ ...item(1, 'Díl'), seller_item_code: 'SPATNE', item_ean: '8590000000015' } as ReturnType<typeof item>])
+    await openItemDetails(wrapper)
+    await wrapper.find('[data-test="item-seller-code"]').setValue('SPRAVNE')
+    expect(wrapper.find('[data-test="item-ean-invalid"]').exists()).toBe(false)
+    await wrapper.find('[data-test="item-ean"]').setValue('8590000000011')
+    expect(wrapper.find('[data-test="item-ean-invalid"]').exists()).toBe(true)
+    await wrapper.find('[data-test="item-ean"]').setValue('8590000000022')
+    expect(wrapper.find('[data-test="item-ean-invalid"]').exists()).toBe(false)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    const saved = m.update.mock.calls[0][1].items[0]
+    expect([saved.seller_item_code, saved.item_ean]).toEqual(['SPRAVNE', '8590000000022'])
+  })
+
+  it('kód zboží a EAN se u služby ukážou až na vyžádání, u materiálu hned', async () => {
+    const wrapper = await mountEditor([
+      { ...item(1, 'Hosting'), expense_kind: 'service' },
+      { ...item(2, 'Šrouby'), expense_kind: 'material' },
+    ] as ReturnType<typeof item>[])
+    await openItemDetails(wrapper)
+    expect(wrapper.findAll('[data-test="item-seller-code"]')).toHaveLength(1)
+    const add = wrapper.findAll('[data-test="item-goods-codes-add"]')
+    expect(add).toHaveLength(1)
+    await add[0].trigger('click')
+    expect(wrapper.findAll('[data-test="item-seller-code"]')).toHaveLength(2)
+    expect(wrapper.find('[data-test="item-goods-codes-add"]').exists()).toBe(false)
   })
 
   it('kód hlavičky přepíše položky jen na výslovnou volbu', async () => {
@@ -301,5 +374,28 @@ describe('InvoiceEditor.vue — návrh časového rozlišení z textu položky',
     const items = m.update.mock.calls[0][1].items
     expect([items[0].accrual_from, items[0].accrual_to]).toEqual(['2026-09-28', '2027-09-27'])
     expect([items[1].accrual_from, items[1].accrual_to]).toEqual([null, null])
+  })
+
+  it('rozlišení je mimo účetní pohled jen příznak, v něm jeden řádek pod položkou a Zrušit ho smaže', async () => {
+    const wrapper = await mountEditor([
+      item(1, 'Licence 10/2026 – 09/2027', ['2026-10-01', '2027-09-30']),
+      item(2, 'Konzultace'),
+    ])
+    // desktop tabulka + mobilní karta
+    expect(wrapper.findAll('[data-test="item-accrual-badge"]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-test="item-accrual-row"]')).toHaveLength(0)
+
+    await wrapper.get('[data-test="accounting-view-toggle"]').trigger('click')
+    expect(wrapper.findAll('[data-test="item-accrual-badge"]')).toHaveLength(0)
+    const rows = wrapper.findAll('[data-test="item-accrual-row"]')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].findAllComponents({ name: 'DateInput' })).toHaveLength(2)
+
+    await wrapper.get('[data-test="item-accrual-remove"]').trigger('click')
+    expect(wrapper.findAll('[data-test="item-accrual-row"]')).toHaveLength(0)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    const saved = m.update.mock.calls[0][1].items[0]
+    expect([saved.accrual_from, saved.accrual_to]).toEqual([null, null])
   })
 })

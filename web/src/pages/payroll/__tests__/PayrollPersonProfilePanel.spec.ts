@@ -1,3 +1,5 @@
+import { appIsoDate } from '@/utils/date'
+import { providePersonCardSave, type PersonCardSaveRegistry } from '@/pages/payroll/personCardSave'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
@@ -48,9 +50,10 @@ vi.mock('@/composables/useToast', () => ({
   }),
 }))
 
-vi.mock('vue-i18n', () => ({
+vi.mock('vue-i18n', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-i18n')>()),
   useI18n: () => ({
-    t: (key: string) => key,
+    t: (key: string, params?: { items?: string }) => params?.items ? `${key}:${params.items}` : key,
     locale: { value: 'cs' },
   }),
 }))
@@ -293,6 +296,30 @@ describe('PayrollPersonProfilePanel', () => {
     expect(mocks.error).not.toHaveBeenCalled()
   })
 
+  it('po neúspěšné kontrole hotové karty zachová rozepsanou adresu a nabídne opravu nebo koncept', async () => {
+    mocks.personProfile.mockResolvedValue({ ...profile(), profile_status: 'ready' })
+    mocks.savePersonProfile.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { data: { error: { profile_missing_sections: ['contacts'] } } },
+    })
+    const wrapper = await mountedPanel()
+    const street = wrapper.get('[data-panel-anchor="addresses"]').findAll('label')
+      .find(label => label.text().includes('payroll.people.profile.street'))!.get('input')
+    await street.setValue('Zkušební 12')
+    await wrapper.get('[data-test="save-profile"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="profile-missing-sections"]').text())
+      .toContain('payroll.people.profile.ready_check_contact')
+    expect((street.element as HTMLInputElement).value).toBe('Zkušební 12')
+    await wrapper.get('[data-test="save-profile-incomplete"]').trigger('click')
+    await flushPromises()
+    expect(mocks.savePersonProfile).toHaveBeenLastCalledWith(17, expect.objectContaining({
+      profile_status: 'setup',
+      addresses: [expect.objectContaining({ street_line: 'Zkušební 12' })],
+    }))
+  })
+
   it('zobrazuje pouze maskované citlivé hodnoty', async () => {
     const wrapper = await mountedPanel()
 
@@ -303,6 +330,16 @@ describe('PayrollPersonProfilePanel', () => {
     await openPayout(wrapper)
     expect(wrapper.text()).toContain('••••••0005/0100')
     expect(wrapper.get<HTMLInputElement>('[data-test="bank-account-plaintext"]').element.value).toBe('')
+  })
+
+  it('otevře výplatu z přehledu osoby bez založení účtu nebo odkrytí údajů', async () => {
+    const wrapper = await mountedPanel()
+
+    await wrapper.vm.focusPayout()
+    expect(wrapper.get('[data-test="profile-account-value"]').text()).toBe('••••••0005/0100')
+    expect(wrapper.findAll('[data-test="profile-account-value"]')).toHaveLength(1)
+    expect(mocks.revealPersonSensitive).not.toHaveBeenCalled()
+    expect(mocks.savePersonProfile).not.toHaveBeenCalled()
   })
 
   /**
@@ -352,6 +389,27 @@ describe('PayrollPersonProfilePanel', () => {
       .toBe('payroll.people.profile.registration_identity_filled')
   })
 
+  it('odkaz na číslo pojištěnce založí vlastní řádek a nenechá přepsat EČP', async () => {
+    const value = profile()
+    value.identifiers[0]!.identifier_type = 'ecp'
+    mocks.personProfile.mockResolvedValue(value)
+    const wrapper = await mountedPanel()
+
+    await wrapper.vm.focusSection('identifiers', 'identifier.health_insurance_number')
+    await wrapper.vm.focusSection('identifiers', 'identifier.health_insurance_number')
+    const inputs = wrapper.findAll('[data-a1-field="identifier.health_insurance_number"]')
+    expect(inputs).toHaveLength(1)
+    await inputs[0]!.setValue('7505041237')
+
+    mocks.savePersonProfile.mockResolvedValue(profile())
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(mocks.savePersonProfile.mock.calls[0]![1].identifiers).toEqual(expect.arrayContaining([
+      expect.objectContaining({ identifier_type: 'health_insurance_number', value: '7505041237' }),
+      expect.not.objectContaining({ value: '7505041237' }),
+    ]))
+  })
+
   /**
    * UI-10: bez uloženého rodného příjmení se pole jmenuje „Rodné příjmení"
    * (ne „Nové rodné příjmení") a nabídne příjmení; s ním jde, dokud ho
@@ -382,6 +440,66 @@ describe('PayrollPersonProfilePanel', () => {
     await flushPromises()
     expect(mocks.savePersonProfile.mock.calls[0]![1].identity_history[0].birth_surname)
       .toBe('Dvořáková')
+  })
+
+  it('společnému uložení řekne, že na kartě chybí kontakt, a doskočí na upozornění', async () => {
+    mocks.personProfile.mockResolvedValue({ ...profile(), profile_status: 'ready' })
+    mocks.savePersonProfile.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { data: { error: { profile_missing_sections: ['contacts'] } } },
+    })
+    const reasons: Array<string | undefined> = []
+    let registry!: PersonCardSaveRegistry
+    const wrapper = mount({
+      components: { PayrollPersonProfilePanel },
+      setup() {
+        registry = providePersonCardSave({ onStopped: section => reasons.push(section.problem?.()) })
+      },
+      template: '<PayrollPersonProfilePanel :person-id="17" can-write />',
+    }, { global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } } })
+    await flushPromises()
+    const scrolled: Element[] = []
+    // Atrapu z jiného souboru může ve sdíleném vlákně nést přímo HTMLElement a tu na Elementu by zastínila.
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = function scrollIntoView(this: HTMLElement) { scrolled.push(this) }
+    try {
+      await wrapper.get('[data-panel-anchor="addresses"]').findAll('label')
+        .find(label => label.text().includes('payroll.people.profile.street'))!.get('input').setValue('Zkušební 12')
+      expect(await registry.saveAll()).toBe(false)
+      await flushPromises()
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+    }
+
+    expect(reasons).toEqual(['payroll.people.profile.ready_missing:payroll.people.profile.ready_missing_contact'])
+    expect(scrolled).toEqual([wrapper.get('[data-test="profile-missing-sections"]').element])
+  })
+
+  /** Předvyplněné pole vypadalo uložené: štítek hlásil doplněno a Uložit se nenabídlo. */
+  it('návrh rodného příjmení přizná jako neuložený a po přijetí nabídne uložení', async () => {
+    const value = profile()
+    value.identity_history[0]!.birth_surname_masked = null
+    value.identity_history[0]!.registration_missing = ['identity.birth_surname']
+    mocks.personProfile.mockResolvedValue(value)
+    let registry!: PersonCardSaveRegistry
+    const wrapper = mount({
+      components: { PayrollPersonProfilePanel },
+      setup() { registry = providePersonCardSave() },
+      template: '<PayrollPersonProfilePanel :person-id="17" can-write />',
+    }, { global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } } })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="registration-identity-status"]').text())
+      .toBe('payroll.people.profile.registration_identity_missing')
+    expect(wrapper.get('[data-test="identity-birth-surname-prefilled"]').text())
+      .toBe('payroll.people.profile.birth_surname_suggestion_hint')
+    expect(registry.hasChanges.value).toBe(false)
+
+    await wrapper.get('[data-test="identity-birth-surname-accept"]').trigger('click')
+    expect(registry.hasChanges.value).toBe(true)
+    expect(wrapper.find('[data-test="identity-birth-surname-accept"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="registration-identity-status"]').text())
+      .toBe('payroll.people.profile.registration_identity_filled')
   })
 
   it('bez oprávnění na citlivé údaje tlačítko Zobrazit nenabídne', async () => {
@@ -529,6 +647,27 @@ describe('PayrollPersonProfilePanel', () => {
     // Není co rozdělovat, takže se pole nenabízí a místo něj stojí důvod.
     expect(wrapper.find('[data-test="cash-allocation"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('payroll.people.profile.cash_allocation_settlement')
+  })
+
+  it('po změně způsobu výplaty platí nové rozdělení ode dneška, návrat obnoví uložené datum', async () => {
+    const wrapper = await mountedPanel()
+    await openPayout(wrapper)
+    const select = wrapper.findAllComponents({ name: 'SearchableSelect' })
+      .find(component => component.attributes('data-test') === 'payout-method')!
+    const original = select.props('modelValue')
+    const date = () => wrapper.findAllComponents({ name: 'DateInput' })
+      .find(component => component.element.closest('label')?.textContent?.includes('payout_effective_on'))!
+      .props('modelValue')
+    const stored = date()
+    expect(stored).not.toBe(appIsoDate())
+
+    select.vm.$emit('update:modelValue', original === 'cash' ? 'bank' : 'cash')
+    await flushPromises()
+    expect(date()).toBe(appIsoDate())
+
+    select.vm.$emit('update:modelValue', original)
+    await flushPromises()
+    expect(date()).toBe(stored)
   })
 
   /** Účet zápočtu se opisoval ručně; osnovu má nabídnout aplikace. */

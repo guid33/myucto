@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollEmploymentRepository;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
@@ -32,7 +31,7 @@ final class PayrollEmploymentChecklistEvidenceTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         if (!$db instanceof Connection) {
             throw new \RuntimeException('Databázové spojení není dostupné.');
@@ -90,6 +89,41 @@ final class PayrollEmploymentChecklistEvidenceTest extends TestCase
             }
             $this->db->close();
         }
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('taxDeclarations')]
+    public function testTaxDeclarationItemFollowsStatutoryEvidence(
+        ?string $status,
+        string $from,
+        ?string $to,
+        string $expected,
+    ): void {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_employment_checklist_items
+                (supplier_id, employment_id, phase, item_key, status, due_date)
+             VALUES (?, ?, "onboarding", "tax_declaration", "pending", "2026-01-31")',
+        )->execute([$this->supplierId, $this->employmentId]);
+        if ($status !== null) {
+            $pdo->prepare(
+                'INSERT INTO payroll_person_tax_declarations
+                    (supplier_id, employee_id, status, effective_from, effective_to)
+                 VALUES (?, ?, ?, ?, ?)',
+            )->execute([$this->supplierId, $this->employeeId, $status, $from, $to]);
+        }
+
+        self::assertSame($expected, $this->item('tax_declaration')['effective_status']);
+    }
+
+    /** @return iterable<string,array{?string,string,?string,string}> */
+    public static function taxDeclarations(): iterable
+    {
+        yield 'bez záznamu' => [null, '2026-01-01', null, 'pending'];
+        yield 'podepsané' => ['signed', '2026-01-01', null, 'completed'];
+        yield 'nepodepsané je také rozhodnutí' => ['not-signed', '2026-01-01', null, 'completed'];
+        yield 'neověřené' => ['unverified', '2026-01-01', null, 'pending'];
+        yield 'platné jen před nástupem' => ['signed', '2025-01-01', '2025-12-31', 'pending'];
+        yield 'platné až po skončení' => ['signed', '2026-09-01', null, 'pending'];
     }
 
     public function testPreparedHealthDeregistrationIsNotReportedAsDone(): void

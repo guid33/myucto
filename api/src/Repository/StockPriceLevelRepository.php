@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 use PDO;
 
 /**
@@ -18,9 +19,13 @@ final class StockPriceLevelRepository
 {
     private const SELECT =
         'SELECT l.id, l.code, l.name, l.default_discount_pct, l.is_active, l.display_order,
+                l.pos_campaign_name, l.pos_campaign_from, l.pos_campaign_to,
                 (SELECT COUNT(*) FROM clients c WHERE c.supplier_id = l.supplier_id AND c.price_level_id = l.id) AS client_count,
                 (SELECT COUNT(*) FROM stock_price_level_rules r WHERE r.supplier_id = l.supplier_id AND r.price_level_id = l.id) AS rule_count
            FROM stock_price_levels l';
+
+    private const POS_CAMPAIGN_WINDOW = ' AND (l.pos_campaign_from IS NULL OR l.pos_campaign_from <= ?)
+        AND (l.pos_campaign_to IS NULL OR l.pos_campaign_to >= ?)';
 
     /** Pravidla s popiskem cíle shody (název karty, kategorie nebo výrobce). */
     private const RULE_SELECT =
@@ -39,13 +44,14 @@ final class StockPriceLevelRepository
     public function __construct(private readonly Connection $db) {}
 
     /** @return list<array<string,mixed>> */
-    public function listForSupplier(int $supplierId, bool $activeOnly = false): array
+    public function listForSupplier(int $supplierId, bool $activeOnly = false, ?string $posDate = null): array
     {
         $stmt = $this->db->pdo()->prepare(
             self::SELECT . ' WHERE l.supplier_id = ?' . ($activeOnly ? ' AND l.is_active = 1' : '')
+            . ($posDate !== null ? self::POS_CAMPAIGN_WINDOW : '')
             . ' ORDER BY l.display_order ASC, l.name ASC, l.id ASC'
         );
-        $stmt->execute([$supplierId]);
+        $stmt->execute($posDate === null ? [$supplierId] : [$supplierId, $posDate, $posDate]);
         return array_map([self::class, 'cast'], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
     }
 
@@ -65,28 +71,34 @@ final class StockPriceLevelRepository
         return $row === false ? null : self::cast($row);
     }
 
-    /** @param array{code:string, name:string, default_discount_pct:string, is_active:bool, display_order:int} $data */
+    /** @param array{code:string, name:string, default_discount_pct:string, is_active:bool, display_order:int,
+     *              pos_campaign_name?:?string, pos_campaign_from?:?string, pos_campaign_to?:?string} $data */
     public function insert(int $supplierId, array $data): int
     {
         $this->db->pdo()->prepare(
-            'INSERT INTO stock_price_levels (supplier_id, code, name, default_discount_pct, is_active, display_order)
-             VALUES (?, ?, ?, ?, ?, ?)'
+            'INSERT INTO stock_price_levels (supplier_id, code, name, default_discount_pct, is_active, display_order,
+                pos_campaign_name, pos_campaign_from, pos_campaign_to)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
         )->execute([
             $supplierId, $data['code'], $data['name'], $data['default_discount_pct'],
             (int) $data['is_active'], (int) $data['display_order'],
+            $data['pos_campaign_name'] ?? null, $data['pos_campaign_from'] ?? null, $data['pos_campaign_to'] ?? null,
         ]);
         return (int) $this->db->pdo()->lastInsertId();
     }
 
-    /** @param array{code:string, name:string, default_discount_pct:string, is_active:bool, display_order:int} $data */
+    /** @param array{code:string, name:string, default_discount_pct:string, is_active:bool, display_order:int,
+     *              pos_campaign_name:?string, pos_campaign_from:?string, pos_campaign_to:?string} $data */
     public function update(int $supplierId, int $id, array $data): void
     {
         $this->db->pdo()->prepare(
-            'UPDATE stock_price_levels SET code = ?, name = ?, default_discount_pct = ?, is_active = ?, display_order = ?
+            'UPDATE stock_price_levels SET code = ?, name = ?, default_discount_pct = ?, is_active = ?, display_order = ?,
+                pos_campaign_name = ?, pos_campaign_from = ?, pos_campaign_to = ?
               WHERE supplier_id = ? AND id = ?'
         )->execute([
             $data['code'], $data['name'], $data['default_discount_pct'], (int) $data['is_active'],
-            (int) $data['display_order'], $supplierId, $id,
+            (int) $data['display_order'], $data['pos_campaign_name'], $data['pos_campaign_from'], $data['pos_campaign_to'],
+            $supplierId, $id,
         ]);
     }
 
@@ -145,16 +157,22 @@ final class StockPriceLevelRepository
      *
      * @return array{id:int, code:string, name:string, default_discount_pct:string}|null
      */
-    public function activeLevel(int $supplierId, int $levelId): ?array
+    public function activeLevel(int $supplierId, int $levelId, ?string $posDate = null): ?array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT l.id, l.code, l.name, l.default_discount_pct
+            'SELECT l.id, l.code, l.name, l.default_discount_pct, l.pos_campaign_name, l.pos_campaign_to
                FROM stock_price_levels l
                JOIN supplier s ON s.id = l.supplier_id AND s.stock_enabled = 1
               WHERE l.supplier_id = ? AND l.id = ? AND l.is_active = 1'
+            . ($posDate !== null ? self::POS_CAMPAIGN_WINDOW : '')
         );
-        $stmt->execute([$supplierId, $levelId]);
-        return self::pricingLevel($stmt->fetch(PDO::FETCH_ASSOC));
+        $stmt->execute($posDate === null ? [$supplierId, $levelId] : [$supplierId, $levelId, $posDate, $posDate]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        $level = self::pricingLevel($row);
+        if ($level === null || $posDate === null) {
+            return $level;
+        }
+        return $level + ['pos_campaign_name' => $row['pos_campaign_name'], 'pos_campaign_to' => $row['pos_campaign_to']];
     }
 
     /**
@@ -307,6 +325,9 @@ final class StockPriceLevelRepository
             'display_order'        => (int) $r['display_order'],
             'client_count'         => (int) $r['client_count'],
             'rule_count'           => (int) $r['rule_count'],
+            'pos_campaign_name'    => $r['pos_campaign_name'],
+            'pos_campaign_from'    => $r['pos_campaign_from'],
+            'pos_campaign_to'      => $r['pos_campaign_to'],
         ];
     }
 
@@ -323,7 +344,7 @@ final class StockPriceLevelRepository
             'rule_type'      => (string) $r['rule_type'],
             // discount_pct, fixed_price zůstávají string (money-safe).
             'discount_pct'   => $r['discount_pct'],
-            'fixed_price'    => $r['fixed_price'],
+            'fixed_price'    => UnitPricePrecision::toDecimalString($r['fixed_price']),
             'currency_code'  => $r['currency_code'] !== null ? strtoupper((string) $r['currency_code']) : null,
             'priority'       => (int) $r['priority'],
         ];

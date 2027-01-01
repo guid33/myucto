@@ -127,6 +127,80 @@ final class PriceListItemListPaginationTest extends TestCase
         );
     }
 
+    public function testExactCodeFiltersBeforeCurrencyResolutionAndPagination(): void
+    {
+        $baseRequest = (new ServerRequestFactory())
+            ->createServerRequest('GET', '/api/price-list-items')
+            ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
+            ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => 1, 'role' => 'admin']);
+
+        $response = $this->action->list($baseRequest->withQueryParams([
+            'code' => ' ' . $this->prefix . '-B-SPECIAL ',
+            'q' => $this->prefix,
+            'currency' => $this->currencyCode,
+            'per_page' => '1',
+        ]), new Psr7Response());
+        $payload = json_decode((string) $response->getBody(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(1, $payload['meta']['total']);
+        self::assertSame([end($this->createdItemIds)], array_column($payload['data'], 'id'));
+        self::assertArrayHasKey('resolved_price', $payload['data'][0]);
+
+        foreach ([
+            ['code' => $this->prefix . '-A-01'],
+            ['code' => $this->prefix . '-A-%', 'currency' => $this->currencyCode],
+            ['code' => $this->prefix . '-B-SPECIAL', 'prices_include_vat' => '0'],
+        ] as $query) {
+            $response = $this->action->list($baseRequest->withQueryParams($query), new Psr7Response());
+            $payload = json_decode((string) $response->getBody(), true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame(200, $response->getStatusCode());
+            self::assertSame([], $payload['data']);
+            self::assertSame(0, $payload['meta']['total']);
+        }
+
+        foreach ([' ', str_repeat('X', 51), [$this->prefix]] as $invalid) {
+            $response = $this->action->list($baseRequest->withQueryParams(['code' => $invalid]), new Psr7Response());
+            self::assertSame(400, $response->getStatusCode());
+        }
+    }
+
+    public function testPosPriceListCategoryAndFavoritesUseBoundedCurrencyResolution(): void
+    {
+        $baseRequest = (new ServerRequestFactory())->createServerRequest('GET', '/api/price-list-items/pos-picker')
+            ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
+            ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => 1, 'role' => 'admin']);
+        $id = end($this->createdItemIds);
+        $category = $this->prefix . ' Drinks';
+        $this->db->pdo()->prepare('UPDATE price_list_items SET pos_category = ? WHERE id = ?')
+            ->execute([$category, $id]);
+
+        $all = $this->action->posPicker($baseRequest->withQueryParams(['q' => $this->prefix]), new Psr7Response());
+        $allRows = json_decode((string) $all->getBody(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(200, $all->getStatusCode());
+        self::assertCount(48, $allRows['data']);
+        self::assertNotContains($id, array_column($allRows['data'], 'id'));
+
+        $categories = $this->action->posCategories($baseRequest, new Psr7Response());
+        $categoryRows = json_decode((string) $categories->getBody(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertContains(['id' => $category, 'name' => $category], $categoryRows);
+        foreach ([
+            ['category' => $category],
+            ['ids' => (string) $id],
+            ['ids' => (string) $id, 'q' => 'B-SPECIAL'],
+        ] as $query) {
+            $response = $this->action->posPicker($baseRequest->withQueryParams($query), new Psr7Response());
+            $rows = json_decode((string) $response->getBody(), true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame(200, $response->getStatusCode());
+            self::assertSame([$id], array_column($rows['data'], 'id'));
+            self::assertSame($category, $rows['data'][0]['pos_category']);
+            self::assertArrayHasKey('resolved_price', $rows['data'][0]);
+        }
+        foreach (['0', [], implode(',', range(1, 49))] as $invalid) {
+            $response = $this->action->posPicker($baseRequest->withQueryParams(['ids' => $invalid]), new Psr7Response());
+            self::assertSame(400, $response->getStatusCode());
+        }
+    }
+
     private function seedItems(): void
     {
         $pdo = $this->db->pdo();

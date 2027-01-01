@@ -28,14 +28,14 @@ final class NonprofitTaxSavingsService
     }
 
     public function previewUse(int $supplier,int $source,array $input):array
-    {return$this->transaction($supplier,fn()=>$this->usePlan($supplier,$source,$input));}
+    {return$this->transaction($supplier,fn()=>$this->usePlan($supplier,$source,$input,lockConstants:false));}
 
     public function confirmUse(int $supplier,int $source,array $input,string $previewHash,string $expectedHeadHash,string $key,int $actor):array
     {
         return$this->transaction($supplier,function()use($supplier,$source,$input,$previewHash,$expectedHeadHash,$key,$actor):array{
             $request=['operation'=>'use','source_id'=>$source,'input'=>$input,'preview_hash'=>$previewHash,'expected_head_hash'=>$expectedHeadHash];
             if($retry=$this->retry($supplier,$request,$key,$actor))return$retry;
-            $plan=$this->usePlan($supplier,$source,$input);$this->assertPreview($plan,$previewHash,$expectedHeadHash);
+            $plan=$this->usePlan($supplier,$source,$input,lockConstants:true);$this->assertPreview($plan,$previewHash,$expectedHeadHash);
             return$this->append($supplier,$request,$key,$actor,$plan['period_id'],$plan['cost_line_id'],$plan['amount_cents'],null,$plan['proof']);
         });
     }
@@ -76,19 +76,20 @@ final class NonprofitTaxSavingsService
         });
     }
 
-    private function usePlan(int $supplier,int $id,array $input):array
+    private function usePlan(int $supplier,int $id,array $input,bool $lockConstants):array
     {
-        if(array_diff(array_keys($input),['cost_line_id','amount_cents','purpose','evidence'])!==[]||!is_int($input['cost_line_id']??null)||$input['cost_line_id']<=0||!is_string($input['amount_cents']??null)||preg_match('/^[1-9][0-9]{0,15}$/D',$input['amount_cents'])!==1)$this->invalid();
-        $evidence=NonprofitTaxRules::evidence($input['evidence']??null);$ledger=new NonprofitTaxSavingsLedger($this->db);$source=$ledger->source($supplier,$id);$events=$ledger->events($supplier,$id);if($ledger->isVoid($events))$this->invalid();$this->assertSourceCurrent($supplier,$source);
+        if(array_diff(array_keys($input),['cost_line_id','amount_cents','purpose','evidence','nonbusiness_confirmed','nonbusiness_reason'])!==[]||!is_int($input['cost_line_id']??null)||$input['cost_line_id']<=0||!is_string($input['amount_cents']??null)||preg_match('/^[1-9][0-9]{0,15}$/D',$input['amount_cents'])!==1)$this->invalid();
+        $evidence=NonprofitTaxRules::evidence($input['evidence']??null);$ledger=new NonprofitTaxSavingsLedger($this->db);$source=$ledger->source($supplier,$id);$events=$ledger->events($supplier,$id);if($ledger->isVoid($events))$this->invalid();$this->assertSourceCurrent($supplier,$source,$lockConstants);
         $period=$ledger->nextPeriod($supplier,$source);$this->openPeriod($supplier,$period['id']);$native=(new NativeCostCoverage($this->db))->financingCost($supplier,$input['cost_line_id']);
         if(!$native['eligible']||(int)$native['ledger']['entry']['period_id']!==$period['id'])$this->invalid();
         $assessment=$this->assessmentSource()->currentView($supplier,(int)$period['id']);
         [$row,$legal,$purposes]=$this->qualification($source,$assessment,$input['cost_line_id']);$purpose=$input['purpose']??null;
         if($row===null||!in_array($purpose,$purposes,true))$this->invalid();
+        $confirmation=NonprofitTaxSavingsLedger::activityConfirmation($row['activity'],$input);
         $capacity=(new CostCoverage($this->db))->capacity($supplier,$input['cost_line_id']);$remaining=bcsub($source['saving_cents'],$this->used($events),0);
         if(bccomp($input['amount_cents'],$remaining,0)>0||bccomp($input['amount_cents'],(string)$capacity['available_cents'],0)>0)throw new TaxReturnException('nonprofit_tax_saving_capacity_exceeded','Použití překračuje skutečnou daňovou úsporu nebo volnou část způsobilého nákladu.',422);
         $plan=['operation'=>'use','source_id'=>$id,'source_hash'=>$source['record_hash'],'head_hash'=>$ledger->head($source,$events),'period_id'=>$period['id'],'cost_line_id'=>$input['cost_line_id'],'amount_cents'=>$input['amount_cents'],
-            'proof'=>['cost_native'=>$native,'assessment'=>['id'=>$assessment['id'],'input_hash'=>$assessment['input_hash'],'request_hash'=>$assessment['request_hash'],'row'=>$row],'legal_profile'=>$legal,'purpose'=>$purpose,'evidence'=>$evidence,'cost_capacity_hash'=>NonprofitTaxRules::hash($capacity),'cost_capacity'=>$capacity]];
+            'proof'=>['cost_native'=>$native,'assessment'=>['id'=>$assessment['id'],'input_hash'=>$assessment['input_hash'],'request_hash'=>$assessment['request_hash'],'row'=>$row],'legal_profile'=>$legal,'purpose'=>$purpose,'evidence'=>$evidence,'cost_capacity_hash'=>NonprofitTaxRules::hash($capacity),'cost_capacity'=>$capacity]+($confirmation===null?[]:['nonbusiness_activity'=>$confirmation])];
         return$plan+['preview_hash'=>NonprofitTaxRules::hash($plan)];
     }
 
@@ -99,7 +100,7 @@ final class NonprofitTaxSavingsService
     private function qualification(array $source,array $assessment,int $line):array
     {
         $row=array_column($assessment['result']['rows'],null,'line_id')[$line]??null;$legal=$assessment['snapshot']['legal_profile']??null;$purposes=[];
-        if($row===null||$row['kind']!=='expense'||$row['amount_cents']<=0||$row['activity']!=='main'||($row['decision']['title']??null)!=='nonbusiness_cost'||$legal===null||$legal['profile']['entity_type']!==$source['basis']['legal_profile']['profile']['entity_type']||$legal['profile']['kind']!==$source['basis']['legal_profile']['profile']['kind'])return[null,$legal,[]];
+        if($row===null||$row['kind']!=='expense'||$row['amount_cents']<=0||!in_array($row['activity']??null,['main','economic'],true)||($row['decision']['title']??null)!=='nonbusiness_cost'||$legal===null||$legal['profile']['entity_type']!==$source['basis']['legal_profile']['profile']['entity_type']||$legal['profile']['kind']!==$source['basis']['legal_profile']['profile']['kind'])return[null,$legal,[]];
         if($source['basis']['legal_profile']['profile']['reduction_band']==='university_research'){
             $purpose=$row['decision']['facts']['saving_qualified_purpose']??null;if(in_array($purpose,['education','science','research','development','art'],true))$purposes=[$purpose];
         }else $purposes=['nonbusiness'];
@@ -108,27 +109,37 @@ final class NonprofitTaxSavingsService
 
     private function selectors(int $supplier,array $source,bool $void):array
     {
-        $out=['next_period'=>null,'eligibility'=>['ready'=>false,'code'=>null,'message'=>null],'eligible_costs'=>[],'cost_findings'=>[]];
+        $out=['next_period'=>null,'next_period_missing_from'=>null,'eligibility'=>['ready'=>false,'code'=>null,'message'=>null],'eligible_costs'=>[],'cost_findings'=>[]];
         if($void){$out['eligibility']['code']='nonprofit_tax_saving_source_void';return$out;}
         try{
-            $this->assertSourceCurrent($supplier,$source);
-            $period=(new NonprofitTaxSavingsLedger($this->db))->nextPeriod($supplier,$source);$out['next_period']=$period;$this->openPeriod($supplier,$period['id']);
+            $ledger=new NonprofitTaxSavingsLedger($this->db);
+            if(!$ledger->hasNextPeriod($supplier,$source))$out['next_period_missing_from']=NonprofitTaxSavingsLedger::nextPeriodStart($source);
+            $this->assertSourceCurrent($supplier,$source,lockConstants:false);
+            $period=$ledger->nextPeriod($supplier,$source);$out['next_period']=$period;$this->openPeriod($supplier,$period['id']);
             $assessment=$this->assessmentSource()->currentView($supplier,(int)$period['id']);
             foreach($assessment['result']['rows']as$cost){
                 if($cost['kind']!=='expense'||$cost['amount_cents']<=0)continue;[$row,$legal,$purposes]=$this->qualification($source,$assessment,(int)$cost['line_id']);if($row===null||$purposes===[])continue;
                 try{$capacity=(new CostCoverage($this->db))->capacity($supplier,(int)$row['line_id']);
-                    if(bccomp((string)$capacity['available_cents'],'0',0)>0)$out['eligible_costs'][]=['cost_line_id'=>(int)$row['line_id'],'period_id'=>$period['id'],'date'=>$row['date'],'account_code'=>$row['account_code'],'amount_cents'=>(string)$row['amount_cents'],'available_cents'=>(string)$capacity['available_cents'],'allowed_purposes'=>$purposes,'assessment_id'=>$assessment['id'],'description'=>$row['decision']['evidence'],'document_ref'=>is_int($row['origin']['id']??null)?$row['origin']['type'].':'.$row['origin']['id']:null];
+                    if(bccomp((string)$capacity['available_cents'],'0',0)>0)$out['eligible_costs'][]=['cost_line_id'=>(int)$row['line_id'],'period_id'=>$period['id'],'date'=>$row['date'],'account_code'=>$row['account_code'],'amount_cents'=>(string)$row['amount_cents'],'available_cents'=>(string)$capacity['available_cents'],'allowed_purposes'=>$purposes,'requires_nonbusiness_confirmation'=>$row['activity']!=='main','assessment_id'=>$assessment['id'],'description'=>$row['decision']['evidence'],'document_ref'=>is_int($row['origin']['id']??null)?$row['origin']['type'].':'.$row['origin']['id']:null];
                 }catch(\MyInvoice\Service\Accounting\PostingException $e){$out['cost_findings'][]=['cost_line_id'=>(int)$row['line_id'],'code'=>$e->errorCode,'message'=>$e->getMessage()];}
             }
             $out['eligibility']['ready']=true;return$out;
-        }catch(TaxReturnException|NonprofitTaxAssessmentException $e){$out['eligibility']=['ready'=>false,'code'=>$e->errorCode,'message'=>$e->getMessage()];return$out;}
+        }catch(TaxReturnException|NonprofitTaxAssessmentException $e){
+            $out['eligibility']=['ready'=>false,'code'=>$e->errorCode,'message'=>$e->getMessage()];
+            // Podklady k opravě může mít období vzniku úspory (ověřuje se dřív) i období jejího použití.
+            if($e->errorCode==='nonprofit_dppo_sources_incomplete'){
+                $period=$out['next_period']??$source['basis']['period'];
+                $out['eligibility']['sources_period']=['id'=>(int)$period['id'],'starts_on'=>$period['starts_on'],'ends_on'=>$period['ends_on']];
+            }
+            return$out;
+        }
     }
 
-    private function assertSourceCurrent(int $supplier,array $source):void
+    private function assertSourceCurrent(int $supplier,array $source,bool $lockConstants):void
     {
         $snapshot=(new TaxReturnRepository($this->db))->snapshot($supplier,$source['snapshot_id']);
         if($snapshot===null)$this->invalid();
-        (new NonprofitDppoFilingGate($this->db))->submission($supplier,['form_code'=>'dppdp9','xml_content'=>$snapshot['xml_content']],true);
+        (new NonprofitDppoFilingGate($this->db))->submission($supplier,['form_code'=>'dppdp9','xml_content'=>$snapshot['xml_content']],true,filing:false,lockConstants:$lockConstants);
     }
 
     private function reversePlan(int $supplier,int $id,int $event,string $reason):array

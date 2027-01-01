@@ -5,7 +5,9 @@ import type { PurchaseInvoiceSubmission } from '@/api/purchaseInvoiceSubmissions
 const m = vi.hoisted(() => ({
   list: vi.fn(), dimensions: vi.fn(), remove: vi.fn(), resubmit: vi.fn(), upload: vi.fn(),
   success: vi.fn(), error: vi.fn(), canWrite: true,
-  supplier: { currentSupplierId: 1 },
+  supplier: { currentSupplierId: 1, currentSupplier: { accounting_mode: 'double_entry', accounting_enabled: true } },
+  license: null as { state: string; commercial_features: boolean } | null,
+  manageCloud: false,
   viewport: { wide: true },
 }))
 vi.mock('@/api/purchaseInvoiceSubmissions', () => ({
@@ -19,10 +21,17 @@ vi.mock('@/stores/supplier', async () => {
   m.supplier = reactive(m.supplier)
   return { useSupplierStore: () => m.supplier }
 })
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canWrite: () => m.canWrite, canRead: () => false }) }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({
+  license: m.license, isClientRole: true,
+  canWrite: (key: string) => key === 'documents.cloud_settings' ? m.manageCloud : m.canWrite,
+  canRead: () => false,
+}) }))
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ success: m.success, error: m.error, warning: vi.fn() }) }))
 vi.mock('@/api/errors', () => ({ apiErrorMessage: (e: Error) => e.message }))
-vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('vue-i18n', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-i18n')>(),
+  useI18n: () => ({ t: (key: string) => key }),
+}))
 vi.mock('@vueuse/core', async () => {
   const { computed, reactive } = await import('vue')
   m.viewport = reactive(m.viewport)
@@ -42,7 +51,7 @@ function submission(id: number, status: PurchaseInvoiceSubmission['status'] = 's
 async function mountPage(items: PurchaseInvoiceSubmission[]) {
   m.list.mockResolvedValueOnce({ items })
   const wrapper = shallowMount(PurchaseInvoiceSubmissions, {
-    global: { stubs: { SubmissionPreview: false, Modal: { template: '<div role="dialog"><slot /></div>' } } },
+    global: { stubs: { SubmissionPreview: false, PdfFrame: false, Modal: { template: '<div role="dialog"><slot /></div>' } } },
   })
   await flushPromises()
   return wrapper
@@ -52,10 +61,40 @@ describe('Předání dokladů: smazání a odmítnutí', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     m.canWrite = true
+    m.manageCloud = false
+    m.license = null
+    m.supplier.currentSupplier = { accounting_mode: 'double_entry', accounting_enabled: true }
     m.viewport.wide = true
     m.supplier.currentSupplierId = 1
     m.dimensions.mockResolvedValue([])
     vi.stubGlobal('confirm', vi.fn(() => true))
+  })
+
+  it('ukáže stejný Sdílený disk jen oprávněnému klientovi a zachová rozpracované předání', async () => {
+    m.license = { state: 'active', commercial_features: true }
+    m.manageCloud = true
+    const wrapper = await mountPage([])
+    const file = new File(['%PDF'], 'rozpracovany.pdf', { type: 'application/pdf' })
+    await wrapper.get('[data-test="portal-dropzone"]').trigger('drop', { dataTransfer: { files: [file] } })
+    await wrapper.get('[data-portal-inbox-tab="documents"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(wrapper.get('[data-portal-inbox-tab="cloud"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('cloud-inbox-settings-stub').attributes('portal')).toBe('true')
+    expect(wrapper.get('#portal-inbox-panel-documents').attributes('style')).toContain('display: none')
+    await wrapper.get('[data-portal-inbox-tab="documents"]').trigger('click')
+    expect(wrapper.get('[data-test="portal-selected-files"]').text()).toBe('rozpracovany.pdf')
+
+    await wrapper.get('[data-portal-inbox-tab="cloud"]').trigger('click')
+    m.supplier.currentSupplier.accounting_mode = 'tax_evidence'
+    await flushPromises()
+    expect(wrapper.find('[data-portal-inbox-tab="cloud"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="portal-dropzone"]').isVisible()).toBe(true)
+  })
+
+  it('samotné právo předávat doklady záložku Sdílený disk neotevře', async () => {
+    m.license = { state: 'active', commercial_features: true }
+    const wrapper = await mountPage([])
+    expect(wrapper.find('[data-portal-inbox-tab="cloud"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="portal-dropzone"]').isVisible()).toBe(true)
   })
 
   it('na velké obrazovce otevře PDF v pravém panelu a výběrem obrázku přepne obsah', async () => {
@@ -85,6 +124,51 @@ describe('Předání dokladů: smazání a odmítnutí', () => {
     await submit.trigger('click')
     await flushPromises()
     expect(m.upload).toHaveBeenCalledWith([pdf], '', null, {})
+  })
+
+  it('přetažená fotka projde ořezem dokladu a do výběru jde výřez', async () => {
+    m.list.mockResolvedValue({ items: [] })
+    const wrapper = await mountPage([])
+    const photo = new File(['jpg'], 'sken.jpg', { type: 'image/jpeg' })
+    const pdf = new File(['%PDF'], 'faktura.pdf', { type: 'application/pdf' })
+    await wrapper.get('[data-test="portal-dropzone"]').trigger('drop', { dataTransfer: { files: [pdf, photo] } })
+    await flushPromises()
+    const dialog = wrapper.findComponent({ name: 'PhotoCropDialog' })
+    expect(dialog.exists()).toBe(true)
+    expect(wrapper.find('[data-test="portal-selected-files"]').exists()).toBe(false)
+    const cropped = new File(['crop'], 'sken.jpg', { type: 'image/jpeg' })
+    dialog.vm.$emit('done', cropped)
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'PhotoCropDialog' }).exists()).toBe(false)
+    expect(wrapper.findAll('[data-test="portal-selected-files"] li').map(li => li.text())).toEqual(['faktura.pdf', 'sken.jpg'])
+  })
+
+  it('další výběr a fotka soubory přidají k vybraným, odebraný soubor se neodešle', async () => {
+    m.upload.mockResolvedValueOnce({ created: 2, duplicates: 0, errors: [] })
+    m.list.mockResolvedValue({ items: [] })
+    const wrapper = await mountPage([])
+    const first = new File(['%PDF'], 'faktura-1.pdf', { type: 'application/pdf' })
+    const second = new File(['%PDF-2'], 'faktura-2.pdf', { type: 'application/pdf' })
+    const photo = new File(['jpg'], 'foto-20261106-170000.jpg', { type: 'image/jpeg' })
+
+    // Celá plocha pro přetažení je zároveň klikací výběr souborů (jako v AI importu).
+    const dropzone = wrapper.get('[data-test="portal-dropzone"]')
+    expect(dropzone.element.tagName).toBe('LABEL')
+    expect(dropzone.find('input[type="file"][multiple]').exists()).toBe(true)
+    const input = wrapper.get('input[type="file"][multiple]')
+    for (const file of [first, second]) {
+      Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+      await input.trigger('change')
+    }
+    wrapper.findComponent({ name: 'CapturePhotoButton' }).vm.$emit('captured', photo)
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="portal-selected-files"] li').map(li => li.text()))
+      .toEqual(['faktura-1.pdf', 'faktura-2.pdf', 'foto-20261106-170000.jpg'])
+
+    await wrapper.findAll('[data-test="portal-remove-file"]')[1]!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === 'purchase_submissions.submit_action')!.trigger('click')
+    await flushPromises()
+    expect(m.upload.mock.calls[0]![0]).toEqual([first, photo])
   })
 
   it('na úzkém displeji otevře náhled v dialogu a při změně firmy ho zavře', async () => {

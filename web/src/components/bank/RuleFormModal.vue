@@ -16,6 +16,8 @@ const props = defineProps<{
   rule?: BankPostingRule | null
   /** Prefill payload pro create (learned hint / z transakce). */
   prefill?: Partial<BankPostingRulePayload>
+  /** Původ nového pravidla pro auditní log (doporučení, průvodce, asistent). */
+  origin?: 'recommendation' | 'wizard' | 'assistant' | 'manual'
   /** Základ částky pro helper „± %" (z transakce). */
   baseAmount?: number
   /**
@@ -50,6 +52,8 @@ function emptyPayload(): BankPostingRulePayload {
     applies_currency: 'CZK', counterparty_prefix: null,
     debit_account_code: '', credit_account_code: '',
     description: null, mode: 'suggest',
+    bank_account_id: null, dimensions: {}, other_item_id: null,
+    skip_document_matching: false, card_payment: null,
   }
 }
 
@@ -69,6 +73,9 @@ function toPayload(r: BankPostingRule): BankPostingRulePayload {
     applies_currency: r.applies_currency, counterparty_prefix: r.counterparty_prefix,
     debit_account_code: r.debit_account_code, credit_account_code: r.credit_account_code,
     description: r.description, mode: r.mode,
+    bank_account_id: r.bank_account_id ?? null, dimensions: { ...(r.dimensions ?? {}) },
+    other_item_id: r.other_item_id ?? null,
+    skip_document_matching: !!r.skip_document_matching, card_payment: r.card_payment ?? null,
   }
 }
 
@@ -165,7 +172,7 @@ async function save() {
         emit('saved', res.rule, res)
         return
       }
-      const res = await bankPostingApi.createRule({ ...payload, backfill_suggestions: backfill.value })
+      const res = await bankPostingApi.createRule({ ...payload, backfill_suggestions: backfill.value, ...(props.origin ? { origin: props.origin } : {}) })
       const msg = res.backfilled && res.backfilled > 0
         ? t('bank.posting.rule_created_backfilled', { count: res.backfilled })
         : t('common.saved')
@@ -182,7 +189,7 @@ async function save() {
 
 <template>
   <div class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-    <div class="bg-surface rounded-xl shadow-lg max-w-md w-full max-h-[85vh] overflow-y-auto p-5">
+    <div class="bg-surface rounded-xl shadow-lg max-w-2xl w-full max-h-[85vh] overflow-y-auto p-5">
       <h3 class="text-lg font-semibold mb-3">
         {{ isEdit ? t('bank.posting.rule_edit_title') : t('bank.posting.rule_create_title') }}
       </h3>
@@ -190,7 +197,7 @@ async function save() {
       <RuleForm ref="formRef" :model-value="payload" @update:model-value="Object.assign(payload, $event)" :accounts="accounts"
         :mode="isEdit ? 'edit' : 'create'" :base-amount="baseAmount" :show-dry-run="true"
         :from-transaction="fromTransaction" :initial-mode="rule?.mode"
-        :promotion-candidate="rule?.promotion_candidate ?? false" />
+        :promotion-candidate="rule?.promotion_candidate ?? false" :show-scope="true" :other-item-target="true" />
 
       <label v-if="fromTransaction && applicableCount > 0" data-test="apply-matching"
         class="flex items-center gap-2 mt-3 text-sm text-neutral-700 cursor-pointer">

@@ -205,7 +205,7 @@ final class PayrollSurchargeEvidence
                         'message' => sprintf(
                             'Za práci ve svátek %s se podle § 115 odst. 1 poskytuje náhradní volno '
                             . 'nejpozději do konce %d. kalendářního měsíce po svátku. Modul jeho '
-                            . 'poskytnutí k tomuto dni neeviduje — ověřte ho ručně.',
+                            . 'poskytnutí k tomuto dni neeviduje; ověřte ho ručně.',
                             $segment->localDate,
                             $ruleset->compensatoryTimeOffMonths($kind),
                         ),
@@ -520,6 +520,34 @@ final class PayrollSurchargeEvidence
         }
 
         return $factors;
+    }
+
+    /**
+     * Čisté minuty práce přesčas, jejichž místní začátek padá do měsíce.
+     *
+     * Na rozdíl od {@see collect()} nezávisí na způsobu odměnění: dosažená mzda
+     * (§ 114 odst. 1 ZP) náleží za každou odpracovanou hodinu přesčasu, i když
+     * se místo příplatku poskytuje náhradní volno.
+     *
+     * @param list<array<string,mixed>> $entries řádky `payroll_time_entries`
+     */
+    public function overtimeMinutes(array $entries, string $periodStart): int
+    {
+        $period = substr($this->assertDate($periodStart, 'periodStart'), 0, 7);
+        $minutes = 0;
+        foreach ($entries as $entry) {
+            if ($this->text($entry, 'status', 'draft') === 'superseded'
+                || $this->text($entry, 'category', '') !== PayrollSurchargeKind::Overtime->timeEntryCategory()
+            ) {
+                continue;
+            }
+            [$localStart, , $netMinutes] = $this->localBounds($entry);
+            if ($localStart->format('Y-m') === $period) {
+                $minutes += $netMinutes;
+            }
+        }
+
+        return $minutes;
     }
 
     /**

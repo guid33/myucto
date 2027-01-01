@@ -21,6 +21,7 @@ final class StockReportService
         private readonly StockLevelRepository $levels,
         private readonly StockLedgerReader $ledger,
         private readonly \MyInvoice\Repository\StockValuationSnapshotRepository $snapshots,
+        private readonly StockValuationCategory $categories,
     ) {}
 
     /** Volitelné sloupce sestavy Stav zásob; bez parametru `columns` jsou vidět první dva. */
@@ -47,11 +48,14 @@ final class StockReportService
         if (!empty($q['item_type'])) {
             $filters['item_type'] = (string) $q['item_type'];
         }
-        if (!empty($q['below_min'])) {
+        if (filter_var($q['below_min'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
             $filters['below_min'] = true;
         }
+        if (filter_var($q['hide_empty'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            $filters['hide_empty'] = true;
+        }
         if (array_key_exists('active', $q) && $q['active'] !== '') {
-            $filters['active'] = (bool) (int) $q['active'];
+            $filters['active'] = filter_var($q['active'], FILTER_VALIDATE_BOOLEAN);
         }
         if (!empty($q['q'])) {
             $filters['q'] = (string) $q['q'];
@@ -103,6 +107,9 @@ final class StockReportService
         if (!empty($filters['below_min'])) {
             $levelFilters['below_min'] = true;
         }
+        if (!empty($filters['hide_empty'])) {
+            $levelFilters['hide_empty'] = true;
+        }
         if (array_key_exists('active', $filters) && $filters['active'] !== null && $filters['active'] !== '') {
             $levelFilters['active'] = $filters['active'];
         }
@@ -129,7 +136,7 @@ final class StockReportService
                 'value_total' => StockValuation::cToDecimal($totalValueC),
                 'count'       => count($rows),
             ],
-        ];
+        ] + StockValuationMethod::field(StockValuationMethod::forSupplier($this->db->pdo(), $supplierId, date('Y-m-d')));
         if ($custom) {
             $out['columns'] = $attribute !== null ? [...$columns, 'attribute'] : $columns;
             $out['attribute'] = $attribute;
@@ -156,11 +163,11 @@ final class StockReportService
     }
 
     /**
-     * Ocenění zásob k historickému datu — replay average-cost sekvence každé
-     * dvojice (sklad, karta) od nuly do `$date` (§3.2 stejný algoritmus jako
+     * Ocenění zásob k historickému datu — replay skladové knihy každé dvojice
+     * (sklad, karta) do `$date` (§3.2 stejný algoritmus jako
      * {@see StockRecomputeService::replay()}, ale READ-ONLY — nic se nezapisuje).
      *
-     * @param array<string,mixed> $filters {warehouse_id?:int}
+     * @param array{warehouse_id?:int,category_id?:int} $filters
      * @return array<string,mixed>
      */
     public function valuation(int $supplierId, string $date, array $filters): array
@@ -177,12 +184,15 @@ final class StockReportService
         }
         try {
             $warehouseId = !empty($filters['warehouse_id']) ? (int) $filters['warehouse_id'] : null;
+            $categoryId = $filters['category_id'] ?? null;
+            $category = $this->categories->resolve($supplierId, $categoryId);
+            $method = StockValuationMethod::forSupplier($pdo, $supplierId, $date);
             $this->snapshots->versions($supplierId, $warehouseId !== null ? [$warehouseId] : null);
             $itemsMeta = $this->itemsMetaMap($supplierId);
             $warehouses = $this->warehouseMetaMap($supplierId);
             $out = [];
             $totalValueC = 0;
-            foreach ($this->ledger->pairs($supplierId, $date, $warehouseId) as $pair) {
+            foreach ($this->ledger->pairs($supplierId, $date, $warehouseId, $categoryId) as $pair) {
                 $whId = (int) $pair['warehouse_id'];
                 $itemId = (int) $pair['stock_item_id'];
                 $snapshot = $this->snapshots->latest($supplierId, $whId, $itemId, $date);
@@ -212,9 +222,13 @@ final class StockReportService
             if ($ownTransaction) {
                 $pdo->commit();
             }
-            return ['date' => $date, 'items' => $out, 'totals' => [
+            $result = ['date' => $date, 'items' => $out, 'totals' => [
                 'value_total' => StockValuation::cToDecimal($totalValueC), 'count' => count($out),
-            ]];
+            ]] + StockValuationMethod::field($method);
+            if ($category !== null) {
+                $result['category'] = $category;
+            }
+            return $result;
         } catch (\Throwable $e) {
             if ($ownTransaction && $pdo->inTransaction()) {
                 $pdo->rollBack();

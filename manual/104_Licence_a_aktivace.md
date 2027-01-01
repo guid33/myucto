@@ -34,10 +34,13 @@ Kapitolu otevřete, když:
 ## 104.2 Než začnete
 
 - **Role.** Správu licence (stránku **Zakoupení**) vidí a ovládá jen
-  administrátor. Běžný uživatel stránku otevře, ale operace nejsou dostupné.
+  **Superadmin instalace**. Správce firmy ani role Správce instance tímto
+  oprávněním automaticky nedisponují.
 - **Internet.** Instalace musí být online, aby mohla ověřit licenci na
   myucto.cz.
-- **Platební karta** pro předplatné a pro změny rozsahu za běhu.
+- **Platba.** Měsíční předplatné se platí kartou. Roční předplatné lze
+  zaplatit také jednorázově převodem nebo QR kódem přes GoPay. Kartou můžete
+  uhradit i změny rozsahu za běhu.
 - **Záloha před zrušením hostingu.** U spravovaného hostingu si před zrušením
   prodlužování stáhněte `Systém → Kompletní export dat`.
 
@@ -60,7 +63,8 @@ Správa licence je v menu `Systém` rozdělená do tří položek:
    - **počet uživatelů**,
    - volitelně **Mzdy**, mzdové pásmo a počet mzdových uživatelů,
    - **období**: měsíční, nebo roční.
-3. Zaplaťte první platbu.
+3. Zaplaťte první platbu. U roční objednávky můžete zvolit **Převodem nebo QR
+   přes GoPay na jeden rok**.
 4. Web vás vrátí přímo do aplikace. Ta bezpečně vyzvedne nový klíč a licenci
    sama aktivuje.
 
@@ -73,6 +77,12 @@ ukazuje stav **Aktivní**. Potvrzení a licenční klíč zároveň přijdou e-m
 
 Když se automatický návrat nepodaří, aplikace to oznámí a klíč z e-mailu
 aktivujete ručně podle [§ 104.4](#1044-krok-za-krokem-aktivace-licencnim-klicem).
+
+Po potvrzení úhrady převodem nebo QR kódem přes GoPay uvidíte v aplikaci v
+**Systém → Zakoupení** a na webu v **Moje předplatné** údaj **Jednorázové roční
+předplatné** a datum platnosti. Před koncem období vám přijde připomínka.
+Další rok můžete zaplatit tlačítkem **Zaplatit další rok**, jakmile se zobrazí,
+nebo odkazem z připomínky. V bráně GoPay znovu můžete zvolit převod nebo QR kód.
 
 ## 104.4 Krok za krokem: aktivace licenčním klíčem
 
@@ -102,14 +112,29 @@ Změna za běhu předplatného se dělá přímo v aplikaci, nový nákup není 
    firem**: zvolte **Cílový tarif** a postupujte stejně.
 5. Mzdy zapnete nebo rozšíříte v sekci **Mzdový doplněk** (**Spočítat cenu
    a zapnout Mzdy**, případně **Spočítat změnu rozsahu Mezd**).
+   **Cílový počet zaměstnanců** je předvyplněný podle zaplaceného pásma,
+   u neomezeného je pole prázdné. Měníte-li jen počet uživatelů mezd, nechte ho
+   beze změny. Nižší pásmo zvolte zvlášť, bez přidávání uživatelů. Snížení platí
+   od dalšího období.
+
+Při zamítnutí doplatku za změnu mezd zůstane v platnosti stávající rozsah
+licence. Stejnou objednávku doplatíte tlačítkem **Zaplatit jinou kartou** v sekci
+**Mzdový doplněk**, kde je k dispozici i po návratu na stránku **Zakoupení**.
+Odkaz k doplacení je také v e-mailu o neúspěšné platbě.
 
 **Jak poznáte, že je hotovo:** Aplikace ukáže hlášku, že licence byla
 navýšena, a údaj **Uživatelé: aktivní … / licencováno …** ukazuje nový počet.
-Nový rozsah se projeví hned po zaplacení. Od dalšího cyklu se účtuje plná nová cena.
+Po zaplacení přes odkaz z e-mailu se rozsah ověří při návratu na stránku
+**Zakoupení** nebo **Hosting**. Rozsah se ověřuje i při pravidelné kontrole
+licence na pozadí. Od dalšího cyklu se účtuje plná nová cena.
 
 **Předplatné placené fakturou** (bez uložené karty): po potvrzení klikněte na
 **Zaplatit kartou**. Kartou se zaplatí jen tato změna, předplatné se dál platí
 fakturou.
+
+**Běžící předplatné bez uložené karty:** po potvrzení klikněte na **Zaplatit
+kartou** a na platební stránce zadejte kartu. Zaplatíte jen poměrný doplatek.
+Karta se uloží pro příští obnovu předplatného i další doplatky.
 
 > [!WARNING]
 > Snížení počtu uživatelů, tarifu nebo prostoru se neprojeví uprostřed už
@@ -123,7 +148,8 @@ fakturou.
    předplatné**.
 2. Klikněte na **Spočítat cenu**. Aplikace ukáže celou roční částku, úsporu
    a datum, do kdy licence pak platí.
-3. Potvrďte. Částka se strhne z uložené karty.
+3. Klikněte na **Zaplatit roční předplatné** a potvrďte platbu v bráně GoPay.
+   Karta použitá při platbě se použije i pro další obnovu předplatného.
 
 **Jak poznáte, že je hotovo:** Aplikace ukáže hlášku, že předplatné je roční,
 a datum platnosti licence.
@@ -161,6 +187,9 @@ Licenci lze přesunout nejvýše dvakrát za 30 dní.
 > myucto.cz).
 
 ## 104.8 Krok za krokem: zrušení automatického prodlužování
+
+Tento postup platí pro předplatné s automatickou obnovou z karty. Jednorázové
+roční předplatné po zaplaceném období samo doběhne.
 
 1. Otevřete `Systém → Zakoupení` a najděte sekci **Automatické prodlužování**.
    Vidíte v ní, zda se licence prodlužuje sama a kdy je **Další platba**.
@@ -207,8 +236,8 @@ MyÚčto stojí na dvou vrstvách:
   [MyInvoice](https://github.com/radekhulan/myinvoice) lze používat navždy
   zdarma, včetně vytváření a úprav dat. Původní zdrojový kód zůstává pod MIT.
 - **Komerční nadstavba (source-available).** Účetnictví (podvojné i daňová
-  evidence), mzdy, sklad s napojením e-shopu a režim OSS jsou proprietární
-  moduly a vyžadují komerční licenci sjednanou **předplatným na myucto.cz**.
+  evidence), mzdy, sklad s napojením e-shopu, režim OSS a agenda SVJ jsou
+  proprietární moduly a vyžadují komerční licenci sjednanou **předplatným na myucto.cz**.
   Totéž platí pro věci, které se o ně opírají: účetní nástroje a uzávěrky,
   evidence majetku, automatizace, přehled firem, EPO podání a archív
   a rozšířené opravy DPH podle § 74b, § 43, § 46 a § 79.
@@ -260,6 +289,16 @@ změně rozsahu Mezd účtuje poměrný doplatek do konce období.
 Stav licence se počítá při každém přihlášeném požadavku a promítá se do banneru
 v aplikaci i do karty stavu na stránce `Systém → Zakoupení`.
 
+Na vlastní instalaci můžete po skončení zkušebního období dál vystavovat
+faktury zdarma. Není třeba nic potvrzovat. Informační proužek **Fakturace
+zůstává zdarma** zůstane viditelný i na telefonu. Přes **Placené moduly**
+otevře správce zakoupení a aktivaci. Po vypršení placené licence se odkaz
+změní na **Obnovit licenci**.
+
+U hostované instalace vyžaduje samotný provoz platné předplatné. Při
+neuhrazení se nahoře zobrazí červená lišta s možností úhrady. Uvádí také
+termín dalšího pokusu o platbu nebo uchování dat, pokud je známý.
+
 <!-- cols: 24 40 36 -->
 | Stav | Význam | Provoz |
 |---|---|---|
@@ -280,6 +319,43 @@ oprávnění **Čtení**, správce může povolit **Zápis** pro jejich správu;
 přitom nepřekročí oprávnění svého uživatele.
 Deaktivované účty se nepočítají. Vedle uživatelů se hlídá i **počet firem**
 (dodavatelů) proti limitu tarifu; počítá se každá založená firma.
+Aktuální počty uživatelů s licenčním místem, uživatelů jen pro čtení a mzdových uživatelů ukazuje záložka
+`Systém → Uživatelé → Licence` (viz [§ 96.4](96_Nastaveni.md#964-krok-za-krokem-uzivatele-role-a-pristup-k-firmam)).
+
+**Místa za API tokeny.** Pokud licence započítává tokeny, rozhoduje nastavení firmy
+při ručním vytvoření tokenu v `Uživatel → API tokeny`. Počítají se jen platné tokeny,
+se kterými lze zapisovat. Tokeny pouze pro čtení, připojení MCP a tokeny vzniklé při
+přihlášení z aplikace žádné další místo nezabírají. Samotný účet uživatele se řídí pravidly výše.
+
+| Nastavení tokenů se zápisem | Místa navíc |
+|---|---:|
+| Tři tokeny omezené na firmu A, třeba i od různých uživatelů | 1 |
+| K nim jeden token omezený na firmu B | 2 celkem |
+| K nim dva tokeny bez omezení na firmu | 3 celkem |
+
+Token bez omezení na firmu se počítá samostatně od firemních tokenů, i když má
+jeho vlastník právě přístup jen k jedné firmě. Přístupová práva se tím nemění.
+Místo se uvolní, když poslední token dané skupiny ztratí platnost nebo právo zápisu.
+Pro Mzdy se stejné skupiny počítají jen z tokenů, které mohou zapisovat do Mezd
+alespoň v jedné firmě se zapnutými Mzdami. Při vypnutém parametru se žádné místo
+za tokeny nepřičítá.
+
+**Když tokeny překročí licenci.** Zabírají-li uživatelé a započítávané tokeny víc míst,
+než licence pokrývá, správce uvidí nad každou stránkou upozornění s datem, od kterého
+budou tokeny jen pro čtení. Lhůta je 14 dní. Potom:
+
+- všechny započítávané tokeny dál čtou, zápis ale vrátí `403 token_license_read_only`,
+- v `Uživatel → API tokeny` mají štítek **Jen čtení kvůli licenci**,
+- práce uživatelů v aplikaci, připojení MCP a přihlášení z mobilní aplikace se nemění,
+- komerční moduly běží dál, pokud rozsah nepřekračují i samotní uživatelé nebo firmy.
+
+Zápis obnovíte jedním z těchto kroků, tokeny přitom není třeba měnit:
+
+1. V upozornění klikněte na **Dokoupit uživatele** a navyšte jejich počet
+   (viz [§ 104.5](#1045-krok-za-krokem-navyseni-poctu-uzivatelu-nebo-zmena-tarifu)).
+2. Klikněte na **Zobrazit obsazená místa**. Záložka `Systém → Uživatelé → Licence` ukáže,
+   kolik míst z licence zabírají uživatelé a kolik tokeny jednotlivých firem.
+   Nepotřebný token zrušte nebo nepotřebný účet deaktivujte.
 
 **Překročení rozsahu (overage).** Když aktivních uživatelů nebo firem přibude
 nad rámec klíče, aplikace na to upozorní a poskytne lhůtu 14 dní na rozšíření
@@ -291,7 +367,7 @@ a komerční nadstavba se vypne.
 > Bezplatná část zůstává plně funkční. Lze dál vystavovat a přijímat doklady,
 > spravovat kontakty, importovat bankovní výpisy, vést základní daňovou
 > evidenci a používat ostatní funkce převzaté z MyInvoice. Nedostupný je celý
-> **Sklad**, **Účetnictví** a **Nástroje**, evidence majetku, EPO podání a
+> **Sklad**, **Účetnictví** a **Nástroje**, [Nabídky](124_Nabidky.md), evidence majetku, EPO podání a
 > archív a opravy DPH podle § 74b, § 43, § 46 a § 79. Tyto komerční stránky
 > nejdou bez licence ani zobrazit, exportovat nebo volat přes API. Data
 > komerčních modulů se nemažou ani nemění; zůstávají ve vlastní databázi
@@ -321,7 +397,10 @@ U spravovaného hostingu stejně funguje i nákup většího prostoru. Nákup pr
 a hostingové akce se u self-hosted licence nezobrazují. Nabídka ceny je
 krátkodobě platná a potvrzení je svázané právě se zobrazenou částkou. Pokud
 platební brána platbu zpracovává asynchronně, aplikace její stav průběžně
-ověřuje a nový rozsah zpřístupní hned po potvrzení.
+ověřuje. Úložiště se zpřístupní po potvrzení poskytovatelem hostingu.
+Obrazovka **Předplatné a provoz** během zavádění automaticky kontroluje novou
+kvótu. Tlačítko **Aktualizovat počty licencí a úložiště** funguje i při
+vyčerpané kvótě.
 
 Instance s velkým objemem dat si u spravovaného hostingu může zapnout
 **výkonnostní instanci** (`Předplatné a provoz`, sekce **Výkonnostní instance**):
@@ -337,7 +416,10 @@ Server účtuje při navýšení jen poměrný doplatek do konce aktuálního ob
 z uložené karty. U předplatného placeného fakturou (typicky roční) se kartou
 zaplatí jen jednorázově tato změna; předplatné se dál platí fakturou a konec
 zaplaceného období se nemění. Opakované potvrzení vede na tutéž platbu, takže
-se nic nezaplatí dvakrát. Snížení se naplánuje od dalšího období bez vratky.
+se nic nezaplatí dvakrát. Když GoPay při navýšení počtu uživatelů dosáhne
+denního limitu automatických plateb, objeví se odkaz k jednorázové úhradě
+kartou. Pro příští obnovu se použije dosud uložená karta. Snížení se naplánuje
+od dalšího období bez vratky.
 
 Z ročního předplatného zpátky na měsíční se z aplikace přejít nedá a už
 zaplacenou roční licenci nelze prodloužit dopředu o další rok. Další rok se

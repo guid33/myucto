@@ -5,10 +5,31 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Unit\Payroll\Document;
 
 use MyInvoice\Service\Payroll\Document\PayslipDocumentSnapshotMapper;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class PayslipDocumentSnapshotMapperTest extends TestCase
 {
+    public function testHourlySnapshotRoundTripsWithoutChangingMonthlySnapshotShape(): void
+    {
+        $mapper = new PayslipDocumentSnapshotMapper();
+        $monthly = $mapper->attach($this->inputSnapshot(), $this->calculatedResult())['people'][0]['payslip_document'];
+        self::assertArrayNotHasKey('hourly_claims', $monthly);
+        $input = $this->inputSnapshot();
+        $source = \MyInvoice\Tests\Fixtures\Payroll\SyntheticHourlyPayslipFixture::source(480000, 30000);
+        $input['people'][0]['employments'][0]['inputs'][0]['hourly_calculation'] = $source;
+        $input['people'][0]['employments'][0]['hourly_wage_claims'] = [$source];
+        $result = $mapper->attach($input, $this->calculatedResult())['people'][0]['payslip_document'];
+        self::assertSame('payroll-payslip-document.v3', $result['schema_version']);
+        self::assertSame('160 h', $result['income_lines'][0]['hourly_detail']['quantity_text']);
+        self::assertSame(30000, $result['hourly_claims'][0]['segments'][0]['rate_minor']);
+        $hydrated = (new \MyInvoice\Service\Payroll\Document\PayslipDocumentSnapshotHydrator())->hydrate($result, 'rev-synthetic', str_repeat('a', 64), '2026-07');
+        self::assertSame($result['hourly_claims'], $hydrated->hourlyClaims);
+        unset($result['hourly_claims'], $result['income_lines'][0]['hourly_detail']);
+        $result['schema_version'] = 'payroll-payslip-document.v2';
+        self::assertSame($monthly, $result);
+    }
+
     public function testAttachesCompleteValidatedSnapshotForCalculatedPerson(): void
     {
         $result = (new PayslipDocumentSnapshotMapper())->attach(
@@ -16,6 +37,7 @@ final class PayslipDocumentSnapshotMapperTest extends TestCase
             $this->calculatedResult(),
         );
 
+        self::assertSame('79bbf40cb52321e781882ef86eb4ea4203788a017d046955e0d89df63541c642', hash('sha256', json_encode($result, JSON_THROW_ON_ERROR)));
         $document = $result['people'][0]['payslip_document'];
         self::assertSame('payroll-payslip-document.v2', $document['schema_version']);
         self::assertSame('Syntetická společnost s.r.o.', $document['employer_name']);
@@ -67,6 +89,56 @@ final class PayslipDocumentSnapshotMapperTest extends TestCase
      * srážkovou daní, ale zálohou (zák. č. 360/2025 Sb.) — páska ji tak musí
      * pojmenovat. Rok 2026 zůstává „Srážková daň".
      */
+    /** @return iterable<string,array{string,array<string,mixed>,string}> */
+    public static function defaultComponentLabels(): iterable
+    {
+        yield 'dohoda o provedení práce' => ['dpp', [], 'Odměna z dohody'];
+        yield 'jednatel' => ['statutory_body', [], 'Odměna za výkon funkce'];
+        yield 'pracovní poměr' => ['employment', [], 'Základní měsíční mzda'];
+        yield 'vlastní název' => ['dpp', ['name' => 'Honorář'], 'Honorář'];
+    }
+
+    /** @param array<string,mixed> $component */
+    #[DataProvider('defaultComponentLabels')]
+    public function testDefaultWageNameFollowsTheRelation(string $relation, array $component, string $label): void
+    {
+        $input = $this->inputSnapshot();
+        $employment = &$input['people'][0]['employments'][0];
+        $employment['employment']['relation_type'] = $relation;
+        $employment['inputs'][0]['component'] = [
+            ...$employment['inputs'][0]['component'],
+            'name' => 'Základní měsíční mzda',
+            ...$component,
+        ];
+        unset($employment);
+
+        $document = (new PayslipDocumentSnapshotMapper())
+            ->attach($input, $this->calculatedResult())['people'][0]['payslip_document'];
+        self::assertSame($label, $document['income_lines'][0]['label']);
+    }
+
+    public function testOvertimeOfMonthlyPaidPersonIsNotCalledBaseWage(): void
+    {
+        $input = $this->inputSnapshot();
+        $employment = &$input['people'][0]['employments'][0];
+        $base = $employment['inputs'][1]['component'];
+        $employment['inputs'][1]['quantity_milliunits'] = 4000;
+        $employment['inputs'][1]['component'] = [
+            ...$base, 'code' => 'MZDA_HODINOVA', 'name' => 'Základní hodinová mzda',
+        ];
+        $label = fn (array $snapshot): string => (new PayslipDocumentSnapshotMapper())
+            ->attach($snapshot, $this->calculatedResult())['people'][0]['payslip_document']['income_lines'][1]['label'];
+        self::assertSame('Základní hodinová mzda', $label($input));
+
+        $employment['inputs'][] = [
+            'id' => 1003,
+            'amount_minor' => 0,
+            'quantity_milliunits' => 4000,
+            'component' => [...$base, 'code' => 'PRIPLATEK_PRESCAS', 'name' => 'Příplatek za přesčas'],
+        ];
+        self::assertSame('Mzda za práci přesčas', $label($input));
+    }
+
     public function testSeparateBaseTaxIsLabelledByTheRegime(): void
     {
         $labels = [];
@@ -89,6 +161,14 @@ final class PayslipDocumentSnapshotMapperTest extends TestCase
                 $result,
             )['people'][0]['payslip_document'];
             $labels[] = $document['other_deduction_lines'][0]['label'];
+            $data = (new \MyInvoice\Service\Payroll\Document\PayslipDocumentSnapshotHydrator())
+                ->hydrate($document, 'rev-synthetic', str_repeat('a', 64), $regime === null ? '2026-07' : '2027-01');
+            self::assertSame(4_274_300, $data->netWageMinorUnits(), 'Čistá na pásce je po celé dani jako v běhu.');
+            $template = $data->toTemplateData();
+            self::assertSame(['Syntetická srážka'], array_column($template['wage_deduction_lines'], 'label'));
+            $html = (new \MyInvoice\Service\Payroll\Document\PayslipPdfRenderer())->renderHtml($data);
+            self::assertStringNotContainsString('Srážka: ' . $labels[array_key_last($labels)], $html);
+            self::assertStringContainsString($labels[array_key_last($labels)], $html);
             self::assertSame(10_000, $document['other_deduction_lines'][0]['amount_minor_units']);
         }
 
@@ -324,6 +404,31 @@ final class PayslipDocumentSnapshotMapperTest extends TestCase
         self::assertSame('521, 523', $document['gross_expense_account']);
         self::assertSame('331, 366', $document['gross_liability_account']);
         self::assertSame('336, 337', $document['insurance_liability_account']);
+    }
+
+    public function testPayslipUsesOnlyTheFrozenEmployerInsuranceAccountsForContributionsDue(): void
+    {
+        $snapshot = $this->inputSnapshot();
+        $snapshot['employer']['accounting_accounts'] += [
+            'employee_social_insurance_credit' => '336.111',
+            'employee_health_insurance_credit' => '336.211',
+            'employer_social_insurance_debit' => '524.101',
+            'employer_health_insurance_debit' => '524.201',
+            'employer_social_insurance_credit' => '336.101',
+            'employer_health_insurance_credit' => '336.201',
+        ];
+        $result = $this->calculatedResult();
+        $mapper = new PayslipDocumentSnapshotMapper();
+
+        $document = $mapper->attach($snapshot, $result)['people'][0]['payslip_document'];
+        self::assertSame('524.101, 524.201', $document['insurance_expense_account']);
+        self::assertSame('336.101, 336.201', $document['insurance_liability_account']);
+
+        $result['people'][0]['statutory']['health_insurance']['employer_contribution_minor_units'] = 0;
+        $snapshot['employer']['accounting_accounts']['employer_social_insurance_credit'] = '';
+        $document = $mapper->attach($snapshot, $result)['people'][0]['payslip_document'];
+        self::assertSame('524.101', $document['insurance_expense_account']);
+        self::assertSame('336', $document['insurance_liability_account']);
     }
 
     public function testCalculatedResultWithoutFrozenEmployerIdentityFailsClosed(): void

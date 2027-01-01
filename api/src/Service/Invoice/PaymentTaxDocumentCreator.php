@@ -20,13 +20,16 @@ use PDO;
  * doklad s DUZP = den přijetí úplaty (§ 21 odst. 1). Tady vzniká jako DRAFT
  * `invoice_type = 'tax_document'`:
  *
- *   - parent_invoice_id = proforma, tax_date (DUZP) = paid_on platby
+ *   - parent_invoice_id = proforma, tax_date (DUZP) = issue_date = paid_on platby: doklad
+ *     zakládaný později (hromadně z výpisu, po spárování) nesmí dostat dnešní datum
+ *     vystavení, s ním by nesplnil lhůtu 15 dnů od přijetí úplaty (§ 28 odst. 4)
  *   - položky: jedna per sazba DPH proformy; částka platby (brutto) se rozdělí mezi
  *     sazby poměrně podle brutto vah položek proformy (largest-remainder na nejsilnější
  *     sazbě). DPH se počítá SHORA koeficientem (§ 37) — prices_include_vat = 1.
  *   - advance_paid_amount = brutto platby → amount_to_pay = 0 → při vystavení se
  *     doklad auto-označí jako zaplacený (paid_at = tax_date), viz InvoiceAmountPolicy.
- *   - čísluje se v řadě faktur (VarsymbolGenerator alias tax_document → invoice).
+ *   - čísluje se při vystavení výchozí řadou druhu `payment_tax_document` z číselníku,
+ *     má-li ji firma, jinak v řadě faktur (VarsymbolGenerator alias tax_document → invoice).
  *
  * Nevztahuje se na: neplátce DPH (doklad nedává smysl) a reverse-charge plnění
  * (u RC vzniká povinnost přiznat daň až k DUZP plnění, záloha se nedaní — § 24/§ 92a).
@@ -141,10 +144,11 @@ final class PaymentTaxDocumentCreator
      *
      * @param int $paymentId  invoice_payments.id — platba zálohové faktury
      * @param int $userId     created_by; 0 = systémová akce (bankovní párování)
+     * @param int|null $vatRateId sazba plnění zvolená uživatelem pro zálohu bez sazeb ({@see ProformaVatRates})
      * @return int id daňového dokladu
      * @throws \RuntimeException při porušení podmínek (zpráva pro UI)
      */
-    public function createForPayment(int $paymentId, int $userId = 0): int
+    public function createForPayment(int $paymentId, int $userId = 0, ?int $vatRateId = null): int
     {
         $pdo = $this->db->pdo();
 
@@ -180,6 +184,16 @@ final class PaymentTaxDocumentCreator
         if (($proforma['invoice_type'] ?? '') !== 'proforma') {
             throw new \RuntimeException('Daňový doklad k přijaté platbě lze vystavit jen k zálohové faktuře.');
         }
+        if (TakenOverPayment::isPriorYear($payment)) {
+            throw new PaymentTaxDocumentNotApplicableException(
+                'Úhrada z minulého roku převzatá z POHODY - daň z ní přiznala POHODA, daňový doklad k platbě se nevystavuje.'
+            );
+        }
+        if (TakenOverPayment::isTaxDeclaredByOrigin($payment, $pdo)) {
+            throw new PaymentTaxDocumentNotApplicableException(
+                'Úhrada převzatá z Money S3 je už zdaněná: kryje ji daňový doklad z Money, nebo leží v podaném či uzavřeném období. Nový daňový doklad se nevystavuje.'
+            );
+        }
         // Guard proti dvojímu zdanění: jakmile k proformě existuje VYSTAVENÝ
         // (nestornovaný) finální doklad, jeho odpočtové řádky (§ 37a) jsou zafixované
         // a dodatečný daňový doklad k platbě by stejnou úplatu zdanil podruhé.
@@ -213,6 +227,21 @@ final class PaymentTaxDocumentCreator
             throw new PaymentTaxDocumentNotApplicableException(
                 'Daňový doklad k přijaté platbě vystavuje jen plátce DPH — firma jím k datu přijetí platby nebyla.'
             );
+        }
+        // Záloha převzatá bez sazeb DPH (Money S3): rozpad podle sazeb položek by vyšel na 0 %
+        // a úplata by zůstala nezdaněná ({@see ProformaVatRates}). Sazbou plnění je jediná
+        // sazba DDKP zálohy (platba přes hranici roku), jinak sazba, kterou zvolil uživatel.
+        if (ProformaVatRates::ratesUnknown($pdo, $proforma, (string) $payment['paid_on'])) {
+            $rate = ProformaVatRates::singleRate(ProformaVatRates::taxDocumentRows($pdo, $this->ossCarry->selectList('ii'), (int) $proforma['id']))
+                ?? ($vatRateId !== null ? ProformaVatRates::chosenRate($pdo, $vatRateId, (string) $payment['paid_on']) : null);
+            if ($rate === null) {
+                throw new PaymentTaxDocumentNotApplicableException(
+                    'Zálohová faktura je převzatá z Money S3 bez sazeb DPH a její daňové doklady sazbu plnění neurčují. '
+                    . 'Daňový doklad k platbě by vyšel bez daně; vystavte ho se zvolenou sazbou plnění.',
+                    ProformaVatRates::RATE_REQUIRED,
+                );
+            }
+            $proforma['items'] = [ProformaVatRates::itemAtRate($proforma, $rate)];
         }
 
         // Brutto váhy per sazba ze stored řádkových totálů proformy (vč. slevových řádků).
@@ -277,7 +306,7 @@ final class PaymentTaxDocumentCreator
                     reverse_charge, prices_include_vat, language,
                      supplier_order_number, note_above_items, note_below_items, advance_paid_amount, discount_percent, payment_method,
                     revenue_category_id, status, created_by)
-                 VALUES ("tax_document", ?, ?, ?, ?, ?, CURDATE(), ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, NULL, ?, 0, ?, ?, "draft", ?)'
+                 VALUES ("tax_document", ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, NULL, ?, 0, ?, ?, "draft", ?)'
             );
             $stmt->execute([
                 (int) $proforma['id'],
@@ -285,6 +314,7 @@ final class PaymentTaxDocumentCreator
                 $proforma['project_id'],
                 (int) $proforma['supplier_id'],
                 $proforma['branding_profile_id'] ?? null,
+                (string) $payment['paid_on'],   // issue_date = den přijetí úplaty
                 (string) $payment['paid_on'],   // tax_date = DUZP = den přijetí úplaty
                 (string) $payment['paid_on'],   // due_date — uhrazeno, jen formální údaj
                 (int) $proforma['currency_id'],
@@ -303,6 +333,8 @@ final class PaymentTaxDocumentCreator
                 $userId ?: null,
             ]);
             $taxDocId = (int) $pdo->lastInsertId();
+            // Popis faktury (#522): daňový doklad k platbě nese popis zálohové faktury.
+            InvoiceTexts::carryDescription($this->db, $taxDocId, $proforma);
 
             // Položky per sazba — režim SHORA (prices_include_vat=1): unit_price = brutto podíl.
             // OSS sloupce se skládají místo ručně psaných variant SQL (shodně

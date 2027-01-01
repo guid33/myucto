@@ -20,6 +20,7 @@ use MyInvoice\Service\Migration\Premier\PremierImporter;
 use MyInvoice\Service\Migration\Premier\PremierImportJobService;
 use MyInvoice\Service\Migration\Premier\PremierUploads;
 use MyInvoice\Service\Migration\Shared\ChunkedUploadStore;
+use MyInvoice\Service\Migration\Shared\MigrationImportRights;
 use MyInvoice\Service\Migration\Shared\MigrationUploadLimits;
 use MyInvoice\Service\Migration\Shared\NonprofitMigrationNotice;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -124,7 +125,11 @@ final class PremierMigrationAction extends AbstractMigrationAction
             $year = (int) $agenda['year'];
             $defaultYear = max($defaultYear ?? 0, $year);
             try {
-                $preflight[(string) $year] = $this->importer->preflight($supplierId, $open(), $year);
+                // Kurzy ČNB jen z databáze: stáhl je job nahrání (`fx_rates`), náhled síť nevolá.
+                $preflight[(string) $year] = [...$this->importer->preflight($supplierId, $open(), $year),
+                    ...$this->importer->fxPreflight($supplierId, $open(), $year,
+                        is_array($meta['fx_currencies'] ?? null) ? array_values(array_map('strval', $meta['fx_currencies'])) : null,
+                        is_array($meta['fx_rates'] ?? null))];
             } catch (\Throwable $e) {
                 if (!$e instanceof PremierException) {
                     error_log(sprintf('PREMIER: náhled zálohy %s firmy %d selhal: %s', $token, $supplierId, (string) $e));
@@ -211,7 +216,9 @@ final class PremierMigrationAction extends AbstractMigrationAction
         if ($jobId instanceof Response) {
             return $jobId;
         }
-        $this->spawnWorker($jobId);
+        if (($failure = $this->spawnWorker($jobId)) !== null) {
+            return $failure->respond($response);
+        }
         $this->logger->log('import.premier_started', $userId, 'import_job', $jobId, ['mode' => $mode, 'years' => $years] + ($acceptDifferences ? ['accept_differences' => true] : []),
             $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
 
@@ -226,7 +233,7 @@ final class PremierMigrationAction extends AbstractMigrationAction
      */
     public static function missingLiveImportRights(Request $request): array
     {
-        return self::missingRights($request, self::LIVE_IMPORT_RIGHTS);
+        return self::missingRights($request, MigrationImportRights::LIVE);
     }
 
     private function supplierIco(int $supplierId): string

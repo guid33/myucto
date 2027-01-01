@@ -59,6 +59,85 @@ final class PayrollCompanyDimensionPostingFlowTest extends TestCase
         $this->tearDownEnforcementRun();
     }
 
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    public function testDimensionChangeInThePayrollMonthReachesTheJournal(bool $startsMidMonth): void
+    {
+        if ($startsMidMonth) {
+            $this->db->pdo()->prepare(
+                'UPDATE payroll_employments SET start_date = "2026-06-15", actual_start_date = "2026-06-15"
+                  WHERE supplier_id = ? AND id = ?',
+            )->execute([$this->supplierId, $this->employmentId]);
+            $this->db->pdo()->prepare(
+                'UPDATE payroll_employment_terms
+                    SET planned_start_on = "2026-06-15", actual_start_on = "2026-06-15"
+                  WHERE supplier_id = ? AND employment_id = ?',
+            )->execute([$this->supplierId, $this->employmentId]);
+        }
+        $dimensionA = $this->payrollDimension('STR-A', $this->valueA);
+        $dimensionB = $this->payrollDimension('STR-B', $this->valueB);
+        $dimensions = $this->service(PayrollEmploymentDimensionService::class);
+        $dimensions->create(
+            $this->supplierId,
+            $this->employmentId,
+            ['dimension_id' => $dimensionA, 'valid_from' => '2026-01-01', 'valid_to' => '2026-06-14'],
+            $this->actorId,
+        );
+        $dimensions->create(
+            $this->supplierId,
+            $this->employmentId,
+            ['dimension_id' => $dimensionB, 'valid_from' => '2026-06-15'],
+            $this->actorId,
+        );
+
+        $run = $this->calculateEnforcementRun();
+        $this->approveEnforcementRun($run);
+        [$input, $result] = $this->revisionSnapshots($run['revision_id']);
+        self::assertNotNull($this->service(PayrollApprovedRevisionPostingService::class)->postManually(
+            $this->supplierId,
+            $run['revision_id'],
+            $input,
+            $result,
+            $this->actorId,
+        ));
+
+        $lines = $this->journalLines($run['revision_id']);
+        $expectedWages = $startsMidMonth
+            ? [$this->valueB => 3_500_000]
+            : [$this->valueA => 1_633_333, $this->valueB => 1_866_667];
+        self::assertSame($expectedWages, $this->byValue($lines, '521', 'debit'));
+        $insurance = $this->byValue($lines, '524', 'debit');
+        self::assertSame(array_keys($expectedWages), array_keys($insurance));
+        self::assertGreaterThan(0, $insurance[$this->valueB]);
+    }
+
+    public function testNonprofitReadinessNamesEmploymentWithoutActivityAndAcceptsACompanyDefault(): void
+    {
+        $framework = $this->service(\MyInvoice\Service\Accounting\AccountingFrameworkService::class);
+        self::assertTrue($framework->adoptCz504BaselineForNewSupplier($this->supplierId));
+        $system = $this->service(\MyInvoice\Service\Accounting\Dimension\SystemDimensionCatalog::class)
+            ->ensureForFramework($this->supplierId, '2026-06-01', $this->actorId);
+        $readiness = $this->service(\MyInvoice\Service\Payroll\Run\PayrollRunReadinessService::class);
+        $inspect = fn (): array => array_column(
+            $readiness->inspect($this->supplierId, '2026-06-01', '2026-07-15')['findings'], null, 'code',
+        );
+
+        $findings = $inspect();
+        self::assertArrayHasKey('payroll_activity_missing', $findings);
+        self::assertSame($this->employmentId, $findings['payroll_activity_missing']['entities'][0]['entity_id']);
+
+        $this->service(\MyInvoice\Service\Accounting\Dimension\DimensionRuleService::class)->create(
+            $this->supplierId,
+            [
+                'dimension_type_id' => $system['activity']['id'], 'account_mask' => '5,6',
+                'enforcement' => 'error', 'default_value_id' => $system['activity']['values']['main'],
+                'valid_from' => '2026-01-01',
+            ],
+            $this->actorId,
+        );
+        self::assertArrayNotHasKey('payroll_activity_missing', $inspect());
+    }
+
     public function testSeventyThirtySplitReachesTheJournalAndTheCostReport(): void
     {
         $dimensionA = $this->payrollDimension('STR-A', $this->valueA);

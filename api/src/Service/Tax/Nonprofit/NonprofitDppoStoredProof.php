@@ -3,17 +3,20 @@
 declare(strict_types=1);
 namespace MyInvoice\Service\Tax\Nonprofit;
 
-use MyInvoice\Service\Tax\Return\{Dppo504CapabilityService,DppoLossAppendix,DppoReturnCalculator,DppoXmlBuilder,TaxReturnException};
+use MyInvoice\Service\Tax\Return\{Dppo504CapabilityService,DppoEpoForm,DppoLossAppendix,DppoReturnCalculator,DppoXmlBuilder,EpoFormPeriods,TaxReturnException};
 use MyInvoice\Service\Validation\XmlSchemaValidator;
 
 final class NonprofitDppoStoredProof
 {
     private const HASH_MODE='stable_presentation_v1';
 
-    public static function capture(array $data,array $inputs,array $constants,array $entityProof):array
+    public static function capture(array $data,array $inputs,array $constants,array $entityProof,string $returnType='A'):array
     {
+        $period = $data['period'] ?? [];
+        $formCode = EpoFormPeriods::dppoFormCode((string) ($period['starts_on'] ?? ''), $returnType, $period['ends_on'] ?? null) ?? 'dppdp9';
         $record=['version'=>3,'data'=>$data,'inputs'=>$inputs,'constants'=>$constants,'entity_proof'=>$entityProof,
-            'form_manifest'=>(new Dppo504CapabilityService())->manifest(),'line_coverage'=>self::lineCoverage($data),'proof_hash_mode'=>self::HASH_MODE];
+            'form_manifest'=>(new Dppo504CapabilityService())->manifest($formCode),'line_coverage'=>self::lineCoverage($data),'proof_hash_mode'=>self::HASH_MODE]
+            +($returnType==='A'?[]:['return_type'=>$returnType]);
         self::constantsForRecord($record);
         self::assertVersionThree($record,false);
         return$record+['filing_proof_hash'=>self::filingProofHash($record)];
@@ -30,6 +33,7 @@ final class NonprofitDppoStoredProof
         $profile??=self::comparisonProfile($record);if(!in_array($profile,['v3','v2','legacy'],true))self::invalid();
         unset($record['filing_proof_hash']);self::hashMode($record);unset($record['proof_hash_mode']);$record['constants']=self::constantsForRecord($record);
         if($profile!=='v3')$record=self::withoutVersionThree($record,$profile);
+        unset($record['form_manifest'],$record['return_type']);
         return NonprofitTaxRules::hash(self::normalizePresentation($record));
     }
 
@@ -133,16 +137,23 @@ final class NonprofitDppoStoredProof
         $expected=(new DppoReturnCalculator())->compute($record['data'],$record['inputs'],self::constantsForRecord($record));$actual=$snapshot['computed']??null;if(!is_array($actual)||self::financial($actual)!==self::financial($expected))self::invalid();
         if(($record['version']??null)===3)DppoLossAppendix::verify($record['data']['loss_appendix']??[],(float)($expected['summary']['loss_applied']??0),self::yearLoss($expected));
         if(($expected['nonprofit']['proof_hash']??null)!==($manifest['nonprofit_proof_hash']??null)||($record['data']['source_manifest']['statements_hash']??null)!==NonprofitTaxRules::hash($record['data']['statements']??[]))self::invalid();
-        $previous=libxml_use_internal_errors(true);try{$dom=new \DOMDocument();$loaded=$dom->loadXML($xml,LIBXML_NONET);}finally{libxml_clear_errors();libxml_use_internal_errors($previous);}if(!$loaded||(new XmlSchemaValidator())->validate($xml,'dppdp9')['status']!=='passed')self::invalid();
-        $xp=new \DOMXPath($dom);$header=$xp->query('/Pisemnost/DPPDP9/VetaD')?->item(0);$form=$xp->query('/Pisemnost/DPPDP9/VetaO')?->item(0);
-        if(!$header instanceof \DOMElement||!$form instanceof \DOMElement||$header->getAttribute('uv_vyhl')!=='504')self::invalid();
-        if($xp->query('/Pisemnost/DPPDP9/VetaUA|/Pisemnost/DPPDP9/VetaUB|/Pisemnost/DPPDP9/VetaUD|/Pisemnost/DPPDP9/VetaUZ')->length!==0)self::invalid();
+        $dom=\MyInvoice\Service\Xml\SafeXmlLoader::tryLoad($xml);if($dom===null||(new XmlSchemaValidator())->validate($xml,'dppdp9')['status']!=='passed')self::invalid();
+        $root = DppoEpoForm::element($dom);
+        if ($root === null || (($record['version'] ?? null) === 3 && strtolower($root->tagName) !== $record['form_manifest']['form_code'])) self::invalid();
+        $xp=new \DOMXPath($dom);$header=$xp->query('./VetaD',$root)?->item(0);$form=$xp->query('./VetaO',$root)?->item(0);
+        if(!$header instanceof \DOMElement||!$form instanceof \DOMElement||$header->getAttribute('uv_vyhl')!=='504'||$header->getAttribute('typ_dapdpp')!==($record['return_type']??'A'))self::invalid();
+        if (isset($record['inputs']['statement_pdf'])) {
+            $notes = $xp->query('./Prilohy/PredepsanaPriloha[@kod="PP_OPISPUV"]', $root);
+            $pdf = $notes->length === 1 ? base64_decode($notes->item(0)->textContent, true) : false;
+            if ($pdf === false || hash('sha256', $pdf) !== ($record['inputs']['statement_pdf']['sha256'] ?? null)) self::invalid();
+        }
+        if($xp->query('./VetaUA|./VetaUB|./VetaUD|./VetaUZ',$root)->length!==0)self::invalid();
         if(($record['version']??null)===3)DppoLossAppendix::assertXml($record['data']['loss_appendix'],$xp);
         $profile=$expected['nonprofit']['legal_profile']['profile'];$type=in_array($profile['kind'],['narrow_vpp','broad_vpp'],true)?'3':'1';if($header->getAttribute('typ_popldpp')!==$type)self::invalid();
         $period=$record['data']['period'];foreach(['zdobd_od'=>'starts_on','zdobd_do'=>'ends_on']as$attribute=>$key){try{$date=new \DateTimeImmutable($header->getAttribute($attribute));}catch(\Throwable){self::invalid();}if($date->format('Y-m-d')!==$period[$key])self::invalid();}
         foreach($expected['lines']as$line){$attribute=DppoXmlBuilder::LINE_ATTR[$line['line']]??null;if($attribute!==null&&(string)(int)$line['value']!==(string)(int)$form->getAttribute($attribute))self::invalid();}
         $rows=(new NonprofitDppoStatementRows())->build($record['data']['statements']['balance_sheet'],$record['data']['statements']['income_statement']);
-        foreach(['UR','US','UT']as$sentence){$actualRows=[];foreach($xp->query('/Pisemnost/DPPDP9/Veta'.$sentence)as$node){$row=[];foreach($node->attributes as$attribute)$row[$attribute->name]=(int)$attribute->value;$actualRows[]=$row;}if(NonprofitTaxRules::hash($actualRows)!==NonprofitTaxRules::hash($rows[$sentence]))self::invalid();}
+        foreach(['UR','US','UT']as$sentence){$actualRows=[];foreach($xp->query('./Veta'.$sentence,$root)as$node){$row=[];foreach($node->attributes as$attribute)$row[$attribute->name]=(int)$attribute->value;$actualRows[]=$row;}if(NonprofitTaxRules::hash($actualRows)!==NonprofitTaxRules::hash($rows[$sentence]))self::invalid();}
         return['filing_proof_hash'=>$hash,'comparison_hash'=>self::comparisonHash($record),'comparison_profile'=>self::comparisonProfile($record),'nonprofit'=>$expected['nonprofit'],'period'=>$period,'financial'=>self::financial($expected)];
     }
 
@@ -180,7 +191,7 @@ final class NonprofitDppoStoredProof
         $byId=array_column($rows,null,'id');$mappedIds=[];foreach($mapped as$line){
             $id=is_array($line)?($line['source_id']??null):null;if(!is_string($id)||!isset($sourceIds[$id])||isset($mappedIds[$id])||!array_key_exists('line',$line)||!is_int($line['amount_cents']??null))self::invalid();
             $row=$byId[$id];$expected=($row['kind']??null)==='expense'?($row['adjustment_cents']??null):($row['amount_cents']??null);
-            if(!is_int($expected)||$line['amount_cents']!==$expected||(($row['kind']??null)==='expense'&&$line['line']!==40)||(($row['kind']??null)==='revenue'&&!in_array($line['line'],[null,100,101,109,110,120],true)))self::invalid();
+            if(!is_int($expected)||$line['amount_cents']!==$expected||(($row['kind']??null)==='expense'&&$line['line']!==40)||(($row['kind']??null)==='revenue'&&!in_array($line['line'],[null,100,101,109,110,120,140],true))||(($row['kind']??null)==='receipt'&&!in_array($line['line'],[null,30],true))||(($row['kind']??null)==='fund_decrease'&&$line['line']!==null))self::invalid();
             $mappedIds[$id]=true;
         }
         if(array_keys($sourceIds)!==array_keys($mappedIds))self::invalid();$ids=array_keys($sourceIds);sort($ids,SORT_STRING);
@@ -197,6 +208,9 @@ final class NonprofitDppoStoredProof
     private static function normalizePresentation(array $record):array
     {
         unset($record['data']['statements']['balance_sheet']['entity']['prepared_at'],$record['data']['statements']['income_statement']['entity']['prepared_at'],$record['entity_proof']['entity_header']['prepared_at']);
+        // Kategorie ÚJ (kat_uj) je odvozená z výkazů a nastavení, které porovnání už nese; důkazy
+        // finalizované před jejím zavedením ji nemají a nesmí kvůli ní vyjít jako změněné podklady.
+        unset($record['entity_proof']['category']);
         if(is_array($record['data']['statements']??null)&&is_array($record['data']['source_manifest']??null))$record['data']['source_manifest']['statements_hash']=NonprofitTaxRules::hash($record['data']['statements']);
         return$record;
     }

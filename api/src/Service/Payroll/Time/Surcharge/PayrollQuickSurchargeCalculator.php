@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Time\Surcharge;
 
+use MyInvoice\Service\Payroll\PayrollPeriodLabel;
 use MyInvoice\Service\Payroll\Absence\MinimumWageFloor;
 use MyInvoice\Service\Payroll\Calculation\DecimalRate;
 use MyInvoice\Service\Payroll\Calculation\RoundingMode;
@@ -183,7 +184,7 @@ final class PayrollQuickSurchargeCalculator
                 'holiday_arrangement_missing' => sprintf(
                     'Za práci ve svátek se podle § 115 odst. 1 poskytuje náhradní volno; '
                     . 'příplatek náleží jen tehdy, byl-li sjednán. U tohoto pracovního '
-                    . 'vztahu sjednán není, takže hodiny o svátku (%s) tu zadat nelze — '
+                    . 'vztahu sjednán není, takže hodiny o svátku (%s) tu zadat nelze; '
                     . 'nejdřív doplňte zásadu příplatků na kartě vztahu.',
                     $periodStart,
                 ),
@@ -201,7 +202,7 @@ final class PayrollQuickSurchargeCalculator
                     . 'zjištěná. Doplňte ji a výpočet zopakujte.',
                     $kind->section(),
                     $basis->label(),
-                    $periodStart,
+                    PayrollPeriodLabel::monthYear($periodStart),
                 ),
             });
         }

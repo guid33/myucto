@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import ImapOAuthFields from '@/components/settings/ImapOAuthFields.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { bankNameByCode, isKnownBankName } from '@/utils/czBankCodes'
+import { imapFolderDisplayName } from '@/utils/imapFolderDisplayName'
 import {
   settingsApi,
   type BankEmailAccountMapping,
   type BankEmailImapSettings,
+  type BankEmailImapPayload,
+  type BankEmailMessagePreview,
   type BankEmailProcessedMessage,
   type BankEmailAttachmentIngest,
   type BankEmailProvider,
@@ -15,7 +19,8 @@ import {
 } from '@/api/settings'
 import { clientsApi, type CrpDphAccount } from '@/api/clients'
 import { bankApi, type AccountBalancesResponse } from '@/api/bank'
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { isInvalidDomesticAccount } from '@/utils/bankAccount'
 import { useToast } from '@/composables/useToast'
 import { formatMoney, formatDate, formatDateTime } from '@/composables/useFormat'
 import { useChartColors } from '@/composables/useTheme'
@@ -23,9 +28,15 @@ import BalanceTrendChart from '@/components/charts/BalanceTrendChart.vue'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import { useDemoMode } from '@/composables/useDemoMode'
 import { useAuthStore } from '@/stores/auth'
+import { useSupplierStore } from '@/stores/supplier'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import RequiredMark from '@/components/ui/RequiredMark.vue'
+import Modal from '@/components/ui/Modal.vue'
 import DateInput from '@/components/ui/DateInput.vue'
 import BankConnectionsPanel from '@/components/bank/BankConnectionsPanel.vue'
+import EmailOversizedMessages from '@/components/bank/EmailOversizedMessages.vue'
+import type { EmailOversizedMessage } from '@/api/purchaseInvoiceSubmissions'
+import { bankConnectionsApi, type BankConnection } from '@/api/bankConnections'
 
 // embedded = vykresleno jako záložky uvnitř BankPage.vue (Finance → Bankovní účty);
 // hlavičku a lištu záložek pak dodává obálka, aktivní tab řídí přes ?tab=.
@@ -37,6 +48,7 @@ const props = withDefaults(defineProps<{ embedded?: boolean; canManageAccounts?:
 const { t } = useI18n()
 const toast = useToast()
 const auth = useAuthStore()
+const suppliers = useSupplierStore()
 const { blockDemoMutation } = useDemoMode()
 
 /** Důvod, proč automat pohyb z avíza nespároval (#46); neznámý kód se nezobrazí. */
@@ -127,11 +139,47 @@ onMounted(() => { if (tab.value === 'balances') loadBalances() })
 
 const supplier = ref<Supplier | null>(null)
 const currencies = ref<CurrencyAccount[]>([])
+// Online napojení účtu na bankovní API (bank_connections). Čtení může být odepřené, pak se štítek neukáže.
+const apiConnections = ref<Map<number, { connection: BankConnection; provider: string }>>(new Map())
+async function loadApiConnections() {
+  try {
+    const data = await bankConnectionsApi.list()
+    const labels = new Map(data.providers.map(p => [p.code, p.label]))
+    apiConnections.value = new Map(data.connections.filter(c => c.enabled)
+      .map(c => [c.currency_id, { connection: c, provider: labels.get(c.provider) ?? c.provider }]))
+  } catch {
+    apiConnections.value = new Map()
+  }
+}
+/** Štítek napojení je žlutý při chybě i při upozornění, které uživatel napraví nastavením v bance. */
+function apiBadgeWarn(currencyId: number): boolean {
+  const connection = apiConnections.value.get(currencyId)?.connection
+  return connection?.last_sync_status === 'error' || !!connection?.sync_notice
+}
+function apiBadgeTitle(currencyId: number): string {
+  const entry = apiConnections.value.get(currencyId)
+  if (!entry) return ''
+  const last = entry.connection.last_sync_at ? formatDateTime(entry.connection.last_sync_at) : t('bank_accounts.api_badge_never')
+  if (entry.connection.last_sync_status === 'error') return t('bank_accounts.api_badge_error_title', { provider: entry.provider, last })
+  if (entry.connection.sync_notice) return t('bank_accounts.api_badge_notice_title', { provider: entry.provider, last })
+  return t('bank_accounts.api_badge_title', { provider: entry.provider, last })
+}
 const mappings = ref<BankEmailAccountMapping[]>([])
 const providers = ref<BankEmailProvider[]>([])
 const imapAccounts = ref<BankEmailImapSettings[]>([])
 const messages = ref<BankEmailProcessedMessage[]>([])
+type MessagePreviewState = { status: 'loading' | 'error' } | { status: 'ready'; data: BankEmailMessagePreview }
+const messagePreview = ref<MessagePreviewState | null>(null)
+const messagePreviewClose = ref<HTMLButtonElement | null>(null)
+let messagePreviewRequest: AbortController | null = null
+let messagePreviewOpener: HTMLButtonElement | null = null
 const attachmentIngests = ref<BankEmailAttachmentIngest[]>([])
+const oversizedMessages = ref<EmailOversizedMessage[]>([])
+const oversizedLimitMb = ref(0)
+const oversizedUploadPath = computed(() => auth.canWrite('documents.inbox') ? '/purchase-invoices/incoming' : null)
+function oversizedDismissed(id: number) {
+  oversizedMessages.value = oversizedMessages.value.filter(m => m.id !== id)
+}
 /**
  * Rozdělování do firem nabízíme jen tomu, kdo zapisuje aspoň do dvou firem.
  * Účet, který už rozděluje, ukazuje přepínač vždy, aby šel vypnout.
@@ -190,19 +238,45 @@ watch(() => currencyDraft.bank_code, (code) => {
     currencyDraft.bank_name = name
   }
 })
-const imapDraft = reactive<Partial<BankEmailImapSettings> & { password?: string }>(defaultImapDraft())
+const imapDraft = reactive<BankEmailImapPayload>(defaultImapDraft())
+const imapUsesMicrosoft = computed(() => imapDraft.auth_mode === 'microsoft365')
+const imapOAuthSecretSaved = computed(() => {
+  const account = imapAccounts.value.find(row => row.id === editingImapId.value)
+  const normalize = (value: string | null | undefined) => (value ?? '').trim().toLowerCase()
+  return account?.has_oauth_client_secret === true
+    && normalize(imapDraft.username) === normalize(account.username)
+    && normalize(imapDraft.oauth_tenant_id) === normalize(account.oauth_tenant_id)
+    && normalize(imapDraft.oauth_client_id) === normalize(account.oauth_client_id)
+})
+// Uložené heslo server použije jen pro stejný server, port, šifrování a uživatele.
+const imapPasswordRequired = computed(() => {
+  if (imapUsesMicrosoft.value || imapDraft.password?.trim()) return false
+  const account = imapAccounts.value.find(row => row.id === editingImapId.value)
+  if (!account || account.auth_mode === 'microsoft365' || !account.has_password) return false
+  return (imapDraft.host ?? '').trim().toLowerCase() !== (account.host ?? '').trim().toLowerCase()
+    || Number(imapDraft.port) !== Number(account.port)
+    || imapDraft.encryption !== account.encryption
+    || (imapDraft.username ?? '').trim() !== (account.username ?? '').trim()
+})
+const imapPasswordInput = ref<HTMLInputElement | null>(null)
+watch(() => [imapDraft.auth_mode, imapDraft.username, imapDraft.oauth_tenant_id, imapDraft.oauth_client_id], () => {
+  folderOptions.value = []
+})
 const regexFieldDefinitions = [
-  { key: 'variable_symbol', required: true },
   { key: 'amount', required: true },
   { key: 'currency', required: true },
   { key: 'posted_at', required: true },
   { key: 'recipient_account', required: true },
+  { key: 'direction', required: false },
+  { key: 'variable_symbol', required: false },
   { key: 'counterparty_account', required: false },
   { key: 'counterparty_name', required: false },
   { key: 'constant_symbol', required: false },
   { key: 'message', required: false },
   { key: 'bank_ref', required: false },
   { key: 'balance', required: false },
+  { key: 'original_amount', required: false },
+  { key: 'original_currency', required: false },
 ] as const
 type RegexFieldKey = typeof regexFieldDefinitions[number]['key']
 interface RegexProviderDraft {
@@ -218,7 +292,7 @@ interface RegexProviderDraft {
 }
 const providerDraft = reactive<RegexProviderDraft>(defaultRegexProviderDraft())
 
-function defaultImapDraft(): Partial<BankEmailImapSettings> & { password?: string } {
+function defaultImapDraft(): BankEmailImapPayload {
   return {
     id: null,
     name: '',
@@ -240,6 +314,11 @@ function defaultImapDraft(): Partial<BankEmailImapSettings> & { password?: strin
     email_auth_serv_id: '',
     username: '',
     password: '',
+    auth_mode: 'password',
+    oauth_tenant_id: '',
+    oauth_client_id: '',
+    oauth_client_secret: '',
+    has_oauth_client_secret: false,
     folder: 'INBOX',
     max_messages_per_run: 50,
     process_from_date: null,
@@ -294,6 +373,8 @@ async function loadEmailOverview() {
     messagesTotal.value = overview.messages_total ?? overview.messages.length
     messagesPage.value = 1
     attachmentIngests.value = overview.attachments ?? []
+    oversizedMessages.value = overview.oversized_messages ?? []
+    oversizedLimitMb.value = overview.oversized_limit_mb ?? 0
     distributionSupplierCount.value = overview.distribution_supplier_count ?? 0
     bankEmailLoaded.value = true
   } catch (e) {
@@ -305,6 +386,7 @@ async function loadEmailOverview() {
     messages.value = []
     messagesTotal.value = 0
     attachmentIngests.value = []
+    oversizedMessages.value = []
   } finally {
     bankEmailLoading.value = false
     if (generation !== bankEmailGeneration && tab.value === 'email') void loadEmailOverview()
@@ -316,6 +398,7 @@ async function load() {
   bankEmailLoaded.value = false
   bankEmailGeneration++
   if (tab.value === 'email') void loadEmailOverview()
+  void loadApiConnections()
   try {
     const [supplierResult, currenciesResult] = await Promise.allSettled([
       settingsApi.getSupplier(),
@@ -346,6 +429,35 @@ async function loadMessagesPage(p: number) {
   messagesPerPage.value = r.limit
   messagesPage.value = r.page
 }
+
+function closeMessagePreview(restoreFocus = false) {
+  messagePreviewRequest?.abort()
+  messagePreviewRequest = null
+  messagePreview.value = null
+  const opener = messagePreviewOpener
+  messagePreviewOpener = null
+  if (restoreFocus && opener) void nextTick(() => { if (opener.isConnected) opener.focus() })
+}
+
+async function openMessagePreview(id: number, event: MouseEvent) {
+  closeMessagePreview()
+  messagePreviewOpener = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+  const request = new AbortController()
+  messagePreviewRequest = request
+  messagePreview.value = { status: 'loading' }
+  void nextTick(() => messagePreviewClose.value?.focus())
+  try {
+    const data = await settingsApi.getBankEmailMessagePreview(id, request.signal)
+    if (!request.signal.aborted) messagePreview.value = { status: 'ready', data }
+  } catch {
+    if (!request.signal.aborted) messagePreview.value = { status: 'error' }
+  } finally {
+    if (messagePreviewRequest === request) messagePreviewRequest = null
+  }
+}
+
+watch([() => suppliers.currentSupplierId, tab], () => closeMessagePreview(), { flush: 'sync' })
+onBeforeUnmount(() => closeMessagePreview())
 
 function startEditCurrency(c: CurrencyAccount) {
   if (!props.canManageAccounts) return
@@ -519,7 +631,7 @@ function startNewImapAccount() {
 }
 
 function startEditImapAccount(account: BankEmailImapSettings) {
-  Object.assign(imapDraft, { ...account, password: '' })
+  Object.assign(imapDraft, defaultImapDraft(), account, { password: '', oauth_client_secret: '' })
   editingImapId.value = account.id
   folderOptions.value = []
   imapFormOpen.value = true
@@ -532,7 +644,35 @@ function closeImapForm() {
   imapFormOpen.value = false
 }
 
+function imapPayload(): BankEmailImapPayload {
+  return {
+    ...imapDraft,
+    password: imapUsesMicrosoft.value ? undefined : imapDraft.password,
+    oauth_client_secret: imapUsesMicrosoft.value ? imapDraft.oauth_client_secret : undefined,
+  }
+}
+
+function validateImapOAuthSecret(): boolean {
+  if (imapUsesMicrosoft.value && !imapOAuthSecretSaved.value && !imapDraft.oauth_client_secret?.trim()) {
+    toast.error(t('settings.imap_oauth_secret_required'))
+    return false
+  }
+  return true
+}
+
+function promptImapPassword() {
+  toast.error(t('bank_accounts.imap_password_required'))
+  void nextTick(() => imapPasswordInput.value?.focus())
+}
+
+function validateImapPassword(): boolean {
+  if (!imapPasswordRequired.value) return true
+  promptImapPassword()
+  return false
+}
+
 async function saveImapAccount() {
+  if (!validateImapOAuthSecret() || !validateImapPassword()) return
   if (imapDraft.require_email_auth && !imapDraft.email_auth_serv_id?.trim()) {
     toast.error(t('bank_accounts.email_auth_serv_id_hint'))
     return
@@ -540,16 +680,17 @@ async function saveImapAccount() {
   saving.value = true
   try {
     if (editingImapId.value !== null) {
-      await settingsApi.updateBankEmailImapAccount(editingImapId.value, imapDraft)
+      await settingsApi.updateBankEmailImapAccount(editingImapId.value, imapPayload())
       toast.success(t('bank_accounts.imap_saved'))
     } else {
-      await settingsApi.createBankEmailImapAccount(imapDraft)
+      await settingsApi.createBankEmailImapAccount(imapPayload())
       toast.success(t('bank_accounts.imap_created'))
     }
     closeImapForm()
     await load()
   } catch (e) {
-    toast.error(apiErrorMessage(e, t('bank_accounts.imap_save_failed')))
+    if (apiErrorCode(e) === 'imap_password_required') promptImapPassword()
+    else toast.error(apiErrorMessage(e, t('bank_accounts.imap_save_failed')))
   } finally {
     saving.value = false
   }
@@ -569,10 +710,11 @@ async function testImapAccount(account: BankEmailImapSettings) {
 }
 
 async function browseImapFolders() {
+  if (!validateImapOAuthSecret() || !validateImapPassword()) return
   browsingFolders.value = true
   folderOptions.value = []
   try {
-    const result = await settingsApi.browseBankEmailImapFolders(imapDraft, editingImapId.value)
+    const result = await settingsApi.browseBankEmailImapFolders(imapPayload(), editingImapId.value)
     folderOptions.value = result.folders ?? []
     if (folderOptions.value.length > 0) {
       toast.success(t('bank_accounts.folders_loaded', { count: folderOptions.value.length }))
@@ -580,7 +722,8 @@ async function browseImapFolders() {
       toast.info(t('bank_accounts.folders_none'))
     }
   } catch (e: any) {
-    toast.error(e?.response?.data?.message || apiErrorMessage(e, t('bank_accounts.folders_failed')))
+    if (apiErrorCode(e) === 'imap_password_required') promptImapPassword()
+    else toast.error(e?.response?.data?.message || apiErrorMessage(e, t('bank_accounts.folders_failed')))
   } finally {
     browsingFolders.value = false
   }
@@ -879,9 +1022,19 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
               <EmptyState v-if="currencies.length === 0" dense icon="coin" :colspan="8" :title="t('bank_accounts.currencies_empty')" />
               <tr v-for="c in currencies" :key="c.id">
                 <td class="px-3 py-2 font-mono">{{ c.code }} <span class="text-xs text-neutral-500">{{ c.symbol }}</span></td>
-                <td class="px-3 py-2">{{ c.label }}</td>
+                <td class="px-3 py-2">{{ c.label }}
+                <span v-if="apiConnections.get(c.id)" :title="apiBadgeTitle(c.id)" data-test="bank-api-badge"
+                  class="ml-1.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium whitespace-nowrap"
+                  :class="apiBadgeWarn(c.id) ? 'bg-warning-50 text-warning-700' : 'bg-success-50 text-success-700'">
+                  <span class="inline-block h-1.5 w-1.5 rounded-full" :class="apiBadgeWarn(c.id) ? 'bg-warning-500' : 'bg-success-500'" aria-hidden="true"></span>
+                  {{ t('bank_accounts.api_badge', { provider: apiConnections.get(c.id)?.provider }) }}
+                </span>
+                </td>
                 <td class="px-3 py-2 font-mono">
                   {{ c.account_number || '—' }}<span v-if="c.bank_code"> / {{ c.bank_code }}</span>
+                  <p v-if="isInvalidDomesticAccount(c.account_number, c.bank_code, c.iban)" class="mt-0.5 font-sans text-xs text-danger-700" data-test="bank-account-checksum">
+                    {{ t('bank_accounts.checksum_invalid') }}
+                  </p>
                 </td>
                 <td class="px-3 py-2 font-mono text-xs">{{ c.iban || '—' }}</td>
                 <td class="px-3 py-2 font-mono text-xs">{{ c.bic || '—' }}</td>
@@ -913,6 +1066,12 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
               <span class="font-mono font-semibold">{{ c.code }}</span>
               <span class="text-xs text-neutral-500">{{ c.symbol }}</span>
               <span class="text-xs text-neutral-500 truncate">· {{ c.label }}</span>
+              <span v-if="apiConnections.get(c.id)" :title="apiBadgeTitle(c.id)" data-test="bank-api-badge"
+                  class="ml-1.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium whitespace-nowrap"
+                  :class="apiBadgeWarn(c.id) ? 'bg-warning-50 text-warning-700' : 'bg-success-50 text-success-700'">
+                  <span class="inline-block h-1.5 w-1.5 rounded-full" :class="apiBadgeWarn(c.id) ? 'bg-warning-500' : 'bg-success-500'" aria-hidden="true"></span>
+                  {{ t('bank_accounts.api_badge', { provider: apiConnections.get(c.id)?.provider }) }}
+                </span>
             </div>
             <div class="font-mono text-xs text-neutral-600 break-all">
               <span v-if="c.account_number">{{ c.account_number }}<span v-if="c.bank_code"> / {{ c.bank_code }}</span></span>
@@ -1214,8 +1373,14 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
                     {{ t('bank_accounts.distribute_badge', { n: account.distribute_supplier_count ?? 0 }) }}
                   </span>
                 </td>
-                <td class="px-3 py-2 font-mono text-xs">{{ account.host || '—' }}<span v-if="account.port">:{{ account.port }}</span></td>
-                <td class="px-3 py-2">{{ account.folder || 'INBOX' }}</td>
+                <td class="px-3 py-2">
+                  <div class="font-mono text-xs">{{ account.host || '—' }}<span v-if="account.port">:{{ account.port }}</span></div>
+                  <span data-testid="imap-auth-badge" class="inline-flex items-center mt-1 px-2 py-0.5 rounded-full text-xs whitespace-nowrap"
+                    :class="account.auth_mode === 'microsoft365' ? 'bg-primary-50 text-primary-700' : 'bg-neutral-100 text-neutral-700'">
+                    {{ account.auth_mode === 'microsoft365' ? t('settings.imap_auth_microsoft365_short') : t('settings.imap_auth_password') }}
+                  </span>
+                </td>
+                <td class="px-3 py-2">{{ imapFolderDisplayName(account.folder || 'INBOX') }}</td>
                 <td class="px-3 py-2">{{ account.max_messages_per_run }}</td>
                 <td class="px-3 py-2">
                   <div class="whitespace-nowrap">{{ account.last_scan_at || '—' }}</div>
@@ -1237,6 +1402,17 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
           </table>
         </div>
 
+        <div v-if="oversizedMessages.length > 0" class="border-t border-neutral-200 p-5">
+          <EmailOversizedMessages
+            :messages="oversizedMessages"
+            :limit-mb="oversizedLimitMb"
+            :dismiss="settingsApi.dismissBankEmailOversized"
+            can-dismiss
+            :upload-path="oversizedUploadPath"
+            @dismissed="oversizedDismissed"
+          />
+        </div>
+
         <div v-if="imapFormOpen" class="border-t border-neutral-200 p-5">
           <h3 class="text-sm font-semibold mb-3">{{ editingImapId === null ? t('bank_accounts.new_imap') : t('bank_accounts.edit_imap') }}</h3>
           <div class="grid md:grid-cols-3 gap-4">
@@ -1248,15 +1424,22 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.th_name') }}</label>
               <input v-model="imapDraft.name" type="text" class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
             </div>
-            <div>
+            <label class="block text-sm font-medium text-neutral-700">
+              {{ t('settings.imap_auth_mode') }}
+              <select v-model="imapDraft.auth_mode" class="mt-1 h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm">
+                <option value="password">{{ t('settings.imap_auth_password') }}</option>
+                <option value="microsoft365">{{ t('settings.imap_auth_microsoft365') }}</option>
+              </select>
+            </label>
+            <div v-if="!imapUsesMicrosoft">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.host') }}</label>
               <input v-model="imapDraft.host" type="text" class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
             </div>
-            <div>
+            <div v-if="!imapUsesMicrosoft">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.port') }}</label>
               <input v-model.number="imapDraft.port" type="number" class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
             </div>
-            <div>
+            <div v-if="!imapUsesMicrosoft">
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.encryption') }}</label>
               <select v-model="imapDraft.encryption" class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm">
                 <option value="ssl">{{ t('bank_accounts.enc_ssl') }}</option>
@@ -1264,19 +1447,26 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
                 <option value="none">{{ t('bank_accounts.enc_none') }}</option>
               </select>
             </div>
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.username') }}</label>
-              <input v-model="imapDraft.username" type="text" class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
-            </div>
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.password') }}</label>
-              <input v-model="imapDraft.password" type="password" :placeholder="imapDraft.has_password ? t('bank_accounts.password_saved_placeholder') : ''"
+            <label class="block text-sm font-medium text-neutral-700">
+              <span class="block mb-1">{{ t(imapUsesMicrosoft ? 'settings.imap_oauth_mailbox' : 'bank_accounts.username') }}<RequiredMark v-if="imapUsesMicrosoft" /></span>
+              <input v-model="imapDraft.username" :type="imapUsesMicrosoft ? 'email' : 'text'" :required="imapUsesMicrosoft" class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
+            </label>
+            <ImapOAuthFields v-if="imapUsesMicrosoft"
+              v-model:tenant-id="imapDraft.oauth_tenant_id" v-model:client-id="imapDraft.oauth_client_id"
+              v-model:client-secret="imapDraft.oauth_client_secret" :secret-saved="imapOAuthSecretSaved"
+              label-class="block text-sm font-medium text-neutral-700"
+              input-class="mt-1 w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
+            <div v-else>
+              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.password') }}<RequiredMark v-if="imapPasswordRequired" /></label>
+              <input ref="imapPasswordInput" v-model="imapDraft.password" type="password" :required="imapPasswordRequired"
+                :placeholder="imapPasswordRequired ? t('bank_accounts.imap_password_required_placeholder') : imapDraft.has_password ? t('bank_accounts.password_saved_placeholder') : ''"
                 class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
             </div>
             <div>
               <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.folder') }}</label>
               <div class="flex gap-2">
-                <input v-model="imapDraft.folder" type="text" class="min-w-0 flex-1 h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
+                <input :value="imapFolderDisplayName(imapDraft.folder ?? '')" @input="imapDraft.folder = ($event.target as HTMLInputElement).value"
+                  type="text" class="min-w-0 flex-1 h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
                 <button type="button" @click="browseImapFolders" :disabled="browsingFolders"
                   :class="[btnOutline('neutral'), 'shrink-0']">
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.inbox" /></svg>
@@ -1285,7 +1475,7 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
               </div>
               <select v-if="folderOptions.length > 0" :value="imapDraft.folder" @change="selectImapFolder(($event.target as HTMLSelectElement).value)"
                 class="mt-2 w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm">
-                <option v-for="folder in folderOptions" :key="folder" :value="folder">{{ folder }}</option>
+                <option v-for="folder in folderOptions" :key="folder" :value="folder">{{ imapFolderDisplayName(folder) }}</option>
               </select>
             </div>
             <div>
@@ -1298,7 +1488,7 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
               <DateInput v-model="imapDraft.process_from_date"
                 class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm" />
             </div>
-            <label class="flex items-center gap-2 text-sm mt-7">
+            <label v-if="!imapUsesMicrosoft" class="flex items-center gap-2 text-sm mt-7">
               <input v-model="imapDraft.validate_cert" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
               {{ t('bank_accounts.validate_cert') }}
             </label>
@@ -1340,7 +1530,7 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
               </label>
               <div v-if="imapDraft.allow_forwarded">
                 <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.forwarded_from') }}</label>
-                <input v-model="imapDraft.forwarded_from" type="text" placeholder="jan@firma.cz"
+                <input v-model="imapDraft.forwarded_from" type="text" :placeholder="t('common.format_placeholder.email')"
                   class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm font-mono" />
                 <p class="text-xs text-neutral-500 mt-1">{{ t('bank_accounts.forwarded_from_hint') }}</p>
               </div>
@@ -1525,6 +1715,10 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
           <span v-if="(scanSummary.attachments_considered ?? 0) > 0" class="ml-2">
             · {{ t('bank_accounts.attachments_title') }}: {{ scanSummary.attachments_imported ?? 0 }} / {{ scanSummary.attachments_considered }}
           </span>
+          <p v-if="(scanSummary.oversized_new ?? 0) > 0" class="mt-1 text-warning-700" data-testid="scan-oversized-new">
+            {{ t('email_oversized.new_warning', { n: scanSummary.oversized_new }) }}
+            <a href="#email-oversized" class="font-medium underline">{{ t('email_oversized.show_list') }}</a>
+          </p>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full text-sm table-sticky-first">
@@ -1553,7 +1747,7 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
                   <div class="text-xs text-neutral-500 truncate">{{ m.sender }} · {{ m.subject }}</div>
                 </td>
                 <td class="px-3 py-2">
-                  <span :class="m.matched ? 'text-success-600' : (['match_failed','parse_failed','security_rejected','postprocess_failed'].includes(m.effective_status || m.status) ? 'text-danger-500' : '')">{{ m.effective_status || m.status }}</span>
+                  <span :class="m.matched ? 'text-success-600' : (['match_failed','parse_failed','security_rejected','postprocess_failed','too_large'].includes(m.effective_status || m.status) ? 'text-danger-500' : '')">{{ m.effective_status || m.status }}</span>
                   <div v-if="m.error_message"
                     :class="m.matched && m.status === 'postprocess_failed' ? 'text-xs text-warning-600' : 'text-xs text-danger-500'">
                     {{ m.error_message }}
@@ -1574,7 +1768,16 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
                   <div v-if="m.target_supplier_name || m.target_hidden" class="text-xs text-primary-700">→ {{ m.target_supplier_name || t('bank_accounts.target_other_company') }}</div>
                 </td>
                 <td class="px-3 py-2 text-right">
-                  <button type="button" @click="deleteMessage(m)" class="cursor-pointer text-danger-600 hover:text-danger-700 text-xs">{{ t('bank_accounts.delete_message') }}</button>
+                  <div class="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+                    <button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" aria-haspopup="dialog"
+                      data-test="bank-email-preview" @click="openMessagePreview(m.id, $event)">
+                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye" />
+                      </svg>
+                      {{ t('bank_accounts.message_preview') }}
+                    </button>
+                    <button type="button" @click="deleteMessage(m)" class="cursor-pointer whitespace-nowrap text-danger-600 hover:text-danger-700 text-xs">{{ t('bank_accounts.delete_message') }}</button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -1640,9 +1843,42 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
       </div>
     </div>
 
-    <div v-if="canManageAccounts && currencyFormOpen" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-      <div class="bg-surface rounded-xl shadow-lg max-w-md w-full p-5">
-        <h3 class="text-lg font-semibold mb-3">{{ editingCurrency === null ? t('bank_accounts.new_account') : t('bank_accounts.edit_account_title', { label: editingCurrencyLabel }) }}</h3>
+    <Modal v-if="messagePreview" :title="t('bank_accounts.message_preview_title')" @close="closeMessagePreview(true)">
+      <p v-if="messagePreview.status === 'loading'" class="text-sm text-neutral-600" role="status">{{ t('common.loading') }}</p>
+      <p v-else-if="messagePreview.status === 'error'" class="text-sm text-danger-700" role="alert">{{ t('bank_accounts.message_preview_failed') }}</p>
+      <div v-else-if="messagePreview.status === 'ready'" class="space-y-4">
+        <dl class="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
+          <dt class="font-medium text-neutral-600">{{ t('bank_accounts.sender') }}</dt>
+          <dd class="[overflow-wrap:anywhere]" dir="auto">{{ messagePreview.data.sender || '–' }}</dd>
+          <dt class="font-medium text-neutral-600">{{ t('bank_accounts.subject') }}</dt>
+          <dd class="[overflow-wrap:anywhere]" dir="auto">{{ messagePreview.data.subject || '–' }}</dd>
+          <template v-if="messagePreview.data.message_date">
+            <dt class="font-medium text-neutral-600">{{ t('bank_accounts.message_preview_date') }}</dt>
+            <dd>{{ formatDateTime(messagePreview.data.message_date) }}</dd>
+          </template>
+        </dl>
+        <div v-if="messagePreview.data.text" data-test="bank-email-preview-text" dir="auto"
+          class="whitespace-pre-wrap rounded-md border border-neutral-200 bg-neutral-50 p-4 text-sm leading-6 [overflow-wrap:anywhere]">{{ messagePreview.data.text }}</div>
+        <p v-else class="rounded-md border border-neutral-200 bg-neutral-50 p-4 text-sm text-neutral-600">
+          {{ t('bank_accounts.message_preview_unavailable') }}
+        </p>
+        <p v-if="messagePreview.data.truncated" class="text-sm text-neutral-600">{{ t('bank_accounts.message_preview_truncated') }}</p>
+      </div>
+      <template #footer>
+        <div class="flex justify-end">
+          <button ref="messagePreviewClose" type="button" :class="btnOutline('neutral')" @click="closeMessagePreview(true)">
+            <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" />
+            </svg>
+            {{ t('common.close') }}
+          </button>
+        </div>
+      </template>
+    </Modal>
+
+    <Modal v-if="canManageAccounts && currencyFormOpen" width-class="max-w-md"
+      :title="editingCurrency === null ? t('bank_accounts.new_account') : t('bank_accounts.edit_account_title', { label: editingCurrencyLabel })"
+      @close="closeCurrencyForm">
         <div class="space-y-3">
           <div class="grid grid-cols-3 gap-3">
             <div>
@@ -1698,11 +1934,15 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
             <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.account_number') }}</label>
             <input v-model="currencyDraft.account_number" type="text"
               class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm font-mono" />
+            <p v-if="isInvalidDomesticAccount(currencyDraft.account_number, currencyDraft.bank_code, currencyDraft.iban)" class="mt-1 text-xs text-danger-700">
+              {{ t('bank_accounts.checksum_invalid') }}
+            </p>
           </div>
           <div>
             <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.bank_code') }}</label>
-            <input v-model="currencyDraft.bank_code" type="text"
+            <input v-model="currencyDraft.bank_code" type="text" maxlength="10"
               class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm font-mono" />
+            <p class="mt-1 text-xs text-neutral-500">{{ t('bank_accounts.bank_code_hint') }}</p>
           </div>
           <div>
             <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.bank_name') }}</label>
@@ -1727,7 +1967,9 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
             <input v-model="currencyDraft.is_default" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
             {{ t('bank_accounts.default_for_currency') }}
           </label>
-          <div class="flex justify-end gap-2 pt-2">
+        </div>
+        <template #footer>
+          <div class="flex flex-wrap justify-end gap-2">
             <button type="button" @click="closeCurrencyForm"
               :class="btnOutline('neutral')">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" /></svg>
@@ -1737,9 +1979,8 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
               {{ t('common.save') }}</button>
           </div>
-        </div>
-      </div>
-    </div>
+        </template>
+    </Modal>
 
     <div v-if="providerFormOpen" class="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
       <div class="bg-surface rounded-xl shadow-lg max-w-5xl w-full max-h-[90vh] overflow-y-auto p-5">
@@ -1773,7 +2014,7 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
                 <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.sender') }}</label>
                 <input v-model="providerDraft.sender_whitelist" type="text"
                   class="w-full h-10 px-3 bg-surface border border-neutral-300 rounded-md text-sm"
-                  placeholder="info@banka.cz" />
+                  :placeholder="t('common.format_placeholder.email')" />
               </div>
               <div>
                 <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('bank_accounts.subject_regex') }}</label>
@@ -1816,12 +2057,6 @@ async function deleteMessage(m: BankEmailProcessedMessage) {
                 </tbody>
               </table>
             </div>
-          </section>
-
-          <section>
-            <h4 class="text-sm font-semibold uppercase tracking-wide text-neutral-500 mb-3">{{ t('bank_accounts.normalizer_config') }}</h4>
-            <textarea v-model="providerDraft.normalizer_config_json" rows="4"
-              class="w-full p-3 bg-surface border border-neutral-300 rounded-md text-sm font-mono"></textarea>
           </section>
 
           <div class="flex justify-end gap-2 pt-1">

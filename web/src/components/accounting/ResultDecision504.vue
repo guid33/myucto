@@ -7,6 +7,7 @@ import { btnFilled, btnOutline, ICONS } from '@/components/ui/buttonStyles'
 import DateInput from '@/components/ui/DateInput.vue'
 import Closing504AllocationInput from './Closing504AllocationInput.vue'
 import { resultDecisionResourceSelected } from '@/utils/resultDecision504'
+import { fiscalPeriodLabel } from '@/utils/accountingPeriod'
 
 const props = defineProps<{ periodId: number; initial: ProfitDistribution504Preview; canWrite: boolean }>()
 const emit = defineEmits<{ updated: [] }>()
@@ -80,6 +81,9 @@ function revert() {
 <template>
   <div class="space-y-4" data-testid="result-decision-504">
     <p class="text-sm text-neutral-600">{{ t('accounting.result504.description') }}</p>
+    <p v-if="preview.source === 'opening'" class="text-xs text-neutral-500" data-test="result-decision-504-opening-source">
+      {{ t('accounting.result504.opening_source', { year: fiscalPeriodLabel(preview.source_fiscal_year), account: preview.pending_account }) }}
+    </p>
     <div v-if="error" role="alert" class="text-sm text-danger-600">{{ error }}</div>
     <div class="flex flex-wrap items-end gap-3">
       <label class="text-sm">{{ t('accounting.result504.date') }}<DateInput v-model="date" class="block h-9" :disabled="busy || !!preview.existing_entry_id" /></label>

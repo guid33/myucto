@@ -22,6 +22,7 @@ use MyInvoice\Service\Migration\MoneyS3\MoneyS3ImportJobService;
 use MyInvoice\Service\Migration\MoneyS3\MoneyS3Uploads;
 use MyInvoice\Service\Migration\MoneyS3\Ms3Backup;
 use MyInvoice\Service\Migration\Shared\ChunkedUploadStore;
+use MyInvoice\Service\Migration\Shared\MigrationImportRights;
 use MyInvoice\Service\Migration\Shared\MigrationUploadLimits;
 use MyInvoice\Service\Migration\Shared\NonprofitMigrationNotice;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -39,7 +40,7 @@ use Psr\Http\Message\UploadedFileInterface;
  *   POST /api/admin/imports/money-s3/uploads/{token}/complete
  *   GET  /api/admin/imports/money-s3/uploads/{token}
  *   POST /api/admin/imports/money-s3/uploads/{token}/reports        multipart `report` + `year`
- *   POST /api/admin/imports/money-s3/uploads/{token}/start          {mode, close_history, first_period_start, from_year, disposal_year_tax}
+ *   POST /api/admin/imports/money-s3/uploads/{token}/start          {mode, close_history, first_period_start, from_year, to_year, opening_only_next, disposal_year_tax}
  *   GET  /api/admin/imports/money-s3/runs
  *   GET  /api/admin/imports/money-s3/runs/{id}
  *   DELETE /api/admin/imports/money-s3/runs/{id}                    jen zkouška nanečisto
@@ -124,7 +125,9 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
             $backup = Ms3Backup::extract($dir . '/backup.lz', MoneyS3Uploads::agendaDir($supplierId, $token));
             @unlink($dir . '/backup.lz');
             $agenda = AgendaInfo::fromBackup($backup);
-            $preflight = $this->importer->preflight($supplierId, $backup, $agenda, new ImportOptions());
+            // Kurzy ČNB tady jen z databáze: stáhne je převod na pozadí, než začne.
+            $preflight = [...$this->importer->preflight($supplierId, $backup, $agenda, new ImportOptions()),
+                ...$this->importer->fxPreflight($supplierId, $backup, $agenda, new ImportOptions(), null, null, false)];
         } catch (MoneyS3Exception $e) {
             MoneyS3Uploads::purge($supplierId, $token);
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->getCode() >= 400 ? $e->getCode() : 422);
@@ -148,7 +151,7 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
             ['agenda_ico' => $agenda->ico, 'version' => $agenda->version, 'years' => $agenda->fiscalYears()],
             $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
 
-        return Json::ok($response, NonprofitMigrationNotice::attach($this->db, $supplierId, $meta + ['preflight' => $preflight, 'reports' => []]), 201);
+        return Json::ok($response, NonprofitMigrationNotice::attach($this->db, $supplierId, $meta + ['preflight' => $preflight, 'reports' => []], supports504: true), 201);
     }
 
     /** @param array<string,string> $args */
@@ -168,8 +171,12 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
             $meta = MoneyS3Uploads::meta($supplierId, $token);
             $backup = Ms3Backup::open(MoneyS3Uploads::agendaDir($supplierId, $token));
             $meta = $this->currentPreview($supplierId, $token, $meta, $backup);
-            $preflight = $this->importer->preflight($supplierId, $backup, AgendaInfo::fromArray((array) $meta['agenda']), new ImportOptions(),
-                (array) $meta['journal_preview']);
+            $agendaInfo = AgendaInfo::fromArray((array) $meta['agenda']);
+            // Kurzy ČNB jen z databáze: stáhl je job nahrání (`fx_rates`), náhled síť nevolá.
+            $preflight = [...$this->importer->preflight($supplierId, $backup, $agendaInfo, new ImportOptions(), (array) $meta['journal_preview']),
+                ...$this->importer->fxPreflight($supplierId, $backup, $agendaInfo, new ImportOptions(), (array) $meta['journal_preview'],
+                    is_array($meta['fx_currencies'] ?? null) ? array_values(array_map('strval', $meta['fx_currencies'])) : null,
+                    is_array($meta['fx_rates'] ?? null))];
             // Roky průvodce (tabulka let, „Převést od roku", předvahy) = účetní roky firmy.
             $meta['agenda'] = MoneyS3Importer::companyAgenda((array) $meta['agenda'], (array) $meta['journal_preview']);
             unset($meta['journal_preview']);
@@ -180,7 +187,7 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
             'status' => MoneyS3Uploads::STATUS_READY,
             'preflight' => $preflight,
             'reports' => array_map('intval', array_keys(MoneyS3Uploads::reports($supplierId, $token))),
-        ]));
+        ], supports504: true));
     }
 
     /** @param array<string,string> $args */
@@ -206,7 +213,10 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
             return Json::error($response, $e->errorCode, $e->getMessage(), 404);
         }
         $agenda = MoneyS3Importer::companyAgenda((array) $meta['agenda'], (array) $meta['journal_preview']);
-        $years = array_map('intval', array_filter(array_column((array) ($agenda['years'] ?? []), 'fiscal_year')));
+        // Obratová předvaha je sestava podvojného účetnictví; daňovou evidenci rekonciliace
+        // porovnává s peněžním deníkem ze zálohy.
+        $years = array_map('intval', array_column(array_filter((array) ($agenda['years'] ?? []),
+            static fn (mixed $y): bool => is_array($y) && ($y['fiscal_year'] ?? null) !== null && ($y['accounting_mode'] ?? null) !== 'tax_evidence'), 'fiscal_year'));
         if (!in_array($year, $years, true)) {
             return Json::error($response, 'invalid_year', 'Rok sestavy musí být jeden z účetních roků zálohy.', 422);
         }
@@ -243,6 +253,7 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
         $mode = (string) ($body['mode'] ?? ImportOptions::MODE_DRY_RUN);
         $firstPeriodStart = trim((string) ($body['first_period_start'] ?? ''));
         $fromYear = (int) ($body['from_year'] ?? 0);
+        $toYear = (int) ($body['to_year'] ?? 0);
         $acceptDifferences = self::acceptDifferences($body, $mode);
         if ($acceptDifferences === null) {
             return self::invalidAcceptDifferences($response);
@@ -258,6 +269,8 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
                 $fromYear > 0 ? $fromYear : null,
                 (string) ($body['disposal_year_tax'] ?? ImportOptions::DISPOSAL_YEAR_TAX_HALF),
                 $acceptDifferences,
+                toYear: $toYear > 0 ? $toYear : null,
+                openingOnlyNext: filter_var($body['opening_only_next'] ?? false, FILTER_VALIDATE_BOOL),
             );
         } catch (MoneyS3Exception $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), 422);
@@ -288,6 +301,8 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
             'first_period_start' => $options->firstPeriodStart,
             'confirm_ico' => $options->confirmedIco,
             'from_year' => $options->fromYear,
+            'to_year' => $options->toYear,
+            'opening_only_next' => $options->openingOnlyNext,
             'disposal_year_tax' => $options->disposalYearTax,
             // Ostrý převod přijme rozdíly, na kterých selhala zkouška nanečisto.
             'accept_differences' => $options->acceptDifferences,
@@ -296,7 +311,9 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
             return $jobId;
         }
 
-        $this->spawnWorker($jobId);
+        if (($failure = $this->spawnWorker($jobId)) !== null) {
+            return $failure->respond($response);
+        }
         $this->logger->log('import.money_s3_started', $userId, 'import_job', $jobId, $options->toArray(),
             $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
 
@@ -335,10 +352,6 @@ final class MoneyS3MigrationAction extends AbstractMigrationAction
      */
     public static function missingLiveImportRights(Request $request, bool $closeHistory): array
     {
-        $required = self::LIVE_IMPORT_RIGHTS;
-        if ($closeHistory) {
-            $required[] = 'accounting.periods.close';
-        }
-        return self::missingRights($request, $required);
+        return self::missingRights($request, MigrationImportRights::live($closeHistory));
     }
 }

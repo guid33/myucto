@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollAnnualDocumentRepository;
@@ -34,7 +33,7 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
 
     public function testStorageCleanupLockSerializesAnotherSupplierWriter(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $config = $container->get(Config::class);
         $service = $container->get(AnnualTaxCertificateService::class);
@@ -70,7 +69,7 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
 
     public function testBuildsAndArchivesBothImmutable2026Certificates(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $builder = $container->get(AnnualTaxCertificateSnapshotBuilder::class);
         $renderer = $container->get(AnnualTaxCertificatePdfRenderer::class);
@@ -335,9 +334,79 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
         }
     }
 
+    /**
+     * Řádek 11: děti jdou v pořadí id dítěte i přes hranici řádu. Odkaz řazený jako text by dal
+     * `dependant-1000000` před `dependant-999999` a řádky prvního a druhého dítěte by se prohodily.
+     */
+    public function testChildRowsFollowNumericDependantIdAcrossDigitBoundary(): void
+    {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $connection = $container->get(Connection::class);
+        $builder = $container->get(AnnualTaxCertificateSnapshotBuilder::class);
+        $sensitive = $container->get(PayrollSensitiveData::class);
+        $pdo = $connection->pdo();
+        $sourceSupplierId = (int) $pdo->query('SELECT id FROM supplier ORDER BY id LIMIT 1')->fetchColumn();
+        $pdo->beginTransaction();
+        try {
+            [$supplierId, $employeeId] = $this->fixture($pdo, $sourceSupplierId, $sensitive);
+            $insert = $pdo->prepare("INSERT INTO payroll_dependants
+                (id, supplier_id, employee_id, full_name, birth_date, existence_from, relation)
+                VALUES (?, ?, ?, ?, ?, ?, 'child_own')");
+            $insert->execute([999_999, $supplierId, $employeeId, 'Syntetické první dítě', '2018-05-01', '2018-05-01']);
+            $insert->execute([1_000_000, $supplierId, $employeeId, 'Syntetické druhé dítě', '2020-09-01', '2020-09-01']);
+            $method = new \ReflectionMethod(AnnualTaxCertificateSnapshotBuilder::class, 'childTaxBenefits');
+
+            $rows = $method->invoke($builder, $supplierId, $employeeId, [
+                'dependant-1000000' => [1 => ['order' => 2, 'ztp_p' => false]],
+                'dependant-999999' => [1 => ['order' => 1, 'ztp_p' => false]],
+            ]);
+
+            self::assertSame(['Syntetické první dítě', 'Syntetické druhé dítě'], array_column($rows, 'name'));
+            self::assertSame(['1', ''], [$rows[0]['first_child_period'], $rows[0]['second_child_period']]);
+            self::assertSame(['', '1'], [$rows[1]['first_child_period'], $rows[1]['second_child_period']]);
+        } finally {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+        }
+    }
+
+    /**
+     * Issue #420: řádek 11 uvádí děti v pořadí nároku (§ 35c odst. 1). Dítě zadané dřív
+     * (nižší id) je 2. dítě a v potvrzení musí stát až za 1. dítětem.
+     */
+    public function testChildRowsFollowClaimOrderNotDependantId(): void
+    {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $connection = $container->get(Connection::class);
+        $builder = $container->get(AnnualTaxCertificateSnapshotBuilder::class);
+        $sensitive = $container->get(PayrollSensitiveData::class);
+        $pdo = $connection->pdo();
+        $sourceSupplierId = (int) $pdo->query('SELECT id FROM supplier ORDER BY id LIMIT 1')->fetchColumn();
+        $pdo->beginTransaction();
+        try {
+            [$supplierId, $employeeId] = $this->fixture($pdo, $sourceSupplierId, $sensitive);
+            $insert = $pdo->prepare("INSERT INTO payroll_dependants
+                (id, supplier_id, employee_id, full_name, birth_date, existence_from, relation)
+                VALUES (?, ?, ?, ?, ?, ?, 'child_own')");
+            $insert->execute([999_997, $supplierId, $employeeId, 'Syntetické dítě zadané dřív', '2018-05-01', '2018-05-01']);
+            $insert->execute([999_998, $supplierId, $employeeId, 'Syntetické dítě zadané později', '2020-09-01', '2020-09-01']);
+            $method = new \ReflectionMethod(AnnualTaxCertificateSnapshotBuilder::class, 'childTaxBenefits');
+
+            $rows = $method->invoke($builder, $supplierId, $employeeId, [
+                'dependant-999997' => [1 => ['order' => 2, 'ztp_p' => false]],
+                'dependant-999998' => [1 => ['order' => 1, 'ztp_p' => false]],
+            ]);
+
+            self::assertSame(['Syntetické dítě zadané později', 'Syntetické dítě zadané dřív'], array_column($rows, 'name'));
+            self::assertSame(['1', ''], [$rows[0]['first_child_period'], $rows[0]['second_child_period']]);
+            self::assertSame(['', '1'], [$rows[1]['first_child_period'], $rows[1]['second_child_period']]);
+        } finally {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+        }
+    }
+
     public function testBuildsDocumentedChildrenDisabilityAndAnnualSettlement(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $builder = $container->get(AnnualTaxCertificateSnapshotBuilder::class);
         $settlementBuilder = $container->get(AnnualSettlementSnapshotBuilder::class);
@@ -377,6 +446,10 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
                     'monthly_tax_bonus_minor_units' => 0,
                     'total_advance_tax_minor_units' => 1_250_000,
                     'payout_threshold_minor_units' => 5_000,
+                    'non_taxable' => [
+                        'retirement_and_care' => ['deducted_minor_units' => 1_750_000],
+                        'claimed_by_kind' => ['life_insurance' => 750_000, 'long_term_investment' => 1_000_000],
+                    ],
                 ],
             );
             $settlementBuilder->build(
@@ -410,6 +483,9 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
             self::assertSame(470_000, $settlement['settlement_supplement_minor_units']);
             self::assertSame(450_000, $settlement['tax_overpayment_after_credit_minor_units']);
             self::assertSame(20_000, $settlement['tax_bonus_difference_minor_units']);
+            $products = $settlement['taxpayer_product_deductions_minor_units'];
+            self::assertSame(750_000, $products['private_life_insurance']);
+            self::assertSame(1_000_000, $products['long_term_investment_product']);
         } finally {
             $pdo->rollBack();
             $connection->close();
@@ -423,7 +499,7 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
      */
     public function testCarriedMonthsCarryDeclarationChildrenAndDisability(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $builder = $container->get(AnnualTaxCertificateSnapshotBuilder::class);
         $openings = $container->get(PayrollOpeningBalanceService::class);
@@ -450,14 +526,14 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
                 $months[] = [
                     'month' => $month,
                     'social_assessment_base_minor_units' => 40_000_00,
-                    'advance_base_minor_units' => 40_000_00,
+                    'advance_base_minor_units' => 40_000_40,
                     'advance_tax_minor_units' => 1_000_00,
                     'withholding_base_minor_units' => 0,
                     'withholding_tax_minor_units' => 0,
                     'applied_non_refundable_credits_minor_units' => 4_000_00,
                     'applied_child_credit_minor_units' => 1_000_00,
                     'tax_bonus_minor_units' => 0,
-                    'bonus_qualifying_income_minor_units' => 40_000_00,
+                    'bonus_qualifying_income_minor_units' => 40_000_40,
                 ];
             }
             $openings->save($supplierId, $employeeId, 2026, $months, 'Sestava 1–9', null);
@@ -498,6 +574,8 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
             )['document'];
 
             self::assertSame([10], $document->months);
+            // 9 × 40 000,40 + 100 000 = 460 003,60; zaokrouhluje se až roční úhrn.
+            self::assertSame(460_004_00, $document->accruedIncomeMinorUnits);
             self::assertSame('signed', $document->taxDeclarationStatus);
             self::assertSame(range(1, 10), $document->taxDeclarationSignedMonths);
             self::assertSame('1–10', $document->childTaxBenefits[0]['first_child_period']);
@@ -537,7 +615,7 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
 
     public function testBuildsNonresidentAdvanceCertificateFromFrozenInsurance(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $builder = $container->get(AnnualTaxCertificateSnapshotBuilder::class);
         $sensitive = $container->get(PayrollSensitiveData::class);
@@ -575,7 +653,7 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
 
     public function testRefusedAnnualSettlementLeavesRowThirteenEmpty(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $builder = $container->get(AnnualTaxCertificateSnapshotBuilder::class);
         $annualRevisions = $container->get(PayrollAnnualDocumentRepository::class);
@@ -668,6 +746,44 @@ final class AnnualTaxCertificateSnapshotBuilderIntegrationTest extends TestCase
     }
 
     /** @return array{int,int} */
+    public function testCzechTaxResidentWithoutBirthNumber(): void
+    {
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $connection = $container->get(Connection::class);
+        $builder = $container->get(AnnualTaxCertificateSnapshotBuilder::class);
+        $sensitive = $container->get(PayrollSensitiveData::class);
+        $pdo = $connection->pdo();
+        $sourceSupplierId = (int) $pdo->query('SELECT id FROM supplier ORDER BY id LIMIT 1')->fetchColumn();
+        $pdo->beginTransaction();
+        try {
+            [$supplierId, $employeeId] = $this->fixture($pdo, $sourceSupplierId, $sensitive);
+            $pdo->prepare('DELETE FROM payroll_person_identifiers WHERE supplier_id = ? AND employee_id = ?')
+                ->execute([$supplierId, $employeeId]);
+            $pdo->prepare('UPDATE payroll_employees SET birth_date = "1990-01-01" WHERE supplier_id = ? AND id = ?')
+                ->execute([$supplierId, $employeeId]);
+
+            $this->assertBuildRefused($builder, $supplierId, $employeeId, 'Na kartě zaměstnance chybí rodné číslo');
+
+            $pdo->prepare(
+                'UPDATE payroll_person_identity_history SET citizenship_country_code = "SK"
+                  WHERE supplier_id = ? AND employee_id = ?',
+            )->execute([$supplierId, $employeeId]);
+            $document = $builder->build(
+                $supplierId,
+                $employeeId,
+                2026,
+                PayrollDocumentKind::TaxableIncomeAdvanceCertificate,
+                null,
+            )['document'];
+
+            self::assertSame('Datum narození', $document->personalIdentifierLabel);
+            self::assertSame('1. 1. 1990', $document->personalIdentifierValue);
+        } finally {
+            $pdo->rollBack();
+            $connection->close();
+        }
+    }
+
     private function fixture(
         PDO $pdo,
         int $sourceSupplierId,

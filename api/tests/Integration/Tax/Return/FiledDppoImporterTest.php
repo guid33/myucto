@@ -124,6 +124,57 @@ final class FiledDppoImporterTest extends TestCase
         self::assertEquals(100000, $loss2024['applied'], 'ztráty navazují mezi roky');
     }
 
+    public function testImportsDetailedDeductionsFromDppd10(): void
+    {
+        $xml = '<Pisemnost><DPPD10 verzePis="01.01.01">'
+            . '<VetaD dokument="D10" zdobd_od="01.01.2026" zdobd_do="31.12.2026"/>'
+            . '<VetaP rod_c="12345679"/><VetaO kc_ii200_200="790000" kc_ii_242="120000" kc_ii_243="4000"/>'
+            . '<VetaJ pr1f_sl_1_r1_od="01.01.2026" pr1f_sl_1_r1_do="31.12.2026" pr1f_sl_2_r1="130000"'
+            . ' pr1f_sl_4_r1="120000" pr1f_sl_5_r1="10000" pr1f_sl_4_r7="120000"'
+            . ' pr1fc_sl_1_r1_od="01.01.2026" pr1fc_sl_1_r1_do="31.12.2026" pr1fc_sl_2_r1="6000"'
+            . ' pr1fc_sl_4_r1="4000" pr1fc_sl_5_r1="2000" pr1fc_sl_4_r7="4000"/>'
+            . '<VetaJA ovlos_nazev="Výzkum a.s." ovlos_ic="12345679" ovlos_stat="CZ" ovlos_castka="80000"/>'
+            . '</DPPD10></Pisemnost>';
+
+        $preview = $this->importer->preview($this->supplierId, $xml, 2026);
+        $proposed = $preview['proposed'];
+        self::assertSame('D10', $preview['filing']['dokument']);
+        self::assertEquals(120000, $proposed['rnd_deduction']);
+        self::assertEquals(4000, $proposed['education_deduction']);
+        self::assertSame('2026-01-01', $proposed['rnd_periods'][0]['starts_on']);
+        self::assertSame(120000, $proposed['rnd_periods'][0]['applied']);
+        self::assertSame(4000, $proposed['education_periods'][0]['applied']);
+        self::assertSame(80000, $proposed['rnd_group'][0]['expenses']);
+
+        $incomplete = $this->importer->preview($this->supplierId, str_replace(' ovlos_castka="80000"', '', $xml), 2026);
+        self::assertArrayNotHasKey('rnd_group', $incomplete['proposed']);
+        self::assertSame($proposed['rnd_periods'], $incomplete['proposed']['rnd_periods']);
+        self::assertStringContainsString('odpočtový celek', implode(' ', $incomplete['notices']));
+
+        $result = $this->importer->apply($this->supplierId, $xml, null, 2026);
+        self::assertSame('created', $result['status']);
+        $saved = $this->returns->find($this->supplierId, 2026, 'po')['inputs'];
+        self::assertSame($proposed['rnd_periods'], $saved['rnd_periods']);
+        self::assertSame($proposed['education_periods'], $saved['education_periods']);
+        self::assertSame($proposed['rnd_group'], $saved['rnd_group']);
+    }
+
+    public function testLimitedPartnershipAppendixIsImportedWithNoticeOnlyFromDppd10(): void
+    {
+        $xml = '<Pisemnost><DPPD10 verzePis="01.01.01"><VetaD dokument="D10" zdobd_od="01.01.2026" zdobd_do="31.12.2026"/>'
+            . '<VetaP rod_c="12345679"/><VetaO kc_ii200_200="1000"/><VetaQ pr1j_sl_2_r1="500" pr1j_sl_2_r3="2000" pr1j_sl_2_r4="0"'
+            . ' pr1j_sl_3_r4="6000" pr1j_sl_2_r7="7200"/></DPPD10></Pisemnost>';
+        $preview = $this->importer->preview($this->supplierId, $xml, 2026);
+        self::assertSame(2000, $preview['proposed']['partner_education']);
+        self::assertSame(0, $preview['proposed']['partner_rnd']);
+        self::assertSame(7200, $preview['proposed']['partner_credits']);
+        self::assertStringContainsString('podíl komplementářů na zisku', implode(' ', $preview['notices']));
+
+        $old = $this->importer->preview($this->supplierId, str_replace(['DPPD10', 'D10', '2026'], ['DPPDP9', 'DP9', '2025'], $xml), 2025);
+        self::assertArrayNotHasKey('partner_rnd', $old['proposed']);
+        self::assertStringContainsString('se z tohoto vzoru nepřevzaly', implode(' ', $old['notices']));
+    }
+
     public function testExistingDraftIsKeptUnlessReplacementIsRequestedAndForeignKeysSurvive(): void
     {
         $this->returns->create($this->supplierId, 2025, 'po', ['notes' => 'Poznámka účetní', 'manual_increase_items' => [['text' => 'Stará', 'amount' => 1]]], null);
@@ -138,6 +189,36 @@ final class FiledDppoImporterTest extends TestCase
         self::assertSame('Poznámka účetní', $inputs['notes']);
         self::assertCount(2, $inputs['manual_increase_items'], 'stará ruční položka se nahradila převzatými');
         self::assertSame(30, $inputs['manual_increase_items'][0]['line']);
+    }
+
+    /** Podání se záporným řádkem 62 a 110 se převezme: záporný řádek se do položek nedostane a uložení neselže. */
+    public function testFilingWithNegativeAdjustmentLinesIsImported(): void
+    {
+        $dom = new \DOMDocument();
+        self::assertTrue($dom->loadXML($this->xml2025()));
+        $form = $dom->getElementsByTagName('VetaO')->item(0);
+        self::assertInstanceOf(\DOMElement::class, $form);
+        $form->setAttribute('kc_ii72_62', '-7000');
+        $form->setAttribute('kc_ii120_110', '-9000');
+
+        $result = $this->importer->apply($this->supplierId, (string) $dom->saveXML(), null, 2025);
+        self::assertSame('created', $result['status']);
+        $inputs = (array) $this->returns->find($this->supplierId, 2025, 'po')['inputs'];
+        self::assertSame([30, 40], array_column($inputs['manual_increase_items'], 'line'));
+        self::assertSame([], $inputs['manual_decrease_items']);
+        $mismatch = array_column(array_filter($result['diff']['rows'], static fn (array $row): bool => !$row['match']), 'line');
+        self::assertContains(62, $mismatch, 'Nepřevzatý záporný řádek musí být vidět v porovnání.');
+        self::assertContains(110, $mismatch);
+    }
+
+    /** Uložení odmítá neznámý řádek a druh; převzatý paušál na dopravu (ř. 112) jimi musí projít. */
+    public function testFiledFlatRateTravelKeepsKindAndLine(): void
+    {
+        $xml = $this->filed(2025, ['vh' => 1_000_000], ['manual_decrease_items' => [
+            ['text' => 'Paušální výdaj na dopravu', 'amount' => 60000, 'line' => 112, 'kind' => 'flat_rate_travel']]]);
+        self::assertSame('created', $this->importer->apply($this->supplierId, $xml, null, 2025)['status']);
+        $items = $this->returns->find($this->supplierId, 2025, 'po')['inputs']['manual_decrease_items'];
+        self::assertSame([[112, 'flat_rate_travel']], array_map(static fn (array $i): array => [$i['line'] ?? null, $i['kind'] ?? null], $items));
     }
 
     public function testRejectsAnotherCompanysFilingAndWrongYear(): void

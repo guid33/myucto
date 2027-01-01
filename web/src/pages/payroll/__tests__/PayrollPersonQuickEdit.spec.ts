@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   PayrollEmployment,
@@ -41,7 +41,10 @@ vi.mock('@/composables/useToast', () => ({
   }),
 }))
 
-vi.mock('vue-i18n', () => ({
+// Sdílené formátování (`useFormat`) táhne @/i18n se skutečným `createI18n`,
+// proto továrna původní modul rozprostírá a přepisuje jen `useI18n`.
+vi.mock('vue-i18n', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-i18n')>()),
   useI18n: () => ({
     // Parametry se promítnou do výstupu, aby šlo ověřit, KTERÉ osobní číslo karta ukazuje.
     t: (key: string, params?: Record<string, unknown>) =>
@@ -261,6 +264,28 @@ describe('PayrollPersonQuickEdit', () => {
     })
   })
 
+  it('bez rodného čísla ukáže evidenční číslo pojištěnce místo pomlčky', async () => {
+    mocks.personProfile.mockResolvedValue({
+      ...profile(),
+      identifiers: [{ id: 55, identifier_type: 'ecp', value_masked: '••••••••57', row_version: 1 }],
+    })
+    const wrapper = await mountedReader()
+
+    expect(wrapper.get('[data-test="read-birth-number"]').text()).toBe('••••••••57')
+    expect(wrapper.text()).toContain('payroll.people.quick_edit.ecp')
+  })
+
+  /* Čtecí souhrn vztahu ukazoval „40.00 h/týden · 42000 Kč" bez českého formátu. */
+  it('úvazek a mzdu ve čtecím souhrnu vztahu píše v českém formátu', async () => {
+    const wrapper = await mountedReader()
+
+    const summary = wrapper.get('[data-test="read-employment"]').text().replace(/\s+/g, ' ')
+    expect(summary).toContain('40 payroll.people.quick_edit.hours_unit')
+    expect(summary).not.toContain('40.00')
+    expect(summary).toMatch(/42 000,00 Kč/)
+    expect(summary).not.toContain('42000 Kč')
+  })
+
   it('ukáže běžné údaje v jediném formuláři bez záložek a citlivé hodnoty jen maskovaně', async () => {
     const wrapper = await mountedEditor()
 
@@ -280,6 +305,19 @@ describe('PayrollPersonQuickEdit', () => {
     expect(wrapper.get<HTMLInputElement>('[data-test="phone"]').element.value).toBe('')
     expect(wrapper.get<HTMLInputElement>('[data-test="weekly-hours"]').element.value).toBe('40.00')
     expect(wrapper.get<HTMLInputElement>('[data-test="monthly-gross"]').element.value).toBe('42000')
+  })
+
+  it('mzdu „46 000" s oddělením tisíců přijme a nesmysl odmítne', async () => {
+    const wrapper = await mountedEditor()
+    await wrapper.get('[data-test="monthly-gross"]').setValue('46 tisíc')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(mocks.savePersonQuickEdit).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-test="monthly-gross"]').setValue('46 000')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(mocks.savePersonQuickEdit.mock.calls[0][1].employment.monthly_gross_minor).toBe(4_600_000)
   })
 
   it('uloží profil a primární vztah jedním atomickým požadavkem s oběma verzemi', async () => {
@@ -398,6 +436,21 @@ describe('PayrollPersonQuickEdit', () => {
     expect(wrapper.get<HTMLInputElement>('[data-test="birth-number"]').element.value).toBe('')
     expect(wrapper.get<HTMLInputElement>('[data-test="email"]').element.value).toBe('')
     expect(wrapper.get<HTMLInputElement>('[data-test="phone"]').element.value).toBe('')
+  })
+
+  it('při změně pracovní doby zachová hodinové odměňování a nedovolí přepsat měsíční mzdu', async () => {
+    const hourly = employment({ monthly_gross_minor: null })
+    Object.assign(hourly.terms[0]!, { remuneration_type: 'hourly', hourly_rate_minor: 18050, remuneration_basis: 'Syntetický výměr', remuneration_basis_kind: 'wage_statement' })
+    mocks.person.mockResolvedValue({ ...person(), employments: [hourly] })
+    const wrapper = await mountedEditor()
+    expect(wrapper.get('[data-test="monthly-gross"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-test="hourly-edit-guidance"]').exists()).toBe(true)
+    await wrapper.get('[data-test="weekly-hours"]').setValue('20.00')
+    await wrapper.get('form').trigger('submit')
+    expect(mocks.savePersonQuickEdit).toHaveBeenCalledWith(17, expect.objectContaining({ employment: expect.objectContaining({
+      terms: expect.objectContaining({ remuneration_type: 'hourly', hourly_rate_minor: 18050, remuneration_basis: 'Syntetický výměr', remuneration_basis_kind: 'wage_statement', weekly_hours: '20.00' }),
+    }) }))
+    expect(mocks.savePersonQuickEdit.mock.calls[0]![1].employment).not.toHaveProperty('monthly_gross_minor')
   })
 
   it('při změně jen osobního údaje nevytvoří zbytečnou verzi pracovních podmínek', async () => {
@@ -552,6 +605,36 @@ describe('PayrollPersonQuickEdit', () => {
       effective_to: null,
     }))
     expect(payload.profile.identity_history[1]).not.toHaveProperty('id')
+  })
+
+  it('opraví občanství a narození na místě, i ve verzi ukončené změnou jména', async () => {
+    const wrapper = mount(PayrollPersonQuickEdit, { props: { personId: 11, canWrite: true } })
+    await flushPromises()
+    await wrapper.get('[data-test="start-quick-edit"]').trigger('click')
+    await wrapper.get('[data-test="quick-birth-place"]').setValue('Olomouc')
+    const citizenship = wrapper.getComponent('[data-test="quick-citizenship"]') as unknown as VueWrapper
+    citizenship.vm.$emit('update:modelValue', 'CZ')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    const corrected = mocks.savePersonQuickEdit.mock.calls[0][1].profile.identity_history
+    expect(corrected).toHaveLength(1)
+    expect(corrected[0]).toEqual(expect.objectContaining({
+      id: 51, birth_place: 'Olomouc', citizenship_country_code: 'CZ', effective_to: null,
+    }))
+    expect(corrected[0]).not.toHaveProperty('birth_surname')
+
+    await wrapper.get('[data-test="start-quick-edit"]').trigger('click')
+    await wrapper.get('[data-test="last-name"]').setValue('Nová')
+    await wrapper.get('[data-test="quick-birth-surname"]').setValue('Rodná')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    const renamed = mocks.savePersonQuickEdit.mock.calls[1][1].profile.identity_history
+    expect(renamed).toHaveLength(2)
+    expect(renamed[0].birth_surname).toBe('Rodná')
+    expect(renamed[1].birth_surname).toBe('Rodná')
+    expect(renamed[1]).not.toHaveProperty('birth_surname_source_id')
   })
 
   it('novou adresou nemění uzavřenou adresní historii', async () => {
@@ -892,9 +975,13 @@ describe('PayrollPersonQuickEdit na kartě osoby (společné Uložit)', () => {
     await wrapper.get('[data-test="weekly-hours"]').setValue('20')
     expect(registry!.dirtySections.value.map(section => section.label())).toEqual(['payroll.people.quick_edit.title'])
 
+    mocks.savePersonQuickEdit.mockRejectedValueOnce(new Error('offline'))
+    expect(await registry!.saveAll()).toBe(false)
+    expect(registry!.failedSection.value?.problem?.()).toBe(wrapper.get('[role="alert"]').text())
+
     expect(await registry!.saveAll()).toBe(true)
     await flushPromises()
-    expect(mocks.savePersonQuickEdit).toHaveBeenCalledTimes(1)
+    expect(mocks.savePersonQuickEdit).toHaveBeenCalledTimes(2)
     expect(registry!.hasChanges.value).toBe(false)
   })
 })

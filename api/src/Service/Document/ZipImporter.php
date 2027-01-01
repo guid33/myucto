@@ -11,6 +11,11 @@ namespace MyInvoice\Service\Document;
  * Vnořené archivy (.zip uvnitř .zip) NEROZBALUJEME rekurzivně — vrátí se jako
  * jeden soubor (prevence amplifikace). Adresářová struktura se zachová jako
  * segmenty cesty, ze kterých volající rekonstruuje strom složek.
+ *
+ * Soubor větší než limit jednoho dokumentu ({@see DocumentStorage::maxFileBytes()})
+ * import nezastaví: nerozbalí se a vrátí se mezi přeskočenými s důvodem, ostatní
+ * soubory archivu projdou. Znaky dekompresní bomby (poměr komprese, celkový objem,
+ * počet souborů, skutečná délka nad deklarovanou) dál zastaví celý archiv.
  */
 final class ZipImporter
 {
@@ -22,10 +27,13 @@ final class ZipImporter
     public function __construct(private readonly DocumentStorage $storage) {}
 
     /**
-     * @return list<array{segments:list<string>,name:string,bytes:string}>
+     * @return array{
+     *   entries:list<array{segments:list<string>,name:string,bytes:string}>,
+     *   skipped:list<array{name:string,reason:string,size:int}>
+     * }
      * @throws DocumentException
      */
-    public function extractEntries(string $zipPath): array
+    public function extract(string $zipPath): array
     {
         if (!class_exists(\ZipArchive::class)) {
             throw new DocumentException('zip_unsupported', 'Rozbalení ZIP není na serveru dostupné (ext-zip chybí).', 500);
@@ -45,6 +53,7 @@ final class ZipImporter
 
         $maxPerEntry = $this->storage->maxFileBytes();
         $entries = [];
+        $skipped = [];
         $total = 0;
 
         for ($i = 0; $i < $zip->numFiles; $i++) {
@@ -53,7 +62,7 @@ final class ZipImporter
             // Názvy: Windows ZIP často ukládá diakritiku v OEM kódování (CP852)
             // bez UTF-8 příznaku → mojibake. Dekódujeme z raw bytů.
             $rawName = $zip->getNameIndex($i, \ZipArchive::FL_ENC_RAW);
-            $name = $this->decodeEntryName($rawName !== false ? (string) $rawName : (string) $stat['name']);
+            $name = self::decodeEntryName($rawName !== false ? (string) $rawName : (string) $stat['name']);
 
             // Adresářové entries přeskoč (strom rekonstruujeme z cest souborů).
             if ($name === '' || str_ends_with($name, '/')) continue;
@@ -67,16 +76,17 @@ final class ZipImporter
             $uncompressed = (int) ($stat['size'] ?? 0);
             $compressed   = (int) ($stat['comp_size'] ?? 0);
 
-            if ($uncompressed > $maxPerEntry) {
-                $zip->close();
-                throw new DocumentException('zip_entry_too_large',
-                    'Soubor v ZIPu je příliš velký: ' . $name, 413);
-            }
-            // Anti zip-bomb: extrémní kompresní poměr
+            // Anti zip-bomb: extrémní kompresní poměr (i u souboru, který by se pro
+            // velikost jen přeskočil - bomba zastaví celý archiv).
             if ($compressed > 0 && $uncompressed > self::RATIO_MIN_BYTES
                 && ($uncompressed / $compressed) > self::RATIO_LIMIT) {
                 $zip->close();
                 throw new DocumentException('zip_bomb', 'ZIP vypadá jako dekompresní bomba.', 422);
+            }
+            // Větší než limit jednoho dokumentu: nerozbaluje se a nepočítá do objemu.
+            if ($uncompressed > $maxPerEntry) {
+                $skipped[] = ['name' => $name, 'reason' => 'file_too_large', 'size' => $uncompressed];
+                continue;
             }
             $total += $uncompressed;
             if ($total > self::MAX_TOTAL_UNCOMPRESSED) {
@@ -99,7 +109,7 @@ final class ZipImporter
             $entries[] = ['segments' => $segments, 'name' => $fileName, 'bytes' => $bytes];
         }
         $zip->close();
-        return $entries;
+        return ['entries' => $entries, 'skipped' => $skipped];
     }
 
     private function readEntry(\ZipArchive $zip, int $index, int $cap): ?string
@@ -128,26 +138,20 @@ final class ZipImporter
         return $data;
     }
 
-    /**
-     * Dekóduje název entry ze ZIPu na UTF-8. Pokud raw byty nejsou validní UTF-8
-     * (typicky Windows ZIP bez UTF-8 příznaku), zkusí CP852 (DOS Czech/OEM) a poté
-     * Windows-1250. CP852 je default pro „Send to → Compressed folder" v CZ locale.
-     */
-    private function decodeEntryName(string $raw): string
+    public static function decodeEntryName(string $raw): string
     {
-        if ($raw === '' || mb_check_encoding($raw, 'UTF-8')) {
+        if (mb_check_encoding($raw, 'UTF-8')) {
             return $raw;
         }
-        if (function_exists('iconv')) {
-            foreach (['CP852', 'Windows-1250', 'ISO-8859-2'] as $enc) {
-                $conv = @iconv($enc, 'UTF-8//IGNORE', $raw);
-                if ($conv !== false && $conv !== '' && mb_check_encoding($conv, 'UTF-8')) {
-                    return $conv;
-                }
-            }
+        $oem = @iconv('CP852', 'UTF-8', $raw);
+        $windows = @iconv('Windows-1250', 'UTF-8', $raw);
+        $letters = '/[áčďéěíňóřšťúůýžäľĺôŕ]/iu';
+        if ($windows !== false && ($oem === false
+            || preg_match('/[\x{2500}-\x{259F}]/u', $oem)
+            || preg_match_all($letters, $windows) > preg_match_all($letters, $oem))) {
+            return $windows;
         }
-        // Poslední záchrana: zahoď neplatné byty.
-        return (string) mb_convert_encoding($raw, 'UTF-8', 'UTF-8');
+        return $oem !== false ? $oem : mb_convert_encoding($raw, 'UTF-8', 'ISO-8859-2');
     }
 
     private function isUnsafePath(string $name): bool

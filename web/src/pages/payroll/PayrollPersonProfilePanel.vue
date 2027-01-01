@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import TabIcon from '@/components/ui/TabIcon.vue'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { isAxiosError } from 'axios'
 import { useI18n } from 'vue-i18n'
 import {
   payrollApi,
@@ -36,7 +38,9 @@ import { accountingApi, type ChartAccount } from '@/api/accounting'
 import { todayIso } from './employmentLifecycleUi'
 import { registrationItemLabel } from './registrationMissingItems'
 import { usePersonCardSaveSection } from './personCardSave'
+import PayrollPaymentSymbolInput from './PayrollPaymentSymbolInput.vue'
 import DateInput from '@/components/ui/DateInput.vue'
+import { formatDate } from '@/composables/useFormat'
 
 const props = defineProps<{
   personId: number
@@ -131,6 +135,8 @@ interface AccountFormRow {
   deleted?: boolean
   label: string
   bank_account_masked: string
+  variable_symbol_template: string
+  specific_symbol_template: string
   bank_account: string
   allocation_basis_points: number
   effective_from: string
@@ -242,6 +248,11 @@ const cardClass = 'rounded-lg border border-neutral-200 bg-surface p-3 sm:p-4'
 const sectionBoxClass = 'scroll-mt-24 rounded-lg border border-neutral-200'
   + ' bg-neutral-50/60 p-3 sm:p-4'
 
+const tabIcons = {
+  identity: 'user',
+  contacts: 'send',
+  payout: 'coin',
+} as const
 const tabs: Tab[] = ['identity', 'contacts', 'payout']
 
 /**
@@ -293,6 +304,29 @@ const SECTION_TABS: Record<ProfileSection, Tab> = {
   identifiers: 'contacts',
   accounts: 'payout',
 }
+const readyChecklistLabels = {
+  registration_identity: 'ready_check_identity',
+  addresses: 'ready_check_address',
+  contacts: 'ready_check_contact',
+  identifiers: 'ready_check_identifier',
+} as const
+type ReadyChecklistSection = keyof typeof readyChecklistLabels
+const readyMissingLabels: Record<ReadyChecklistSection, string> = {
+  registration_identity: 'ready_missing_identity',
+  addresses: 'ready_missing_address',
+  contacts: 'ready_missing_contact',
+  identifiers: 'ready_missing_identifier',
+}
+const missingReadySections = ref<ReadyChecklistSection[]>([])
+
+function showProfileError(error: unknown) {
+  const sections: unknown = isAxiosError(error) ? error.response?.data?.error?.profile_missing_sections : null
+  missingReadySections.value = Array.isArray(sections)
+    ? sections.filter((section): section is ReadyChecklistSection =>
+      typeof section === 'string' && Object.hasOwn(readyChecklistLabels, section))
+    : []
+  if (missingReadySections.value.length === 0) toast.error(apiErrorMessage(error, t('payroll.people.profile.save_failed')))
+}
 
 /**
  * Prázdná sekce = nadpis a tlačítko Přidat, žádné pole. Hláška přitom tvrdí, že
@@ -335,6 +369,11 @@ async function focusSection(
   if (sectionRows(section).length === 0 && props.canWrite) {
     SECTION_STARTERS[section]?.()
   }
+  // Bez vlastního řádku by kurzor skončil v poli EČP a přepsal ho.
+  if (field === 'identifier.health_insurance_number' && props.canWrite
+    && !form.identifiers.some(row => row.identifier_type === 'health_insurance_number' && !row.deleted)) {
+    addIdentifier('health_insurance_number')
+  }
   await nextTick()
   if (field !== undefined && field !== '') {
     if (revealField(fieldSelector(field))) return
@@ -342,7 +381,14 @@ async function focusSection(
   revealField(`[data-panel-anchor="${section}"]`)
 }
 
-defineExpose({ focusSection })
+async function focusPayout(): Promise<void> {
+  tab.value = 'payout'
+  await untilLoaded()
+  await nextTick()
+  root.value?.scrollIntoView?.({ block: 'start' })
+}
+
+defineExpose({ focusSection, focusPayout })
 // „Převzatá evidence" (`legacy`) si uživatel vybrat nemůže: je to značka
 // jednorázového převodu ze starší agendy, ne stav, do kterého se dá přepnout.
 // U profilů, které tu hodnotu v databázi mají, ji ale ukázat musíme — jinak by
@@ -501,8 +547,14 @@ const payoutAccountOptions = computed<{ value: number; label: string; secondary?
  * a pravidlo „zbytek čisté mzdy". Dřív zůstala hotovost 100 % i pravidlo
  * „Hotově" a karta s výplatou na účet vyplácela dál hotově.
  */
+let storedPayout: { method: PayrollPayoutMethod | null, effectiveOn: string | null } = { method: null, effectiveOn: null }
+
 function onPayoutMethodChange(method: PayrollPayoutMethod | null) {
   const accounts = form.accounts.filter(account => account.is_active && !account.deleted)
+  // Nové rozdělení platí ode dneška; ke staršímu dni by ho nový účet nepokryl.
+  form.payout_effective_on = method === storedPayout.method && storedPayout.effectiveOn !== null
+    ? storedPayout.effectiveOn
+    : todayIso()
   if (method === 'bank') {
     form.cash_allocation_basis_points = 0
     if (accounts.length === 1) accounts[0].allocation_basis_points = 10000
@@ -669,6 +721,7 @@ function rulesFingerprint(): string {
 }
 
 const root = ref<HTMLElement | null>(null)
+const missingSectionsAlert = ref<HTMLElement | null>(null)
 const formBaseline = ref('')
 const rulesBaseline = ref('')
 const dirty = computed(() => !loading.value
@@ -690,7 +743,22 @@ const { managed } = usePersonCardSaveSection({
     payoutRuleRows.value = payoutRules.value.map(toPayoutRuleRow)
     rulesBaseline.value = rulesFingerprint()
   },
-  focus: () => root.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }),
+  problem: () => missingReadySections.value.length === 0
+    ? ''
+    : t('payroll.people.profile.ready_missing', {
+        items: missingReadySections.value
+          .map(section => t(`payroll.people.profile.${readyMissingLabels[section]}`))
+          .join(', '),
+      }),
+  focus: () => {
+    void nextTick(() => {
+      if (missingSectionsAlert.value) {
+        missingSectionsAlert.value.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+      } else {
+        root.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+      }
+    })
+  },
 })
 
 /**
@@ -917,7 +985,8 @@ function hydrate(value: PayrollPersonProfile) {
   form.payout_method = value.payout_method
   form.partner_settlement_account_code = value.partner_settlement_account_code ?? ''
   form.cash_allocation_basis_points = value.cash_allocation_basis_points
-  form.payout_effective_on = value.payout_effective_on ?? todayIso()
+  form.payout_effective_on = value.payout_effective_on ?? value.payout_default_effective_on ?? todayIso()
+  storedPayout = { method: value.payout_method, effectiveOn: form.payout_effective_on }
   form.secure_delivery_channel = value.secure_delivery_channel
   form.row_version = value.row_version
   form.identity_history = value.identity_history.map(row => ({
@@ -969,6 +1038,8 @@ function hydrate(value: PayrollPersonProfile) {
     id: row.id,
     label: row.label,
     bank_account_masked: row.bank_account_masked,
+    variable_symbol_template: row.variable_symbol_template ?? '',
+    specific_symbol_template: row.specific_symbol_template ?? '',
     bank_account: '',
     allocation_basis_points: row.allocation_basis_points,
     effective_from: row.effective_from,
@@ -1150,6 +1221,8 @@ function payload(): PayrollPersonProfilePayload {
       ...(optionalValue(row.bank_account) !== undefined
         ? { bank_account: row.bank_account.trim() }
         : {}),
+      variable_symbol_template: row.variable_symbol_template.trim() || null,
+      specific_symbol_template: row.specific_symbol_template.trim() || null,
       allocation_basis_points: Number(row.allocation_basis_points),
       effective_from: row.effective_from,
       effective_to: optionalValue(row.effective_to) ?? null,
@@ -1168,12 +1241,13 @@ function payload(): PayrollPersonProfilePayload {
 async function check() {
   if (checking.value || saving.value) return
   checking.value = true
+  missingReadySections.value = []
   try {
     const rehearsal = await payrollApi.checkPersonProfile(props.personId, payload())
     payoutWarnings.value = rehearsal.payout_warnings ?? []
     if (payoutWarnings.value.length === 0) toast.success(t('common.success'))
   } catch (error) {
-    toast.error(apiErrorMessage(error, t('payroll.people.profile.save_failed')))
+    showProfileError(error)
   } finally {
     checking.value = false
   }
@@ -1182,6 +1256,7 @@ async function check() {
 async function save(): Promise<boolean> {
   if (saving.value) return false
   saving.value = true
+  missingReadySections.value = []
   let succeeded = false
   try {
     const previousAccountIds = new Set(
@@ -1217,13 +1292,20 @@ async function save(): Promise<boolean> {
     await syncPayoutRules()
     succeeded = true
   } catch (error) {
-    toast.error(apiErrorMessage(error, t('payroll.people.profile.save_failed')))
+    showProfileError(error)
   } finally {
-    clearPlaintextInputs()
-    if (succeeded) formBaseline.value = formFingerprint()
+    if (succeeded) {
+      clearPlaintextInputs()
+      formBaseline.value = formFingerprint()
+    }
     saving.value = false
   }
   return succeeded
+}
+
+async function saveIncompleteProfile() {
+  form.profile_status = 'setup'
+  await save()
 }
 
 /** Ověření nového účtu zadané rovnou ve formuláři; chyba nezahazuje uloženou kartu. */
@@ -1306,7 +1388,8 @@ function registrationOutstanding(row: IdentityFormRow): string[] {
     switch (field) {
       case 'identity.first_name': return !filled(row.first_name)
       case 'identity.last_name': return !filled(row.last_name)
-      case 'identity.birth_surname': return !filled(row.birth_surname)
+      // Neuložený návrh z příjmení údaj nedoplňuje.
+      case 'identity.birth_surname': return !filled(row.birth_surname) || isBirthSurnameSuggestion(row)
       case 'identity.birth_place': return !filled(row.birth_place)
       case 'identity.citizenship_country_code': return !filled(row.citizenship_country_code)
       case 'identity.birth_date': return !filled(row.birth_date)
@@ -1321,6 +1404,14 @@ function registrationOutstandingLabel(row: IdentityFormRow): string {
   return registrationOutstanding(row)
     .map(field => registrationItemLabel({ field, label: field }, t).toLowerCase())
     .join(', ')
+}
+
+/** Pole u uložené verze jména ukazuje jen návrh z příjmení, na serveru údaj není. */
+function isBirthSurnameSuggestion(row: IdentityFormRow): boolean {
+  return row.id !== undefined
+    && row.birth_surname_masked === null
+    && row.birth_surname_prefilled
+    && row.birth_surname !== ''
 }
 
 /** Rodné příjmení jde s příjmením, dokud ho uživatel sám nepřepíše. */
@@ -1377,18 +1468,19 @@ function addAddress() {
 }
 
 function addContact() {
+  const hasPrimaryContact = form.contacts.some(row => row.is_active && row.is_primary && !row.deleted)
   form.contacts.unshift({
     contact_type: 'email',
     value_masked: '',
     value: '',
-    is_primary: false,
+    is_primary: !hasPrimaryContact,
     is_active: true,
   })
 }
 
-function addIdentifier() {
+function addIdentifier(type: PayrollPersonIdentifierType = 'birth_number') {
   form.identifiers.unshift({
-    identifier_type: 'birth_number',
+    identifier_type: type,
     value_masked: '',
     value: '',
   })
@@ -1398,6 +1490,8 @@ function addAccount() {
   form.accounts.unshift({
     label: '',
     bank_account_masked: '',
+    variable_symbol_template: '',
+    specific_symbol_template: '',
     bank_account: '',
     allocation_basis_points: 10000,
     effective_from: todayIso(),
@@ -1439,7 +1533,7 @@ onMounted(load)
 </script>
 
 <template>
-  <section ref="root" class="scroll-mt-24 rounded-xl border border-neutral-200 bg-surface shadow-sm" data-test="person-profile">
+  <section ref="root" class="scroll-mt-40 rounded-xl border border-neutral-200 bg-surface shadow-sm" data-test="person-profile">
     <header class="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-200 px-4 py-4 sm:px-6">
       <div>
         <h2 class="text-base font-semibold text-neutral-900">{{ t('payroll.people.profile.title') }}</h2>
@@ -1486,6 +1580,19 @@ onMounted(load)
         <p v-if="!managed" class="mt-1 text-xs text-neutral-500">{{ t('payroll.people.profile.save_scope') }}</p>
       </div>
     </header>
+    <div v-if="missingReadySections.length > 0" ref="missingSectionsAlert" role="alert" class="mx-4 mt-4 rounded-lg border border-warning-200 bg-warning-50 p-3 text-sm text-warning-900" data-test="profile-missing-sections">
+      <p class="font-medium">{{ t('payroll.people.profile.ready_check_title') }}</p>
+      <div class="mt-2 flex flex-wrap gap-2">
+        <button v-for="section in missingReadySections" :key="section" type="button" :class="btnOutlineSm('warning')" @click="focusSection(section)">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>
+          {{ t(`payroll.people.profile.${readyChecklistLabels[section]}`) }}
+        </button>
+        <button type="button" :class="btnOutlineSm('primary')" :disabled="saving" data-test="save-profile-incomplete" @click="saveIncompleteProfile">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.check" /></svg>
+          {{ t('payroll.people.profile.save_incomplete') }}
+        </button>
+      </div>
+    </div>
 
     <!--
       Nesrovnané rozdělení výplaty se dřív hlásilo tak, že se NEULOŽILA celá
@@ -1533,7 +1640,7 @@ onMounted(load)
           v-for="name in tabs"
           :key="name"
           type="button"
-          class="-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
+          class="-mb-px inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
           :class="tab === name
             ? 'border-payroll-600 text-payroll-600'
             : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900'"
@@ -1541,6 +1648,7 @@ onMounted(load)
           role="tab"
           @click="tab = name"
         >
+          <TabIcon :name="tabIcons[name]" />
           {{ t(`payroll.people.profile.tabs.${name}`) }}
         </button>
       </nav>
@@ -1574,23 +1682,37 @@ onMounted(load)
                   příjmení" a nabízí příjmení: „Nové rodné příjmení" s nápovědou
                   „ponechte prázdné" mátlo při prvním zadání, kdy žádné staré není.
                 -->
-                <label v-if="canWrite" :class="[labelClass, 'lg:col-span-2']">
-                  {{ row.birth_surname_masked === null
-                    ? t('payroll.people.profile.birth_surname')
-                    : t('payroll.people.profile.new_birth_surname') }}
-                  <input
-                    v-model="row.birth_surname"
-                    autocomplete="off"
-                    :class="inputClass"
-                    :placeholder="row.birth_surname_masked === null ? '' : t('payroll.people.profile.keep_masked')"
-                    :data-a1-field="index === 0 ? 'identity.birth_surname' : undefined"
-                    data-test="identity-birth-surname"
-                    @input="onBirthSurnameInput(row)"
+                <div v-if="canWrite" class="lg:col-span-2">
+                  <label :class="labelClass">
+                    {{ row.birth_surname_masked === null
+                      ? t('payroll.people.profile.birth_surname')
+                      : t('payroll.people.profile.new_birth_surname') }}
+                    <input
+                      v-model="row.birth_surname"
+                      autocomplete="off"
+                      :class="inputClass"
+                      :placeholder="row.birth_surname_masked === null ? '' : t('payroll.people.profile.keep_masked')"
+                      :data-a1-field="index === 0 ? 'identity.birth_surname' : undefined"
+                      data-test="identity-birth-surname"
+                      @input="onBirthSurnameInput(row)"
+                    >
+                    <span v-if="row.birth_surname_masked === null && row.birth_surname_prefilled && row.birth_surname !== ''" class="mt-1 block text-xs font-normal text-neutral-500" data-test="identity-birth-surname-prefilled">
+                      {{ t(isBirthSurnameSuggestion(row)
+                        ? 'payroll.people.profile.birth_surname_suggestion_hint'
+                        : 'payroll.people.profile.birth_surname_prefilled_hint') }}
+                    </span>
+                  </label>
+                  <button
+                    v-if="isBirthSurnameSuggestion(row)"
+                    type="button"
+                    :class="[btnOutlineSm('success'), 'mt-1 whitespace-nowrap']"
+                    data-test="identity-birth-surname-accept"
+                    @click="onBirthSurnameInput(row)"
                   >
-                  <span v-if="row.birth_surname_masked === null && row.birth_surname_prefilled && row.birth_surname !== ''" class="mt-1 block text-xs font-normal text-neutral-500" data-test="identity-birth-surname-prefilled">
-                    {{ t('payroll.people.profile.birth_surname_prefilled_hint') }}
-                  </span>
-                </label>
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.check" /></svg>
+                    {{ t('payroll.people.profile.birth_surname_accept') }}
+                  </button>
+                </div>
               </div>
               <details
                 class="group mt-3 rounded-md border border-payroll-200 bg-neutral-50"
@@ -1661,6 +1783,7 @@ onMounted(load)
                       :disabled="!canWrite"
                       accent="payroll"
                       data-test="identity-citizenship-country"
+                      :additional-options="[{ value: 'XX', label: t('payroll.people.profile.stateless_citizenship'), secondary: 'XX' }]"
                       :data-a1-field="index === 0 ? 'identity.citizenship_country_code' : undefined"
                     />
                   </label>
@@ -1754,7 +1877,7 @@ onMounted(load)
         <section data-panel-anchor="identifiers" :class="sectionBoxClass">
           <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h3 class="font-semibold text-neutral-900">{{ t('payroll.people.profile.identifiers_title') }}</h3>
-            <button v-if="canWrite" type="button" :class="btnOutline('primary')" @click="addIdentifier"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.plus" /></svg>{{ t('payroll.people.profile.add_identifier') }}</button>
+            <button v-if="canWrite" type="button" :class="btnOutline('primary')" @click="addIdentifier()"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.plus" /></svg>{{ t('payroll.people.profile.add_identifier') }}</button>
           </div>
           <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
             <article v-for="(row, index) in form.identifiers" :key="row.id ?? `new-identifier-${index}`" :class="cardClass">
@@ -1775,7 +1898,7 @@ onMounted(load)
                     {{ revealed ? t('payroll.people.profile.hide') : t('payroll.people.profile.reveal') }}
                   </button>
                 </div>
-                <label v-if="canWrite" :class="[labelClass, 'sm:col-span-2']">{{ t('payroll.people.profile.new_value') }} <RequiredMark v-if="!row.id" /><input v-model="row.value" :required="!row.id" autocomplete="off" :class="inputClass" :placeholder="row.id ? t('payroll.people.profile.keep_masked') : ''" :data-a1-field="index === 0 ? 'identifier.value' : undefined"></label>
+                <label v-if="canWrite" :class="[labelClass, 'sm:col-span-2']">{{ t('payroll.people.profile.new_value') }} <RequiredMark v-if="!row.id" /><input v-model="row.value" :required="!row.id" autocomplete="off" :class="inputClass" :placeholder="row.id ? t('payroll.people.profile.keep_masked') : ''" :data-a1-field="row.identifier_type === 'health_insurance_number' ? 'identifier.health_insurance_number' : index === 0 ? 'identifier.value' : undefined"></label>
               </div>
               <div v-if="canWrite" class="mt-3 flex items-center justify-end gap-2"><span v-if="row.deleted" class="text-xs text-danger-600">{{ t('common.deleted') }}</span><button v-if="row.deleted" type="button" :class="btnOutlineSm('neutral')" @click="restoreRow(form.identifiers, index)">{{ t('common.undo') }}</button><button v-else type="button" :class="btnOutlineSm('danger')" @click="removeRow(form.identifiers, index)"><svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>{{ t('common.remove') }}</button></div>
             </article>
@@ -1844,6 +1967,14 @@ onMounted(load)
                 <label class="flex items-center gap-2 text-sm text-neutral-700"><input v-model="row.is_active" type="checkbox" :disabled="!canWrite" class="rounded border-neutral-300 text-payroll-600">{{ t('payroll.people.profile.active') }}</label>
               </div>
 
+              <div class="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                <PayrollPaymentSymbolInput v-model="row.variable_symbol_template" :label="t('payroll.people.profile.symbol_vs')"
+                  :personal-number="profile?.personal_number" :disabled="!canWrite" :input-class="inputClass" />
+                <PayrollPaymentSymbolInput v-model="row.specific_symbol_template" :label="t('payroll.people.profile.symbol_ss')"
+                  :personal-number="profile?.personal_number" :disabled="!canWrite" :input-class="inputClass" />
+                <p class="text-xs text-neutral-500 md:col-span-2">{{ t('payroll.people.profile.symbol_hint', { example: '{YY}{MM}{0,6:OSC}' }) }}</p>
+              </div>
+
               <div v-if="!row.id && canWrite && !row.deleted" class="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-3" data-test="new-account-verification">
                 <label class="flex items-center gap-2 text-sm text-neutral-700">
                   <input v-model="row.verify_on_save" type="checkbox" class="rounded border-neutral-300 text-payroll-600" data-test="verify-on-save">
@@ -1860,7 +1991,7 @@ onMounted(load)
                     <p class="text-sm font-medium text-neutral-800">{{ t('payroll.people.profile.account_verification') }}</p>
                     <p v-if="row.verified_on && row.verification_source" class="mt-1 text-xs text-success-600" data-test="verification-status">
                       {{ t('payroll.people.profile.verified_summary', {
-                        date: row.verified_on,
+                        date: formatDate(row.verified_on),
                         source: t(`payroll.people.profile.verification_source.${row.verification_source}`),
                       }) }}
                     </p>

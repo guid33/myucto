@@ -78,6 +78,18 @@ table.totals-table tr.vat-czk-required td {
 }
 table.totals-table tr.rate-note td.rate-note-cell { color: #000000; }
 
+/* Recyklační příspěvky: rámeček místo šedé plochy */
+table.recycling-fees { border: 0.3pt solid #000000; }
+table.recycling-fees td { background: #FFFFFF; }
+table.recycling-fees td.recycling-fees-title {
+    color: #000000;
+    border-bottom: 0.3pt solid #000000;
+}
+table.recycling-fees td.rf-label,
+.rf-category,
+table.recycling-fees td.rf-note { color: #000000; }
+table.recycling-fees tr.rf-total td { border-top: 0.3pt solid #000000; }
+
 /* Přepočet do CZK: rámeček místo šedé plochy */
 table.czk-recap {
     background: #FFFFFF;
@@ -149,6 +161,16 @@ table.czk-recap tr.grand td {
 .schedule-total { background: #FFFFFF; }
 .schedule-empty { color: #000000; }
 
+/* Evidence tržby EET */
+.eet-title {
+    color: #000000;
+    border-bottom: 0.4pt solid #000000;
+}
+.eet-playground { color: #000000; }
+.eet-label { color: #000000; }
+.eet-value { color: #000000; }
+.eet-pending { color: #000000; }
+
 /* Patička */
 .footer {
     border-top: 0.3pt solid #000000;
@@ -158,7 +180,7 @@ table.czk-recap tr.grand td {
 .footer-dot { color: #000000; }
 .commercial-register { color: #000000; }
 .page-attribution { color: #000000; }
-.page-bank { color: #000000; }
+.page-bank { color: #000000; font-weight: bold; }
 .page-attribution a { color: #000000; }
 
 /* Výkaz víceprací */

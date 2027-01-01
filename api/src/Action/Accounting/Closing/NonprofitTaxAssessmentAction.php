@@ -7,6 +7,7 @@ namespace MyInvoice\Action\Accounting\Closing;
 use MyInvoice\Action\Accounting\AccountingActionSupport;
 use MyInvoice\Http\Json;
 use MyInvoice\Security\AccessLevel;
+use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6SourcePageContext;
 use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException;
 use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentExporter;
 use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentService;
@@ -20,7 +21,8 @@ final class NonprofitTaxAssessmentAction
     use AccountingActionSupport;
 
     public function __construct(private readonly NonprofitTaxAssessmentService $service, private readonly NonprofitTaxAssessmentExporter $exporter,
-        private readonly NonprofitTaxDocumentRenderer $documents) {}
+        private readonly NonprofitTaxDocumentRenderer $documents, private readonly \MyInvoice\Infrastructure\Database\Connection $db,
+        private readonly J6SourcePageContext $sourceContext) {}
 
     public function read(Request $request, Response $response, array $args): Response
     {
@@ -84,7 +86,7 @@ final class NonprofitTaxAssessmentAction
 
     private function handle(Request $request, Response $response, bool $write, callable $work): Response
     {
-        if ($write && !\MyInvoice\Security\RequestAuthorization::isSessionAuth($request)) {
+        if ($write && !\MyInvoice\Security\RequestAuthorization::actsAsSession($request)) {
             return Json::error($response, 'nonprofit_tax_session_only', 'Potvrzení a odvolání daňového posouzení vyžaduje přihlášenou relaci.', 403);
         }
         $allowed = $write ? $this->requireClose($request, $response, $error) : $this->requirePermission($request, $response, 'accounting', AccessLevel::READ, $error);
@@ -102,7 +104,10 @@ final class NonprofitTaxAssessmentAction
             $result = $work($this->currentSupplierId($request));
             return $result instanceof Response ? $result : Json::ok($response, $result);
         } catch (NonprofitTaxAssessmentException $e) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            $e = \MyInvoice\Service\Tax\Nonprofit\Snapshot\J6JointChangeDetails::describe($this->db, $this->currentSupplierId($request), $e);
+            $details = $e->details();
+            if (!\MyInvoice\Security\RequestAuthorization::isBearerAuth($request)) $details = $this->sourceContext->withErrorLines($this->currentSupplierId($request), $e->errorCode, $details);
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $details);
         }
     }
 }

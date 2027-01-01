@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollAbsenceAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -33,6 +32,8 @@ final class PayrollAbsenceApiTest extends TestCase
     private PayrollSicknessInputMaterializer $sicknessInputs;
     private PayrollLeaveInputMaterializer $leaveInputs;
     private PayrollRunCalculator $runCalculator;
+    private PayrollWageProrationService $wageProration;
+    private \MyInvoice\Service\Payroll\Time\PayrollJmhzWorkMonthSummaryBuilder $jmhzWorkSummary;
     private int $userId;
     private int $supplierId;
     private int $otherSupplierId;
@@ -45,13 +46,15 @@ final class PayrollAbsenceApiTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->action = $container->get(PayrollAbsenceAction::class);
             $this->absences = $container->get(PayrollAbsenceRepository::class);
             $this->sicknessInputs = $container->get(PayrollSicknessInputMaterializer::class);
             $this->leaveInputs = $container->get(PayrollLeaveInputMaterializer::class);
             $this->runCalculator = $container->get(PayrollRunCalculator::class);
+            $this->wageProration = $container->get(PayrollWageProrationService::class);
+            $this->jmhzWorkSummary = $container->get(\MyInvoice\Service\Payroll\Time\PayrollJmhzWorkMonthSummaryBuilder::class);
         } catch (\Throwable $e) {
             $this->markTestSkipped('DI/DB nedostupné: ' . $e->getMessage());
         }
@@ -84,6 +87,340 @@ final class PayrollAbsenceApiTest extends TestCase
             $this->db->pdo()->rollBack();
             $this->db->close();
         }
+    }
+
+    public function testCalendarVacationPaysAndProratesTheSameAsPublishedCalendarShifts(): void
+    {
+        $results = [];
+        foreach (['calendar', 'shift_plan'] as $mode) {
+            if ($mode === 'shift_plan') {
+                $this->employmentId = $this->createEmployment($this->supplierId, 'Syntetický zaměstnanec se směnami', 'SYNTH-SMENY');
+                $this->insertPublishedShift('2026-06-15 06:00:00', '2026-06-15 14:30:00', 30);
+            }
+            $this->insertEmploymentTerms(40, $mode);
+            $this->workCalendar();
+
+            $response = $this->approveVacation($this->createApprovedAverage());
+            self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+            $result = $this->json($response);
+            $input = $this->leaveInput("leave:{$result['absence']['id']}:2026-06-01:original");
+            self::assertIsArray($input);
+            $wage = $this->wageProration->forMonth($this->supplierId, $this->employmentId, '2026-06', 4_400_000);
+            self::assertTrue($wage['supported']);
+            $results[] = [
+                'leave' => $result['calculation']['minutes_delta'],
+                'pay' => (int) $input['amount_minor'],
+                'replacement' => $wage['replaced_minutes_by_title'],
+                'wage' => $wage['amount_minor'],
+                'hours_jmhz' => $this->jmhzWorkSummary->preview(
+                    $this->supplierId, $this->employmentId, '2026-06-01'
+                )['suggestions']['vacation_hours'],
+            ];
+        }
+        self::assertSame($results[1], $results[0]);
+        self::assertSame(-480, $results[0]['leave']);
+        self::assertSame(600_000, $results[0]['pay']);
+        self::assertSame(4_200_000, $results[0]['wage']);
+        self::assertSame('8', $results[0]['hours_jmhz']);
+    }
+
+    public function testCalendarFallbackRespectsPublishedShiftsAndDailyExceptionsWithinTheSameAbsence(): void
+    {
+        $this->insertEmploymentTerms(40, 'calendar');
+        $this->workCalendar();
+        $calendarId = (int) $this->db->pdo()->lastInsertId();
+        $override = $this->db->pdo()->prepare(
+            'INSERT INTO payroll_calendar_days (supplier_id, calendar_id, day_date, day_kind, planned_minutes)
+             VALUES (?, ?, ?, ?, ?)',
+        );
+        $override->execute([$this->supplierId, $calendarId, '2026-06-16', 'non_working', 0]);
+        $override->execute([$this->supplierId, $calendarId, '2026-06-17', 'workday', 180]);
+        $this->insertPublishedShift('2026-06-15 06:00:00', '2026-06-15 10:00:00', 0);
+
+        $data = [...$this->absencePayload($this->createApprovedAverage()), 'date_to' => '2026-06-17', 'partial_last_minutes' => 150];
+        $created = $this->action->create($this->request('POST')->withParsedBody($data), new Response());
+        self::assertSame(201, $created->getStatusCode(), (string) $created->getBody());
+        $item = $this->json($created)['absence'];
+        $segments = $this->absences->publishedShiftSegments($item, false);
+        self::assertSame(['2026-06-15', '2026-06-17'], array_column($segments, 'local_date'));
+        self::assertSame([240, 180], array_column($segments, 'planned_minutes'));
+        self::assertSame([240, 150], array_column($segments, 'eligible_minutes'));
+        self::assertNotNull($segments[0]['shift_id']);
+        self::assertNull($segments[1]['shift_id']);
+
+        $response = $this->action->decision($this->request('POST')->withParsedBody([
+            'row_version' => $item['row_version'],
+            'decision' => 'approved',
+        ]), new Response(), ['id' => (string) $item['id']]);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        self::assertSame(-390, $this->json($response)['calculation']['minutes_delta']);
+        $wage = $this->wageProration->forMonth($this->supplierId, $this->employmentId, '2026-06', 4_400_000);
+        self::assertSame(390, $wage['replaced_minutes']);
+    }
+
+    public function testStrictCalendarApprovalMaterializesObstacleAndSickness(): void
+    {
+        $this->insertEmploymentTerms(40, 'calendar');
+        $this->workCalendar();
+        $averageId = $this->createApprovedAverage();
+        $calendarAbsences = [
+            '2026-06-15' => ['absence_type' => 'employee_obstacle', 'obstacle_kind' => 'medical_examination'],
+            '2026-06-16' => ['absence_type' => 'dpn'],
+        ];
+        foreach ($calendarAbsences as $day => $extra) {
+            $created = $this->action->create($this->request('POST')->withParsedBody([
+                ...$this->absencePayload($averageId), ...$extra, 'date_from' => $day, 'date_to' => $day,
+            ]), new Response());
+            self::assertSame(201, $created->getStatusCode(), (string) $created->getBody());
+        }
+        $filter = ['from' => '2026-06-01', 'to' => '2026-06-30'];
+        $preview = $this->json($this->action->previewBatchApproval($this->request('POST')->withParsedBody($filter), new Response()));
+        $result = $this->json($this->action->batchApproval($this->request('POST')->withParsedBody([
+            ...$filter,
+            'selection_token' => $preview['selection_token'],
+            'insurance_eligibility_confirmed' => true,
+            'conflicting_benefit_excluded' => true,
+        ]), new Response()));
+        self::assertSame([], $result['failures']);
+        self::assertSame(2, $result['approved']);
+        $wage = $this->wageProration->forMonth($this->supplierId, $this->employmentId, '2026-06', 4_400_000);
+        self::assertSame(960, $wage['replaced_minutes']);
+        self::assertSame(480, $wage['replaced_minutes_by_title']['sickness_compensation']);
+        self::assertSame(480, $wage['replaced_minutes_by_title']['paid_obstacle']);
+        $reported = $this->jmhzWorkSummary->preview($this->supplierId, $this->employmentId, '2026-06-01')['suggestions'];
+        self::assertSame('16', $reported['unworked_total_hours']);
+        self::assertSame('8', $reported['employee_obstacle_paid_hours']);
+        self::assertSame('8', $reported['dpn_with_employer_compensation_hours']);
+    }
+
+    public function testWeekPatternWithoutApplicableRegularCalendarDoesNotAuthorizeLeave(): void
+    {
+        $this->insertEmploymentTerms(40, 'calendar');
+        $this->workCalendar();
+        $this->db->pdo()->prepare(
+            "UPDATE payroll_work_calendars SET schedule_type = 'irregular' WHERE supplier_id = ? AND employment_id = ?"
+        )->execute([$this->supplierId, $this->employmentId]);
+        $result = $this->approveVacation($this->createApprovedAverage());
+        self::assertSame(422, $result->getStatusCode());
+        $error = $this->json($result)['error'];
+        self::assertSame('absence_shifts_missing', $error['code']);
+        self::assertSame('2026-06-15', $error['calendar_on']);
+        self::assertSame(0, $this->leaveLedgerBalance());
+    }
+
+    public function testAgreementInShiftPlanRequiresPublishedShiftsEvenWithCalendar(): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE payroll_employments SET relation_type = 'dpp' WHERE supplier_id = ? AND id = ?"
+        )->execute([$this->supplierId, $this->employmentId]);
+        $this->insertEmploymentTerms(20);
+        $this->workCalendar();
+        $result = $this->approveVacation($this->createApprovedAverage());
+        self::assertSame(422, $result->getStatusCode());
+        $error = $this->json($result)['error'];
+        self::assertSame('absence_shifts_missing', $error['code']);
+        self::assertSame($this->employmentId, $error['employment_id']);
+        self::assertSame(0, $this->leaveLedgerBalance());
+    }
+
+    public function testSameDayPartialAbsencesUseShiftCapacity(): void
+    {
+        $this->workCalendar();
+        $this->insertPublishedShift('2026-06-15 06:00:00', '2026-06-15 14:30:00', 30);
+        $payload = [
+            ...$this->absencePayload($this->createApprovedAverage()),
+            'partial_first_minutes' => 240,
+        ];
+        $vacation = $this->action->create($this->request('POST')->withParsedBody($payload), new Response());
+        self::assertSame(201, $vacation->getStatusCode(), (string) $vacation->getBody());
+        $payload['absence_type'] = 'employee_obstacle';
+        $payload['obstacle_kind'] = 'medical_examination';
+        $doctor = $this->action->create($this->request('POST')->withParsedBody($payload), new Response());
+        self::assertSame(201, $doctor->getStatusCode(), (string) $doctor->getBody());
+        $payload['partial_first_minutes'] = 1;
+        $extra = $this->action->create($this->request('POST')->withParsedBody($payload), new Response());
+        self::assertSame(409, $extra->getStatusCode(), (string) $extra->getBody());
+
+        foreach ([$vacation, $doctor] as $created) {
+            $absence = $this->json($created)['absence'];
+            $approved = $this->action->decision(
+                $this->request('POST')->withParsedBody([
+                    'row_version' => $absence['row_version'],
+                    'decision' => 'approved',
+                ]),
+                new Response(),
+                ['id' => (string) $absence['id']],
+            );
+            self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
+        }
+
+        $ledger = $this->db->pdo()->prepare('SELECT SUM(minutes_delta) FROM payroll_leave_ledger WHERE supplier_id = ? AND employment_id = ?');
+        $ledger->execute([$this->supplierId, $this->employmentId]);
+        self::assertSame(-240, (int) $ledger->fetchColumn());
+
+        $proration = $this->wageProration->forMonth($this->supplierId, $this->employmentId, '2026-06', 4_200_000);
+        self::assertTrue($proration['supported']);
+        self::assertSame(['vacation' => 240, 'paid_obstacle' => 240], $proration['replaced_minutes_by_title']);
+        self::assertSame(4_009_100, $proration['amount_minor']);
+
+        $jmhz = $this->jmhzWorkSummary->preview($this->supplierId, $this->employmentId, '2026-06-01');
+        self::assertSame('4', $jmhz['suggestions']['vacation_hours']);
+        self::assertSame('4', $jmhz['suggestions']['employee_obstacle_paid_hours']);
+    }
+
+    public function testVacationAndDoctorSplitOneWorkdayWithTwoSeparateCompensations(): void
+    {
+        $this->workCalendar();
+        $this->insertPublishedShift('2026-06-15 06:00:00', '2026-06-15 14:30:00', 30);
+        $payload = [...$this->absencePayload($this->createApprovedAverage()), 'partial_first_minutes' => 240];
+        $filter = ['from' => '2026-06-01', 'to' => '2026-06-30'];
+        $preview = fn (): array => $this->json($this->action->previewBatchApproval(
+            $this->request('POST')->withParsedBody($filter), new Response(),
+        ));
+        $approve = fn (array $selection) => $this->action->batchApproval($this->request('POST')->withParsedBody([
+            ...$filter, 'selection_token' => $selection['selection_token'],
+        ]), new Response());
+        $vacation = $this->action->create($this->request('POST')->withParsedBody($payload), new Response());
+        $first = $preview();
+        $doctor = $this->action->create($this->request('POST')->withParsedBody([
+            ...$payload, 'absence_type' => 'employee_obstacle', 'obstacle_kind' => 'medical_examination',
+        ]), new Response());
+        self::assertSame(201, $doctor->getStatusCode(), (string) $doctor->getBody());
+        self::assertSame(409, $approve($first)->getStatusCode());
+        $response = $approve($preview());
+        self::assertSame(2, $this->json($response)['approved'], (string) $response->getBody());
+        $leaveId = $this->json($vacation)['absence']['id'];
+        $doctorId = $this->json($doctor)['absence']['id'];
+        foreach (["leave:{$leaveId}", "leave:obstacle:{$doctorId}"] as $prefix) {
+            $input = $this->leaveInput("{$prefix}:2026-06-01:original");
+            self::assertSame(300_000, (int) $input['amount_minor']);
+            self::assertSame(4_000, (int) $input['quantity_milliunits']);
+        }
+        $proration = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(PayrollWageProrationService::class);
+        $wage = $proration->forMonth($this->supplierId, $this->employmentId, '2026-06', 4_400_000);
+        self::assertTrue($wage['supported'], json_encode($wage, JSON_UNESCAPED_UNICODE));
+        self::assertSame(240, $wage['replaced_minutes_by_title']['vacation']);
+        self::assertSame(240, $wage['replaced_minutes_by_title']['paid_obstacle']);
+        self::assertSame(4_200_000, $wage['amount_minor']);
+    }
+
+    public function testFilteredApprovalGoesAcrossPagesAndReportsExceptions(): void
+    {
+        $from = new \DateTimeImmutable('2026-06-01');
+        for ($offset = 0; $offset < 14; $offset++) {
+            $date = $from->modify("+{$offset} days")->format('Y-m-d');
+            $created = $this->action->create($this->request('POST')->withParsedBody([
+                ...$this->absencePayload(0),
+                'absence_type' => $offset === 13 ? 'vacation' : 'unpaid_leave',
+                'average_snapshot_id' => null,
+                'date_from' => $date,
+                'date_to' => $date,
+            ]), new Response());
+            self::assertSame(201, $created->getStatusCode(), (string) $created->getBody());
+        }
+        $filter = ['from' => '2026-06-01', 'to' => '2026-06-30'];
+        $preview = $this->action->previewBatchApproval($this->request('POST')->withParsedBody($filter), new Response());
+        self::assertSame(14, $this->json($preview)['total']);
+        $result = $this->action->batchApproval($this->request('POST')->withParsedBody([
+            ...$filter, 'selection_token' => $this->json($preview)['selection_token'],
+        ]), new Response());
+        self::assertSame(200, $result->getStatusCode(), (string) $result->getBody());
+        $data = $this->json($result);
+        self::assertSame(13, $data['approved']);
+        self::assertCount(1, $data['failures']);
+        self::assertSame('vacation', $data['failures'][0]['absence_type']);
+        self::assertSame(1, $this->json($this->action->previewBatchApproval(
+            $this->request('POST')->withParsedBody($filter),
+            new Response(),
+        ))['total']);
+    }
+
+    public function testSicknessWindowBatchUsesApprovedPredecessor(): void
+    {
+        $payload = [
+            ...$this->absencePayload(0),
+            'absence_type' => 'dpn',
+            'average_snapshot_id' => null,
+            'date_from' => '2026-09-20',
+            'date_to' => '2026-09-30',
+        ];
+        $previous = $this->json($this->action->create($this->request('POST')->withParsedBody($payload), new Response()))['absence'];
+        $approval = $this->action->decision($this->request('POST')->withParsedBody([
+            'row_version' => $previous['row_version'],
+            'decision' => 'approved',
+            'insurance_eligibility' => 'not_eligible',
+        ]), new Response(), ['id' => (string) $previous['id']]);
+        self::assertSame(200, $approval->getStatusCode(), (string) $approval->getBody());
+        $created = $this->action->create($this->request('POST')->withParsedBody([
+            ...$payload, 'date_from' => '2026-10-01', 'date_to' => '2026-10-05',
+        ]), new Response());
+        self::assertSame(201, $created->getStatusCode(), (string) $created->getBody());
+        $continuation = $this->json($created)['absence'];
+
+        $filter = ['from' => '2026-10-01', 'to' => '2026-10-31', 'sickness_only' => true];
+        $preview = $this->json($this->action->previewBatchApproval($this->request('POST')->withParsedBody($filter), new Response()));
+        $apply = $this->action->batchSicknessWindow($this->request('POST')->withParsedBody([
+            ...$filter, 'selection_token' => $preview['selection_token'], 'mode' => 'history',
+        ]), new Response());
+        self::assertSame(200, $apply->getStatusCode(), (string) $apply->getBody());
+        self::assertSame(1, $this->json($apply)['updated']);
+        self::assertSame(11, $this->absences->find($this->supplierId, $continuation['id'])['sickness_window_carried_days']);
+    }
+
+    public function testBatchSicknessRequiresConfirmationAndKnownWindow(): void
+    {
+        $this->insertPublishedShift('2026-06-15 06:00:00', '2026-06-15 14:30:00', 30);
+        $averageId = $this->createApprovedAverage();
+        foreach (['2026-06-01' => 'dpn', '2026-06-15' => 'quarantine'] as $date => $type) {
+            $result = $this->action->create($this->request('POST')->withParsedBody([
+                ...$this->absencePayload($averageId), 'absence_type' => $type, 'date_from' => $date, 'date_to' => $date,
+            ]), new Response());
+            self::assertSame(201, $result->getStatusCode(), (string) $result->getBody());
+        }
+        $filter = ['from' => '2026-06-01', 'to' => '2026-06-30'];
+        $preview = $this->json($this->action->previewBatchApproval($this->request('POST')->withParsedBody($filter), new Response()));
+        self::assertSame(2, $preview['sickness_total']);
+        $payload = [...$filter, 'selection_token' => $preview['selection_token'], 'insurance_eligibility_confirmed' => true];
+        $unconfirmed = $this->json($this->action->batchApproval($this->request('POST')->withParsedBody($payload), new Response()));
+        self::assertSame(0, $unconfirmed['approved']);
+        self::assertSame(['sickness_confirmation_required', 'sickness_confirmation_required'], array_column($unconfirmed['failures'], 'code'));
+
+        $confirmed = $this->json($this->action->batchApproval($this->request('POST')->withParsedBody([
+            ...$payload, 'conflicting_benefit_excluded' => true,
+        ]), new Response()));
+        self::assertSame(1, $confirmed['approved']);
+        self::assertSame(['sickness_window_unknown'], array_column($confirmed['failures'], 'code'));
+        self::assertSame('requested', $this->absences->find($this->supplierId, $confirmed['failures'][0]['id'])['status']);
+    }
+
+    #[\PHPUnit\Framework\Attributes\TestWith([0, 'dpn_with_employer_compensation_hours'])]
+    #[\PHPUnit\Framework\Attributes\TestWith([14, 'dpn_without_employer_compensation_hours'])]
+    public function testOctoberHolidayCountsOnceInFiftySixHoursOfSickness(int $carriedDays, string $bucket): void
+    {
+        $this->workCalendar();
+        foreach ([20, 21, 22, 23, 26, 27, 29, 30] as $day) {
+            $this->insertPublishedShift("2026-10-{$day} 06:00:00", "2026-10-{$day} 14:30:00", 30);
+        }
+        $created = $this->action->create($this->request('POST')->withParsedBody([
+            ...$this->absencePayload($this->createApprovedAverage(4)),
+            'absence_type' => 'dpn', 'date_from' => '2026-10-20', 'date_to' => '2026-10-28',
+        ]), new Response());
+        self::assertSame(201, $created->getStatusCode(), (string) $created->getBody());
+        $item = $this->json($created)['absence'];
+        if ($carriedDays > 0) {
+            $item = $this->absences->setSicknessWindowCarriedDays($this->supplierId, $item['id'], $carriedDays, $item['row_version']);
+        }
+        $approved = $this->action->decision($this->request('POST')->withParsedBody([
+            'row_version' => $item['row_version'],
+            'decision' => 'approved',
+            'insurance_eligibility_confirmed' => true,
+            'conflicting_benefit_excluded' => true,
+        ]), new Response(), ['id' => (string) $item['id']]);
+        self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
+        $preview = $this->jmhzWorkSummary->preview($this->supplierId, $this->employmentId, '2026-10-01');
+        self::assertSame('56', $preview['suggestions'][$bucket]);
+        self::assertSame('56', $preview['suggestions']['unworked_total_hours']);
+        self::assertSame(0, $preview['holiday_millihours']);
     }
 
     public function testAverageAbsenceVacationLedgerAndCancellationAreAuditable(): void
@@ -673,7 +1010,7 @@ final class PayrollAbsenceApiTest extends TestCase
      */
     public function testApprovedEmployerObstacleMaterializesReducedCompensationAndReversesIt(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $proration = $container->get(PayrollWageProrationService::class);
         $this->workCalendar();
         $this->insertPublishedShift('2026-07-13 06:00:00', '2026-07-13 14:30:00', 30);
@@ -814,7 +1151,7 @@ final class PayrollAbsenceApiTest extends TestCase
      */
     public function testHolidayInsideSicknessLeavesTheBaseWageByTheObligationFund(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $proration = $container->get(PayrollWageProrationService::class);
         $this->workCalendar();
         $this->insertPublishedShift('2026-07-07 06:00:00', '2026-07-07 14:30:00', 30);
@@ -1098,6 +1435,34 @@ final class PayrollAbsenceApiTest extends TestCase
         self::assertSame(-480, (int) $this->json($confirmed)['calculation']['minutes_delta']);
     }
 
+    /** § 213 ZP: nárok i zůstatek má každý vztah vlastní, čerpání v jednom druhý nemění. */
+    public function testConcurrentEmploymentsKeepSeparateLeaveBalances(): void
+    {
+        $first = $this->employmentId;
+        $this->db->pdo()->prepare(
+            "INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status, start_date, is_legacy_projection)
+             SELECT supplier_id, employee_id, 'SYNTH-DRUHY', 'employment', 'active', '2026-01-01', 0
+               FROM payroll_employments WHERE id = ?"
+        )->execute([$first]);
+        $second = (int) $this->db->pdo()->lastInsertId();
+        $this->createEntitlement(124_800);
+        $entitled = $this->leaveLedgerBalance();
+        $this->employmentId = $second;
+        $this->createEntitlement(124_800);
+        $this->drainLeaveBalance(9_600);
+        self::assertSame(0, $this->leaveLedgerBalance());
+
+        $this->employmentId = $first;
+        $this->insertPublishedShift('2026-06-15 06:00:00', '2026-06-15 14:30:00', 30);
+        $approved = $this->approveVacation($this->createApprovedAverage());
+
+        self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
+        self::assertSame($entitled - 480, $this->leaveLedgerBalance());
+        $this->employmentId = $second;
+        self::assertSame(0, $this->leaveLedgerBalance());
+    }
+
     /**
      * W28 / V-16 — § 223 odst. 1 ZP: „Zaměstnavatel může dovolenou krátit jen
      * za neomluveně zameškanou směnu, a to o počet neomluveně zameškaných
@@ -1177,18 +1542,19 @@ final class PayrollAbsenceApiTest extends TestCase
         );
     }
 
-    private function insertEmploymentTerms(int $weeklyHours): void
+    private function insertEmploymentTerms(int $weeklyHours, string $workScheduleMode = 'shift_plan'): void
     {
         $this->db->pdo()->prepare(
             'INSERT INTO payroll_employment_terms
-                (supplier_id, employment_id, effective_from, planned_start_on, weekly_hours)
-             VALUES (?, ?, ?, ?, ?)'
+                (supplier_id, employment_id, effective_from, planned_start_on, weekly_hours, work_schedule_mode)
+             VALUES (?, ?, ?, ?, ?, ?)'
         )->execute([
             $this->supplierId,
             $this->employmentId,
             '2026-01-01',
             '2026-01-01',
             $weeklyHours,
+            $workScheduleMode,
         ]);
     }
 
@@ -1471,7 +1837,7 @@ final class PayrollAbsenceApiTest extends TestCase
         }
     }
 
-    private function createEmployment(int $supplierId, string $name): int
+    private function createEmployment(int $supplierId, string $name, string $code = 'SYNTH-HPP'): int
     {
         $employee = $this->db->pdo()->prepare(
             "INSERT INTO payroll_employees
@@ -1483,9 +1849,9 @@ final class PayrollAbsenceApiTest extends TestCase
         $employment = $this->db->pdo()->prepare(
             "INSERT INTO payroll_employments
                 (supplier_id, employee_id, code, relation_type, status, start_date, is_legacy_projection)
-             VALUES (?, ?, 'SYNTH-HPP', 'employment', 'active', '2026-01-01', 0)"
+             VALUES (?, ?, ?, 'employment', 'active', '2026-01-01', 0)"
         );
-        $employment->execute([$supplierId, $employeeId]);
+        $employment->execute([$supplierId, $employeeId, $code]);
         return (int) $this->db->pdo()->lastInsertId();
     }
 
@@ -1510,13 +1876,14 @@ final class PayrollAbsenceApiTest extends TestCase
 
     private function createApprovedAverage(int $quarter = 2): int
     {
+        $quarterStart = new \DateTimeImmutable(sprintf('2026-%02d-01', ($quarter - 1) * 3 + 1));
         $response = $this->action->createAverage(
             $this->request('POST')->withParsedBody([
                 'employment_id' => $this->employmentId,
                 'applicable_year' => 2026,
                 'applicable_quarter' => $quarter,
-                'decisive_from' => $quarter === 3 ? '2026-04-01' : '2026-01-01',
-                'decisive_to' => $quarter === 3 ? '2026-06-30' : '2026-03-31',
+                'decisive_from' => $quarterStart->modify('-3 months')->format('Y-m-d'),
+                'decisive_to' => $quarterStart->modify('-1 day')->format('Y-m-d'),
                 'gross_earnings_minor' => 12_000_000,
                 'longer_period_allocated_minor' => 0,
                 'worked_minutes' => 9_600,
@@ -1584,6 +1951,54 @@ final class PayrollAbsenceApiTest extends TestCase
         );
         self::assertSame(200, $still->getStatusCode());
         self::assertSame(1, $this->json($still)['total']);
+
+        $averageId = $this->createApprovedAverage();
+        $this->insertPublishedShift('2026-06-15 06:00:00', '2026-06-15 14:30:00', 30);
+        $approvedAfterAverage = $this->action->decision(
+            $this->request('POST')->withParsedBody([
+                'row_version' => $absence['row_version'],
+                'decision' => 'approved',
+            ]),
+            new Response(),
+            ['id' => (string) $absence['id']],
+        );
+        self::assertSame(200, $approvedAfterAverage->getStatusCode(), (string) $approvedAfterAverage->getBody());
+        $approvedAbsence = $this->json($approvedAfterAverage)['absence'];
+        self::assertSame($absence['id'], $approvedAbsence['id']);
+        self::assertSame($averageId, $approvedAbsence['average_snapshot_id']);
+        self::assertSame('approved', $approvedAbsence['status']);
+    }
+
+    public function testRecordedDpnUsesTheAverageApprovedAfterRecording(): void
+    {
+        $created = $this->action->create(
+            $this->request('POST')->withParsedBody([
+                ...$this->absencePayload(0),
+                'absence_type' => 'dpn',
+                'date_to' => '2026-06-28',
+                'average_snapshot_id' => null,
+            ]),
+            new Response(),
+        );
+        self::assertSame(201, $created->getStatusCode());
+        $absence = $this->json($created)['absence'];
+        $averageId = $this->createApprovedAverage();
+        $this->insertPublishedShift('2026-06-15 06:00:00', '2026-06-15 14:30:00', 30);
+
+        $approved = $this->action->decision(
+            $this->request('POST')->withParsedBody([
+                'row_version' => $absence['row_version'],
+                'decision' => 'approved',
+                'insurance_eligibility_confirmed' => true,
+                'conflicting_benefit_excluded' => true,
+            ]),
+            new Response(),
+            ['id' => (string) $absence['id']],
+        );
+        self::assertSame(200, $approved->getStatusCode(), (string) $approved->getBody());
+        $result = $this->json($approved);
+        self::assertSame($averageId, $result['absence']['average_snapshot_id']);
+        self::assertGreaterThan(0, $result['calculation']['compensation_minor']);
     }
 
     /** Zamítnutí nic nematerializuje, takže překlik smí jít zpátky. */

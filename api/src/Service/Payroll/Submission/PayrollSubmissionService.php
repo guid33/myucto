@@ -192,7 +192,7 @@ final class PayrollSubmissionService
                     !== $requestFingerprint
                 ) {
                     throw new \DomainException(
-                        'Idempotency klíč podání už patří jiným vstupům.',
+                        'Klíč požadavku podání už patří jiným vstupům.',
                     );
                 }
 
@@ -497,7 +497,7 @@ final class PayrollSubmissionService
         ?int $createdBy = null,
     ): array {
         $this->assertPositive($supplierId, 'Firma artefaktu');
-        $this->assertPositive($submissionId, 'Podání artefaktu');
+        $this->assertPositive($submissionId, 'Podání souboru');
         $this->assertPositive($expectedRowVersion, 'Verze podání');
         $this->assertOptionalPositive($partId, 'Část podání');
         $this->assertOptionalPositive($createdBy, 'Uživatel');
@@ -506,12 +506,12 @@ final class PayrollSubmissionService
             self::ARTIFACT_KINDS,
             'Druh artefaktu',
         );
-        $this->assertAllowed($direction, self::DIRECTIONS, 'Směr artefaktu');
+        $this->assertAllowed($direction, self::DIRECTIONS, 'Směr souboru');
         $this->assertAllowed($channel, self::CHANNELS, 'Kanál');
         $this->assertCode($mimeType, 96, 'MIME typ');
         if ($bytes === '' || strlen($bytes) > 50 * 1024 * 1024) {
             throw new \InvalidArgumentException(
-                'Artefakt musí mít 1 B až 50 MB.',
+                'Soubor musí mít 1 B až 50 MB.',
             );
         }
         if ($xsdVersion !== null) {
@@ -545,7 +545,7 @@ final class PayrollSubmissionService
             );
             if ($submission === null) {
                 throw new \DomainException(
-                    'Podání artefaktu nebylo nalezeno ve stejné firmě.',
+                    'Podání souboru nebylo nalezeno ve stejné firmě.',
                 );
             }
             $existing = $this->repository
@@ -569,7 +569,7 @@ final class PayrollSubmissionService
                     $channel,
                 )) {
                     throw new \DomainException(
-                        'Idempotency klíč artefaktu už patří jiným bajtům.',
+                        'Klíč požadavku souboru už patří jiným bajtům.',
                     );
                 }
 
@@ -588,7 +588,7 @@ final class PayrollSubmissionService
             }
             if ($submission['channel'] !== $channel) {
                 throw new \DomainException(
-                    'Kanál artefaktu neodpovídá podání.',
+                    'Kanál souboru neodpovídá podání.',
                 );
             }
             if ($direction === 'outbound'
@@ -599,7 +599,7 @@ final class PayrollSubmissionService
                 )
             ) {
                 throw new \DomainException(
-                    'Odchozí artefakt nelze přidat po odeslání podání.',
+                    'Odchozí soubor nelze přidat po odeslání podání.',
                 );
             }
             if ($partId !== null
@@ -611,7 +611,7 @@ final class PayrollSubmissionService
                 )
             ) {
                 throw new \DomainException(
-                    'Část artefaktu nepatří do stejného podání a firmy.',
+                    'Část souboru nepatří do stejného podání a firmy.',
                 );
             }
             $context = $this->artifactContext(
@@ -695,7 +695,7 @@ final class PayrollSubmissionService
         );
         if ($artifact === null) {
             throw new \DomainException(
-                'Artefakt nebyl nalezen ve stejné firmě.',
+                'Soubor nebyl nalezen ve stejné firmě.',
             );
         }
         $encoded = $this->encryption->decryptFor(
@@ -723,7 +723,7 @@ final class PayrollSubmissionService
             )
         ) {
             throw new \UnexpectedValueException(
-                'Obsah artefaktu neodpovídá archivovanému SHA-256.',
+                'Obsah souboru neodpovídá archivovanému SHA-256.',
             );
         }
 
@@ -794,7 +794,7 @@ final class PayrollSubmissionService
         $trimmedReason = trim($reason);
         if ($trimmedReason === '') {
             throw new \DomainException(
-                'Zahození rozdělaného odeslání musí nést důvod — bez něj by v historii'
+                'Zahození rozdělaného odeslání musí nést důvod; bez něj by v historii'
                     . ' zůstal pokus, u kterého nikdo nezjistí, proč se zahodil.',
             );
         }
@@ -1560,7 +1560,7 @@ final class PayrollSubmissionService
                     $requestFingerprint,
                 )) {
                     throw new \DomainException(
-                        'Idempotency klíč protokolu už patří jinému obsahu.',
+                        'Klíč požadavku protokolu už patří jinému obsahu.',
                     );
                 }
                 $transition = $this->applyVerifiedReceiptTransitions(
@@ -1813,14 +1813,59 @@ final class PayrollSubmissionService
                         $receiptId,
                         $importedBy,
                     );
-                $this->registrationReceiptIdentities
-                    ->applyAcceptedEmploymentRegistration(
+                $registered = $this->registrationReceiptIdentities
+                    ->applyAcceptedEmploymentRegistrationOutcomes(
                         $supplierId,
                         $submission['environment'],
                         $submissionId,
                         $receiptId,
                         $importedBy,
                     );
+                /*
+                 * Protokol přihlášku přijal, ale přidělený identifikátor nemá
+                 * předepsaný tvar, takže se do evidence nezapsal. Bez nálezu
+                 * by přijaté podání vypadalo hotové a čísla by tiše chyběla.
+                 */
+                $notAdopted = [];
+                foreach ($registered['unusable'] as $unusable) {
+                    $notAdopted[] = [
+                        $unusable['employment_id'],
+                        $unusable['identifier_type'] === 'ik_mpsv'
+                            ? 'registration_receipt_oic_invalid'
+                            : 'registration_receipt_id_ppv_invalid',
+                    ];
+                }
+                // Číslo z protokolu už v evidenci nese jiná osoba nebo jiný
+                // vztah (osoba vedená dvakrát) — taky se nezapsalo.
+                foreach ($registered['conflicting'] as $conflicting) {
+                    $notAdopted[] = [
+                        $conflicting['employment_id'],
+                        $conflicting['identifier_type'] === 'ik_mpsv'
+                            ? 'registration_receipt_oic_conflict'
+                            : 'registration_receipt_id_ppv_conflict',
+                    ];
+                }
+                foreach ($notAdopted as [$notAdoptedEmploymentId, $notAdoptedCode]) {
+                    $this->repository->insertIssue(
+                        $supplierId,
+                        $submission['environment'],
+                        $submissionId,
+                        $partId,
+                        'error',
+                        'remote',
+                        $notAdoptedCode,
+                        'payroll_employment',
+                        'payroll_employment:' . $notAdoptedEmploymentId,
+                        null,
+                        null,
+                        $importedBy,
+                    );
+                    $currentVersion = $this->repository->bumpSubmissionVersion(
+                        $supplierId,
+                        $submissionId,
+                        $currentVersion,
+                    );
+                }
             }
             /*
              * Identita z protokolu JMHZ. Běží ve stejné transakci jako zbytek
@@ -2314,7 +2359,7 @@ final class PayrollSubmissionService
             || mb_strlen($key, '8bit') > 200
         ) {
             throw new \InvalidArgumentException(
-                'Idempotency klíč podání není platný.',
+                'Klíč požadavku podání není platný.',
             );
         }
 

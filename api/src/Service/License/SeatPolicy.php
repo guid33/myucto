@@ -68,6 +68,123 @@ final class SeatPolicy
     }
 
     /**
+     * Ruční API tokeny se zápisem sdílejí místo podle nastaveného omezení
+     * na firmu. Všechny tokeny bez omezení sdílejí jedno samostatné místo.
+     */
+    public function countWriteTokenSeats(): int
+    {
+        return self::seatUnits($this->activeWriteTokens());
+    }
+
+    /**
+     * Kolik uživatelů Mezd přidávají přístupy se zápisem, které smějí do Mezd
+     * zapisovat. Seskupují se stejně jako {@see countWriteTokenSeats()}.
+     */
+    public function countWriteTokenPayrollUsers(): int
+    {
+        return self::seatUnits(array_values(array_filter(
+            $this->activeWriteTokens(),
+            static fn (array $token): bool => $token['payroll'],
+        )));
+    }
+
+    /**
+     * Patří token mezi ty, které může licence započítat? Stejný výběr jako
+     * {@see activeWriteTokens()}: ručně vytvořený token API se zápisem.
+     *
+     * @param array<string,mixed> $token
+     */
+    public static function isCountableToken(array $token): bool
+    {
+        return (int) ($token['created_in_profile'] ?? 0) === 1
+            && ($token['audience'] ?? 'api') === 'api'
+            && ($token['scope'] ?? '') === 'read_write';
+    }
+
+    /**
+     * @param list<array{supplier_id:int|null,companies:int}> $tokens
+     */
+    public static function seatUnits(array $tokens): int
+    {
+        $scopes = [];
+        foreach ($tokens as $token) {
+            $scopes[$token['supplier_id'] ?? 'all'] = true;
+        }
+        return count($scopes);
+    }
+
+    /**
+     * Rozsah určuje nastavení tokenu. Počet firem vlastníka je jen informativní.
+     *
+     * @return list<array{kind:string,id:int,name:string,user_id:int,user_name:string,user_email:string,supplier_id:int|null,supplier_name:string|null,companies:int,payroll:bool}>
+     */
+    public function activeWriteTokens(): array
+    {
+        if (!$this->db->hasColumn('api_tokens', 'created_in_profile') || !$this->supportsPermissionCounting()) {
+            return [];
+        }
+        $write = $this->tokenWriteSql(false);
+        $payroll = $this->tokenWriteSql(true);
+        $sql = "SELECT t.id, t.name, t.user_id, u.name AS user_name, u.email AS user_email,
+                       t.supplier_id, s.company_name AS supplier_name,
+                       CASE WHEN t.supplier_id IS NOT NULL THEN 1
+                            ELSE (SELECT COUNT(*) FROM user_suppliers m WHERE m.user_id = u.id)
+                       END AS companies,
+                       ({$payroll}) AS payroll
+                  FROM api_tokens t
+                  JOIN users u ON u.id = t.user_id AND u.is_active = 1
+                  JOIN roles owner ON owner.id = u.role_id AND owner.is_active = 1
+                  LEFT JOIN supplier s ON s.id = t.supplier_id
+                 WHERE t.created_in_profile = 1 AND t.audience = 'api' AND t.scope = 'read_write'
+                   AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > NOW())
+                   AND (t.role_id IS NULL OR EXISTS (
+                        SELECT 1 FROM roles tr WHERE tr.id = t.role_id AND tr.is_active = 1
+                          AND tr.role_type = 'staff' AND (tr.system_key IS NULL OR tr.system_key IN ('accountant', 'readonly'))))
+                   AND ({$write})
+                 ORDER BY t.id";
+        $statement = $this->db->pdo()->query($sql);
+        if ($statement === false) {
+            throw new \RuntimeException('Tokeny se zápisem se nepodařilo načíst.');
+        }
+        $rows = $statement->fetchAll(\PDO::FETCH_ASSOC);
+
+        return array_map(static fn (array $row): array => [
+            'kind' => 'api',
+            'id' => (int) $row['id'],
+            'name' => (string) $row['name'],
+            'user_id' => (int) $row['user_id'],
+            'user_name' => (string) $row['user_name'],
+            'user_email' => (string) $row['user_email'],
+            'supplier_id' => $row['supplier_id'] === null ? null : (int) $row['supplier_id'],
+            'supplier_name' => $row['supplier_name'],
+            'companies' => (int) $row['companies'],
+            'payroll' => (bool) $row['payroll'],
+        ], $rows);
+    }
+
+    private function tokenWriteSql(bool $payroll): string
+    {
+        $write = AccessLevel::WRITE->value;
+        $keys = "'" . implode("', '", self::SELF_SERVICE_KEYS) . "'";
+        $permission = $payroll ? "LIKE 'payroll%'" : "NOT IN ({$keys})";
+        $enabled = $payroll ? 'ps.payroll_enabled = 1' : '1 = 1';
+        return "(owner.role_type = 'superadmin'
+                     AND EXISTS (SELECT 1 FROM supplier ps WHERE {$enabled} AND (t.supplier_id IS NULL OR ps.id = t.supplier_id))
+                     AND (t.role_id IS NULL OR EXISTS (
+                         SELECT 1 FROM role_permissions tp
+                          WHERE tp.role_id = t.role_id AND tp.permission_key {$permission} AND tp.access_level >= {$write})))
+             OR (owner.role_type = 'staff' AND EXISTS (
+                     SELECT 1 FROM user_suppliers m
+                       JOIN supplier ps ON ps.id = m.supplier_id AND {$enabled}
+                       JOIN roles er ON er.id = COALESCE(m.role_id, u.role_id) AND er.is_active = 1 AND er.role_type = 'staff'
+                       JOIN role_permissions p ON p.role_id = er.id AND p.permission_key {$permission} AND p.access_level >= {$write}
+                      WHERE m.user_id = u.id AND (t.supplier_id IS NULL OR m.supplier_id = t.supplier_id)
+                        AND (t.role_id IS NULL OR EXISTS (
+                            SELECT 1 FROM role_permissions tp
+                             WHERE tp.role_id = t.role_id AND tp.permission_key = p.permission_key AND tp.access_level >= {$write}))))";
+    }
+
+    /**
      * Zabírá uživatel místo, kdyby měl tuhle výchozí roli a tyhle override role?
      *
      * @param list<int> $overrideRoleIds per-firemní role; prázdné pole = žádné

@@ -7,12 +7,14 @@ namespace MyInvoice\Action\Admin\Import;
 use MyInvoice\Bootstrap;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ImportJobRepository;
 use MyInvoice\Repository\PohodaImportRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
+use MyInvoice\Service\License\CommercialFeatureAccess;
 use MyInvoice\Service\Migration\ImportYears;
 use MyInvoice\Service\Migration\Pohoda\PartnerImporter;
 use MyInvoice\Service\Migration\Pohoda\Payroll\PohodaPayrollImporter;
@@ -24,8 +26,13 @@ use MyInvoice\Service\Migration\Pohoda\PohodaImporter;
 use MyInvoice\Service\Migration\Pohoda\PohodaImportJobService;
 use MyInvoice\Service\Migration\Pohoda\PohodaUploads;
 use MyInvoice\Service\Migration\Shared\ChunkedUploadStore;
+use MyInvoice\Service\Migration\Shared\MigrationImportRights;
 use MyInvoice\Service\Migration\Shared\MigrationUploadLimits;
 use MyInvoice\Service\Migration\Shared\NonprofitMigrationNotice;
+use MyInvoice\Service\Migration\Shared\PayrollMigrationNotice;
+use MyInvoice\Service\Payroll\PayrollInstanceAvailability;
+use MyInvoice\Service\Payroll\PayrollModuleAccess;
+use MyInvoice\Service\Stock\StockInstanceAvailability;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -38,7 +45,8 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *   POST /api/admin/imports/pohoda/uploads/{token}/complete
  *   GET  /api/admin/imports/pohoda/uploads/{token}
  *   POST /api/admin/imports/pohoda/uploads/{token}/start          {mode, years: int[] (nebo year), kind: accounting|payroll,
- *                                                                  stock?: {warehouses: {kód skladu: goods|material|skip}}}
+ *                                                                  stock?: {warehouses: {kód skladu: goods|material|skip}},
+ *                                                                  relink_only?: bool (opravný převod vazeb účetnictví i daňové evidence, ne mezd)}
  *   GET  /api/admin/imports/pohoda/runs
  *   GET  /api/admin/imports/pohoda/runs/{id}
  *   DELETE /api/admin/imports/pohoda/runs/{id}                    jen zkouška nanečisto
@@ -95,6 +103,9 @@ final class PohodaMigrationAction extends AbstractMigrationAction
         IpMatcher $ipMatcher,
         private readonly Connection $db,
         private readonly PohodaPayrollImporter $payroll,
+        private readonly PayrollModuleAccess $payrollAccess,
+        private readonly CommercialFeatureAccess $commercial,
+        private readonly Config $config,
     ) {
         parent::__construct($jobs, $runs, $logger, $ipMatcher);
     }
@@ -137,7 +148,11 @@ final class PohodaMigrationAction extends AbstractMigrationAction
         // `company_year` (období firmy, hranice, pozdější období) a kontrola před převodem je
         // pod rokem firmy. Kalendářní firma dostane náhled beze změny.
         $calendar = $this->importer->companyCalendar($supplierId);
+        // Firma už převedená z POHODY: průvodce nabídne opravný převod vazeb a ukáže jeho kontrolu.
+        $converted = $this->importer->hasAnyConversion($supplierId);
+        $relinkPreflight = [];
         $companyYears = [];
+        $payrollSummaries = [];
         foreach ((array) ($meta['agendas'] ?? []) as $agenda) {
             if ($supplierIco === '' || (string) $agenda['ico'] !== $supplierIco) {
                 continue;
@@ -146,6 +161,7 @@ final class PohodaMigrationAction extends AbstractMigrationAction
             $defaultYear = max($defaultYear ?? 0, $year);
             $agendaDir = PohodaUploads::exportDir($supplierId, $token) . DIRECTORY_SEPARATOR . $agenda['dir'];
             if ((bool) ($agenda['has_payroll'] ?? false)) {
+                $payrollSummaries[] = is_array($agenda['payroll'] ?? null) ? $agenda['payroll'] : null;
                 try {
                     $payrollPreflight[(string) $year] = $this->payroll->preflight($supplierId, $agendaDir . DIRECTORY_SEPARATOR . PohodaExport::FILES['payroll'], $year,
                         (array) $agenda['payroll']);
@@ -159,18 +175,26 @@ final class PohodaMigrationAction extends AbstractMigrationAction
             }
             try {
                 $export = PohodaExport::open($agendaDir);
-                $agendaYear = $calendar->isCalendar() ? null : PohodaAgendaYear::of($export, $calendar);
+                $agendaYear = $calendar->isAlwaysCalendar() ? null : PohodaAgendaYear::of($export, $calendar);
                 if ($agendaYear !== null) {
                     $companyYears[$year] = PohodaImportJobService::companyYear($agendaYear);
                 }
-                $preflight[(string) ($agendaYear?->label ?? $year)] = $this->importer->preflight($supplierId, $export, [],
-                    array_map('intval', (array) $agenda['counts']['later_years']), $agendaYear);
+                $laterYears = array_map('intval', (array) $agenda['counts']['later_years']);
+                // Kurzy ČNB jen z databáze: stáhla je příprava exportu, náhled síť nevolá.
+                $fx = $this->importer->fxPreflight($export, $agendaYear, (array) $agenda['counts'], is_array($agenda['fx_rates'] ?? null));
+                $preflight[(string) ($agendaYear?->label ?? $year)] = [...$this->importer->preflight($supplierId, $export, [], $laterYears, $agendaYear), ...$fx];
+                if ($converted) {
+                    $relinkPreflight[(string) ($agendaYear?->label ?? $year)] = [...$this->importer->preflight($supplierId, $export, [], $laterYears, $agendaYear, relinkOnly: true), ...$fx];
+                }
             } catch (\Throwable $e) {
                 if (!$e instanceof PohodaException) {
                     error_log(sprintf('POHODA: náhled exportu %s firmy %d selhal: %s', $token, $supplierId, (string) $e));
                 }
                 $preflight[(string) $year] = [['level' => 'error', 'code' => 'export_unreadable',
                     'message' => $e instanceof PohodaException ? $e->getMessage() : 'Agendu exportu nejde přečíst.', 'context' => []]];
+                if ($converted) {
+                    $relinkPreflight[(string) $year] = $preflight[(string) $year];
+                }
             }
         }
         if ($companyYears !== []) {
@@ -182,13 +206,20 @@ final class PohodaMigrationAction extends AbstractMigrationAction
                 return $agenda;
             }, (array) $meta['agendas']);
         }
-        return Json::ok($response, NonprofitMigrationNotice::attach($this->db, $supplierId, $meta + [
+        // Mzdy firmy v exportu, které nejde převzít (licence, modul Mzdy): výrazné upozornění
+        // náhledu. Převod účetnictví neblokuje, zaúčtování mezd nese převáděný deník.
+        $payrollNotice = PayrollMigrationNotice::forSupplier($this->payrollAccess, $supplierId,
+            PayrollMigrationNotice::combine($payrollSummaries));
+        return Json::ok($response, PayrollMigrationNotice::attach(NonprofitMigrationNotice::attach($this->db, $supplierId, $meta + [
             'status' => PohodaUploads::STATUS_READY,
             'supplier_ico' => $supplierIco,
             'default_year' => $defaultYear,
             'preflight' => (object) $preflight,
             'payroll_preflight' => (object) $payrollPreflight,
-        ]));
+            'pohoda_converted' => $converted,
+            'relink_preflight' => (object) $relinkPreflight,
+            'stock_module' => $this->stockModule($supplierId),
+        ], supports504: $preflight !== []), $payrollNotice));
     }
 
     /**
@@ -206,7 +237,11 @@ final class PohodaMigrationAction extends AbstractMigrationAction
             if ((bool) ($agenda['has_payroll'] ?? false) && !PohodaPayrollImporter::summaryComplete($agenda['payroll'] ?? null)) {
                 return false;
             }
-            if ((bool) ($agenda['has_accounting'] ?? true) && !is_array($agenda['counts']['later_years'] ?? null)) {
+            if ((bool) ($agenda['has_accounting'] ?? true) && (!is_array($agenda['counts']['later_years'] ?? null) || ($agenda['later_years_complete'] ?? false) !== true)) {
+                return false;
+            }
+            // Měny exportu (příprava kurzů ČNB) nese jen přehled nahraný po jejím zavedení.
+            if ((bool) ($agenda['has_accounting'] ?? true) && !array_key_exists('currencies', (array) ($agenda['counts'] ?? []))) {
                 return false;
             }
             // Přehled skladu (sklady k volbě v průvodci) nese jen přehled nahraný po jeho zavedení.
@@ -249,8 +284,8 @@ final class PohodaMigrationAction extends AbstractMigrationAction
             return ['job' => $this->jobs->find($jobId, $supplierId), 'spawn' => true];
         });
         $job = $result['job'];
-        if ($result['spawn'] && $job !== null) {
-            $this->spawnWorker((int) $job['id']);
+        if ($result['spawn'] && $job !== null && $this->spawnWorker((int) $job['id']) !== null) {
+            $job = $this->jobs->find((int) $job['id'], $supplierId);
         }
         $meta = PohodaUploads::meta($supplierId, $token);
         $running = $job !== null && in_array($job['status'], ['queued', 'running'], true);
@@ -287,6 +322,9 @@ final class PohodaMigrationAction extends AbstractMigrationAction
         }
         $years = ImportYears::fromParams($body);
         $kind = (string) ($body['kind'] ?? 'accounting');
+        if ($kind === 'payroll' && !PayrollInstanceAvailability::allowsRequest($request)) {
+            return Json::error($response, 'payroll_module_unavailable', 'Modul Mzdy není na této instalaci dostupný.', 403);
+        }
         if (!in_array($kind, ['accounting', 'payroll'], true)) {
             return Json::error($response, 'invalid_kind', 'Neznámý druh převodu.', 422);
         }
@@ -306,9 +344,20 @@ final class PohodaMigrationAction extends AbstractMigrationAction
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'invalid_period_range', $e->getMessage(), 422);
         }
-        $stock = $kind === 'accounting' ? self::stockChoice($body['stock'] ?? null) : null;
+        $relinkOnly = filter_var($body['relink_only'] ?? false, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+        if ($relinkOnly === null) {
+            return Json::error($response, 'invalid_relink_only', 'Volba opravného převodu vazeb je neplatná.', 422);
+        }
+        if ($relinkOnly && $kind === 'payroll') {
+            return Json::error($response, 'invalid_relink_only', 'Opravný převod vazeb se týká jen účetnictví, mzdy nepřevádí.', 422);
+        }
+        // Opravný převod vazeb sklad nepřevádí ({@see PohodaImportJobService::relinkOnly()}).
+        $stock = $kind === 'accounting' && !$relinkOnly ? self::stockChoice($body['stock'] ?? null) : null;
         if ($stock === false) {
             return Json::error($response, 'invalid_stock', 'Volba převodu skladu je neplatná.', 422);
+        }
+        if ($stock !== null && !StockInstanceAvailability::allows($this->config)) {
+            return Json::error($response, 'stock_module_unavailable', 'Sklad není na této instalaci dostupný.', 403);
         }
         if ($kind === 'payroll') {
             // Mzdy zakládají osoby, vztahy, vstupy a profil importu - i zkouška nanečisto jde celou cestou.
@@ -368,12 +417,16 @@ final class PohodaMigrationAction extends AbstractMigrationAction
             'accept_differences' => $acceptDifferences,
             // Sklad z nejnovější agendy: volba po skladech pro karty bez druhu zásoby, `null` = nepřevádí se.
             'stock' => $stock,
+            // Opravný převod vazeb už převedené firmy: zápisy z MyÚčtu zůstanou, nové doklady se nepřidají.
+            'relink_only' => $relinkOnly,
         ], $userId);
         if ($jobId instanceof Response) {
             return $jobId;
         }
-        $this->spawnWorker($jobId);
-        $this->logger->log('import.pohoda_started', $userId, 'import_job', $jobId, ['mode' => $mode, 'years' => $years, 'kind' => $kind] + ($acceptDifferences ? ['accept_differences' => true] : []),
+        if (($failure = $this->spawnWorker($jobId)) !== null) {
+            return $failure->respond($response);
+        }
+        $this->logger->log('import.pohoda_started', $userId, 'import_job', $jobId, ['mode' => $mode, 'years' => $years, 'kind' => $kind] + ($acceptDifferences ? ['accept_differences' => true] : []) + ($relinkOnly ? ['relink_only' => true] : []),
             $this->ipMatcher->clientIpFromRequest($request->getServerParams()), $request->getHeaderLine('User-Agent'));
 
         return Json::ok($response, ['job_id' => $jobId, 'status' => 'queued', 'mode' => $mode], 201);
@@ -472,7 +525,7 @@ final class PohodaMigrationAction extends AbstractMigrationAction
      */
     public static function missingLiveImportRights(Request $request): array
     {
-        return self::missingRights($request, self::LIVE_IMPORT_RIGHTS);
+        return self::missingRights($request, MigrationImportRights::LIVE);
     }
 
     /**
@@ -510,6 +563,25 @@ final class PohodaMigrationAction extends AbstractMigrationAction
         }
         ksort($out);
         return $out;
+    }
+
+    /**
+     * Modul Sklad firmy pro volbu převodu skladu: vypnutý sklad ostrý převod zapne sám
+     * ({@see \MyInvoice\Service\Migration\Pohoda\StockImporter}), ale jen s licencí
+     * komerčních modulů. Bez ní je API skladu zavřené a zapnutí by nic neodemklo.
+     * Instalace bez modulu Sklad ({@see StockInstanceAvailability}, MyEET) sklad nenabízí vůbec.
+     *
+     * @return array{available:bool,enabled:bool,can_enable:bool}
+     */
+    private function stockModule(int $supplierId): array
+    {
+        if (!StockInstanceAvailability::allows($this->config)) {
+            return ['available' => false, 'enabled' => false, 'can_enable' => false];
+        }
+        $stmt = $this->db->pdo()->prepare('SELECT stock_enabled FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        $enabled = (int) $stmt->fetchColumn() === 1;
+        return ['available' => true, 'enabled' => $enabled, 'can_enable' => $enabled || $this->commercial->isAvailable()];
     }
 
     private function supplierIco(int $supplierId): string

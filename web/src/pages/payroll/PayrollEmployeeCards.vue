@@ -10,10 +10,11 @@ import {
 } from '@/api/payroll'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
 import { btnOutline, ICONS } from '@/components/ui/buttonStyles'
-import { formatMoneyMinor, formatPeriod } from '@/composables/useFormat'
+import { formatMoneyMinor, formatPeriod, formatPeriodNumeric } from '@/composables/useFormat'
 import { useAuthStore } from '@/stores/auth'
 import { personalNumberLabel } from './employmentLifecycleUi'
 import { payrollInputEditable } from './payrollComponentsUi'
+import { payrollQuickInputBlockerMessage } from './payrollQuickInputBlockerMessage'
 
 /**
  * Karty zaměstnanců na přehledu mezd.
@@ -36,7 +37,7 @@ const props = defineProps<{
   period: string
 }>()
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const auth = useAuthStore()
 const pageSize = 25
 const loading = ref(true)
@@ -146,14 +147,14 @@ function absenceLabel(item: PayrollEmployeeCardAbsence): string {
 function vacationLink(row: PayrollEmployeeCardRow) {
   return {
     name: 'payroll-absences',
-    query: { employment: String(row.employment_id), type: 'vacation' },
+    query: { employment: String(row.employment_id), period: props.period, type: 'vacation' },
   }
 }
 
 function absenceLink(row: PayrollEmployeeCardRow) {
   return {
     name: 'payroll-absences',
-    query: { employment: String(row.employment_id) },
+    query: { employment: String(row.employment_id), period: props.period },
   }
 }
 
@@ -241,7 +242,7 @@ onBeforeUnmount(() => {
           {{ t('payroll.employee_cards.title') }}
         </h2>
         <p class="mt-1 text-sm text-neutral-500">
-          {{ t('payroll.employee_cards.subtitle', { period: props.period }) }}
+          {{ t('payroll.employee_cards.subtitle', { period: formatPeriod(props.period) }) }}
         </p>
       </div>
       <RouterLink :to="{ name: 'payroll-people' }" :class="btnOutline('primary')">
@@ -305,7 +306,7 @@ onBeforeUnmount(() => {
         class="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-700"
       >
         <span class="mr-1 rounded-full bg-neutral-200 px-2 py-0.5 text-xs font-medium text-neutral-700">{{ t('payroll.historical.badge') }}</span>
-        {{ t('payroll.historical.quick_inputs', { period: formatPeriod(payrollStartPeriod ?? '') }) }}
+        {{ t('payroll.historical.quick_inputs', { period: formatPeriodNumeric(payrollStartPeriod ?? '') }) }}
       </p>
 
       <dl class="mt-4 grid grid-cols-2 gap-3 text-sm lg:grid-cols-4">
@@ -433,7 +434,7 @@ onBeforeUnmount(() => {
 
           <ul v-if="row.blockers.length > 0" class="mt-3 space-y-1">
             <li v-for="blocker in row.blockers" :key="blocker" class="text-xs text-warning-700">
-              {{ t(`payroll.quick_inputs.blockers.${blocker}`) }}
+              {{ payrollQuickInputBlockerMessage(t, te, blocker) }}
             </li>
           </ul>
 

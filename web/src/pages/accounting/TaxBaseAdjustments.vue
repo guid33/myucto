@@ -7,6 +7,7 @@ import { taxBaseApi, type TaxBaseAdjustments } from '@/api/closing'
 import { useToast } from '@/composables/useToast'
 import { formatMoney, formatDate } from '@/composables/useFormat'
 import { ICONS, btnFilled } from '@/components/ui/buttonStyles'
+import { compareFiscalPeriods, fiscalPeriodLabel } from '@/utils/accountingPeriod'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -18,7 +19,7 @@ const fiscalYear = ref<number | ''>('')
 const loading = ref(false)
 const data = ref<TaxBaseAdjustments | null>(null)
 
-const availableYears = computed(() => periods.value.map(p => p.fiscal_year).sort((a, b) => b - a))
+const availableYears = computed(() => periods.value.map(p => p.fiscal_year).sort((a, b) => compareFiscalPeriods(b, a)))
 
 async function load() {
   if (!fiscalYear.value) return
@@ -73,7 +74,7 @@ function deductibilityClass(d: string): string {
         <div>
           <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.tax_base_adjustments.fiscal_year') }}</label>
           <select v-model.number="fiscalYear" @change="load" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface">
-            <option v-for="y in availableYears" :key="y" :value="y">{{ y }}</option>
+            <option v-for="y in availableYears" :key="y" :value="y">{{ fiscalPeriodLabel(y) }}</option>
           </select>
         </div>
         <button :class="btnFilled('primary')" :disabled="loading || !fiscalYear" @click="load">
@@ -108,6 +109,9 @@ function deductibilityClass(d: string): string {
           </div>
         </div>
         <p class="text-xs text-neutral-500">{{ data.depreciation.note }}</p>
+        <ul v-if="data.depreciation.warnings?.length" class="mt-2 space-y-1 text-xs text-warning-700">
+          <li v-for="(w, i) in data.depreciation.warnings" :key="i">{{ w }}</li>
+        </ul>
       </div>
 
       <!-- (b) vyřazený majetek -->

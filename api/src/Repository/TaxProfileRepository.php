@@ -5,11 +5,20 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Payroll\Security\PayrollRevealPurpose;
+use MyInvoice\Service\Payroll\AnnualSettlement\AnnualPreschoolCreditStatute;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
+use MyInvoice\Service\Tax\DpfoCalculator;
+use MyInvoice\Service\Tax\InvalidTaxProfileException;
+use MyInvoice\Service\Tax\StudentPreschoolTaxCredits;
+use MyInvoice\Service\Tax\TaxConstants;
+use MyInvoice\Service\Tax\TaxProfileInput;
 use PDO;
 use MyInvoice\Support\Sql\AdvanceSettledSql;
+use MyInvoice\Support\Sql\PurchaseCostSql;
+
 
 /**
  * Daňové profily (tax_profiles) — per supplier × rok — a agregace příjmů
@@ -29,11 +38,12 @@ final class TaxProfileRepository
         'activity_rate', 'use_actual_expenses', 'actual_expenses', 'flat_tax_band', 'is_secondary',
         'spouse_credit', 'children_count', 'mortgage_interest', 'mortgage_pre_2021', 'mortgage_months',
         'pension_contrib', 'life_insurance', 'dip_contrib', 'long_term_care', 'disability_12_months',
-        'disability_3_months', 'ztpp_months', 'donations', 'sickness_insured', 'sickness_monthly_base',
+        'disability_3_months', 'ztpp_months', 'eet_surcharge_months', 'sales_evidence_credit', 'student_months', 'donations',
+        'sickness_insured', 'sickness_monthly_base',
     ];
 
     /** Znak masky; hodnota s ním je maska vrácená klientem, ne nové rodné číslo. */
-    private const MASK_CHAR = '•';
+    public const MASK_CHAR = '•';
 
     public const FAMILY_FIELD = PayrollSensitiveField::TAX_FAMILY_IDENTIFIER;
 
@@ -50,7 +60,7 @@ final class TaxProfileRepository
                     flat_tax_band, is_secondary, spouse_credit, children_count, mortgage_interest,
                     mortgage_pre_2021, mortgage_months, pension_contrib, life_insurance,
                     dip_contrib, long_term_care, disability_12_months, disability_3_months,
-                    ztpp_months, donations,
+                    ztpp_months, eet_surcharge_months, sales_evidence_credit, student_months, donations,
                     sickness_insured, sickness_monthly_base
                FROM tax_profiles WHERE supplier_id = ? AND year = ?'
         );
@@ -71,6 +81,7 @@ final class TaxProfileRepository
      * Vytvoří nebo aktualizuje profil (UNIQUE supplier_id+year).
      * @param array<string,mixed> $data
      * @return array<string,mixed> uložený profil
+     * @throws InvalidTaxProfileException hodnota, kterou nejde uložit beze změny
      */
     public function upsert(int $supplierId, int $year, array $data): array
     {
@@ -85,12 +96,33 @@ final class TaxProfileRepository
         $pdo->prepare('SELECT id FROM tax_profiles WHERE supplier_id = ? AND year = ? FOR UPDATE')
             ->execute([$supplierId, $year]);
         $existing = $this->find($supplierId, $year);
+        $data = TaxProfileInput::validated($data, $existing);
         if ($existing !== null) {
             foreach (self::SCALAR_COLUMNS as $col) {
                 if (!array_key_exists($col, $data)) {
                     $data[$col] = $existing[$col];
                 }
             }
+        }
+        // Přirážka (§ 2b, § 16ab odst. 4 ZDP) a sleva na evidenci tržeb (§ 35be ZDP)
+        // existují až od zdaňovacího období 2027 (zák. č. 180/2026 Sb.).
+        if ((int) ($data['eet_surcharge_months'] ?? 0) > 0 && TaxConstants::eetOffTerms($year) === null) {
+            throw new \InvalidArgumentException('Přirážku k paušální dani (EET OFF) lze zadat až od roku 2027.');
+        }
+        if (!empty($data['sales_evidence_credit']) && TaxConstants::salesEvidenceCreditTerms($year) === null) {
+            throw new \InvalidArgumentException('Slevu na evidenci tržeb lze uplatnit až od roku 2027.');
+        }
+        // Sleva na studenta (§ 35bc ZDP) a za umístění dítěte (§ 35bd ZDP) od období 2027.
+        if ((int) ($data['student_months'] ?? 0) > 0 && TaxConstants::studentCreditAnnual($year) === null) {
+            throw new \InvalidArgumentException('Slevu na studenta lze uplatnit až od roku 2027.');
+        }
+        if (is_array($data['children'] ?? null) && !AnnualPreschoolCreditStatute::isEffective($year)
+            && StudentPreschoolTaxCredits::hasPreschoolClaims(array_values($data['children']))) {
+            throw new \InvalidArgumentException('Slevu za umístění dítěte lze uplatnit až od roku 2027.');
+        }
+        if (is_array($data['activities'] ?? null)
+            && ($conflict = DpfoCalculator::section7ExpenseModeConflict(array_values($data['activities']))) !== null) {
+            throw new \InvalidArgumentException($conflict);
         }
         $activityRate = (string) ($data['activity_rate'] ?? '60');
         $flatTaxBand = (string) ($data['flat_tax_band'] ?? 'none');
@@ -99,13 +131,13 @@ final class TaxProfileRepository
                 (supplier_id, year, activity_rate, use_actual_expenses, actual_expenses, flat_tax_band,
                  is_secondary, spouse_credit, children_count, mortgage_interest, mortgage_pre_2021,
                  mortgage_months, pension_contrib, life_insurance, dip_contrib, long_term_care,
-                 disability_12_months, disability_3_months, ztpp_months, donations,
-                 sickness_insured, sickness_monthly_base)
+                 disability_12_months, disability_3_months, ztpp_months, eet_surcharge_months,
+                 sales_evidence_credit, student_months, donations, sickness_insured, sickness_monthly_base)
              VALUES (:sid, :year, :activity_rate, :use_actual_expenses, :actual_expenses, :flat_tax_band,
                  :is_secondary, :spouse_credit, :children_count, :mortgage_interest, :mortgage_pre_2021,
                  :mortgage_months, :pension_contrib, :life_insurance, :dip_contrib, :long_term_care,
-                 :disability_12_months, :disability_3_months, :ztpp_months, :donations,
-                 :sickness_insured, :sickness_monthly_base)
+                 :disability_12_months, :disability_3_months, :ztpp_months, :eet_surcharge_months,
+                 :sales_evidence_credit, :student_months, :donations, :sickness_insured, :sickness_monthly_base)
              ON DUPLICATE KEY UPDATE
                 activity_rate = VALUES(activity_rate),
                 use_actual_expenses = VALUES(use_actual_expenses),
@@ -124,6 +156,9 @@ final class TaxProfileRepository
                 disability_12_months = VALUES(disability_12_months),
                 disability_3_months = VALUES(disability_3_months),
                 ztpp_months = VALUES(ztpp_months),
+                eet_surcharge_months = VALUES(eet_surcharge_months),
+                sales_evidence_credit = VALUES(sales_evidence_credit),
+                student_months = VALUES(student_months),
                 donations = VALUES(donations),
                 sickness_insured = VALUES(sickness_insured),
                 sickness_monthly_base = VALUES(sickness_monthly_base)'
@@ -147,6 +182,9 @@ final class TaxProfileRepository
             ':disability_12_months' => max(0, min(12, (int) ($data['disability_12_months'] ?? 0))),
             ':disability_3_months' => max(0, min(12, (int) ($data['disability_3_months'] ?? 0))),
             ':ztpp_months' => max(0, min(12, (int) ($data['ztpp_months'] ?? 0))),
+            ':eet_surcharge_months' => max(0, min(12, (int) ($data['eet_surcharge_months'] ?? 0))),
+            ':sales_evidence_credit' => !empty($data['sales_evidence_credit']) ? 1 : 0,
+            ':student_months' => max(0, min(12, (int) ($data['student_months'] ?? 0))),
             ':donations' => max(0.0, (float) ($data['donations'] ?? 0)),
             ':sickness_insured' => !empty($data['sickness_insured']) ? 1 : 0,
             ':sickness_monthly_base' => isset($data['sickness_monthly_base']) && $data['sickness_monthly_base'] !== null && $data['sickness_monthly_base'] !== ''
@@ -175,10 +213,21 @@ final class TaxProfileRepository
      */
     private static function paidInvoiceBaseSql(string $alias, bool $isVatPayer): string
     {
+        $rate = "COALESCE(IF(cur.code = 'CZK', 1, {$alias}.exchange_rate), 1)";
+        return self::paidBaseFromSql(
+            IssuedCzkAmounts::grossSql($alias, "{$alias}.total_with_vat * {$rate}"),
+            IssuedCzkAmounts::vatSql($alias, "{$alias}.total_vat * {$rate}"),
+            $isVatPayer,
+        );
+    }
+
+    /** Tentýž rozpad nad výrazy brutto a DPH (přijatý doklad bez odpočtu zálohy, {@see PurchaseCostSql}). */
+    private static function paidBaseFromSql(string $gross, string $vat, bool $isVatPayer): string
+    {
         return $isVatPayer
-            ? "({$alias}.total_with_vat - IF(SIGN({$alias}.total_vat) = SIGN({$alias}.total_with_vat),"
-                . " SIGN({$alias}.total_with_vat) * LEAST(ABS({$alias}.total_vat), ABS({$alias}.total_with_vat)), 0))"
-            : "{$alias}.total_with_vat";
+            ? "({$gross} - IF(SIGN({$vat}) = SIGN({$gross}),"
+                . " SIGN({$gross}) * LEAST(ABS({$vat}), ABS({$gross})), 0))"
+            : $gross;
     }
 
     /**
@@ -189,7 +238,7 @@ final class TaxProfileRepository
     {
         $col = self::paidInvoiceBaseSql('i', $isVatPayer);
         $stmt = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM({$col} * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)), 0)
+            "SELECT COALESCE(SUM({$col}), 0)
                FROM invoices i
           LEFT JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ?
@@ -213,7 +262,7 @@ final class TaxProfileRepository
     {
         $col = self::paidInvoiceBaseSql('i', $isVatPayer);
         $stmt = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM({$col} * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)), 0)
+            "SELECT COALESCE(SUM({$col}), 0)
                FROM invoices i
           LEFT JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ?
@@ -236,7 +285,7 @@ final class TaxProfileRepository
         $col = self::paidInvoiceBaseSql('i', $isVatPayer);
         $stmt = $this->db->pdo()->prepare(
             "SELECT MONTH(i.paid_at) AS m,
-                    COALESCE(SUM({$col} * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)), 0) AS total
+                    COALESCE(SUM({$col}), 0) AS total
                FROM invoices i
           LEFT JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ?
@@ -263,7 +312,7 @@ final class TaxProfileRepository
     {
         $col = self::paidInvoiceBaseSql('i', $isVatPayer);
         $stmt = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM({$col} * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)), 0)
+            "SELECT COALESCE(SUM({$col}), 0)
                FROM invoices i
           LEFT JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ?
@@ -284,12 +333,13 @@ final class TaxProfileRepository
      */
     public function monthExpenses(int $supplierId, string $ym, bool $isVatPayer): float
     {
-        $col = self::paidInvoiceBaseSql('pi', $isVatPayer);
+        // Brutto a DPH bez odpočtu zálohy z DDKP: odpočtový řádek výdajem není ({@see PurchaseCostSql}).
+        $col = self::paidBaseFromSql(PurchaseCostSql::gross('pi'), PurchaseCostSql::vat('pi'), $isVatPayer);
         // Kladně uložený dobropis náklad snižuje, stejně jako v evidenci DPH a peněžním deníku.
         $docSign = \MyInvoice\Service\Report\VatLedgerService::purchaseDocumentSignSql('pi');
         $stmt = $this->db->pdo()->prepare(
             "SELECT COALESCE(SUM({$docSign} * {$col} * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1)), 0)
-               FROM purchase_invoices pi
+               FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $supplierId) . "
           LEFT JOIN currencies cur ON cur.id = pi.currency_id
               WHERE pi.supplier_id = ?
                 AND pi.status = 'paid'
@@ -346,7 +396,7 @@ final class TaxProfileRepository
     {
         $stmt = $this->db->pdo()->prepare(
             'SELECT id, first_name, last_name, birth_number, birth_number_hash, birth_number_masked, birth_date,
-                    shared_household_proved, other_parent_not_claimed_proved, evidence_ref, order_index
+                    shared_household_proved, other_parent_not_claimed_proved, preschool_expenses, evidence_ref, order_index
                FROM tax_profile_children WHERE supplier_id = ? AND year = ? ORDER BY order_index, id'
         );
         $stmt->execute([$supplierId, $year]);
@@ -370,6 +420,7 @@ final class TaxProfileRepository
                 'birth_date' => $r['birth_date'] === null ? null : (string) $r['birth_date'],
                 'shared_household_proved' => (bool) $r['shared_household_proved'],
                 'other_parent_not_claimed_proved' => (bool) $r['other_parent_not_claimed_proved'],
+                'preschool_expenses' => round((float) $r['preschool_expenses'], 2),
                 'evidence_ref' => $r['evidence_ref'] === null ? null : (string) $r['evidence_ref'],
                 'order_index' => (int) $r['order_index'],
                 'months' => $months,
@@ -479,26 +530,30 @@ final class TaxProfileRepository
                     }
                     $seenHashes[$hash] = true;
                 }
-                $children[] = [$idx, $child, $birthNumber];
+                $birthDate = trim((string) ($child['birth_date'] ?? '')) ?: null;
+                if ($birthNumber === null && $birthDate === null) {
+                    throw new InvalidTaxProfileException(["children.{$idx}.birth_number" => TaxProfileInput::IDENTITY]);
+                }
+                $children[] = [$idx, $child, $birthNumber, $birthDate];
             }
             $pdo->prepare('DELETE FROM tax_profile_children WHERE supplier_id = ? AND year = ?')->execute([$supplierId, $year]);
             $childStmt = $pdo->prepare(
                 'INSERT INTO tax_profile_children
                     (supplier_id, year, first_name, last_name, birth_number_hash, birth_number_masked, birth_date,
-                     shared_household_proved, other_parent_not_claimed_proved, evidence_ref, order_index)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                     shared_household_proved, other_parent_not_claimed_proved, preschool_expenses, evidence_ref, order_index)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             );
             $monthStmt = $pdo->prepare(
                 'INSERT INTO tax_profile_child_months (child_id, month, child_order, ztpp, claimed) VALUES (?, ?, ?, ?, ?)'
             );
-            foreach ($children as [$idx, $child, $birthNumber]) {
-                $birthDate = trim((string) ($child['birth_date'] ?? '')) ?: null;
+            foreach ($children as [$idx, $child, $birthNumber, $birthDate]) {
                 $childStmt->execute([
                     $supplierId, $year, trim((string) ($child['first_name'] ?? '')), trim((string) ($child['last_name'] ?? '')),
                     $birthNumber === null ? null : $this->sensitiveData->lookupHash($birthNumber, self::FAMILY_FIELD, $supplierId),
                     $birthNumber === null ? null : $this->sensitiveData->mask($birthNumber, self::FAMILY_FIELD),
                     $birthDate, !empty($child['shared_household_proved']) ? 1 : 0,
                     !empty($child['other_parent_not_claimed_proved']) ? 1 : 0,
+                    min(9999999999.99, max(0.0, round((float) ($child['preschool_expenses'] ?? 0), 2))),
                     trim((string) ($child['evidence_ref'] ?? '')) ?: null, $idx,
                 ]);
                 $childId = (int) $pdo->lastInsertId();
@@ -522,6 +577,9 @@ final class TaxProfileRepository
                 : null;
             $pdo->prepare('DELETE FROM tax_profile_spouse_claims WHERE supplier_id = ? AND year = ?')->execute([$supplierId, $year]);
             if (is_array($s) && (int) ($s['eligible_months'] ?? 0) > 0) {
+                if ($birthNumber === null && trim((string) ($s['birth_date'] ?? '')) === '') {
+                    throw new InvalidTaxProfileException(['spouse_claim.birth_number' => TaxProfileInput::IDENTITY]);
+                }
                 $pdo->prepare(
                     'INSERT INTO tax_profile_spouse_claims
                         (supplier_id, year, first_name, last_name, birth_number_hash, birth_number_masked, birth_date,
@@ -662,8 +720,7 @@ final class TaxProfileRepository
      *    nikdy nedostal, takže ho při běžném uložení profilu ani nepošle;
      *  - řádek bez `id` (nové dítě) bez čísla zůstane bez čísla.
      *
-     * Text, ze kterého po odstranění oddělovačů nezbude žádná číslice, číslo
-     * odebere stejně jako dřív.
+     * Jiný text než 9 nebo 10 číslic odmítne už {@see TaxProfileInput}.
      *
      * @param array<string,mixed> $input
      * @param array<int,array{id:int,ciphertext:?string,hash:?string,legacy:?string}> $previous
@@ -752,6 +809,9 @@ final class TaxProfileRepository
         $r['disability_12_months'] = (int) ($r['disability_12_months'] ?? 0);
         $r['disability_3_months'] = (int) ($r['disability_3_months'] ?? 0);
         $r['ztpp_months'] = (int) ($r['ztpp_months'] ?? 0);
+        $r['eet_surcharge_months'] = (int) ($r['eet_surcharge_months'] ?? 0);
+        $r['sales_evidence_credit'] = (bool) ($r['sales_evidence_credit'] ?? 0);
+        $r['student_months'] = (int) ($r['student_months'] ?? 0);
         $r['donations'] = (float) $r['donations'];
         $r['sickness_insured'] = (bool) ($r['sickness_insured'] ?? 0);
         $r['sickness_monthly_base'] = isset($r['sickness_monthly_base']) && $r['sickness_monthly_base'] !== null

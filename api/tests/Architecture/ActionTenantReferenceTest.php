@@ -128,6 +128,7 @@ final class ActionTenantReferenceTest extends TestCase
         // (varianta MS-P1-1), plus kontrola shody klienta na ř. ~93. Právě tuhle kontrolu
         // sesterský SaveWorkReportMaterialsAction neměl = nález F6.
         'SaveWorkReportAction.php:project_id' => 'SupplierGuard::owns($request, project) + client match',
+        'QuoteAction.php:project_id' => 'QuoteContent::normalize() ověřuje projekt přes klienta aktuální firmy a shodu s vybraným odběratelem.',
 
         // ── revize invoice_id / purchase_invoice_id (2026-08-04) ─────────────────────
         //
@@ -171,9 +172,27 @@ final class ActionTenantReferenceTest extends TestCase
         // Dvoutenantní protějšek: VendorOfferTest::testVendorMustBeMarkedAsVendorAndOwned()
         // a ::testForeignTenantSeesNothing().
         'VendorOfferAction.php:client_id' => 'StockItemVendorRepository::filterOwnedVendors($supplierId, …) (StockItemVendorRepository:313)',
+
+        // Ocenění k datu omezené na kategorii: `category_id` v createValuationJob() je skladová
+        // kategorie (`stock_categories`), ne kategorie jízdy, na kterou míří SCOPES, takže
+        // TenantReferenceGuard by kontroloval jinou tabulku. StockValuationJobService::enqueue()
+        // ř. ~49 ji načte přes StockCategoryRepository::find($supplierId, …) se `supplier_id = ?`
+        // v predikátu; cizí i neexistující kategorie skončí 422 `validation_failed` dřív, než
+        // úloha vznikne. Dvoutenantní protějšek:
+        // StockValuationCategoryGroupsTest::testApiAndExportsWithCategory().
+        'StockReportAction.php:category_id' => 'StockCategoryRepository::find($supplierId, …) v StockValuationJobService::enqueue() (StockValuationJobService:49)',
+
+        // Příjem dodávky ze souboru — `vendor_id` profilu ověřuje ReceiptImportProfileStore::save()
+        // a `vendor_id` náhledu ReceiptImportPlanner::header(), obojí dotazem na clients se supplier_id (jinak vendor_not_found).
+        'ReceiptImportAction.php:vendor_id' => 'ReceiptImportProfileStore::save() a ReceiptImportPlanner::header() ověřují clients.supplier_id',
     ];
 
     private const METHOD_ALTERNATIVE_GUARDS = [
+        'PosPriceQuotesAction.php::quote:client_id' => 'PosPriceQuotes::quote() předává firmu do StockItemQuoteService::quote(), který ověřuje klienta přes clientsOfSupplier (StockItemQuoteService.php:45).',
+        'PosShiftAction.php::open:cash_register_id' => 'PosShiftService::open() zamyká pokladnu přes requireRegister() a PosShiftCashLedger::register() hledá podle supplier_id i id (PosShiftCashLedger.php:22).',
+        'PreviewPaymentRegistryCheckAction.php::__invoke:vendor_id' => 'SupplierGuard::owns() verifies the vendor loaded in __invoke()',
+        'PreviewPaymentRegistryCheckAction.php::__invoke:invoice_id' => 'PurchaseInvoiceRepository::find($invoiceId, $supplierId) in __invoke() scopes the invoice',
+        'PurchaseApprovalWorkflowSettingsAction.php::simulate:invoice_id' => 'PurchaseApprovalWorkflowPlanner::compare() načte PurchaseApprovalRequirements::invoiceFacts(), jehož SELECT má supplier_id i id; jiná firma dostane 404.',
         'McpOAuthAction.php::authorize:client_id' => 'OAuth string client id: McpOAuth::client(), registered redirect URI and S256 challenge; not clients.id',
         'McpOAuthAction.php::token:client_id' => 'OAuth string client id: McpOAuth::client(), exchange() binds client/redirect/resource/PKCE, refresh() binds client; not clients.id',
     ];

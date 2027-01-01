@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { config, flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import { formatPeriod } from '@/composables/useFormat'
+
+vi.mock('@/components/workspace/WorkspaceTeleport.vue', () => ({ default: { template: '<div><slot /></div>' } }))
 
 const m = vi.hoisted(() => ({
   routeQuery: {} as Record<string, string | string[]>,
@@ -10,16 +12,24 @@ const m = vi.hoisted(() => ({
   saveTimeEntry: vi.fn(),
   saveShift: vi.fn(),
   cancelTimeRecord: vi.fn(),
+  unpublishTimeShifts: vi.fn(),
   absencesPage: vi.fn(),
   saveTimeEntryBatch: vi.fn(),
   previewTimeImport: vi.fn(),
+  previewDailyPlanImport: vi.fn(),
+  importDailyPlan: vi.fn(),
+  downloadTimeImportTemplate: vi.fn(),
   importTime: vi.fn(),
   approveTimeMonth: vi.fn(),
   reopenTimeMonth: vi.fn(),
+  saveTimeCalendar: vi.fn(),
   canWrite: vi.fn(),
   toastError: vi.fn(),
   revealField: vi.fn(),
 }))
+
+// Průvodce měsícem a akce řádků vedou odkazy do jiných agend.
+config.global.stubs = { ...config.global.stubs, RouterLink: RouterLinkStub }
 
 vi.mock('@/utils/revealField', () => ({ revealField: m.revealField }))
 
@@ -38,11 +48,16 @@ vi.mock('@/api/payroll', () => ({
     saveTimeEntry: m.saveTimeEntry,
     saveShift: m.saveShift,
     cancelTimeRecord: m.cancelTimeRecord,
+    unpublishTimeShifts: m.unpublishTimeShifts,
     saveTimeEntryBatch: m.saveTimeEntryBatch,
     previewTimeImport: m.previewTimeImport,
+    previewDailyPlanImport: m.previewDailyPlanImport,
+    importDailyPlan: m.importDailyPlan,
+    downloadTimeImportTemplate: m.downloadTimeImportTemplate,
     importTime: m.importTime,
     approveTimeMonth: m.approveTimeMonth,
     reopenTimeMonth: m.reopenTimeMonth,
+    saveTimeCalendar: m.saveTimeCalendar,
   },
 }))
 
@@ -154,6 +169,23 @@ afterEach(() => {
 })
 
 describe('TimeAttendance', () => {
+  it('otevře editor docházky u řádku v panelu bez posunutí seznamu', async () => {
+    m.timeMonth.mockResolvedValue({ items: [row(12, 'Syntetická Osoba')], total: 1, limit: 25, offset: 0 })
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    const original = HTMLElement.prototype.scrollIntoView
+    const scrollIntoView = vi.fn()
+    HTMLElement.prototype.scrollIntoView = scrollIntoView
+    try {
+      await openRowEditor(wrapper)
+      expect(wrapper.get('[role="dialog"]').find('[data-test="time-editor-timezone"]').exists()).toBe(true)
+      expect(scrollIntoView).not.toHaveBeenCalled()
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+      wrapper.unmount()
+    }
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     m.canWrite.mockReturnValue(true)
@@ -190,6 +222,154 @@ describe('TimeAttendance', () => {
     await add[1].trigger('click')
     await flushPromises()
   }
+
+  it.each([[3, '0,001'], [50, '0:01'], [53, '0:01:03.6'], [0, '0:00'], [null, 'payroll.worked_hours.unknown']] as const)('ruční souhrn %s ukáže přesně a staré denní hodiny pouze jako nepoužité', async (units, text) => {
+    m.routeQuery = { period: '2026-09', employment: '12' }
+    const original = row(12, 'Syntetická Osoba')
+    m.timeMonth.mockResolvedValue({ items: [{ ...original,
+      month: { ...original.month, work_source: 'manual_summary' },
+      summary: { ...original.summary, work_source: 'manual_summary', worked_duration_units: units, actual_minutes: null, difference_minutes: null, category_minutes: null },
+      manual_summary: { id: 5, time_month_revision_no: 2, content_sha256: 'a'.repeat(64), reason: 'Syntetický ruční podklad', segments: [] },
+      shifts: [], entries: [{ id: 101, row_version: 1, category: 'regular', starts_at: '2026-09-01T08:00:00+02:00', ends_at: '2026-09-01T16:00:00+02:00', timezone_name: 'Europe/Prague', net_minutes: 480, break_minutes: 0, status: 'approved' }],
+    }], total: 1, limit: 25, offset: 0 })
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    expect(wrapper.get('[data-test="time-actual-12"]').text()).toBe(text)
+    expect(wrapper.get('[data-test="grid-worked-total-12"]').text()).toBe(text)
+    expect(wrapper.get('[data-test="grid-cell-12-2026-09-01"]').element).toHaveProperty('value', '')
+    expect(wrapper.get('[data-test="grid-cell-12-2026-09-01"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-test="time-selected-source"]').text()).toContain('source_manual')
+    await openRowEditor(wrapper)
+    expect(wrapper.get('[data-test="time-inactive-records-hint"]').text()).toContain('inactive_entries_hint')
+    const old = wrapper.get('[data-test="time-record-entry-101"]')
+    expect(old.get('[data-test="time-inactive-entry"]').text()).toContain('inactive_entry')
+    expect(old.find('[data-test="time-record-edit"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="time-record-save-blocked"]').text()).toContain('daily_source_locked')
+    wrapper.unmount()
+    m.routeQuery = {}
+  })
+
+  it('importovaný měsíc měsíčně odměňovaného vztahu ponechá mřížku i přehled beze změny', async () => {
+    m.routeQuery = { period: '2026-09', employment: '12' }
+    const original = row(12, 'Syntetická Osoba')
+    m.timeMonth.mockResolvedValue({ items: [{ ...original, hourly_remuneration_in_period: false,
+      month: { ...original.month, work_source: 'import_summary' },
+      summary: { ...original.summary, work_source: 'import_summary', worked_duration_units: 0, actual_minutes: 0, difference_minutes: -9_600 },
+      shifts: [], entries: [],
+    }], total: 1, limit: 25, offset: 0 })
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="time-selected-source"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="grid-summary-source"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="grid-cell-12-2026-09-01"]').attributes('disabled')).toBeUndefined()
+    await openRowEditor(wrapper)
+    expect(wrapper.find('[data-test="time-inactive-records-hint"]').exists()).toBe(false)
+    wrapper.unmount()
+    m.routeQuery = {}
+  })
+
+  it('importovaný měsíc vztahu bez hodinové odměny pošle nastavit sazbu na kartu vztahu', async () => {
+    m.routeQuery = { period: '2026-09', employment: '12' }
+    const original = row(12, 'Syntetická Osoba')
+    m.timeMonth.mockResolvedValue({ items: [{ ...original, hourly_remuneration_in_period: false,
+      month: { ...original.month, status: 'open', work_source: 'import_summary' },
+      summary: { ...original.summary, work_source: 'import_summary', worked_duration_units: 0, actual_minutes: 0, difference_minutes: -9_600 },
+      shifts: [], entries: [],
+    }], total: 1, limit: 25, offset: 0 })
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    expect(wrapper.get('[data-test="time-import-needs-rate-12"]').text()).toContain('payroll.worked_hours.switch_to_entries.needs_rate')
+    expect(wrapper.find('[data-test="switch-to-entries-keep"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="time-import-keep-blocked-12"]').text()).toContain('payroll.worked_hours.switch_to_entries.keep.blocked')
+    wrapper.unmount()
+    m.routeQuery = {}
+  })
+
+  it('vztah bez sazby a měsíční mzdy nabídne zapisovat směny s ponechanými částkami', async () => {
+    m.routeQuery = { period: '2026-09', employment: '12' }
+    const original = row(12, 'Syntetická Osoba')
+    m.timeMonth.mockResolvedValue({ items: [{ ...original, hourly_remuneration_in_period: false, import_amounts_keepable: true,
+      month: { ...original.month, status: 'open', work_source: 'import_summary' },
+      summary: { ...original.summary, work_source: 'import_summary', worked_duration_units: 0, actual_minutes: 0, difference_minutes: -9_600 },
+      shifts: [], entries: [],
+    }], total: 1, limit: 25, offset: 0 })
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    const block = wrapper.get('[data-test="time-import-needs-rate-12"]')
+    expect(block.text()).toContain('payroll.worked_hours.switch_to_entries.keep.hint')
+    expect(block.find('[data-test="switch-to-entries-keep"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="time-import-keep-blocked-12"]').exists()).toBe(false)
+    wrapper.unmount()
+    m.routeQuery = {}
+  })
+
+  it('ukáže nálezy pracovní doby mladistvého a rozdíl proti původnímu souhrnu importu', async () => {
+    m.routeQuery = { period: '2026-09', employment: '12' }
+    m.timeMonth.mockResolvedValue({ items: [{ ...row(12, 'Syntetická Osoba'),
+      import_summary_comparison: { import_worked_duration_units: 30_000, entries_worked_duration_units: 27_000, differs: true },
+      juvenile_work_time: [{ code: 'juvenile_daily_shift_exceeded', severity: 'warning', message: '4. 9. 2026: mladistvý odpracoval 8:01 h.', scope_from: '2026-09-04', scope_to: '2026-09-04', actual_minutes: 481, limit_minutes: 480, provision: '§ 79a zákoníku práce' }],
+    }], total: 1, limit: 25, offset: 0 })
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    expect(wrapper.get('[data-test="juvenile-finding-juvenile_daily_shift_exceeded"]').text()).toContain('8:01 h')
+    expect(wrapper.get('[data-test="juvenile-finding-juvenile_daily_shift_exceeded"]').text()).toContain('§ 79a')
+    expect(wrapper.get('[data-test="time-import-comparison-12"]').text()).toContain('payroll.time.import_comparison')
+    wrapper.unmount()
+    m.routeQuery = {}
+  })
+
+  it('historie měsíce použije přesný vybraný souhrn a ne archivní denní záznamy', async () => {
+    m.routeQuery = { period: '2026-09', employment: '12' }
+    m.timeMonth.mockResolvedValue({ items: [{ ...row(12, 'Syntetická Osoba'), entries: [] }], total: 1, limit: 25, offset: 0 })
+    const old = historyMonth('2026-09')
+    m.timeHistory.mockResolvedValue({ employment: { id: 12, full_name: 'Syntetická Osoba', code: 'SYN-12' }, items: [{ ...old, month: { ...old.month, work_source: 'manual_summary' }, summary: { ...old.summary, work_source: 'manual_summary', worked_duration_units: 3, actual_minutes: null, difference_minutes: null, category_minutes: null } }], total: 1, limit: 12, offset: 0, range: { from: '2026-01', to: '2026-12' } })
+    const wrapper = mount(TimeAttendance)
+    await flushPromises()
+    await wrapper.get('[data-test="payroll-scope-year"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="history-actual-2026-09"]').text()).toBe('0,001')
+    expect(wrapper.get('[data-test="history-row-2026-09"]').text()).toContain('inactive_record_counts')
+    expect(wrapper.get('[data-test="history-row-2026-09"]').text()).toContain('payroll.worked_hours.unknown')
+    wrapper.unmount()
+    m.routeQuery = {}
+  })
+
+  it('neověřitelné přesčasy ukáže jako neznámé, nikoli nulu nebo prokázaný porušený zákaz', async () => {
+    m.routeQuery = { period: '2026-09' }
+    const item = row(12, 'Syntetická Osoba')
+    m.timeMonth.mockResolvedValue({ items: [{ ...item, entries: [], shifts: [], overtime_consents: [], overtime_protections: [], overtime_compensations: [],
+      overtime_limits: { employment_id: 12, evidence_status: 'manual_review_required', manual_summary_periods: ['2026-08'],
+        findings: [{ code: 'overtime_manual_summary_review_required', severity: 'warning', message: 'Neověřený podklad', actual_minutes: null, limit_minutes: 9000, scope_from: '2026-01-01', scope_to: '2026-09-30', consent_evidenced: false, provision: '§ 93', requires_override: true }],
+        weeks: [], ordered_year_minutes: null, agreed_year_minutes: null, ordered_year_limit_minutes: 9000,
+        averaging_from: '2026-01-01', averaging_to: '2026-09-30', averaging_weeks: 26, averaging_minutes: null,
+        averaging_limit_minutes: 12480, averaging_compensated_minutes: null, averaging_basis: 'statutory', averaging_reference: null,
+        prohibited_minutes: {}, requires_override: true, consent_evidenced: false, limits_from_ruleset: true,
+      },
+    }], total: 1, limit: 25, offset: 0 })
+    const wrapper = mount(TimeAttendance)
+    await flushPromises()
+    const limits = wrapper.get('[data-test="overtime-limits-12"]')
+    expect(limits.text()).toContain('payroll.time.overtime.manual_review')
+    expect(limits.text()).toContain('payroll.time.overtime.year_unknown')
+    expect(limits.text()).toContain('payroll.time.overtime.averaging_unknown')
+    expect(limits.find('[data-test="overtime-prohibition-banner"]').exists()).toBe(false)
+    expect(limits.text()).not.toContain('payroll.time.overtime.year_summary')
+    wrapper.unmount()
+    m.routeQuery = {}
+  })
+
+  it.each(['open', 'approved'] as const)('proklik na JMHZ otevře existující potvrzení jen u otevřeného měsíce (%s)', async status => {
+    m.routeQuery = { period: '2026-11', employment: '12', confirm_jmhz: '1' }
+    const item = row(12, 'Syntetická Osoba')
+    item.month.status = status
+    m.timeMonth.mockResolvedValue({ items: [item], total: 1, limit: 25, offset: 0 })
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="jmhz-confirm"]').exists()).toBe(status === 'open')
+    expect(m.approveTimeMonth).not.toHaveBeenCalled()
+    wrapper.unmount()
+    m.routeQuery = {}
+  })
 
   it('nabídne počet ztěžujících vlivů jen u ztíženého prostředí a pošle vyplněný počet nebo null', async () => {
     m.timeMonth.mockResolvedValue({
@@ -293,6 +473,32 @@ describe('TimeAttendance', () => {
     wrapper.unmount()
   })
 
+  it('pozdní odpověď za starý měsíc nepřepíše načtené řádky nového měsíce', async () => {
+    m.routeQuery = { period: '2026-09' }
+    let releaseOriginal = () => {}
+    m.timeMonth.mockImplementation((period: string) => period === '2026-09'
+      ? new Promise(resolve => { releaseOriginal = () => resolve({ items: [row(12, 'Starší syntetická osoba')], total: 1 }) })
+      : Promise.resolve({ items: [row(13, 'Aktuální syntetická osoba')], total: 1 }))
+    const wrapper = mount(TimeAttendance)
+    await wrapper.get('input[type="month"]').setValue('2026-10')
+    await flushPromises()
+    releaseOriginal()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Aktuální syntetická osoba')
+    expect(wrapper.text()).not.toContain('Starší syntetická osoba')
+    wrapper.unmount()
+  })
+
+  it('v otevřeném měsíci bez práva schvalovat ukáže čekající docházku', async () => {
+    m.canWrite.mockImplementation((permission: string) => permission !== 'payroll.approve')
+    m.timeMonth.mockResolvedValue({ items: [row(12, 'Syntetická osoba')], total: 1, open_total: 1 })
+    const wrapper = mount(TimeAttendance)
+    await flushPromises()
+    expect(wrapper.get('[data-test="payroll-time-approval-pending"]').text()).toContain('payroll.time.guide.open_count')
+    expect(wrapper.find('[data-test="payroll-time-guide-runs"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   /* Q8-17: proklik z karty u budoucího nástupu otevřel měsíc, kdy vztah ještě nebyl. */
   it('zúžení na vztah, který nastoupí později, otevře měsíc nástupu', async () => {
     m.routeQuery = { employment: '236' }
@@ -316,32 +522,99 @@ describe('TimeAttendance', () => {
     wrapper.unmount()
   })
 
-  /* Q8-19: DPN bez směn nešla schválit a směny šly zadat jen po jedné. */
-  it('Rozvrhnout směny založí publikovanou směnu na každý pracovní den bez směny', async () => {
+  it('rozvrhne jednotlivý vztah až po potvrzení náhledu a zachová jeho stávající směnu', async () => {
     m.routeQuery = { period: '2026-09' }
     let version = 1
     m.saveShift.mockImplementation(() => Promise.resolve({ month: { row_version: ++version } }))
-    const item = { ...row(12, 'Syntetická osoba A'), shifts: [{
-      id: 1, employment_id: 12, calendar_id: null, series_key: 's', revision_no: 1,
-      starts_at: '2026-09-01T08:00:00+02:00', ends_at: '2026-09-01T16:30:00+02:00',
-      timezone_name: 'Europe/Prague', break_minutes: 30, net_minutes: 480,
-      remote_work: false, standby_minutes: 0, status: 'published', row_version: 1,
-    }], entries: [] }
+    const item = {
+      ...row(12, 'Syntetická osoba A'),
+      calendar: {
+        id: 8, valid_from: '2026-09-01', valid_to: null, timezone_name: 'Europe/Prague',
+        days: [
+          { date: '2026-09-01', day_kind: 'workday', planned_minutes: 480 },
+          { date: '2026-09-02', day_kind: 'workday', planned_minutes: 480 },
+          { date: '2026-09-03', day_kind: 'workday', planned_minutes: 240 },
+          { date: '2026-09-04', day_kind: 'non_working', planned_minutes: 0 },
+        ],
+      },
+      shifts: [{
+        id: 1, employment_id: 12, calendar_id: 8, series_key: 's', revision_no: 1,
+        starts_at: '2026-09-01T08:00:00+02:00', ends_at: '2026-09-01T16:30:00+02:00',
+        timezone_name: 'Europe/Prague', break_minutes: 30, net_minutes: 480,
+        remote_work: false, standby_minutes: 0, status: 'published', row_version: 1,
+      }],
+    }
     m.timeMonth.mockResolvedValue({ items: [item], total: 1, limit: 25, offset: 0 })
-    const wrapper = mount(TimeAttendance)
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
     await flushPromises()
     await wrapper.get('[data-test="plan-shifts-12"]').trigger('click')
+    expect(m.saveShift).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="bulk-plan-shifts-confirm"]').trigger('click')
     await flushPromises()
-    // 22 pracovních dnů září 2026 bez odhadu svátků, jeden už směnu má.
-    expect(m.saveShift).toHaveBeenCalledTimes(21)
+    expect(m.saveShift).toHaveBeenCalledTimes(2)
     expect(m.saveShift.mock.calls[0][0]).toMatchObject({
+      calendar_id: 8,
       starts_at: '2026-09-02T08:00:00+02:00',
       ends_at: '2026-09-02T16:30:00+02:00',
       break_minutes: 30,
       publish: true,
       month_row_version: 1,
     })
-    expect(m.saveShift.mock.calls[1][0]).toMatchObject({ month_row_version: 2 })
+    expect(m.saveShift.mock.calls[1][0]).toMatchObject({
+      starts_at: '2026-09-03T08:00:00+02:00',
+      ends_at: '2026-09-03T12:00:00+02:00',
+      break_minutes: 0,
+      month_row_version: 2,
+    })
+    m.routeQuery = {}
+    wrapper.unmount()
+  })
+
+  it('hromadně rozvrhne pouze vybrané vztahy s kalendářem bez existujícího plánu', async () => {
+    m.routeQuery = { period: '2026-09' }
+    m.saveShift.mockResolvedValue({ month: { row_version: 2 } })
+    const calendar = {
+      id: 10, valid_from: '2026-09-02', valid_to: null, timezone_name: 'Europe/Prague',
+      days: [
+        { date: '2026-09-01', day_kind: 'workday', planned_minutes: 360 },
+        { date: '2026-09-02', day_kind: 'workday', planned_minutes: 480 },
+        { date: '2026-09-03', day_kind: 'holiday', planned_minutes: 0 },
+      ],
+      versions: [
+        { id: 9, valid_from: '2026-08-01', valid_to: '2026-09-01', timezone_name: 'Europe/Prague' },
+        { id: 10, valid_from: '2026-09-02', valid_to: null, timezone_name: 'Europe/Prague' },
+      ],
+    }
+    const existing = {
+      ...row(14, 'Syntetický plán'), calendar,
+      shifts: [{
+        id: 3, employment_id: 14, starts_at: '2026-09-02T07:00:00+02:00', ends_at: '2026-09-02T15:00:00+02:00',
+        timezone_name: 'Europe/Prague', status: 'draft', net_minutes: 480,
+      }],
+    }
+    m.timeMonth.mockResolvedValue({
+      items: [{ ...row(12, 'Syntetický kalendář'), calendar }, row(13, 'Syntetická dohoda'), existing],
+      total: 3, limit: 25, offset: 0,
+    })
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    const selectAll = wrapper.findAll('input[type="checkbox"]').find(input =>
+      input.attributes('aria-label') === 'payroll.time.bulk.select_all')
+    expect(selectAll?.exists()).toBe(true)
+    await selectAll?.setValue(true)
+    await wrapper.get('[data-test="bulk-plan-shifts-open"]').trigger('click')
+    const rows = wrapper.findAll('[data-test="bulk-plan-shifts-row"]')
+    expect(rows).toHaveLength(3)
+    expect(rows[1].text()).toContain('payroll.time.plan_shifts.missing_calendar')
+    expect(rows[2].text()).toContain('payroll.time.plan_shifts.existing_plan')
+    expect(m.saveShift).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="bulk-plan-shifts-time"]').setValue('09:00')
+    await wrapper.get('[data-test="bulk-plan-shifts-confirm"]').trigger('click')
+    await flushPromises()
+    expect(m.saveShift).toHaveBeenCalledTimes(2)
+    expect(m.saveShift.mock.calls.map(([payload]) => [payload.employment_id, payload.calendar_id, payload.starts_at])).toEqual([
+      [12, 9, '2026-09-01T09:00:00+02:00'], [12, 10, '2026-09-02T09:00:00+02:00'],
+    ])
     m.routeQuery = {}
     wrapper.unmount()
   })
@@ -366,6 +639,34 @@ describe('TimeAttendance', () => {
     expect(wrapper.get('[data-test="time-record-save-blocked"]').text()).toBe('payroll.time.editor.blocked_too_long')
     expect(wrapper.get('[data-test="time-record-save"]').attributes('disabled')).toBeDefined()
     m.routeQuery = {}
+    wrapper.unmount()
+  })
+
+  it('odvolá publikované směny jen pro vybraný vztah a otevřený měsíc', async () => {
+    m.routeQuery = { period: '2026-09', employment: '12' }
+    const item = row(12, 'Syntetická osoba')
+    const shifts = [{
+      id: 5, employment_id: 12, status: 'published',
+      starts_at: '2026-09-15T08:00:00+02:00', ends_at: '2026-09-15T16:30:00+02:00',
+      timezone_name: 'Europe/Prague', break_minutes: 30, row_version: 3,
+    }]
+    m.timeMonth.mockResolvedValue({
+      items: [{ ...item, shifts }],
+      total: 1,
+      limit: 25,
+      offset: 0,
+    })
+    m.unpublishTimeShifts.mockResolvedValue({ unpublished_shift_ids: [5] })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mount(TimeAttendance)
+    await flushPromises()
+    await wrapper.get('[data-test="time-unpublish-shifts-12"]').trigger('click')
+    await flushPromises()
+
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(m.unpublishTimeShifts).toHaveBeenCalledWith('2026-09', { employment_id: 12, row_version: 1 })
+    expect(m.timeMonth).toHaveBeenCalledTimes(2)
+    confirm.mockRestore()
     wrapper.unmount()
   })
 
@@ -418,9 +719,7 @@ describe('TimeAttendance', () => {
     await openRowEditor(wrapper)
     await wrapper.get('[data-test="time-record-shift-5"] [data-test="time-record-cancel"]').trigger('click')
     await flushPromises()
-    const confirm = document.body.querySelector<HTMLButtonElement>('[data-test="time-record-cancel-confirm"]')
-    expect(confirm).not.toBeNull()
-    confirm!.click()
+    await wrapper.get('[data-test="time-record-cancel-confirm"]').trigger('click')
     await flushPromises()
     expect(m.cancelTimeRecord).toHaveBeenCalledWith('shifts', 5, {
       employment_id: 12,
@@ -662,6 +961,51 @@ describe('TimeAttendance', () => {
     expect(wrapper.text()).toContain('payroll.time.import.xlsx_security')
   })
 
+  it('previews daily plans, invalidates the preview when options change, and shows the report', async () => {
+    m.routeQuery = { period: '2026-09' }
+    const result = {
+      supported: true, preview_token: 'a'.repeat(64), total_rows: 1, accepted_rows: 1, rejected_rows: 0,
+      duplicate_rows: 0, errors: [], rows: [{ date: '2026-09-01', row_number: 2, code: 'SYN-1', type: 'shift', status: 'draft' }],
+    }
+    m.previewDailyPlanImport.mockResolvedValue(result)
+    m.importDailyPlan.mockResolvedValue({ ...result, id: 8 })
+    const wrapper = mount(TimeAttendance)
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === 'payroll.time.import.button')!.trigger('click')
+    await wrapper.get('[data-test="time-import-template"]').trigger('click')
+    expect(m.downloadTimeImportTemplate).toHaveBeenLastCalledWith('entries')
+    await wrapper.get('[data-test="time-import-kind-daily_plan"]').trigger('click')
+    await wrapper.get('[data-test="time-import-template"]').trigger('click')
+    expect(m.downloadTimeImportTemplate).toHaveBeenLastCalledWith('daily_plan')
+
+    const file = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], 'plan.xlsx')
+    await wrapper.get('[data-testid="payroll-time-import-dropzone"]').trigger('drop', {
+      dataTransfer: { files: [file] },
+    })
+    const previewButton = wrapper.findAll('button').find(button => button.text() === 'payroll.time.import.preview')!
+    await vi.waitFor(() => expect(previewButton.attributes('disabled')).toBeUndefined())
+    await previewButton.trigger('click')
+    await flushPromises()
+    expect(m.previewDailyPlanImport).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'daily_plan', publish_shifts: false, approve_absences: false,
+    }))
+    expect(wrapper.get('[data-test="time-import-daily-row"]').text()).toContain('SYN-1')
+    expect(m.importDailyPlan).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-test="time-import-publish-shifts"]').setValue(true)
+    expect(wrapper.find('[data-test="time-import-apply"]').exists()).toBe(false)
+    await previewButton.trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="time-import-apply"]').trigger('click')
+    await flushPromises()
+    expect(m.importDailyPlan).toHaveBeenCalledWith(expect.objectContaining({
+      publish_shifts: true, preview_token: 'a'.repeat(64),
+    }))
+    expect(wrapper.get('[data-test="time-import-daily-result"]').text()).toContain('payroll.time.import.daily.report')
+    m.routeQuery = {}
+    wrapper.unmount()
+  })
+
   it('rejects an XLSX over five megabytes before FileReader or API use', async () => {
     const wrapper = mount(TimeAttendance)
     await flushPromises()
@@ -805,6 +1149,89 @@ describe('TimeAttendance', () => {
       wrapper.unmount()
       rects.mockRestore()
     }
+  })
+
+  /*
+   * DPP s nástupem uprostřed měsíce: 10261 je u dohody kód 99, ne týdenní
+   * úvazek 99 h, a 10265 je podle pokynů 0. Dialog to musí říct slovy a návrh
+   * (zaokrouhlené hodiny ze zápisů) odeslat beze změny.
+   */
+  it('u dohody neukáže kód 99 jako týdenní úvazek a vysvětlí nulové dny v evidenci', async () => {
+    m.timeMonth.mockResolvedValue({
+      items: [{
+        employment: { id: 12, full_name: 'Syntetická osoba', code: 'SYN-DPP', relation_type: 'dpp' },
+        month: { status: 'open', row_version: 3 },
+        calendar: null,
+        summary: {
+          fund_minutes: 0,
+          planned_minutes: 0,
+          actual_minutes: 1_945,
+          difference_minutes: 1_945,
+          category_minutes: {},
+          incomplete: false,
+        },
+        jmhz_work_summary: {
+          preview: {
+            derivation_version: 'jmhz-work-month.v9',
+            source_snapshot_sha256: 'a'.repeat(64),
+            agreement_fund: { source: 'worked', weekly_hours: '12.25', weekdays: 15, weekly_estimate_hours: '36.75' },
+            suggestions: {
+              standard_fund_hours: '120',
+              agreed_fund_hours: '32.417',
+              weekly_work_hours: '99',
+              evidence_days: 0,
+              worked_hours: '32.417',
+            },
+            issues: [],
+            rounded_suggestions: ['agreed_fund_hours', 'worked_hours'],
+            requires_unworked_hours_followup: false,
+          },
+          current_revision: null,
+        },
+        shifts: [],
+        entries: [],
+      }],
+    })
+    const wrapper = mount(TimeAttendance, {
+      global: { stubs: { teleport: true } },
+    })
+    await flushPromises()
+
+    const approve = wrapper.findAll('button')
+      .find(button => button.text() === 'payroll.time.approve')
+    await approve!.trigger('click')
+
+    expect(wrapper.find('[data-test="jmhz-weekly-work"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="jmhz-weekly-work-not-stated"]').text())
+      .toContain('payroll.time.jmhz.weekly_work_not_stated')
+    expect(wrapper.get('[data-test="jmhz-evidence-days"]').text())
+      .toBe('payroll.time.jmhz.evidence_days_agreement')
+    expect(wrapper.get('[data-test="jmhz-agreed-fund-hint"]').text())
+      .toBe('payroll.time.jmhz.agreed_fund_hint_agreement')
+    const source = wrapper.get('[data-test="jmhz-fund-source"]')
+    const fund = wrapper.get<HTMLInputElement>('[data-test="jmhz-agreed-fund"]')
+    expect(source.text()).toContain('fund_source_worked')
+    await wrapper.get('[data-test="jmhz-fund-estimate"]').trigger('click')
+    expect(fund.element.value).toBe('36.75')
+    expect(source.text()).toContain('fund_source_weekly')
+    await fund.setValue('34')
+    expect(source.text()).toContain('fund_source_manual')
+    await fund.setValue('32.417')
+    expect(wrapper.find('[data-test="jmhz-worked-rounded"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="jmhz-work-summary-form"] button[type="submit"]')
+      .attributes('disabled')).toBeUndefined()
+
+    await wrapper.get('[data-test="jmhz-work-summary-form"]').trigger('submit')
+    await flushPromises()
+    expect(m.approveTimeMonth).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      jmhz_work_summary: expect.objectContaining({
+        standard_fund_hours: '120',
+        agreed_fund_hours: '32.417',
+        weekly_work_hours: '99',
+        worked_hours: '32.417',
+      }),
+    }))
+    wrapper.unmount()
   })
 
   it('freezes exact JMHZ core values together with month approval', async () => {
@@ -1096,6 +1523,88 @@ describe('TimeAttendance', () => {
           unworked_hours_occurred: true,
           unworked_total_hours: '16',
           parental_hours: '16',
+          unpaid_leave_hours: null,
+          maternity_hours: null,
+        }),
+      }),
+    )
+    expect(m.approveTimeMonth.mock.calls.at(-1)?.[1].jmhz_work_summary).not.toHaveProperty('holiday_time_off_hours')
+  })
+  it.each(['jmhz-work-month.v11', 'jmhz-work-month.v12'])('confirms paid holiday time off for %s without adding it to totals again', async (version) => {
+    m.timeMonth.mockResolvedValue({
+      items: [{
+        employment: { id: 34, full_name: 'Osoba na rodičovské', code: 'ZAM-45' },
+        month: { status: 'open', row_version: 6 },
+        calendar: null,
+        summary: {
+          fund_minutes: 10_560,
+          planned_minutes: 10_080,
+          actual_minutes: 9_600,
+          difference_minutes: -480,
+          category_minutes: {},
+          incomplete: false,
+        },
+        jmhz_work_summary: {
+          preview: {
+            derivation_version: version,
+            source_snapshot_sha256: 'd'.repeat(64),
+            suggestions: {
+              standard_fund_hours: '168',
+              agreed_fund_hours: '176',
+              weekly_work_hours: '40.00',
+              evidence_days: 30,
+              worked_hours: '160',
+              unworked_hours_occurred: true,
+              work_obstacles_occurred: false,
+              unworked_total_hours: '16',
+              unworked_paid_hours: null,
+              dpn_without_employer_compensation_hours: null,
+              dpn_with_employer_compensation_hours: null,
+              vacation_hours: null,
+              care_hours: null,
+              employee_obstacle_paid_hours: null,
+              employer_obstacle_hours: null,
+              maternity_hours: null,
+              paternity_hours: null,
+              parental_hours: null,
+              holiday_time_off_hours: '16',
+              unpaid_leave_hours: null,
+              unexcused_hours: null,
+              compensatory_time_off_hours: null,
+            },
+            issues: [],
+            requires_unworked_hours_followup: true,
+            absence_types: ['holiday_compensatory_time_off'],
+          },
+          current_revision: null,
+        },
+        shifts: [],
+        entries: [],
+      }],
+    })
+    const wrapper = mount(TimeAttendance, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+
+    const approve = wrapper.findAll('button')
+      .find(button => button.text() === 'payroll.time.approve')
+    await approve!.trigger('click')
+
+    expect((wrapper.get('[data-test="jmhz-holiday_time_off"]').element as HTMLInputElement)
+      .value).toBe('16')
+    for (const absent of ['maternity', 'paternity', 'unpaid_leave', 'unexcused']) {
+      expect(wrapper.find(`[data-test="jmhz-${absent}"]`).exists()).toBe(false)
+    }
+
+    await wrapper.get('[data-test="jmhz-work-summary-form"]').trigger('submit')
+    await flushPromises()
+
+    expect(m.approveTimeMonth).toHaveBeenCalledWith(expect.any(String),
+      expect.objectContaining({
+        employment_id: 34,
+        jmhz_work_summary: expect.objectContaining({
+          unworked_hours_occurred: true,
+          unworked_total_hours: '16',
+          holiday_time_off_hours: '16',
           unpaid_leave_hours: null,
           maternity_hours: null,
         }),
@@ -1592,22 +2101,78 @@ describe('TimeAttendance — měsíční mřížka', () => {
     expect(cell('2026-09-11')).toBe('8')
     expect(cell('2026-09-14')).toBe('')
     expect(cell('2026-09-25')).toBe('')
-    expect(cell('2026-09-29')).toBe('8')
-    // Září 2026 má 22 pracovních dnů, deset z nich pokrývá schválená DPN.
+    // Čekající žádost se neplní také, jinak by po schválení byla v týž den práce i volno.
+    expect(cell('2026-09-29')).toBe('')
+    // Září 2026 má 22 pracovních dnů, dvanáct z nich pokrývá DPN a žádost.
     expect(wrapper.get('[data-test="grid-save"]').text()).toContain('payroll.time.grid.save')
     expect(wrapper.get('[data-test="grid-note"]').text()).toContain('payroll.time.grid.skipped_absence')
-    expect(wrapper.text()).toContain('96:00')
+    expect(wrapper.text()).toContain('80:00')
 
-    await wrapper.get('[data-test="grid-cell-12-2026-09-29"]').setValue('')
+    await wrapper.get('[data-test="grid-cell-12-2026-09-28"]').setValue('')
     await flushPromises()
-    expect(wrapper.text()).toContain('88:00')
+    expect(wrapper.text()).toContain('72:00')
+    m.routeQuery = {}
+    wrapper.unmount()
+  })
+
+  it('vyplnění nezapíše hodiny před nástupem a tyto dny zamkne', async () => {
+    m.routeQuery = { period: '2027-01' }
+    const page = gridPage(['Nováček'])
+    Object.assign(page.items[0].employment, { start_date: '2027-01-04', actual_start_date: '2027-01-04' })
+    m.timeMonth.mockResolvedValue(page)
+    m.absencesPage.mockResolvedValue({ absences: [], total: 0, limit: 200, offset: 0 })
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.findAll('button').find(button => button.text() === 'payroll.time.grid.fill_workdays')!.trigger('click')
+    await flushPromises()
+
+    const cell = (date: string) => wrapper.get(`[data-test="grid-cell-12-${date}"]`).element as HTMLInputElement
+    expect(cell('2027-01-01').value).toBe('')
+    expect(cell('2027-01-01').disabled).toBe(true)
+    expect(cell('2027-01-04').value).toBe('8')
+    expect(cell('2027-01-04').disabled).toBe(false)
+    m.routeQuery = {}
+    wrapper.unmount()
+  })
+
+  it('bez kalendáře hodiny neodhaduje a nabídne založení kalendářů podle úvazku', async () => {
+    m.routeQuery = { period: '2026-12' }
+    m.saveTimeCalendar.mockReset()
+    const page = gridPage(['Poloviční úvazek', 'Dohodář', 'Jednatel', 'Bez úvazku'])
+    page.items.forEach((item: any) => { item.calendar = null })
+    page.items[1].employment.relation_type = 'dpp'
+    page.items[2].employment.relation_type = 'statutory_body'
+    m.timeMonth.mockResolvedValue(page)
+    m.absencesPage.mockResolvedValue({ absences: [], total: 0, limit: 200, offset: 0 })
+    m.saveTimeCalendar.mockImplementation((id: number) => id === 15
+      ? Promise.reject({ response: { data: { error: { message: 'Doplňte úvazek na kartě vztahu.' } } } })
+      : Promise.resolve({ id: 1 }))
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.findAll('button').find(button => button.text() === 'payroll.time.grid.fill_workdays')!.trigger('click')
+    await flushPromises()
+    for (const id of [12, 13, 14, 15]) {
+      expect((wrapper.get(`[data-test="grid-cell-${id}-2026-12-01"]`).element as HTMLInputElement).value).toBe('')
+    }
+    expect(wrapper.get('[data-test="grid-note"]').text()).toContain('payroll.time.grid.skipped_without_calendar')
+    expect(wrapper.get('[data-test="grid-note"]').text()).toContain('payroll.time.grid.skipped_without_schedule')
+
+    await wrapper.get('[data-test="create-missing-calendars"]').trigger('click')
+    await flushPromises()
+    expect(m.saveTimeCalendar.mock.calls).toEqual([
+      [12, { from_terms: true, period: '2026-12' }],
+      [15, { from_terms: true, period: '2026-12' }],
+    ])
+    expect(wrapper.get('[data-test="missing-calendars"]').text()).toContain('Doplňte úvazek na kartě vztahu.')
     m.routeQuery = {}
     wrapper.unmount()
   })
 
   function gridPage(names: string[]) {
     return {
-      items: names.map((name, index) => ({ ...row(12 + index, name), entries: [] })),
+      items: names.map((name, index) => ({ ...row(12 + index, name), calendar: { id: 1, row_version: 1, days: [] }, entries: [] })),
       total: names.length,
       limit: 25,
       offset: 0,
@@ -1651,6 +2216,49 @@ describe('TimeAttendance — měsíční mřížka', () => {
     wrapper.unmount()
   })
 
+  it('zruší vybraný zápis přímo z mřížky po potvrzení', async () => {
+    m.routeQuery = { period: '2026-02' }
+    const page = gridPage(['Osoba A'])
+    ;(page.items[0] as Record<string, unknown>).entries = [{
+      id: 45, category: 'regular', status: 'recorded', starts_at: '2026-02-02T08:00:00+01:00',
+      ends_at: '2026-02-02T16:00:00+01:00', timezone_name: 'Europe/Prague', net_minutes: 480, row_version: 2,
+    }]
+    m.timeMonth.mockResolvedValue(page)
+    m.cancelTimeRecord.mockResolvedValue({})
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.get('[data-test="grid-cancel-12-2026-02-02"]').trigger('click')
+    expect(m.cancelTimeRecord).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="time-record-cancel-confirm"]').trigger('click')
+    await flushPromises()
+    expect(m.cancelTimeRecord).toHaveBeenCalledWith('entries', 45, {
+      employment_id: 12, row_version: 2, month_row_version: 1,
+    })
+    m.routeQuery = {}
+    wrapper.unmount()
+  })
+
+  it('žádá novou verzi kalendáře ze sjednaného úvazku', async () => {
+    m.routeQuery = { period: '2026-02' }
+    const page = gridPage(['Osoba A'])
+    ;(page.items[0] as Record<string, unknown>).calendar = {
+      id: 11, row_version: 4, valid_from: '2026-01-01', week_pattern: { 1: 450 }, days: [],
+    }
+    m.timeMonth.mockResolvedValue(page)
+    m.saveTimeCalendar.mockResolvedValue({ id: 12 })
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.get('[data-work-calendar="12"]').trigger('click')
+    await flushPromises()
+    expect(m.saveTimeCalendar).toHaveBeenCalledWith(12, {
+      from_terms: true, new_version: true, period: '2026-02', row_version: 4, month_row_version: 1,
+    })
+    m.routeQuery = {}
+    wrapper.unmount()
+  })
+
   it('vyplní pracovní dny a uloží celou stránku JEDNÍM požadavkem', async () => {
     const page = gridPage(['Osoba A'])
     m.timeMonth.mockResolvedValue(page)
@@ -1674,7 +2282,7 @@ describe('TimeAttendance — měsíční mřížka', () => {
 
     expect(m.saveTimeEntryBatch).toHaveBeenCalledTimes(1)
     const payload = m.saveTimeEntryBatch.mock.calls[0][0]
-    // Bez kalendáře se odhaduje pondělí až pátek — v žádném měsíci jich není
+    // Pracovní dny jsou pondělí až pátek — v žádném měsíci jich není
     // míň než dvacet a víc než třiadvacet.
     expect(payload.cells.length).toBeGreaterThanOrEqual(20)
     expect(payload.cells.length).toBeLessThanOrEqual(23)
@@ -1752,6 +2360,51 @@ describe('TimeAttendance — měsíční mřížka', () => {
     expect(panel.exists()).toBe(true)
     expect(panel.text()).toContain('payroll.time.approve_errors.holiday_arrangement_missing')
     expect(wrapper.find('[data-test="approve-error-link"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('hromadné schválení upozorní na dohodu bez zapsaných hodin', async () => {
+    const page = gridPage(['Bez hodin', 'S hodinami', 'Zaměstnanec'])
+    const [empty, worked, employee] = page.items as any[]
+    for (const item of [empty, worked]) item.employment.relation_type = 'dpp'
+    empty.summary = { ...empty.summary, actual_minutes: 0 }
+    employee.summary = { ...employee.summary, actual_minutes: 0 }
+    m.timeMonth.mockResolvedValue(page)
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+    await wrapper.find('thead input[type="checkbox"]').trigger('change')
+    await wrapper.get('[data-test="bulk-approve-open"]').trigger('click')
+    await flushPromises()
+    const warning = wrapper.get('[data-test="bulk-approve-agreements-without-hours"]').text()
+    expect(warning).toContain('Bez hodin')
+    expect(warning).not.toContain('S hodinami')
+    expect(warning).not.toContain('Zaměstnanec')
+    wrapper.unmount()
+  })
+
+  /**
+   * Svátek v jinak pracovní den je neodpracovaná hodina, která se do fondu
+   * počítá (10268 + 10275 = 10260). Hromadné schválení dřív porovnávalo jen
+   * odpracovanou dobu s fondem a u měsíce se svátkem varovalo, že práce fond
+   * nepokrývá.
+   */
+  it('hromadné schválení nevaruje pod fondem, když chybějící hodiny pokryje svátek', async () => {
+    const page = gridPage(['Osoba A', 'Osoba B'])
+    const [holidayMonth, shortMonth] = page.items as any[]
+    holidayMonth.summary = { ...holidayMonth.summary, fund_minutes: 10_080 }
+    holidayMonth.jmhz_work_summary.preview.holiday_millihours = 8_000
+    shortMonth.summary = { ...shortMonth.summary, fund_minutes: 10_080 }
+    m.timeMonth.mockResolvedValue(page)
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.find('thead input[type="checkbox"]').trigger('change')
+    await wrapper.get('[data-test="bulk-approve-open"]').trigger('click')
+    await flushPromises()
+
+    const warning = wrapper.get('[data-test="bulk-approve-under-fund"]')
+    expect(warning.text()).not.toContain('Osoba A')
+    expect(warning.text()).toContain('Osoba B')
     wrapper.unmount()
   })
 
@@ -1863,11 +2516,12 @@ describe('TimeAttendance — měsíční mřížka', () => {
   })
 
   /**
-   * Měsíc s absencí se do dávky nevezme: odpověď na IN07/IN08 je tam lidské
-   * rozhodnutí, ne údaj z evidence. Vypadnout ale musí VIDITELNĚ, jménem —
-   * tiché vynechání by tvrdilo, že je hotovo.
+   * Měsíc s absencí, kterou server z evidence nedoloží (návrh nechá IN07/IN08
+   * nezodpovězené), se do dávky nevezme: odpověď je tam lidské rozhodnutí.
+   * Vypadnout ale musí VIDITELNĚ, jménem, s cestou k nápravě — tiché
+   * vynechání by tvrdilo, že je hotovo.
    */
-  it('vztah s absencí z dávky vyřadí a pojmenuje ho', async () => {
+  it('vztah s nedoloženou absencí z dávky vyřadí, pojmenuje ho a odkáže na nepřítomnosti', async () => {
     const page = gridPage(['Osoba A', 'Osoba B'])
     page.items[1].jmhz_work_summary.preview.requires_unworked_hours_followup = true
     m.timeMonth.mockResolvedValue(page)
@@ -1879,7 +2533,8 @@ describe('TimeAttendance — měsíční mřížka', () => {
 
     const excluded = wrapper.get('[data-test="bulk-approve-excluded"]')
     expect(excluded.text()).toContain('Osoba B')
-    expect(excluded.text()).toContain('payroll.time.bulk.excluded.absences')
+    expect(excluded.text()).toContain('payroll.time.bulk.excluded.absences_undetermined')
+    expect(excluded.get('[data-test="bulk-approve-excluded-fix"]').text()).toContain('payroll.time.guide.absence_action')
 
     await wrapper.get('[data-test="bulk-standard-fund"]').setValue('168')
     await wrapper.get('[data-test="bulk-approve-form"]').trigger('submit')
@@ -1887,6 +2542,74 @@ describe('TimeAttendance — měsíční mřížka', () => {
 
     expect(m.approveTimeMonth).toHaveBeenCalledTimes(1)
     expect(m.approveTimeMonth.mock.calls[0][1]).toMatchObject({ employment_id: 12 })
+    wrapper.unmount()
+  })
+
+  /**
+   * Mzdy září až prosinec: dávka přeskočila každý měsíc s dovolenou nebo DPN,
+   * přestože server hodiny nepřítomností dopočítá z evidence a dialog jednoho
+   * vztahu je jen předvyplní. Dávka teď pošle tytéž hodnoty jako dialog.
+   */
+  it('měsíc s doloženou dovolenou schválí dávkou s hodinami z návrhu serveru', async () => {
+    const page = gridPage(['Osoba A', 'Osoba B'])
+    Object.assign(page.items[1].jmhz_work_summary.preview, { requires_unworked_hours_followup: true, absence_types: ['vacation', 'dpn'] })
+    Object.assign(page.items[1].jmhz_work_summary.preview.suggestions, {
+      worked_hours: '112', unworked_hours_occurred: true, work_obstacles_occurred: false,
+      unworked_total_hours: '48', unworked_paid_hours: '24', vacation_hours: '24',
+      dpn_without_employer_compensation_hours: '16', dpn_with_employer_compensation_hours: '8',
+      care_hours: null, employee_obstacle_paid_hours: null, employer_obstacle_hours: null,
+    })
+    m.timeMonth.mockResolvedValue(page)
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.find('thead input[type="checkbox"]').trigger('change')
+    await wrapper.get('[data-test="bulk-approve-open"]').trigger('click')
+    expect(wrapper.find('[data-test="bulk-approve-excluded"]').exists()).toBe(false)
+    await wrapper.get('[data-test="bulk-standard-fund"]').setValue('168')
+    await wrapper.get('[data-test="bulk-approve-form"]').trigger('submit')
+    await flushPromises()
+
+    expect(m.approveTimeMonth).toHaveBeenCalledTimes(2)
+    expect(m.approveTimeMonth.mock.calls[1][1]).toMatchObject({
+      employment_id: 13,
+      jmhz_work_summary: {
+        worked_hours: '112', unworked_hours_occurred: true, work_obstacles_occurred: false,
+        unworked_total_hours: '48', unworked_paid_hours: '24', vacation_hours: '24',
+        dpn_without_employer_compensation_hours: '16', dpn_with_employer_compensation_hours: '8',
+        care_hours: null, employee_obstacle_paid_hours: null, employer_obstacle_hours: null,
+      },
+    })
+    expect(m.approveTimeMonth.mock.calls[0][1].jmhz_work_summary).toMatchObject({ unworked_hours_occurred: false, vacation_hours: null })
+    wrapper.unmount()
+  })
+
+  /** Stejné brány jako dialog jednoho vztahu: práce ve dni nepřítomnosti a neúplný návrh. */
+  it('měsíc s prací ve dni nepřítomnosti nebo neúplným návrhem vyřadí s důvodem a cestou k nápravě', async () => {
+    const page = gridPage(['Osoba A', 'Osoba B', 'Osoba C'])
+    Object.assign(page.items[1].jmhz_work_summary.preview, { requires_unworked_hours_followup: true,
+      issues: [{ code: 'work_on_absence_day', message: 'Synthetic conflict' }] })
+    Object.assign(page.items[1].jmhz_work_summary.preview.suggestions, { unworked_hours_occurred: true, work_obstacles_occurred: false, unworked_total_hours: '8' })
+    Object.assign(page.items[2].jmhz_work_summary.preview, { requires_unworked_hours_followup: true })
+    Object.assign(page.items[2].jmhz_work_summary.preview.suggestions, { unworked_hours_occurred: false, work_obstacles_occurred: true,
+      employee_obstacle_paid_hours: null, employer_obstacle_hours: null })
+    m.timeMonth.mockResolvedValue(page)
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.find('thead input[type="checkbox"]').trigger('change')
+    await wrapper.get('[data-test="bulk-approve-open"]').trigger('click')
+    const excluded = wrapper.get('[data-test="bulk-approve-excluded"]')
+    expect(excluded.text()).toContain('Osoba B')
+    expect(excluded.text()).toContain('payroll.remediation.work.problems.work_on_absence')
+    expect(excluded.text()).toContain('Osoba C')
+    expect(excluded.text()).toContain('payroll.time.bulk.excluded.absences_incomplete')
+    expect(excluded.findAll('[data-test="bulk-approve-excluded-fix"]')).toHaveLength(2)
+
+    await wrapper.get('[data-test="bulk-standard-fund"]').setValue('168')
+    await wrapper.get('[data-test="bulk-approve-form"]').trigger('submit')
+    await flushPromises()
+    expect(m.approveTimeMonth.mock.calls.map(call => call[1].employment_id)).toEqual([12])
     wrapper.unmount()
   })
 
@@ -1912,6 +2635,100 @@ describe('TimeAttendance — měsíční mřížka', () => {
     expect(rows).toHaveLength(2)
     expect(rows[0].text()).toContain('Osoba A')
     expect(rows[1].text()).toContain('Osoba B')
+    wrapper.unmount()
+  })
+
+  /*
+   * „Schválit měsíc všem" dřív vzalo jen 25 řádků viditelné stránky, kontrola
+   * běhu přitom hlásila 39 vztahů. Počet i dávka teď pokrývají celý výběr.
+   */
+  it('schválit měsíc všem pracuje s celým výběrem, ne se stránkou', async () => {
+    const names = Array.from({ length: 30 }, (_, index) => `Osoba ${index + 1}`)
+    const all = gridPage(names)
+    const firstPage = { ...all, items: all.items.slice(0, 25), total: 30, open_total: 30 }
+    m.timeMonth.mockImplementation((_period: string, _incomplete: boolean, page?: { limit?: number }) =>
+      Promise.resolve(page?.limit === 200 ? { ...all, total: 30, open_total: 30 } : firstPage))
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    const button = wrapper.get('[data-test="payroll-time-approve-all"]')
+    await button.trigger('click')
+    await flushPromises()
+    expect(m.timeMonth).toHaveBeenCalledWith(expect.any(String), false, { limit: 200, offset: 0 }, null)
+
+    await wrapper.get('[data-test="bulk-standard-fund"]').setValue('168')
+    await wrapper.get('[data-test="bulk-approve-form"]').trigger('submit')
+    await flushPromises()
+    expect(m.approveTimeMonth).toHaveBeenCalledTimes(30)
+    wrapper.unmount()
+  })
+
+  /*
+   * Pracovní poměr s nástupem uprostřed měsíce bez kalendáře: náhled má
+   * nález, server by řádek odmítl 422. Dávka ho vyřadí jménem a důvodem.
+   */
+  it('vztah s nálezem pracovního souhrnu z dávky vyřadí a řekne proč', async () => {
+    const page = gridPage(['Osoba A', 'Osoba B'])
+    page.items[1].jmhz_work_summary.preview.issues = [
+      { code: 'calendar_day_not_uniquely_covered', message: 'Datum 2026-02-20 není pokryto právě jedním pracovním kalendářem.' },
+    ] as never[]
+    m.timeMonth.mockResolvedValue(page)
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.find('thead input[type="checkbox"]').trigger('change')
+    await wrapper.get('[data-test="bulk-approve-open"]').trigger('click')
+    const excluded = wrapper.get('[data-test="bulk-approve-excluded"]')
+    expect(excluded.text()).toContain('Osoba B')
+    expect(excluded.text()).toContain('payroll.remediation.work.problems.calendar')
+
+    await wrapper.get('[data-test="bulk-standard-fund"]').setValue('168')
+    await wrapper.get('[data-test="bulk-approve-form"]').trigger('submit')
+    await flushPromises()
+    expect(m.approveTimeMonth).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  /*
+   * Chyba dávky se dřív ukázala jen na stránce ZA dialogem, který zůstal
+   * otevřený s „Schválí se 0 vztahů". Teď je v dialogu po řádcích.
+   */
+  it('chybu hromadného schválení ukáže v dialogu po řádcích', async () => {
+    m.timeMonth.mockResolvedValue(gridPage(['Osoba A']))
+    m.approveTimeMonth.mockRejectedValue({
+      response: { data: { error: { code: 'payroll_time_summary_incomplete', message: 'Osoba A (ZAM-1): Pracovní souhrn nejde potvrdit: chybí kalendář.' } } },
+    })
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.find('thead input[type="checkbox"]').trigger('change')
+    await wrapper.get('[data-test="bulk-approve-open"]').trigger('click')
+    await wrapper.get('[data-test="bulk-standard-fund"]').setValue('168')
+    await wrapper.get('[data-test="bulk-approve-form"]').trigger('submit')
+    await flushPromises()
+
+    const form = wrapper.get('[data-test="bulk-approve-form"]')
+    const rows = form.findAll('[data-test="bulk-approve-failure-row"]')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].text()).toContain('Pracovní souhrn nejde potvrdit: chybí kalendář.')
+    expect(form.text()).not.toContain('payroll.time.bulk.blocked_no_candidates')
+    wrapper.unmount()
+  })
+
+  it('kalendář vztahu bez kalendáře založí podle úvazku z podmínek', async () => {
+    m.routeQuery = { period: '2026-02' }
+    const page = gridPage(['Osoba A'])
+    ;(page.items[0] as Record<string, unknown>).calendar = null
+    m.timeMonth.mockResolvedValue(page)
+    m.saveTimeCalendar.mockResolvedValue({ id: 5 })
+    const wrapper = mount(TimeAttendance, GRID_MOUNT)
+    await flushPromises()
+
+    await wrapper.get('[data-work-calendar="12"]').trigger('click')
+    await flushPromises()
+
+    expect(m.saveTimeCalendar).toHaveBeenCalledWith(12, { from_terms: true, period: '2026-02' })
+    m.routeQuery = {}
     wrapper.unmount()
   })
 

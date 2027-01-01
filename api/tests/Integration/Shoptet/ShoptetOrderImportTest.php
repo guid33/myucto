@@ -70,6 +70,20 @@ final class ShoptetOrderImportTest extends StockTestCase
         parent::tearDown();
     }
 
+    /**
+     * IČO z objednávky, které žádná karta nemá, nesmí zablokovat párování podle DIČ na kartu
+     * bez IČO. Karta s jiným IČO a stejným DIČ (skupinová registrace) se nespáruje.
+     */
+    public function testCustomerMatchFallsBackToDicOnlyForCardWithoutIc(): void
+    {
+        $noIc = $this->client($this->sid, 'Odběratel jen s DIČ s.r.o.');
+        $this->db->pdo()->prepare('UPDATE clients SET ic = NULL, dic = ? WHERE id = ?')->execute(['CZ27000008', $noIc]);
+        $match = new \ReflectionMethod($this->import, 'customerMatch');
+
+        self::assertSame($noIc, $match->invoke($this->import, $this->sid, ['billing' => ['company_id' => '27000008', 'vat_id' => 'CZ27000008']]));
+        self::assertNull($match->invoke($this->import, $this->sid, ['billing' => ['company_id' => '27000009', 'vat_id' => 'CZ25596641']]));
+    }
+
     private function xml(): string
     {
         // Windows checkout s core.autocrlf dostane fixture s CRLF, víceřádkové náhrady
@@ -284,38 +298,25 @@ final class ShoptetOrderImportTest extends StockTestCase
         }
     }
 
-    /**
-     * FAIL-BEFORE: L7 — záporná cena u neskladového řádku (sleva z e-shopu) pustila
-     * v obecném API objednávek i objednávku srazenou slevami na nulu nebo pod ni.
-     */
-    public function testOrderDiscountedToZeroOrBelowIsRejected(): void
+    public function testCouponMayReduceOrderToZeroButNotBelow(): void
     {
         $clientId = $this->client($this->sid);
-        foreach (['-100', '-150'] as $coupon) {
-            try {
-                $this->orders->create($this->sid, [
-                    'client_id' => $clientId,
-                    'currency_id' => $this->currencyIdFor($this->sid),
-                    'lines' => [
-                        ['description' => 'Služba', 'quantity' => '1', 'unit_price' => '100', 'vat_rate_id' => $this->vatRateId],
-                        ['description' => 'Slevový kupón', 'quantity' => '1', 'unit_price' => $coupon, 'vat_rate_id' => $this->vatRateId],
-                    ],
-                ], $this->userId);
-                self::fail('Objednávka srazená slevou na nulu nebo pod ni není prodej.');
-            } catch (SalesOrderException $e) {
-                self::assertSame('total_not_positive', $e->errorCode);
-            }
-        }
-
-        $ok = $this->orders->create($this->sid, [
+        $create = fn (string $coupon): array => $this->orders->create($this->sid, [
             'client_id' => $clientId,
             'currency_id' => $this->currencyIdFor($this->sid),
             'lines' => [
                 ['description' => 'Služba', 'quantity' => '1', 'unit_price' => '100', 'vat_rate_id' => $this->vatRateId],
-                ['description' => 'Slevový kupón', 'quantity' => '1', 'unit_price' => '-40', 'vat_rate_id' => $this->vatRateId],
+                ['description' => 'Slevový kupón', 'quantity' => '1', 'unit_price' => $coupon, 'vat_rate_id' => $this->vatRateId],
             ],
         ], $this->userId);
-        self::assertSame('60.00', number_format((float) $ok['total_without_vat'], 2, '.', ''), 'Sleva nižší než objednávka projde.');
+        self::assertSame(60.0, (float) $create('-40')['total_without_vat']);
+        self::assertSame(0.0, (float) $create('-100')['total_without_vat']);
+        try {
+            $create('-150');
+            self::fail('Sleva nesmí převýšit cenu objednávky.');
+        } catch (SalesOrderException $e) {
+            self::assertSame('total_not_positive', $e->errorCode);
+        }
     }
 
     /**

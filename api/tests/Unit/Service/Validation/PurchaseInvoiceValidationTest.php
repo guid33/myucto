@@ -80,6 +80,14 @@ final class PurchaseInvoiceValidationTest extends TestCase
         }
     }
 
+    public function testOnlineCardIsRejectedOnReceivedInvoices(): void
+    {
+        foreach (['card' => false, 'card_online' => true] as $method => $rejected) {
+            $err = PurchaseInvoiceValidation::invoice(['payment_method' => $method] + $this->validBase(), [1 => 21.0]);
+            self::assertSame($rejected, isset($err['payment_method']), $method);
+        }
+    }
+
     public function testInvalidDateFormat(): void
     {
         $data = $this->validBase();
@@ -94,6 +102,26 @@ final class PurchaseInvoiceValidationTest extends TestCase
         unset($data['due_date']);
         $err = PurchaseInvoiceValidation::invoice($data);
         self::assertArrayHasKey('due_date', $err);
+    }
+
+    public function testInvalidOptionalDatesAreRejectedBeforeWriting(): void
+    {
+        foreach (['tax_date', 'delivery_date', 'received_at', 'exchange_rate_date'] as $field) {
+            foreach (['2026-02-31', 0, '0', false, []] as $value) {
+                $data = [$field => $value] + $this->validBase();
+                self::assertArrayHasKey($field, PurchaseInvoiceValidation::invoice($data));
+            }
+        }
+    }
+
+    public function testPaymentFieldsRejectValuesWiderThanTheirColumns(): void
+    {
+        foreach (['account_number' => 34, 'bank_code' => 10, 'iban' => 34, 'bic' => 11, 'variable_symbol' => 20] as $field => $limit) {
+            $data = ['payment' => [$field => str_repeat('1', $limit)]] + $this->validBase();
+            self::assertSame([], PurchaseInvoiceValidation::invoice($data));
+            $data['payment'][$field] .= '1';
+            self::assertArrayHasKey("payment.{$field}", PurchaseInvoiceValidation::invoice($data));
+        }
     }
 
     public function testVarsymbolTooLongRejected(): void
@@ -195,11 +223,18 @@ final class PurchaseInvoiceValidationTest extends TestCase
         $invoice = ['document_kind' => 'invoice', 'total_without_vat' => 1000.0];
         self::assertSame([], PurchaseInvoiceValidation::warnings($invoice));
     }
-    /**
-     * Přijatá faktura textový řádek nezná a uloží ho jako běžnou položku. item_kind
-     * 'text' proto nesmí obejít kontroly položky (tady zákaz záporného množství
-     * i ceny zároveň), ani v SetPurchaseInvoiceItemsAction, která volá totéž pravidlo.
-     */
+
+    public function testTextAcceptsOnlyMissingOrZeroQuantityAndPrice(): void
+    {
+        $text = ['item_kind' => 'text', 'description' => 'Nadpis'];
+        foreach (['quantity', 'unit_price_without_vat', 'duration_minutes'] as $field) {
+            foreach ([1, -1, 'chyba'] as $value) {
+                self::assertArrayHasKey("items.0.{$field}", PurchaseInvoiceValidation::items([$text + [$field => $value]], []));
+            }
+        }
+        self::assertSame([], PurchaseInvoiceValidation::items([$text, $text + ['quantity' => 0, 'unit_price_without_vat' => '0.00']], []));
+    }
+
     public function testTextKindDoesNotBypassItemRules(): void
     {
         $data = $this->validBase();

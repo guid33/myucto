@@ -37,8 +37,8 @@ use InvalidArgumentException;
  * slev; interval nároku je interval PODMÍNEK, nikdy otevřený, protože věková
  * hranice ho vždy ukončí.
  *
- * Nerezident: § 35ba odst. 2 jmenuje pro daňového nerezidenta slevy podle písm. b)
- * až e) a g), písmeno f) ne. Nerezident tedy na slevu na studenta nárok nemá.
+ * Podle § 35d odst. 1 a § 38h odst. 13 ZDP může měsíční slevu na studenta
+ * uplatnit i daňový nerezident. Omezení pro písmena b) až e) a g) se na f) nevztahuje.
  */
 final class StudentTaxCredit
 {
@@ -123,13 +123,13 @@ final class StudentTaxCredit
             return 'Slevu na studenta lze uplatnit až od 1. 1. 2027 (§ 35bc ZDP ve znění zákona č. 180/2026 Sb.).';
         }
         if ($birthDate === null || $birthDate === '') {
-            return 'Slevu na studenta nelze zaevidovat bez data narození zaměstnance — podle něj se '
+            return 'Slevu na studenta nelze zaevidovat bez data narození zaměstnance; podle něj se '
                 . 'posuzuje věková hranice § 35bc odst. 2 ZDP.';
         }
         $latest = self::latestEffectiveTo($birthDate, $kind);
         if ($effectiveTo === null) {
             return sprintf(
-                'Nárok na slevu na studenta musí mít konec — nejpozději %s (dovršení %d let).',
+                'Nárok na slevu na studenta musí mít konec, nejpozději %s (dovršení %d let).',
                 $latest,
                 self::ageLimitYears($kind),
             );

@@ -114,6 +114,36 @@ export interface PayrollMigrationReconciliation {
   takeover_periods_not_compared?: string[]
   /** Měsíce od začátku vedení mezd, ke kterým původní systém nic nemá (`YYYY-MM`). */
   calculated_periods_not_compared?: string[]
+  /** Převzaté mzdy proti obratům mzdových účtů v deníku, po měsících. */
+  accounting_check?: PayrollTakeoverAccountingCheck
+}
+
+/** Porovnávané dvojice převzaté mzdy × obrat syntetiky v deníku. */
+export type PayrollTakeoverAccountingMetric =
+  | 'gross_employment'
+  | 'gross_statutory'
+  | 'employer_insurance'
+  | 'insurance_payable'
+  | 'tax_payable'
+
+export interface PayrollTakeoverAccountingCell {
+  reference_minor: number
+  accounting_minor: number
+  difference_minor: number
+  status: 'match' | 'differs'
+  /** Směr rozdílu pro vysvětlení; `null`, když částky sedí. */
+  hint: 'not_posted' | 'accounting_higher' | 'accounting_lower' | null
+}
+
+export interface PayrollTakeoverAccountingCheck {
+  metrics: { metric: PayrollTakeoverAccountingMetric; accounts: string[]; side: 'debit' | 'credit' }[]
+  months: {
+    period: string
+    status: 'match' | 'differs' | 'not_posted'
+    metrics: Partial<Record<PayrollTakeoverAccountingMetric, PayrollTakeoverAccountingCell>>
+  }[]
+  totals: Partial<Record<PayrollTakeoverAccountingMetric, PayrollTakeoverAccountingCell>>
+  tolerance_minor: number
 }
 
 export const payrollMigrationReconciliationApi = {
@@ -165,12 +195,23 @@ export interface PayrollTakeoverImportError {
   error_message: string
 }
 
+/** Měsíc vztahu, který import nepřevezme (počítá ho MyÚčto, nebo je převzatý z jiného zdroje). */
+export interface PayrollTakeoverImportSkipped {
+  period: string | null
+  label: string
+  reason: string
+}
+
 export interface PayrollTakeoverImportPreview {
   format: string
   source: PayrollMigrationSource
   source_name: string
   row_count: number
+  /** Mzdové období sestavy Money S3; u tabulky `null`. */
+  period: string | null
   errors: PayrollTakeoverImportError[]
+  warnings: { row_number: number; message: string }[]
+  skipped: PayrollTakeoverImportSkipped[]
   periods: { period: string; row_count: number; gross_minor: number }[]
   people: {
     employee_id: number | null
@@ -188,6 +229,7 @@ export interface PayrollTakeoverImportResult {
   written: number
   employee_count: number
   periods: string[]
+  skipped: PayrollTakeoverImportSkipped[]
 }
 
 /**
@@ -242,6 +284,12 @@ export interface PayrollTakeoverManualEmployment {
   months: number[]
 }
 
+/** Návrh ručního zadání z přijatých hlášení JMHZ; server nic neukládá. */
+export interface PayrollTakeoverFiledFormSuggestion {
+  rows: (PayrollTakeoverManualRow & { derived: string[] })[]
+  missing_months: number[]
+}
+
 export interface PayrollTakeoverManualEntry {
   year: number
   employee_id: number
@@ -251,13 +299,17 @@ export interface PayrollTakeoverManualEntry {
   source_reference: string
   locked: boolean
   lock_reason: string | null
+  /** Podané hlášení zamklo jen úhrny, ze kterých vyšlo; zbytek měsíce jde doplnit. */
+  partial_lock_reason?: string | null
 }
 
 interface PayrollTakeoverImportRequest {
   source: PayrollMigrationSource
-  format: 'csv' | 'xlsx'
+  format: 'csv' | 'xlsx' | 'xml'
   source_name: string
   content_base64: string
+  /** Mzdové období sestavy Money S3 (`YYYY-MM`); bez něj se vezme z názvu souboru. */
+  period?: string
 }
 
 export const payrollTakeoverWagesApi = {
@@ -288,6 +340,10 @@ export const payrollTakeoverWagesApi = {
     api.get<{ entry: PayrollTakeoverManualEntry }>(
       `/payroll/takeover-wages/${year}/manual/${employeeId}`,
     ).then(response => response.data.entry),
+  manualFiledForms: (year: number, employeeId: number) =>
+    api.get<{ suggestion: PayrollTakeoverFiledFormSuggestion }>(
+      `/payroll/takeover-wages/${year}/manual/${employeeId}/filed-forms`,
+    ).then(response => response.data.suggestion),
   manualSave: (
     year: number,
     employeeId: number,

@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { createPinia } from 'pinia'
 import { cs, i18nMessages } from '../../../../tests/locales'
 import { buildPreviewStatus, stopPreview } from '@/api/instancePreview'
 import type { ManagedPerformanceInfo, PerformanceQuote } from '@/api/license'
@@ -45,7 +46,7 @@ async function mountHosting() {
   await router.isReady()
 
   const i18n = createI18n({ legacy: false, locale: 'cs', messages: { cs: i18nMessages.cs } })
-  const wrapper = mount(Hosting, { global: { plugins: [router, i18n] } })
+  const wrapper = mount(Hosting, { global: { plugins: [router, i18n, createPinia()] } })
   await flushPromises()
 
   return wrapper
@@ -239,5 +240,25 @@ describe('Hosting — výkonnostní instance', () => {
     const error = wrapper.get('[data-hosting-performance-error]')
     expect(error.text()).toContain('nepodařilo strhnout')
     expect(error.get('[data-hosting-pay-again] a').attributes('href')).toBe('https://example.test/platba')
+  })
+})
+
+describe('Hosting: dokoupení uživatelů', () => {
+  const atLimit = (state: string) => ({ ...statusWith(null), state, users_active: 1, users_licensed: 1 })
+  const cta = (wrapper: Awaited<ReturnType<typeof mountHosting>>) =>
+    wrapper.findAll('[data-hosting-row="users"] a').find(link => link.text() === cs.hosting.buy_users_cta)!
+
+  it('u aktivní licence vede na objednávku na téže stránce', async () => {
+    mocks.status.mockResolvedValue(atLimit('active'))
+    const wrapper = await mountHosting()
+    expect(cta(wrapper).attributes('href')).toBe('#uzivatele')
+    expect(wrapper.find('#uzivatele').exists()).toBe(true)
+  })
+
+  it('bez možnosti dokoupení neodkazuje na chybějící oddíl', async () => {
+    mocks.status.mockResolvedValue(atLimit('degraded'))
+    const wrapper = await mountHosting()
+    expect(wrapper.find('#uzivatele').exists()).toBe(false)
+    expect(cta(wrapper).attributes('href')).toBe('/activation/purchase')
   })
 })

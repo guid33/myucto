@@ -6,7 +6,7 @@ import WorkspaceTeleport from '@/components/workspace/WorkspaceTeleport.vue'
  * `keywords` jsou další názvy, podle kterých se položka má najít, ale nemají
  * se zobrazovat (oficiální název státu, kód ISO…).
  */
-type Option = { value: T; label: string; secondary?: string; keywords?: string }
+type Option = { value: T; label: string; secondary?: string; keywords?: string; title?: string }
 
 const props = withDefaults(defineProps<{
   modelValue: T | null
@@ -39,12 +39,15 @@ const props = withDefaults(defineProps<{
   ariaLabel?: string
   inputId?: string
   clearLabel?: string
+  parseCustomValue?: (query: string) => T | null | undefined
   /**
    * Nabídku vykreslit do <body> s position:fixed. Nutné uvnitř kontejneru s overflow
    * (např. tabulka položek faktury s overflow-x-auto), který by absolutně polohovaný
    * seznam oříznul — stejný důvod i řešení jako ve StockDescriptionField.
    */
   teleport?: boolean
+  closeWhenHidden?: boolean
+  wrapOptions?: boolean
 }>(), {
   placeholder: '',
   emptyLabel: '',
@@ -65,6 +68,7 @@ const props = withDefaults(defineProps<{
   inputId: undefined,
   clearLabel: 'Zrušit výběr',
   teleport: false,
+  closeWhenHidden: false,
 })
 
 const emit = defineEmits<{
@@ -139,6 +143,10 @@ function emitSearchDebounced(q: string) {
   searchTimer = setTimeout(() => emit('search', q), 250)
 }
 
+function setOpen(value: boolean) {
+  open.value = value && !props.disabled
+}
+
 function selectOption(o: Option) {
   emit('update:modelValue', o.value)
   query.value = o.label
@@ -174,12 +182,32 @@ function onInput() {
   if (props.remote) emitSearchDebounced(query.value.trim())
 }
 
+function closeWithQuery() {
+  const label = selected.value?.label ?? ''
+  const custom = open.value && query.value !== label ? props.parseCustomValue?.(query.value) : undefined
+  open.value = false
+  if (custom !== undefined) emit('update:modelValue', custom)
+  query.value = custom === undefined ? label : String(custom ?? '')
+}
+
+function dismissMenu() {
+  open.value = false
+  query.value = selected.value?.label ?? ''
+  input.value?.blur()
+}
+
+function onBlur(e: FocusEvent) {
+  if (!props.parseCustomValue) return
+  const target = e.relatedTarget as Node | null
+  if (!root.value?.contains(target) && !listbox.value?.contains(target)) closeWithQuery()
+}
+
 function onKey(e: KeyboardEvent) {
   if (props.disabled) return
   if (e.key === 'ArrowDown') {
     e.preventDefault()
     open.value = true
-    highlightIdx.value = Math.min(highlightIdx.value + 1, filtered.value.length - 1)
+    highlightIdx.value = Math.max(0, Math.min(highlightIdx.value + 1, filtered.value.length - 1))
     scrollHighlightIntoView()
   } else if (e.key === 'ArrowUp') {
     e.preventDefault()
@@ -194,8 +222,7 @@ function onKey(e: KeyboardEvent) {
     if (option) {
       selectOption(option)
     } else {
-      open.value = false
-      query.value = selected.value?.label ?? ''
+      closeWithQuery()
     }
   } else if (e.key === 'Home' && open.value && filtered.value.length > 0) {
     e.preventDefault()
@@ -206,13 +233,11 @@ function onKey(e: KeyboardEvent) {
     highlightIdx.value = filtered.value.length - 1
     scrollHighlightIntoView()
   } else if (e.key === 'Escape') {
-    open.value = false
-    // resetuj query na vybraný label, kdyby uživatel měnil text bez výběru
-    query.value = selected.value?.label ?? ''
-    input.value?.blur()
+    // Zavření rozbaleného výběru Escape spotřebuje; okno, ve kterém výběr je, se tím nezavře.
+    if (open.value) e.preventDefault()
+    dismissMenu()
   } else if (e.key === 'Tab') {
-    open.value = false
-    query.value = selected.value?.label ?? ''
+    closeWithQuery()
   }
 }
 
@@ -229,9 +254,7 @@ function onClickOutside(e: MouseEvent) {
   // V teleport režimu je nabídka mimo `root` (visí na <body>) — bez téhle větve by
   // mousedown na položce zavřel seznam dřív, než se stihne vybrat.
   if (!root.value.contains(target) && !(listbox.value?.contains(target) ?? false)) {
-    open.value = false
-    // při zavření bez výběru: pokud query neshodí s vybraným, vrať na vybraný label
-    query.value = selected.value?.label ?? ''
+    closeWithQuery()
   }
 }
 
@@ -261,6 +284,20 @@ watch(open, (o) => {
   if (o && props.teleport) nextTick(updateMenuPosition)
 })
 
+watch(() => open.value && props.teleport && props.closeWhenHidden, (observeAnchor, _previous, onCleanup) => {
+  if (!observeAnchor || !root.value || typeof IntersectionObserver === 'undefined') return
+
+  let observing = true
+  const observer = new IntersectionObserver(([entry]) => {
+    if (observing && open.value && entry?.intersectionRatio === 0) dismissMenu()
+  }, { threshold: [0, Number.EPSILON] })
+  observer.observe(root.value)
+  onCleanup(() => {
+    observing = false
+    observer.disconnect()
+  })
+})
+
 onMounted(() => {
   document.addEventListener('mousedown', onClickOutside)
   window.addEventListener('scroll', updateMenuPosition, true)
@@ -277,7 +314,9 @@ onUnmounted(() => {
 <template>
   <div ref="root" class="relative">
     <div class="relative">
-      <input
+      <slot v-if="$slots.trigger" name="trigger" :expanded="open" :set-open="setOpen"
+        :listbox-id="listboxId" :active-option-id="activeOptionId" :on-key="onKey" />
+      <input v-else
         ref="input"
         v-model="query"
         :id="inputId"
@@ -295,13 +334,15 @@ onUnmounted(() => {
         :required="required"
         autocomplete="off"
         :class="[
-          'w-full h-10 pl-3 pr-16 border border-neutral-300 rounded-md text-sm bg-surface',
+          'w-full h-10 pl-3 border border-neutral-300 rounded-md text-sm bg-surface',
+          clearable ? 'pr-16' : 'pr-8',
           `focus:ring-2 outline-none ${focusClass}`,
           'disabled:bg-neutral-50 disabled:text-neutral-400',
           invalid ? 'border-danger-500' : '',
           inputClass,
         ]"
         @focus="onFocus"
+        @blur="onBlur"
         @input="onInput"
         @keydown="onKey"
       />
@@ -310,9 +351,9 @@ onUnmounted(() => {
         type="button"
         @click="clear"
         class="cursor-pointer absolute right-7 top-1/2 -translate-y-1/2 w-6 h-6 inline-flex items-center justify-center text-neutral-400 hover:text-neutral-700 text-lg leading-none"
-        :aria-label="clearLabel"
+        :aria-label="clearLabel" :title="clearLabel"
       >×</button>
-      <span class="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none text-xs">▼</span>
+      <span v-if="!$slots.trigger" class="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none text-xs">▼</span>
     </div>
     <WorkspaceTeleport :disabled="!teleport">
     <div
@@ -326,10 +367,10 @@ onUnmounted(() => {
         teleport ? '' : 'absolute z-50 left-0 right-0 mt-1 max-h-72',
       ]"
     >
-      <div v-if="remote && loading" class="px-3 py-2 text-sm text-neutral-400">
+      <div v-if="remote && loading" role="status" class="px-3 py-2 text-sm text-neutral-400">
         {{ loadingLabel }}
       </div>
-      <div v-else-if="filtered.length === 0" class="px-3 py-2 text-sm text-neutral-400">
+      <div v-else-if="filtered.length === 0" role="status" class="px-3 py-2 text-sm text-neutral-400">
         {{ noResultsLabel }}
       </div>
       <button
@@ -337,6 +378,7 @@ onUnmounted(() => {
         :key="String(o.value)"
         :id="`${listboxId}-option-${i}`"
         :data-idx="i"
+        :title="o.title"
         role="option"
         :aria-selected="o.value === modelValue"
         type="button"
@@ -350,8 +392,10 @@ onUnmounted(() => {
             : 'text-neutral-900',
         ]"
       >
-        <div class="truncate">{{ o.label }}</div>
-        <div v-if="o.secondary" class="text-xs text-neutral-500 truncate">{{ o.secondary }}</div>
+        <slot name="option" :option="o">
+          <div :class="wrapOptions ? 'break-words' : 'truncate'">{{ o.label }}</div>
+          <div v-if="o.secondary" class="text-xs text-neutral-500" :class="wrapOptions ? 'break-words' : 'truncate'">{{ o.secondary }}</div>
+        </slot>
       </button>
       <!-- Oříznutí se PŘIZNÁVÁ. Bez téhle věty by uživatel četl neúplnou
            nabídku jako úplnou a hledanou položku považoval za neexistující. -->

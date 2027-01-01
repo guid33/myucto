@@ -7,6 +7,9 @@ import type { InvoiceRoundingMode, InvoiceType, PaymentMethod } from '@/api/invo
 import type { SupplierBrief } from '@/api/auth'
 import { useSupplierStore } from '@/stores/supplier'
 
+vi.mock('@/api/preferences', () => ({
+  preferencesApi: { getPreferences: async () => ({}), listFilters: async () => [] },
+}))
 vi.mock('@/api/codebooks', () => ({
   codebooksApi: {
     vatRates: () => new Promise(() => {}),
@@ -28,6 +31,16 @@ describe('InvoiceEditor rounding preview', () => {
     { mode: 'whole_czk', payment: 'cash_on_delivery', type: 'invoice', currency: 'CZK', price: 9.7, advance: 0, due: 10 },
     { mode: 'whole_czk', payment: 'bank_transfer', type: 'invoice', currency: 'CZK', price: 9.7, advance: 0.3, due: 9 },
     { mode: 'whole_czk', payment: 'card', type: 'invoice', currency: 'CZK', price: 9.7, advance: 0, due: 9.7 },
+    { mode: 'auto', payment: 'card', type: 'invoice', currency: 'CZK', price: 9.7, advance: 0, due: 9.7 },
+    { mode: 'whole_czk_card', payment: 'card', type: 'invoice', currency: 'CZK', price: 9.7, advance: 0, due: 10 },
+    { mode: 'whole_czk_card', payment: 'card', type: 'credit_note', currency: 'CZK', price: -9.5, advance: 0, due: -10 },
+    { mode: 'whole_czk_card', payment: 'bank_transfer', type: 'invoice', currency: 'CZK', price: 9.7, advance: 0.3, due: 9 },
+    { mode: 'whole_czk_card', payment: 'card', type: 'invoice', currency: 'EUR', price: 9.7, advance: 0, due: 9.7 },
+    { mode: 'whole_czk_card', payment: 'card', type: 'proforma', currency: 'CZK', price: 9.7, advance: 0, due: 9.7 },
+    { mode: 'whole_czk_advance', payment: 'card', type: 'proforma', currency: 'CZK', price: 9.7, advance: 0, due: 10 },
+    { mode: 'whole_czk_advance', payment: 'cash', type: 'proforma', currency: 'EUR', price: 9.7, advance: 0, due: 9.7 },
+    { mode: 'whole_czk_advance', payment: 'bank_transfer', type: 'invoice', currency: 'CZK', price: 9.7, advance: 1.4, due: 8 },
+    { mode: 'whole_czk_advance', payment: 'card', type: 'credit_note', currency: 'CZK', price: -9.5, advance: 0, due: -10 },
     { mode: 'whole_czk', payment: 'cash', type: 'invoice', currency: 'EUR', price: 9.7, advance: 0, due: 9.7 },
     { mode: 'whole_czk', payment: 'cash', type: 'proforma', currency: 'CZK', price: 9.7, advance: 0, due: 9.7 },
     { mode: 'whole_czk', payment: 'cash', type: 'credit_note', currency: 'CZK', price: -9.5, advance: 0, due: -10 },
@@ -73,6 +86,41 @@ describe('InvoiceEditor rounding preview', () => {
   })
 
   it.each([
+    { mode: 'auto', payment: 'card', currency: 'CZK', available: true, cardNotRounded: true },
+    { mode: 'whole_czk', payment: 'card', currency: 'CZK', available: true, cardNotRounded: true },
+    { mode: 'whole_czk_card', payment: 'card', currency: 'CZK', available: true, cardNotRounded: false },
+    { mode: 'none', payment: 'card', currency: 'CZK', available: true, cardNotRounded: false },
+    { mode: 'whole_czk', payment: 'cash', currency: 'CZK', available: true, cardNotRounded: false },
+    { mode: 'whole_czk_card', payment: 'card', currency: 'EUR', available: false, cardNotRounded: false },
+  ])('volba $mode u $payment v $currency: dostupná $available, upozornění na kartu $cardNotRounded', async (scenario) => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/invoices/new', component: InvoiceEditor }],
+    })
+    await router.push('/invoices/new')
+    await router.isReady()
+    const wrapper = shallowMount(InvoiceEditor, {
+      global: {
+        plugins: [router, createPinia(), createI18n({ legacy: false, locale: 'cs', messages: { cs: {} }, missingWarn: false, fallbackWarn: false })],
+        directives: { math: {} },
+      },
+    })
+    const vm = wrapper.vm as unknown as {
+      form: { invoice_type: InvoiceType; currency: string; payment_method: PaymentMethod; rounding_mode: InvoiceRoundingMode }
+      roundingAvailable: boolean
+      cardNotRounded: boolean
+    }
+    Object.assign(vm.form, {
+      invoice_type: 'invoice', currency: scenario.currency, payment_method: scenario.payment, rounding_mode: scenario.mode,
+    })
+    expect(vm.roundingAvailable).toBe(scenario.available)
+    expect(vm.cardNotRounded).toBe(scenario.cardNotRounded)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { stored: 'whole_czk_advance', expected: 'whole_czk_advance' },
+    { stored: 'whole_czk_card', expected: 'whole_czk_card' },
     { stored: 'whole_czk', expected: 'whole_czk' },
     { stored: 'none', expected: 'none' },
     { stored: undefined, expected: 'auto' },

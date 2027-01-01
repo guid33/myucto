@@ -54,12 +54,27 @@ final class JmhzSpecVersionTest extends TestCase
         self::assertSame(JmhzSpecVersion::V2027, JmhzSpecVersion::forRegistrationEventDate('2027-01-01'));
     }
 
+    /**
+     * ČSSZ, Otázky a odpovědi k NV2027, odpověď 22 (23. 11. 2026): REGZEC27
+     * je zpřístupněn až od 24. 12. 2026, do té doby změna aktivního vztahu
+     * jde jako REGZEC25 (starší odpověď 5 uváděla 23. 12.).
+     */
+    public function testChangeWithoutEndFollowsTheDayRegzec27IsAccepted(): void
+    {
+        self::assertSame('2026-12-24', JmhzSpecVersion::FIRST_REGZEC27_ACCEPTED_ON);
+        self::assertSame(JmhzSpecVersion::V2026, JmhzSpecVersion::forRegistrationChangeWithoutEnd('2026-12-22'));
+        self::assertSame(JmhzSpecVersion::V2026, JmhzSpecVersion::forRegistrationChangeWithoutEnd('2026-12-23'));
+        self::assertSame(JmhzSpecVersion::V2027, JmhzSpecVersion::forRegistrationChangeWithoutEnd('2026-12-24'));
+        self::assertSame(JmhzSpecVersion::V2027, JmhzSpecVersion::forRegistrationChangeWithoutEnd('2027-01-05'));
+    }
+
     /** @return iterable<string,array{\Closure():mixed,string}> */
     public static function invalidInputs(): iterable
     {
         yield 'měsíc 13' => [static fn () => JmhzSpecVersion::forPeriod(2026, 13), 'jmhz_spec_version_period_invalid'];
         yield 'neexistující den' => [static fn () => JmhzSpecVersion::forPeriodStart('2027-02-30'), 'jmhz_spec_version_period_invalid'];
         yield 'datum události' => [static fn () => JmhzSpecVersion::forRegistrationEventDate('2027-1-1'), 'jmhz_spec_version_period_invalid'];
+        yield 'den vyhotovení' => [static fn () => JmhzSpecVersion::forRegistrationChangeWithoutEnd('2026-12-32'), 'jmhz_spec_version_period_invalid'];
         yield 'neznámá verze' => [static fn () => JmhzSpecVersion::fromStored('2028'), 'jmhz_spec_version_unknown'];
         yield 'prázdná verze' => [static fn () => JmhzSpecVersion::fromStored(''), 'jmhz_spec_version_unknown'];
     }
@@ -146,11 +161,7 @@ final class JmhzSpecVersionTest extends TestCase
         }
     }
 
-    /**
-     * Specifikace a XSD 1.5.0.3 jsou připnuté a načtou se, ale hlášení za
-     * 01/2027 se nesestaví, dokud nebude hotový serializér 2027.
-     */
-    public function testVersion2027IsPinnedButNotBuildableWithoutItsSerializer(): void
+    public function testVersion2027RequiresCoverageForTheReportedMonth(): void
     {
         $catalog = new JmhzSpecPackageCatalog();
         $pin = $catalog->requirePin(JmhzSpecVersion::V2027);
@@ -164,9 +175,12 @@ final class JmhzSpecVersionTest extends TestCase
         self::assertSame('1.5.0', $entry['data_version']);
         self::assertFileExists($entry['path']);
 
+        foreach (['01', '02', '05', '08'] as $month) {
+            JmhzSpecPackageCatalog::requireBuildableForPeriod("2027-{$month}-01");
+        }
         try {
-            JmhzSpecPackageCatalog::requireBuildable(JmhzSpecVersion::forPeriod(2027, 1));
-            self::fail('Hlášení za 01/2027 se sestavilo bez serializéru 2027.');
+            JmhzSpecPackageCatalog::requireBuildableForPeriod('2027-09-01');
+            self::fail('Hlášení za 09/2027 se sestavilo bez číselníků.');
         } catch (JmhzXmlException $exception) {
             self::assertSame(JmhzSpecPackageCatalog::UNAVAILABLE_CODE, $exception->validationCode);
         }
@@ -177,7 +191,7 @@ final class JmhzSpecVersionTest extends TestCase
     public function testPinnedVersion2027LoadsThroughTheSameCatalog(): void
     {
         $root = sys_get_temp_dir() . '/jmhz-spec-2027-' . bin2hex(random_bytes(4));
-        mkdir($root . '/dictionary-1.5.0.3', 0777, true);
+        mkdir($root . '/dictionary-1.5.0.4', 0777, true);
         try {
             $payload = [
                 'package_key' => JmhzSpecPackageCatalog::PACKAGE_KEY_2027,
@@ -198,7 +212,7 @@ final class JmhzSpecVersionTest extends TestCase
             ];
             $hash = hash('sha256', CanonicalJson::encode($payload));
             file_put_contents(
-                $root . '/dictionary-1.5.0.3/manifest.json',
+                $root . '/dictionary-1.5.0.4/manifest.json',
                 json_encode(['manifest_sha256' => $hash, 'payload' => $payload], JSON_THROW_ON_ERROR),
             );
             $catalog = new JmhzSpecPackageCatalog($root, [
@@ -214,8 +228,8 @@ final class JmhzSpecVersionTest extends TestCase
             $this->expectException(\UnexpectedValueException::class);
             $wrong->load(JmhzSpecPackageCatalog::PACKAGE_KEY_2027);
         } finally {
-            @unlink($root . '/dictionary-1.5.0.3/manifest.json');
-            @rmdir($root . '/dictionary-1.5.0.3');
+            @unlink($root . '/dictionary-1.5.0.4/manifest.json');
+            @rmdir($root . '/dictionary-1.5.0.4');
             @rmdir($root);
         }
     }

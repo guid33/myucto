@@ -5,7 +5,12 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Submission;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
+use MyInvoice\Repository\Payroll\PayrollSubmissionTransportAttemptRepository;
+use MyInvoice\Service\Payroll\Submission\PayrollDispatchGate;
+use MyInvoice\Service\Submission\Channel\SubmissionChannelException;
 use MyInvoice\Service\Submission\AnonymizedCloneSubmissionProvenance;
+use MyInvoice\Service\Tax\Return\IncomeTaxSubmissionGate;
 use PDO;
 use PDOException;
 use MyInvoice\Support\PeriodFilter;
@@ -19,6 +24,18 @@ use MyInvoice\Support\PeriodFilter;
  *
  * Všechny mutace jdou přes {@see mutate()} s optimistickým zámkem
  * (`row_version`), protože DB trigger vyžaduje posun právě o jedničku.
+ *
+ * ── Časy jsou v čase aplikace ───────────────────────────────────────────────
+ * Všechny sloupce `*_at` nese fronta v čase aplikace (`app.timezone`, tedy
+ * v zóně, kterou {@see Connection} nastavuje spojení), stejně jako výchozí
+ * `created_at`. Události se proto zapisují přes `NOW()` a časy z kanálu
+ * (doručenka, ruční odeslání) se před zápisem převedou do zóny aplikace.
+ * Dřív se události psaly přes `UTC_TIMESTAMP()`: řádek pak vypadal odeslaný
+ * hodinu před založením, den podání daňového tvrzení
+ * ({@see \MyInvoice\Service\Epo\Isds\TaxSubmissionDispatchProjection}) četl
+ * UTC jako místní čas a odeslání krátce po půlnoci posledního dne lhůty
+ * vypadalo jako podané včas. Řádky z té doby převedla migrace 2339; značka
+ * `time_basis` (výchozí `app`) říká, že řádek už je v čase aplikace.
  */
 final class SubmissionOutboxRepository
 {
@@ -32,7 +49,7 @@ final class SubmissionOutboxRepository
     public const LIST_MAX_LIMIT = 200;
 
     private const COLUMNS = 'id, supplier_id, environment, channel, dispatch_mode, agenda_code, recipient_id,
-        recipient_box_id, subject, artifact_kind, artifact_id, artifact_filename, artifact_sha256,
+        recipient_box_id, isds_sender_box_id, subject, artifact_kind, artifact_id, artifact_filename, artifact_sha256,
         dispatch_state, acceptance_state, acceptance_evidence_kind, acceptance_note,
         correlation_reference, external_message_id, artifact_validation_status, artifact_validated_at,
         recipient_box_verified_at, receipt_document_id, receipt_signature_status,
@@ -40,6 +57,9 @@ final class SubmissionOutboxRepository
         confirmed_by, confirmed_at, sent_at,
         delivered_at, accepted_at, rejected_at, failed_at, last_error_code, last_error_message,
         row_version, created_by, created_at, updated_at';
+
+    private const SELECT_MESSAGE = 'SELECT ' . self::COLUMNS . ', '
+        . IsdsGatewaySessionRepository::LEGACY_CONCEPT_AT_SQL . ' AS legacy_concept_at FROM ' . self::TABLE . ' o';
 
     /**
      * Stavy, ve kterých má smysl k podání připojovat doručenku.
@@ -50,7 +70,54 @@ final class SubmissionOutboxRepository
      */
     private const RECEIPT_OPEN_STATES = ['ready', 'sending', 'send_uncertain', 'sent'];
 
+    /**
+     * Druhá příloha téže zprávy: hlavní PDF a k němu XML, oba označené při přípravě
+     * podání zdravotní pojišťovně. Spojuje aliasy `artifact` a `companion`.
+     */
+    public const COMPANION_JOIN_SQL = 'companion.supplier_id = artifact.supplier_id
+                AND companion.environment = artifact.environment
+                AND companion.submission_id = artifact.submission_id
+                AND companion.direction = "outbound"
+                AND artifact.catalog_version = "health-isds-attachment.v1:text_pdf"
+                AND companion.catalog_version = "health-isds-attachment.v1:xml"';
+
     public function __construct(private readonly Connection $db) {}
+
+    /** Obě podoby téhož podání se liší jen příponou. */
+    public static function companionFilename(string $filename): string
+    {
+        return preg_replace('/\.pdf$/D', '', $filename) . '.xml';
+    }
+
+    /**
+     * @param list<array<string,mixed>> $rows
+     * @return list<array<string,mixed>>
+     */
+    private function withCompanionFilenames(int $supplierId, array $rows): array
+    {
+        $ids = [];
+        foreach ($rows as $row) {
+            if ($row['artifact_kind'] === 'payroll_submission') {
+                $ids[] = (int) $row['artifact_id'];
+            }
+        }
+        $paired = [];
+        if ($ids !== []) {
+            $statement = $this->db->pdo()->prepare(
+                'SELECT artifact.id FROM payroll_submission_artifacts artifact
+                   JOIN payroll_submission_artifacts companion ON ' . self::COMPANION_JOIN_SQL . '
+                  WHERE artifact.supplier_id = ? AND artifact.id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')'
+            );
+            $statement->execute([$supplierId, ...$ids]);
+            $paired = array_flip(array_map(intval(...), $statement->fetchAll(PDO::FETCH_COLUMN)));
+        }
+
+        return array_map(static fn (array $row): array => $row + [
+            'companion_filename' => $row['artifact_kind'] === 'payroll_submission' && isset($paired[(int) $row['artifact_id']])
+                ? self::companionFilename((string) $row['artifact_filename'])
+                : null,
+        ], $rows);
+    }
 
     public function isAvailable(): bool
     {
@@ -70,6 +137,19 @@ final class SubmissionOutboxRepository
      * @return array{row:array<string,mixed>,created:bool}
      */
     public function enqueue(array $data, string $idempotencyKey): array
+    {
+        return $this->withPayrollChannelReservation(
+            $data,
+            fn (int $closedId = 0): array => $this->insertMessage(
+                $data,
+                $closedId > 0 ? $idempotencyKey . '|after:' . $closedId : $idempotencyKey,
+            ),
+            enqueue: true,
+        );
+    }
+
+    /** @param array<string,mixed> $data @return array{row:array<string,mixed>,created:bool} */
+    private function insertMessage(array $data, string $idempotencyKey): array
     {
         $this->assertAvailable();
         if ($data['artifact_kind'] === 'tax_submission') {
@@ -130,12 +210,137 @@ final class SubmissionOutboxRepository
         return ['row' => $row, 'created' => true];
     }
 
+    /**
+     * @template T
+     * @param array<string,mixed> $scope
+     * @param callable(int):T $write
+     * @return T|array{row:array<string,mixed>,created:false}
+     */
+    private function withPayrollChannelReservation(array $scope, callable $write, bool $enqueue = false): mixed
+    {
+        if (!PayrollDispatchGate::coversVrepIsdsOutbox($scope)) {
+            return $write(0);
+        }
+
+        $supplierId = (int) $scope['supplier_id'];
+        $environment = (string) $scope['environment'];
+        $artifactId = (int) $scope['artifact_id'];
+        $lookup = $this->db->pdo()->prepare(
+            'SELECT submission_id FROM payroll_submission_artifacts
+              WHERE supplier_id = ? AND environment = ? AND id = ?',
+        );
+        $lookup->execute([$supplierId, $environment, $artifactId]);
+        $submissionId = (int) $lookup->fetchColumn();
+        if ($submissionId <= 0) {
+            throw new SubmissionChannelException('payroll_artifact_context_missing', 'Mzdový podklad nemá autoritativní vazbu na evidované podání.', 409);
+        }
+
+        $submissions = new PayrollSubmissionRepository($this->db);
+        $attempts = new PayrollSubmissionTransportAttemptRepository($this->db);
+
+        return $submissions->transaction(function () use (
+            $submissions, $attempts, $scope, $write, $enqueue, $supplierId, $environment, $artifactId, $submissionId,
+        ): mixed {
+            $submission = $submissions->lockSubmission($supplierId, $submissionId);
+            if ($submission === null || $submission['environment'] !== $environment || $submission['status'] === 'cancelled_in_time') {
+                throw new SubmissionChannelException('payroll_submission_not_ready', 'Mzdové podání bylo zrušeno nebo už není dostupné.', 409);
+            }
+            if ($submissions->isSupersededOutboundXml($supplierId, $environment, $artifactId)) {
+                throw new SubmissionChannelException(
+                    'payroll_artifact_superseded',
+                    'Podání bylo po zamítnutí znovu zmrazeno a tato zpráva nese jeho původní znění. Zrušte ji a zařaďte podání znovu na záložce K odeslání.',
+                    409,
+                );
+            }
+            foreach ($attempts->listForSubmission($supplierId, $environment, $submissionId, forUpdate: true) as $attempt) {
+                if ($attempt['channel'] === 'vrep_apep' && !PayrollDispatchGate::attemptAllowsRetry($attempt)) {
+                    throw new SubmissionChannelException(
+                        'payroll_isds_vrep_dispatched',
+                        PayrollDispatchGate::possiblyDeliveredReason($attempt)
+                            ?? 'Podání už odešlo přes VREP. Výsledek ověřte v historii odeslání.',
+                        409,
+                    );
+                }
+            }
+
+            if (!$enqueue) {
+                if ($this->knownMessageId($supplierId, (int) $scope['id']) !== null) {
+                    throw new SubmissionChannelException(
+                        'payroll_isds_already_sent',
+                        'K této zprávě už je doložené ID odeslané zprávy. Výsledek ověřte v odchozí frontě.',
+                        409,
+                    );
+                }
+                if ($submissions->hasActiveIsdsOutbox(
+                    $supplierId, $environment, $submissionId,
+                    forUpdate: true, includeIsdsEvidence: true, exceptOutboxId: (int) $scope['id'],
+                )) {
+                    throw new SubmissionChannelException(
+                        'payroll_isds_already_queued',
+                        'K podání už je evidovaná jiná odchozí zpráva. Stav ověřte u původní zprávy.',
+                        409,
+                    );
+                }
+
+                return $write(0);
+            }
+            $latest = $this->db->pdo()->prepare(
+                'SELECT id, recipient_id, artifact_sha256, dispatch_state FROM submission_outbox
+                  WHERE supplier_id = ? AND environment = ? AND channel = "isds"
+                    AND artifact_kind = "payroll_submission" AND artifact_id = ?
+                  ORDER BY id DESC LIMIT 1 FOR UPDATE',
+            );
+            $latest->execute([$supplierId, $environment, $artifactId]);
+            $previous = $latest->fetch(PDO::FETCH_ASSOC);
+            if ($submissions->hasActiveIsdsOutbox($supplierId, $environment, $submissionId, forUpdate: true, includeIsdsEvidence: true)) {
+                if ($previous !== false
+                    && !in_array($previous['dispatch_state'], ['failed', 'cancelled'], true)
+                    && (int) $previous['recipient_id'] === (int) $scope['recipient_id']
+                    && hash_equals($previous['artifact_sha256'], $scope['artifact_sha256'])
+                ) {
+                    $active = $this->find($supplierId, (int) $previous['id']);
+                    if ($active !== null) {
+                        return ['row' => $active, 'created' => false];
+                    }
+                }
+                throw new SubmissionChannelException(
+                    'payroll_isds_already_queued',
+                    'Podání už má zprávu v odchozí frontě. Stav ověřte u původní zprávy.',
+                    409,
+                );
+            }
+
+            return $write($previous === false ? 0 : (int) $previous['id']);
+        });
+    }
+
+    /** @param callable():?array<string,mixed> $claim @return ?array<string,mixed> */
+    private function claimWithPayrollReservation(int $supplierId, int $id, callable $claim): ?array
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT id, supplier_id, environment, channel, agenda_code, artifact_kind, artifact_id, last_error_code
+               FROM submission_outbox
+              WHERE supplier_id = ? AND id = ? AND channel = "isds" AND artifact_kind = "payroll_submission"',
+        );
+        $statement->execute([$supplierId, $id]);
+        $row = $statement->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return $claim();
+        }
+
+        if (($row['last_error_code'] ?? null) === 'verified_not_sent' && PayrollDispatchGate::coversVrepIsdsOutbox($row)) {
+            return null;
+        }
+
+        return $this->withPayrollChannelReservation($row, $claim);
+    }
+
     /** @return array<string,mixed>|null */
     public function find(int $supplierId, int $id): ?array
     {
         $this->assertAvailable();
         $stmt = $this->db->pdo()->prepare(
-            'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . ' WHERE supplier_id = ? AND id = ?'
+            self::SELECT_MESSAGE . ' WHERE supplier_id = ? AND id = ?'
         );
         $stmt->execute([$supplierId, $id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -143,11 +348,30 @@ final class SubmissionOutboxRepository
     }
 
     /** @return array<string,mixed>|null */
+    public function findForDispatch(int $supplierId, int $id): ?array
+    {
+        $row = $this->find($supplierId, $id);
+        if ($row === null || $row['dispatch_state'] !== 'sending' || $row['dispatch_mode'] !== 'gateway' || $row['confirmed_by'] !== null) {
+            return $row;
+        }
+
+        $stmt = $this->db->pdo()->prepare(
+            "UPDATE submission_outbox o
+                SET confirmed_by = " . IsdsGatewaySessionRepository::LEGACY_CONCEPT_USER_SQL . ",
+                    confirmed_at = ?, dispatch_mode = 'gateway', dispatch_state = 'sending', row_version = row_version + 1
+              WHERE o.supplier_id = ? AND o.id = ? AND o.row_version = ?
+                AND " . IsdsGatewaySessionRepository::LEGACY_CONCEPT_AT_SQL . " IS NOT NULL"
+        );
+        $stmt->execute([$row['confirmed_at'], $supplierId, $id, $row['row_version']]);
+        return $this->find($supplierId, $id);
+    }
+
+    /** @return array<string,mixed>|null */
     public function findByCorrelation(int $supplierId, string $correlationReference): ?array
     {
         $this->assertAvailable();
         $stmt = $this->db->pdo()->prepare(
-            'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . '
+            self::SELECT_MESSAGE . '
               WHERE supplier_id = ? AND correlation_reference = ?'
         );
         $stmt->execute([$supplierId, $correlationReference]);
@@ -160,12 +384,43 @@ final class SubmissionOutboxRepository
     {
         $this->assertAvailable();
         $stmt = $this->db->pdo()->prepare(
-            'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . '
+            self::SELECT_MESSAGE . '
               WHERE supplier_id = ? AND channel = ? AND external_message_id = ?'
         );
         $stmt->execute([$supplierId, $channel, $messageId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         return $row !== false ? self::normalize($row) : null;
+    }
+
+    public function isdsMessageOwners(int $supplierId, string $environment, string $messageId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT o.id, o.artifact_kind, o.artifact_id FROM submission_outbox o
+              WHERE o.supplier_id = ? AND o.environment = ? AND o.channel = 'isds'
+                AND (o.external_message_id = ?
+                     OR EXISTS (SELECT 1 FROM submission_outbox_attempts a
+                                 WHERE a.outbox_id = o.id AND a.supplier_id = o.supplier_id AND a.external_message_id = ?)
+                     OR EXISTS (SELECT 1 FROM isds_gateway_sessions g
+                                 WHERE g.outbox_id = o.id AND g.supplier_id = o.supplier_id
+                                   AND g.environment = o.environment AND g.concept_dm_id = ?))
+              LIMIT 2"
+        );
+        $stmt->execute([$supplierId, $environment, $messageId, $messageId, $messageId]);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function missingSubmissionTimes(int $supplierId, array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT id FROM tax_submissions WHERE supplier_id = ? AND id IN ($marks)
+               AND submitted_at IS NULL AND status NOT IN ('submitted','accepted','rejected')"
+        );
+        $stmt->execute([$supplierId, ...$ids]);
+        return array_fill_keys($stmt->fetchAll(PDO::FETCH_COLUMN), true);
     }
 
     /**
@@ -182,7 +437,7 @@ final class SubmissionOutboxRepository
         }
         $placeholders = implode(',', array_fill(0, count($ids), '?'));
         $stmt = $this->db->pdo()->prepare(
-            'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . "
+            self::SELECT_MESSAGE . "
               WHERE supplier_id = ? AND artifact_kind = ? AND artifact_id IN ($placeholders)
               ORDER BY id DESC"
         );
@@ -196,12 +451,35 @@ final class SubmissionOutboxRepository
         $this->assertAvailable();
         $limit = max(1, min(500, $limit));
         $stmt = $this->db->pdo()->prepare(
-            'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . '
+            self::SELECT_MESSAGE . '
               WHERE supplier_id = ? AND environment = ?
               ORDER BY id DESC LIMIT ' . $limit
         );
         $stmt->execute([$supplierId, $environment]);
         return array_map(self::normalize(...), $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /** @param non-empty-list<string> $agendaCodes @return list<array<string,mixed>> */
+    public function sentPayrollIsdsCandidates(int $supplierId, string $environment, string $periodStart, array $agendaCodes): array
+    {
+        $codes = implode(', ', array_fill(0, count($agendaCodes), '?'));
+        $statement = $this->db->pdo()->prepare(
+            'SELECT x.id, x.artifact_id, x.recipient_box_id, x.external_message_id, x.sent_at
+               FROM payroll_obligations o
+               JOIN payroll_submissions s ON s.supplier_id = o.supplier_id
+                AND s.environment = o.environment AND s.obligation_id = o.id
+               JOIN payroll_submission_artifacts a ON a.supplier_id = s.supplier_id
+                AND a.environment = s.environment AND a.submission_id = s.id AND a.direction = "outbound"
+               JOIN ' . self::TABLE . ' x ON x.supplier_id = a.supplier_id AND x.environment = a.environment
+                AND x.artifact_kind = "payroll_submission" AND x.artifact_id = a.id
+              WHERE o.supplier_id = ? AND o.environment = ? AND o.period_start = ?
+                AND o.agenda_code IN (' . $codes . ') AND x.agenda_code IN (' . $codes . ')
+                AND x.channel = "isds" AND x.dispatch_state IN ("sent", "delivered")
+                AND x.sent_at IS NOT NULL AND x.external_message_id IS NOT NULL',
+        );
+        $statement->execute([$supplierId, $environment, $periodStart, ...$agendaCodes, ...$agendaCodes]);
+
+        return $statement->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /**
@@ -240,14 +518,17 @@ final class SubmissionOutboxRepository
         $countStatement->execute($params);
 
         $stmt = $this->db->pdo()->prepare(
-            'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . $where . '
+            self::SELECT_MESSAGE . $where . '
               ORDER BY id DESC
               LIMIT ' . $limit . ' OFFSET ' . $offset
         );
         $stmt->execute($params);
 
         return [
-            'items' => array_map(self::normalize(...), $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []),
+            'items' => $this->withCompanionFilenames(
+                $supplierId,
+                array_map(self::normalize(...), $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []),
+            ),
             'total' => (int) $countStatement->fetchColumn(),
             'years' => $this->availableYears($supplierId, $environment),
         ];
@@ -310,31 +591,53 @@ final class SubmissionOutboxRepository
      * Stav `send_uncertain` se tu VĚDOMĚ nebere: tam nevíme, jestli zpráva
      * odešla, a druhý pokus by mohl založit druhé podání. Ten se řeší
      * rekonciliací (`resolveUncertain`), ne opakováním.
+     *
+     * `$refuseAfterGateway` nevezme zprávu, která neprošla odesílací branou: režim `gateway` jí zůstává,
+     * takže by kanálem odešla bez ověření schránky příjemce.
      */
-    public function claimForSending(int $supplierId, int $id, int $confirmedBy): ?array
+    public function claimForSending(int $supplierId, int $id, int $confirmedBy, ?string $isdsSenderBoxId = null, bool $refuseAfterGateway = false): ?array
+    {
+        return $this->claimWithPayrollReservation(
+            $supplierId,
+            $id,
+            fn (): ?array => $this->claimForSendingLocked($supplierId, $id, $confirmedBy, $isdsSenderBoxId, $refuseAfterGateway),
+        );
+    }
+
+    private function claimForSendingLocked(int $supplierId, int $id, int $confirmedBy, ?string $isdsSenderBoxId = null, bool $refuseAfterGateway = false): ?array
     {
         $this->assertAvailable();
         $stmt = $this->db->pdo()->prepare(
-            'UPDATE ' . self::TABLE . '
-                SET dispatch_state = \'sending\', confirmed_by = ?, confirmed_at = UTC_TIMESTAMP(),
-                    row_version = row_version + 1
+            'UPDATE ' . self::TABLE . ' o
+                SET dispatch_state = \'sending\', confirmed_by = ?, confirmed_at = NOW(),
+                    isds_sender_box_id = ?, row_version = row_version + 1
               WHERE supplier_id = ? AND id = ? AND dispatch_state IN (\'ready\', \'failed\')'
+            . ($refuseAfterGateway ? " AND NOT (dispatch_state = 'failed' AND dispatch_mode = 'gateway')
+                 AND " . IsdsGatewaySessionRepository::LEGACY_CONCEPT_AT_SQL . ' IS NULL' : '')
         );
-        $stmt->execute([$confirmedBy, $supplierId, $id]);
+        $stmt->execute([$confirmedBy, $isdsSenderBoxId, $supplierId, $id]);
         if ($stmt->rowCount() !== 1) {
             return null;
         }
         return $this->find($supplierId, $id);
     }
 
-    /** @return array<string,mixed> */
+    /**
+     * `failed_at` se maže spolu s kódem a textem chyby: všechny tři popisují
+     * TRVAJÍCÍ selhání zprávy (CHECK `chk_submission_outbox_failed` je váže na
+     * stav `failed`), ne historii. Historii neúspěšných pokusů nese
+     * `submission_outbox_attempts`. Dřív odeslaná zpráva nesla čas
+     * předchozího selhání a vypadala jako odeslaná i selhaná zároveň.
+     *
+     * @return array<string,mixed>
+     */
     public function markSent(int $supplierId, int $id, string $externalMessageId, int $expectedVersion): array
     {
         return $this->mutate(
             $supplierId,
             $id,
-            'dispatch_state = \'sent\', external_message_id = ?, sent_at = UTC_TIMESTAMP(),
-             last_error_code = NULL, last_error_message = NULL',
+            'dispatch_state = \'sent\', external_message_id = ?, sent_at = NOW(),
+             failed_at = NULL, last_error_code = NULL, last_error_message = NULL',
             [$externalMessageId],
             $expectedVersion,
         );
@@ -358,7 +661,7 @@ final class SubmissionOutboxRepository
         return $this->mutate(
             $supplierId,
             $id,
-            'dispatch_state = \'failed\', failed_at = UTC_TIMESTAMP(), last_error_code = ?, last_error_message = ?',
+            'dispatch_state = \'failed\', failed_at = NOW(), last_error_code = ?, last_error_message = ?',
             [$errorCode, mb_substr($errorMessage, 0, 500)],
             $expectedVersion,
         );
@@ -378,7 +681,7 @@ final class SubmissionOutboxRepository
             $supplierId,
             $id,
             'dispatch_state = \'delivered\', delivered_at = ?',
-            [$deliveredAt->format('Y-m-d H:i:s')],
+            [self::appTime($deliveredAt)],
             $expectedVersion,
         );
     }
@@ -402,7 +705,7 @@ final class SubmissionOutboxRepository
             $supplierId,
             $id,
             'acceptance_state = ?, acceptance_evidence_kind = ?, acceptance_note = ?, '
-            . $timeColumn . ' = UTC_TIMESTAMP()',
+            . $timeColumn . ' = NOW()',
             [$acceptanceState, $evidenceKind, $note !== null ? mb_substr($note, 0, 500) : null],
             $expectedVersion,
         );
@@ -419,7 +722,7 @@ final class SubmissionOutboxRepository
         return $this->mutate(
             $supplierId,
             $id,
-            'artifact_validation_status = ?, artifact_validated_at = UTC_TIMESTAMP()',
+            'artifact_validation_status = ?, artifact_validated_at = NOW()',
             [$status],
             $expectedVersion,
         );
@@ -435,7 +738,7 @@ final class SubmissionOutboxRepository
         return $this->mutate(
             $supplierId,
             $id,
-            'recipient_box_verified_at = UTC_TIMESTAMP()',
+            'recipient_box_verified_at = NOW()',
             [],
             $expectedVersion,
         );
@@ -467,7 +770,7 @@ final class SubmissionOutboxRepository
             $supplierId,
             $id,
             'receipt_document_id = ?, receipt_inbox_message_id = ?, receipt_matched_by = ?,
-             receipt_attached_at = UTC_TIMESTAMP()',
+             receipt_attached_at = NOW()',
             [$documentId, $inboxMessageId, $matchedBy],
             $expectedVersion,
         );
@@ -486,11 +789,20 @@ final class SubmissionOutboxRepository
      */
     public function claimForManualSending(int $supplierId, int $id, int $confirmedBy): ?array
     {
+        return $this->claimWithPayrollReservation(
+            $supplierId,
+            $id,
+            fn (): ?array => $this->claimForManualSendingLocked($supplierId, $id, $confirmedBy),
+        );
+    }
+
+    private function claimForManualSendingLocked(int $supplierId, int $id, int $confirmedBy): ?array
+    {
         $this->assertAvailable();
         $stmt = $this->db->pdo()->prepare(
             'UPDATE ' . self::TABLE . '
                 SET dispatch_state = \'sending\', dispatch_mode = \'manual\',
-                    confirmed_by = ?, confirmed_at = UTC_TIMESTAMP(),
+                    confirmed_by = ?, confirmed_at = NOW(),
                     row_version = row_version + 1
               WHERE supplier_id = ? AND id = ? AND dispatch_state = \'ready\''
         );
@@ -505,10 +817,9 @@ final class SubmissionOutboxRepository
     /**
      * Přechod `ready` → `sending` pro ODESÍLACÍ BRÁNU ISDS.
      *
-     * Volá se AŽ POTÉ, co uživatel koncept v ISDS schválil a brána vrátila
-     * `conceptStatusCode`. Do té doby řádek zůstává `ready` schválně: vložený
-     * koncept ještě není odeslaná zpráva a zamítnutí musí jít bez následků
-     * opakovat — a z `sending` se podle triggeru zpátky na `ready` nedostaneme.
+     * U přiznání k dani z příjmů se volá PŘED vložením konceptu: od té chvíle zprávu nemůže vzít fronta
+     * ani ji zrušit a ostatní odeslání téhož přiznání ji vidí. U ostatních podkladů až po schválení v ISDS,
+     * do té doby jejich řádek zůstává `ready` a zamítnutí jde bez následků opakovat.
      *
      * `dispatch_mode = 'gateway'` vypíná bránu ověření schránky v ISDS
      * (`chk_submission_outbox_box_verification_gate`, migrace 1413). Odesílací
@@ -520,11 +831,20 @@ final class SubmissionOutboxRepository
      */
     public function claimForGatewaySending(int $supplierId, int $id, int $confirmedBy): ?array
     {
+        return $this->claimWithPayrollReservation(
+            $supplierId,
+            $id,
+            fn (): ?array => $this->claimForGatewaySendingLocked($supplierId, $id, $confirmedBy),
+        );
+    }
+
+    private function claimForGatewaySendingLocked(int $supplierId, int $id, int $confirmedBy): ?array
+    {
         $this->assertAvailable();
         $stmt = $this->db->pdo()->prepare(
             'UPDATE ' . self::TABLE . '
                 SET dispatch_state = \'sending\', dispatch_mode = \'gateway\',
-                    confirmed_by = ?, confirmed_at = UTC_TIMESTAMP(),
+                    confirmed_by = ?, confirmed_at = NOW(),
                     row_version = row_version + 1
               WHERE supplier_id = ? AND id = ? AND dispatch_state = \'ready\''
         );
@@ -557,8 +877,8 @@ final class SubmissionOutboxRepository
             $supplierId,
             $id,
             'dispatch_state = \'sent\', external_message_id = ?, sent_at = ?,
-             last_error_code = NULL, last_error_message = NULL',
-            [$externalMessageId, $sentAt->format('Y-m-d H:i:s')],
+             failed_at = NULL, last_error_code = NULL, last_error_message = NULL',
+            [$externalMessageId, self::appTime($sentAt)],
             $expectedVersion,
         );
     }
@@ -587,11 +907,15 @@ final class SubmissionOutboxRepository
         $limit = max(1, min(50, $limit));
 
         $states = "'" . implode("','", self::RECEIPT_OPEN_STATES) . "'";
-        $sql = 'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . '
+        // Přiznání k dani z příjmů může doručenka doložit i po zrušení nebo neúspěchu, viz SubmissionOutboxService::markSentManually().
+        $agendas = IncomeTaxSubmissionGate::agendaCodes();
+        $closedReturns = implode(',', array_fill(0, count($agendas), '?'));
+        $sql = self::SELECT_MESSAGE . '
                  WHERE supplier_id = ? AND environment = ? AND channel = \'isds\'
-                   AND dispatch_state IN (' . $states . ')
+                   AND (dispatch_state IN (' . $states . ')
+                        OR (dispatch_state IN (\'failed\',\'cancelled\') AND artifact_kind = \'tax_submission\' AND agenda_code IN (' . $closedReturns . ')))
                    AND receipt_document_id IS NULL';
-        $params = [$supplierId, $environment];
+        $params = [$supplierId, $environment, ...$agendas];
 
         if ($recipientBoxId !== null && $recipientBoxId !== '') {
             $sql .= ' AND recipient_box_id = ?';
@@ -604,10 +928,11 @@ final class SubmissionOutboxRepository
             // Dopředná tolerance kryje i to, že `created_at` je serverový čas,
             // kdežto čas v doručence nese vlastní posun.
             $sql .= ' AND created_at BETWEEN DATE_SUB(?, INTERVAL 400 DAY) AND DATE_ADD(?, INTERVAL 7 DAY)';
-            $params[] = $around->format('Y-m-d H:i:s');
-            $params[] = $around->format('Y-m-d H:i:s');
+            $params[] = self::appTime($around);
+            $params[] = self::appTime($around);
         }
-        $sql .= ' ORDER BY created_at DESC, id DESC LIMIT ' . $limit;
+        // Uzavřená přiznání až za otevřená podání, aby je limit nevytlačil.
+        $sql .= " ORDER BY dispatch_state IN ('failed','cancelled'), created_at DESC, id DESC LIMIT " . $limit;
 
         $stmt = $this->db->pdo()->prepare($sql);
         $stmt->execute($params);
@@ -633,20 +958,27 @@ final class SubmissionOutboxRepository
         int $supplierId,
         string $environment,
         int $limit = 50,
+        ?string $isdsSenderBoxId = null,
     ): array {
         $this->assertAvailable();
         $limit = max(1, min(100, $limit));
+        $boxFilter = $isdsSenderBoxId === null ? '' : ' AND (isds_sender_box_id IS NULL OR isds_sender_box_id = ?)';
         $stmt = $this->db->pdo()->prepare(
-            'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . '
+            self::SELECT_MESSAGE . '
               WHERE supplier_id = ? AND environment = ? AND channel = \'isds\'
                 AND receipt_document_id IS NULL
                 AND external_message_id IS NOT NULL
                 AND external_message_id <> \'\'
                 AND dispatch_state IN (\'sent\', \'delivered\')
+              ' . $boxFilter . '
               ORDER BY sent_at DESC, id DESC
               LIMIT ' . $limit,
         );
-        $stmt->execute([$supplierId, $environment]);
+        $params = [$supplierId, $environment];
+        if ($isdsSenderBoxId !== null) {
+            $params[] = $isdsSenderBoxId;
+        }
+        $stmt->execute($params);
 
         return array_map(self::normalize(...), $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
     }
@@ -655,6 +987,144 @@ final class SubmissionOutboxRepository
     public function cancel(int $supplierId, int $id, int $expectedVersion): array
     {
         return $this->mutate($supplierId, $id, 'dispatch_state = \'cancelled\'', [], $expectedVersion);
+    }
+
+    /**
+     * Zpráva s neznámým osudem, kterou smí uživatel po vlastním ověření uzavřít jako neodeslanou. Alias je `o`.
+     *
+     * Vedle nejisté i uvázlá v `sending`: z fronty po 15 minutách jako pokus EPO, z odesílací brány hned po
+     * skončení platnosti relace. Je-li známé číslo odeslané zprávy, je odeslání doložené a uzavřít nejde. Samotné číslo
+     * vloženého konceptu (`concept_id`) odeslání nedokládá.
+     */
+    public const NOT_SENT_RESOLVABLE_SQL = "(o.channel = 'isds' AND o.external_message_id IS NULL
+        AND (o.dispatch_state = 'send_uncertain'
+             OR " . IsdsGatewaySessionRepository::LEGACY_CONCEPT_AT_SQL . " IS NOT NULL
+             OR (o.dispatch_state = 'sending' AND (o.dispatch_mode = 'gateway' OR o.confirmed_at <= NOW() - INTERVAL 15 MINUTE)))
+        AND NOT EXISTS (SELECT 1 FROM submission_outbox_attempts a
+                         WHERE a.supplier_id = o.supplier_id AND a.outbox_id = o.id AND a.external_message_id IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM isds_gateway_sessions g
+                         WHERE g.supplier_id = o.supplier_id AND g.outbox_id = o.id
+                           AND (g.state = 'approved' OR g.concept_dm_id IS NOT NULL OR (" . IsdsGatewaySessionRepository::LIVE_SQL . '))))';
+
+    private const PAYROLL_NOT_SENT_RESOLVABLE_SQL = self::NOT_SENT_RESOLVABLE_SQL
+        . " AND o.sent_at IS NULL AND o.receipt_document_id IS NULL
+            AND (o.dispatch_mode = 'gateway' OR o.confirmed_at <= NOW() - INTERVAL 15 MINUTE)";
+
+    /** @param list<int> $ids @return array<int,true> */
+    public function unresolvedPayrollMessages(int $supplierId, array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $statement = $this->db->pdo()->prepare(
+            "SELECT o.id FROM submission_outbox o WHERE o.supplier_id = ? AND o.id IN ($marks) AND "
+                . self::PAYROLL_NOT_SENT_RESOLVABLE_SQL,
+        );
+        $statement->execute([$supplierId, ...$ids]);
+
+        return array_fill_keys(array_map(intval(...), $statement->fetchAll(PDO::FETCH_COLUMN)), true);
+    }
+
+    /** @return array<string,mixed>|null null = zprávu takto uzavřít nejde nebo se mezitím změnila */
+    public function resolveAsNotSent(int $supplierId, int $id, string $message, int $expectedVersion, bool $payroll = false): ?array
+    {
+        $row = $this->find($supplierId, $id);
+        if ($row === null || $row['row_version'] !== $expectedVersion || $row['dispatch_state'] === 'ready') {
+            return null;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'UPDATE ' . self::TABLE . ' o
+                SET o.confirmed_by = COALESCE(o.confirmed_by, ' . IsdsGatewaySessionRepository::LEGACY_CONCEPT_USER_SQL . '),
+                    o.confirmed_at = ?, o.dispatch_mode = ?, o.dispatch_state = \'failed\', o.failed_at = NOW(),
+                    o.last_error_code = \'verified_not_sent\', o.last_error_message = ?, o.row_version = o.row_version + 1
+              WHERE o.supplier_id = ? AND o.id = ? AND o.row_version = ? AND '
+                . ($payroll ? self::PAYROLL_NOT_SENT_RESOLVABLE_SQL : self::NOT_SENT_RESOLVABLE_SQL)
+        );
+        $stmt->execute([$row['confirmed_at'], $row['dispatch_mode'], mb_substr($message, 0, 500), $supplierId, $id, $expectedVersion]);
+
+        return $stmt->rowCount() === 1 ? $this->find($supplierId, $id) : null;
+    }
+
+    /** Číslo odeslané zprávy, které zná jen pokus o odeslání nebo relace brány, protože zápis do fronty selhal. */
+    public function knownMessageId(int $supplierId, int $id): ?string
+    {
+        return $this->knownMessageIds($supplierId, [$id])[$id] ?? null;
+    }
+
+    /**
+     * @param list<int> $ids
+     * @return array<int,string> ID řádku fronty => číslo zprávy
+     */
+    public function knownMessageIds(int $supplierId, array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT outbox_id, external_message_id FROM submission_outbox_attempts WHERE supplier_id = ? AND outbox_id IN ($marks) AND external_message_id IS NOT NULL
+             UNION
+             SELECT outbox_id, concept_dm_id FROM isds_gateway_sessions WHERE supplier_id = ? AND outbox_id IN ($marks) AND concept_dm_id IS NOT NULL"
+        );
+        $stmt->execute([$supplierId, ...$ids, $supplierId, ...$ids]);
+        $known = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_NUM) as [$id, $messageId]) {
+            $known[(int) $id] ??= (string) $messageId;
+        }
+
+        return $known;
+    }
+
+    /** Kdy aplikace zjistila, že zpráva odešla, i když se to do fronty nezapsalo. Čas zápisu do fronty by byl pozdější. */
+    public function knownDispatchTime(int $supplierId, int $id): ?\DateTimeImmutable
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT MIN(k.finished_at) FROM (
+                SELECT finished_at FROM submission_outbox_attempts WHERE supplier_id = ? AND outbox_id = ? AND outcome = 'sent'
+                UNION ALL
+                SELECT finished_at FROM isds_gateway_sessions WHERE supplier_id = ? AND outbox_id = ? AND state = 'approved'
+             ) k"
+        );
+        $stmt->execute([$supplierId, $id, $supplierId, $id]);
+        $at = $stmt->fetchColumn();
+
+        return $at === false || $at === null ? null : new \DateTimeImmutable((string) $at, new \DateTimeZone('UTC'));
+    }
+
+    /**
+     * Zprávy, které uživatel ještě může schválit v datové schránce.
+     *
+     * @param list<int> $ids
+     * @return array<int,true>
+     */
+    public function liveGatewayMessages(int $supplierId, array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->pdo()->prepare("SELECT DISTINCT g.outbox_id FROM isds_gateway_sessions g WHERE g.supplier_id = ? AND g.outbox_id IN ($marks) AND " . IsdsGatewaySessionRepository::LIVE_SQL);
+        $stmt->execute([$supplierId, ...$ids]);
+
+        return array_fill_keys(array_map(intval(...), $stmt->fetchAll(PDO::FETCH_COLUMN)), true);
+    }
+
+    /**
+     * Může zpráva ještě odejít? Buď ji fronta právě odesílá, nebo ji uživatel může schválit v datové schránce.
+     * Že není mezi odeslanými, pak nic nedokazuje. Lhůta je stejná jako v {@see NOT_SENT_RESOLVABLE_SQL}.
+     */
+    public function mayStillBeSent(int $supplierId, int $id): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT 1 FROM ' . self::TABLE . ' o WHERE o.supplier_id = ? AND o.id = ? AND (
+                (o.dispatch_state = \'sending\' AND NOT (o.dispatch_mode <=> \'gateway\') AND o.confirmed_at > NOW() - INTERVAL 15 MINUTE)
+                OR EXISTS (SELECT 1 FROM isds_gateway_sessions g
+                            WHERE g.supplier_id = o.supplier_id AND g.outbox_id = o.id AND ' . IsdsGatewaySessionRepository::LIVE_SQL . '))'
+        );
+        $stmt->execute([$supplierId, $id]);
+
+        return $stmt->fetchColumn() !== false;
     }
 
     /**
@@ -867,7 +1337,7 @@ final class SubmissionOutboxRepository
     private function findByIdempotencyHash(string $hash): ?array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT ' . self::COLUMNS . ' FROM ' . self::TABLE . ' WHERE idempotency_key_hash = ?'
+            self::SELECT_MESSAGE . ' WHERE idempotency_key_hash = ?'
         );
         $stmt->execute([$hash]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -905,6 +1375,16 @@ final class SubmissionOutboxRepository
         return $row;
     }
 
+    /**
+     * Okamžik z kanálu (ISDS uvádí offset, ruční zadání ho mít nemusí) jako
+     * čas aplikace, ve kterém fronta drží všechny sloupce — viz hlavička třídy.
+     */
+    private static function appTime(\DateTimeImmutable $at): string
+    {
+        return $at->setTimezone(new \DateTimeZone(date_default_timezone_get()))
+            ->format('Y-m-d H:i:s');
+    }
+
     private function assertAvailable(): void
     {
         if (!$this->isAvailable()) {
@@ -918,6 +1398,7 @@ final class SubmissionOutboxRepository
      */
     private static function normalize(array $row): array
     {
+        $row = IsdsGatewaySessionRepository::projectLegacyConcept($row);
         foreach (['id', 'supplier_id', 'artifact_id', 'row_version'] as $key) {
             $row[$key] = (int) $row[$key];
         }

@@ -37,7 +37,11 @@ use Slim\Psr7\Factory\ServerRequestFactory;
 #[Group('integration')]
 final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
 {
-    public function testOpeningWithoutDimensionsIsNotAcceptedEvenWhenAccountTotalsMatch(): void
+    /**
+     * Money převádí počáteční stavy bez středisek a zakázek, zůstatky roku je nesou. Sedí-li
+     * každý účet, historický rok se uzavře a převzatá rozvaha se porovná jen po účtech.
+     */
+    public function testOpeningWithoutDimensionsIsTakenOverWhenAccountTotalsMatch(): void
     {
         $supplierId = $this->supplier();
         SyntheticAgenda::writeLzFiles($this->tmp . '/no-opening-dimensions.lz', SyntheticAgenda::filesWithoutOpeningDimensions());
@@ -45,9 +49,47 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
         $protocol = $this->importer->run($supplierId, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
         self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
         $closing = array_column($protocol->get('closing'), null, 'year')[2024];
-        self::assertSame('mismatch', $closing['status'], $this->explain($protocol));
-        self::assertNotEmpty($closing['diffs']);
-        self::assertSame('open', $this->container(AccountingPeriodRepository::class)->findByYear($supplierId, 2024)['status']);
+        self::assertSame('closed', $closing['status'], $this->explain($protocol));
+        self::assertSame([], $closing['diffs']);
+        $period = $this->container(AccountingPeriodRepository::class)->findByYear($supplierId, 2024);
+        self::assertSame('closed', $period['status']);
+        $step = $this->db->pdo()->prepare("SELECT payload FROM accounting_closing_steps WHERE supplier_id = ? AND period_id = ? AND step_key = 'open_next'");
+        $step->execute([$supplierId, (int) $period['id']]);
+        $payload = json_decode((string) $step->fetchColumn(), true);
+        self::assertSame('taken_over', $payload['opening_source'] ?? null);
+        self::assertSame('opening_without_dimensions', $payload['taken_over_compare_reason'] ?? null);
+    }
+
+    #[Group('fulltext-transactions')]
+    public function testPostingAuditCoversImportedAndOpeningEntriesOnlyOnce(): void
+    {
+        $supplierId = $this->supplier();
+        $preview = $this->import($supplierId, ImportOptions::MODE_DRY_RUN);
+        self::assertFalse($preview->hasErrors(), $this->explain($preview));
+        self::assertSame(0, $this->rowCount('activity_log', $supplierId, "entity_type='journal_entry'"));
+        $statement = $this->db->pdo()->prepare(
+            "SELECT e.id, e.source_type, a.id AS audit_id, a.user_id, a.payload
+               FROM money_s3_import_map m
+               JOIN journal_entries e ON e.id = m.target_id AND e.supplier_id = m.supplier_id
+               LEFT JOIN activity_log a ON a.supplier_id = e.supplier_id AND a.entity_type = 'journal_entry'
+                    AND a.entity_id = e.id AND a.action = 'accounting.posted'
+              WHERE m.supplier_id = ? AND m.kind = 'journal_entry' ORDER BY e.id, a.id"
+        );
+        $read = function () use ($statement, $supplierId): array {
+            $protocol = $this->import($supplierId);
+            self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+            $statement->execute([$supplierId]);
+            return $statement->fetchAll(PDO::FETCH_ASSOC);
+        };
+        $first = $read();
+        self::assertContains('opening', array_column($first, 'source_type'));
+        self::assertCount(count(array_unique(array_column($first, 'id'))), $first);
+        foreach ($first as $row) {
+            self::assertNotNull($row['audit_id']);
+            self::assertSame($this->userId, (int) $row['user_id']);
+            self::assertSame('money_s3_import', json_decode($row['payload'], true)['source']);
+        }
+        self::assertSame($first, $read());
     }
 
     public function testImportedAccountingPreservesPeriodsBalancesAndClassification(): void
@@ -154,6 +196,15 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
         );
         $stmt->execute([$supplierId]);
         self::assertSame(['518' => 'deductible', '568' => 'non_deductible'], $stmt->fetchAll(PDO::FETCH_KEY_PAIR));
+
+        // Účetní v MyÚčtu nedaňový typ z Money opravila; opakovaný převod do firmy ho nevrátí.
+        $this->db->pdo()->prepare(
+            "UPDATE chart_of_accounts SET tax_deductibility = 'deductible' WHERE supplier_id = ? AND LEFT(account_code, 3) = '568'"
+        )->execute([$supplierId]);
+        $again = $this->importer->run($supplierId, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
+        self::assertFalse($again->hasErrors(), $this->explain($again));
+        $stmt->execute([$supplierId]);
+        self::assertSame(['518' => 'deductible', '568' => 'deductible'], $stmt->fetchAll(PDO::FETCH_KEY_PAIR));
     }
 
     /**
@@ -174,6 +225,30 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
         $warning = array_column($closing['messages'], null, 'code')['closed_without_money_closing'] ?? null;
         self::assertNotNull($warning, $this->explain($protocol));
         self::assertSame([2024], $warning['context']['years']);
+    }
+
+    /**
+     * Veřejná obchodní společnost bez převzaté uzávěrky z Money: převod podílu na výsledku
+     * společníkům proběhl (nebo neproběhl) v Money a je v převzatém deníku. Historické
+     * uzavření ho znovu neúčtuje a krok mu uzavření knih neblokuje.
+     */
+    public function testGeneralPartnershipHistoricalYearClosesWithoutPartnerShareStep(): void
+    {
+        $supplierId = $this->supplier();
+        $this->db->pdo()->prepare("UPDATE supplier SET legal_form = '111' WHERE id = ?")->execute([$supplierId]);
+        SyntheticAgenda::writeLzFiles($this->tmp . '/vos.lz', SyntheticAgenda::filesWithoutYearEndClosing());
+        $backup = Ms3Backup::extract($this->tmp . '/vos.lz', $this->tmp . '/vos');
+        $protocol = $this->importer->run($supplierId, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertSame('closed', array_column($protocol->get('closing'), null, 'year')[2024]['status'], $this->explain($protocol));
+
+        $period = $this->container(AccountingPeriodRepository::class)->findByYear($supplierId, 2024);
+        $step = $this->db->pdo()->prepare("SELECT status FROM accounting_closing_steps WHERE supplier_id = ? AND period_id = ? AND step_key = 'partner_share'");
+        $step->execute([$supplierId, (int) $period['id']]);
+        self::assertSame('skipped', $step->fetchColumn());
+        $entries = $this->db->pdo()->prepare("SELECT COUNT(*) FROM journal_entries WHERE supplier_id = ? AND source_type = 'partner_share'");
+        $entries->execute([$supplierId]);
+        self::assertSame(0, (int) $entries->fetchColumn());
     }
 
     /** Předkontace, kterou doklady posledních dvou let nepoužily, se převede vypnutá. */
@@ -255,10 +330,11 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
 
     /**
      * Agenda vedená v Money jako daňová evidence má místo účetního deníku peněžní deník.
-     * Kontrola před převodem to musí říct, ne jen „záloha neobsahuje účetní deník" - uživatel
-     * jinak hledá chybu v záloze. Platí i pro náhled z meta.json.
+     * Kontrola před převodem ji nehlásí jako „záloha neobsahuje účetní deník" (uživatel by
+     * hledal chybu v záloze), ale projde peněžní deník: deník, jehož řádky nevedou na doklady
+     * banky a pokladny, převod zastaví s vysvětlením. Platí i pro náhled z meta.json.
      */
-    public function testTaxRecordsAgendaIsRejectedWithExplanation(): void
+    public function testTaxRecordsAgendaIsCheckedNotRejectedAsMissingJournal(): void
     {
         $supplierId = $this->supplier();
         SyntheticAgenda::writeLzFiles($this->tmp . '/evidence.lz', SyntheticAgenda::filesWithTaxRecords());
@@ -271,11 +347,13 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
                 new ImportOptions(), $roundTrip($this->importer->journalPreview($backup))),
         ] as $source => $preflight) {
             $byCode = array_column($preflight, null, 'code');
-            self::assertSame('error', $byCode['tax_records_not_supported']['level'] ?? null, $source . ': ' . (json_encode($preflight, JSON_UNESCAPED_UNICODE) ?: ''));
-            self::assertStringContainsString('daňovou evidenci', $byCode['tax_records_not_supported']['message']);
+            $dump = $source . ': ' . (json_encode($preflight, JSON_UNESCAPED_UNICODE) ?: '');
+            self::assertSame('error', $byCode['cashbook_orphan']['level'] ?? null, $dump);
+            self::assertStringContainsString('peněžní deník', $byCode['cashbook_orphan']['message']);
+            self::assertSame('info', $byCode['tax_evidence_kept']['level'] ?? null, $dump);
             self::assertArrayNotHasKey('no_journal', $byCode, $source);
             self::assertArrayNotHasKey('empty_year', $byCode, $source);
-            self::assertSame('warning', $byCode['tax_records_year']['level'] ?? null, $source);
+            self::assertArrayNotHasKey('switch_to_double_entry', $byCode, $source);
         }
 
         // Agenda bez účetního i peněžního deníku dál hlásí obecnou chybu.
@@ -285,7 +363,7 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
         $empty = Ms3Backup::extract($this->tmp . '/empty.lz', $this->tmp . '/empty');
         $codes = array_column($this->importer->preflight($supplierId, $empty, AgendaInfo::fromBackup($empty), new ImportOptions()), 'code');
         self::assertContains('no_journal', $codes);
-        self::assertNotContains('tax_records_not_supported', $codes);
+        self::assertNotContains('tax_evidence_kept', $codes);
     }
 
     /**
@@ -534,6 +612,69 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
         self::assertSame(2, (int) $global->fetchColumn(), 'ZAK01 a ZAK02 jsou hodnoty skupiny.');
     }
 
+    public function testAddingAnOlderYearMovesAssetDepreciationOutOfOpeningBalances(): void
+    {
+        SyntheticAgenda::writeLzFiles($this->tmp . '/agenda.lz', SyntheticAgenda::filesWithAssets());
+        $supplierId = $this->supplier();
+        $first = $this->importer->run($supplierId, $this->userId, $this->backup(), new ImportOptions(ImportOptions::MODE_IMPORT, true, fromYear: 2025));
+        self::assertFalse($first->hasErrors(), $this->explain($first));
+        $initial = $this->assetsByInventory($supplierId)['DM-001'];
+        self::assertSame(['34000.00', '39900.00'], [$initial['opening_acc_amount'], $initial['opening_tax_amount']]);
+        self::assertSame(['accounting' => [2025 => 24000.0]], $this->entries((int) $initial['id']));
+
+        $directSupplierId = $this->supplier();
+        $direct = $this->import($directSupplierId);
+        self::assertFalse($direct->hasErrors(), $this->explain($direct));
+        $directCard = $this->assetsByInventory($directSupplierId)['DM-001'];
+        $openingFields = array_flip(['opening_acc_amount', 'opening_acc_months', 'opening_tax_amount', 'opening_tax_years']);
+        $expectedEntries = $this->entries((int) $directCard['id']);
+        $expectedOpening = array_intersect_key($directCard, $openingFields);
+
+        foreach ([2024, 2024, 2025] as $fromYear) {
+            $again = $this->importer->run($supplierId, $this->userId, $this->backup(), new ImportOptions(ImportOptions::MODE_IMPORT, true, fromYear: $fromYear));
+            self::assertFalse($again->hasErrors(), $this->explain($again));
+            $updated = $this->assetsByInventory($supplierId)['DM-001'];
+            self::assertSame($initial['id'], $updated['id']);
+            self::assertSame($expectedOpening, array_intersect_key($updated, $openingFields));
+            self::assertSame($expectedEntries, $this->entries((int) $updated['id']));
+            self::assertSame(0, $this->rowCount('journal_entries', $supplierId, "source_type = 'depreciation'"));
+        }
+    }
+
+    public function testAddingAnOlderYearPreservesNativeAndVoidedDepreciation(): void
+    {
+        SyntheticAgenda::writeLzFiles($this->tmp . '/agenda.lz', SyntheticAgenda::filesWithAssets());
+        $supplierId = $this->supplier();
+        $first = $this->importer->run($supplierId, $this->userId, $this->backup(), new ImportOptions(ImportOptions::MODE_IMPORT, true, fromYear: 2025));
+        self::assertFalse($first->hasErrors(), $this->explain($first));
+        $asset = $this->assetsByInventory($supplierId)['DM-001'];
+        $entries = $this->container(\MyInvoice\Repository\DepreciationEntryRepository::class);
+        $accountingId = $entries->upsert([
+            'supplier_id' => $supplierId, 'asset_id' => (int) $asset['id'], 'fiscal_year' => 2024,
+            'kind' => 'accounting', 'amount' => 24000.0, 'full_amount' => 24000.0, 'residual_value_end' => 86000.0,
+            'status' => 'posted', 'months_count' => 12,
+        ]);
+        $taxId = $entries->upsert([
+            'supplier_id' => $supplierId, 'asset_id' => (int) $asset['id'], 'fiscal_year' => 2024,
+            'kind' => 'tax', 'amount' => 26700.0, 'full_amount' => 26700.0, 'residual_value_end' => 80100.0,
+            'status' => 'confirmed', 'detail' => '{"source":"migration","program":"Money S3"}',
+        ]);
+        $entries->void($supplierId, $taxId);
+        $nativeRow = $entries->find($supplierId, $accountingId);
+
+        $protocol = $this->import($supplierId);
+
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $steps = array_column($protocol->toArray()['steps'], null, 'key');
+        $conflicts = array_filter($steps['assets']['messages'], static fn (array $message): bool => $message['code'] === 'depreciation_opening_overlap');
+        self::assertSame(['accounting', 'tax'], array_values(array_map(static fn (array $message): string => $message['context']['kind'], $conflicts)));
+        $updated = $this->assetsByInventory($supplierId)['DM-001'];
+        $fields = array_flip(['opening_acc_amount', 'opening_acc_months', 'opening_tax_amount', 'opening_tax_years']);
+        self::assertSame(array_intersect_key($asset, $fields), array_intersect_key($updated, $fields));
+        self::assertSame($nativeRow, $entries->find($supplierId, $accountingId));
+        self::assertNull($entries->findYear((int) $asset['id'], 'tax', 2024));
+    }
+
     public function testAssetRegisterBecomesAssetCardsWithMigratedDepreciation(): void
     {
         SyntheticAgenda::writeLzFiles($this->tmp . '/agenda.lz', SyntheticAgenda::filesWithAssets());
@@ -628,14 +769,16 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
         self::assertSame(['straight', 3, 16500.0], [$machine['tax_method'], (int) $machine['tax_group'], (float) $machine['opening_tax_amount']]);
         self::assertSame(31500.0, $this->entries((int) $machine['id'])['tax'][2024] ?? null);
 
-        // Elektromobil: mimořádné odpisy §30a, 60 % za prvních 12 měsíců od dubna 2024.
+        // Elektromobil: mimořádné odpisy §30a, 60 % za prvních 12 měsíců od dubna 2024. Skupina 2
+        // (bezemisní vozidlo) jen určuje řádek tabulky B přiznání k DPPO.
         $ev = $cards['DM-009'];
-        self::assertSame(['extraordinary', null, 1, 1], [$ev['tax_method'], $ev['tax_group'], (int) $ev['is_zero_emission'], (int) $ev['is_first_owner']]);
+        self::assertSame(['extraordinary', 2, 1, 1], [$ev['tax_method'], $ev['tax_group'], (int) $ev['is_zero_emission'], (int) $ev['is_first_owner']]);
         self::assertSame(450000.0, $this->entries((int) $ev['id'])['tax'][2024] ?? null);
 
         // FVE s daňovým odpisem rovným účetnímu: 7 měsíců × měsíční odpis 1 000 Kč, karta bez daňové metody.
         $pv = $cards['DM-010'];
         self::assertSame('none', $pv['tax_method']);
+        self::assertSame(4, (int) $pv['tax_group'], 'Skupina karty z Money zůstane kvůli řádku tabulky B přiznání k DPPO.');
         self::assertSame(['accounting' => [2024 => 6500.0, 2025 => 12000.0], 'tax' => [2024 => 7000.0]], $this->entries((int) $pv['id']));
     }
 
@@ -722,6 +865,38 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
         self::assertSame(1, $this->rowCount('journal_entries', $supplierId, "source_type = 'opening' AND period_id = {$period2025}"));
     }
 
+    /**
+     * Knihy roku 2024 uzavřela účetní v MyÚčtu (bez příznaku uzávěrky převodu) a otevření
+     * roku 2025 nechala na později. Opakovaný převod její uzávěrku nedokončuje a ohlásí ji.
+     */
+    public function testClosedYearWithPendingOpenNextFromMyUctoIsLeftToUser(): void
+    {
+        $supplierId = $this->supplier();
+        $this->import($supplierId);
+        $period2024 = $this->periodId($supplierId, 2024);
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "UPDATE accounting_closing_steps SET status = 'pending', done_at = NULL
+              WHERE supplier_id = ? AND period_id = ? AND step_key = 'open_next'"
+        )->execute([$supplierId, $period2024]);
+        $pdo->prepare(
+            "UPDATE accounting_closing_steps SET payload = JSON_REMOVE(payload, '$.money_s3_conversion')
+              WHERE supplier_id = ? AND period_id = ? AND step_key = 'precheck'"
+        )->execute([$supplierId, $period2024]);
+
+        $protocol = $this->import($supplierId);
+
+        $closing = array_column($protocol->get('closing'), null, 'year');
+        self::assertSame('open_next_pending', $closing[2024]['status'], $this->explain($protocol));
+        $step = $pdo->prepare(
+            "SELECT status FROM accounting_closing_steps WHERE supplier_id = ? AND period_id = ? AND step_key = 'open_next'"
+        );
+        $step->execute([$supplierId, $period2024]);
+        self::assertSame('pending', $step->fetchColumn());
+        $codes = array_column(array_column($protocol->toArray()['steps'], null, 'key')['closing']['messages'], 'code');
+        self::assertContains('open_next_left_to_user', $codes);
+    }
+
     /** Pozdější záznam daňové evidence v historii režimů nesmí převedené roky vrátit do DE. */
     public function testLaterTaxEvidenceRecordDoesNotOverrideConvertedYears(): void
     {
@@ -746,6 +921,7 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
         self::assertSame('double_entry', $h->fetchColumn());
     }
 
+    #[Group('fulltext-transactions')]
     public function testDifferenceAgainstMoneyReportIsReported(): void
     {
         $supplierId = $this->supplier();
@@ -761,6 +937,7 @@ final class MoneyS3ImportAccountingTest extends MoneyS3ImportTestCase
     }
 
     /** Rozdíl předvahy do koruny včetně je zaokrouhlení: upozornění se seznamem účtů, K1 sedí. */
+    #[Group('fulltext-transactions')]
     public function testRoundingAgainstMoneyReportIsAWarning(): void
     {
         $supplierId = $this->supplier();

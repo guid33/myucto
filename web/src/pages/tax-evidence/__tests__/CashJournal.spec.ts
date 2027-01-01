@@ -9,7 +9,10 @@ const { api, toast } = vi.hoisted(() => ({
 }))
 vi.mock('@/api/taxEvidence', () => ({ taxEvidenceApi: api }))
 vi.mock('@/composables/useToast', () => ({ useToast: () => toast }))
-vi.mock('@/composables/useFormat', () => ({ formatMoney: (n: number) => String(n) }))
+vi.mock('@/composables/useFormat', () => ({ formatMoney: (n: number) => String(n), formatDate: (d: string) => d }))
+vi.mock('@/components/tax-evidence/CashJournalOpenings.vue', () => ({
+  default: { props: ['initialDate'], emits: ['changed'], template: '<div data-test="opening-date" @click="$emit(\'changed\')">{{ initialDate }}</div>' },
+}))
 vi.mock('@/composables/useTablePrefs', () => ({ useTablePrefs: () => ({ isVisible: () => true, densityClass: { value: '' } }) }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'cs' }, t: (key: string, params?: object) => key + (params ? JSON.stringify(params) : '') }) }))
 
@@ -23,7 +26,7 @@ function report(overrides: Partial<CashJournalReport> = {}): CashJournalReport {
     is_vat_payer: false, opening_balance: 111, closing_balance: 999, balances: [],
     totals: { prijem_danovy: 777, prijem_osvobozeny: 0, prijem_nedanovy: 0, vydaj_danovy: 0, vydaj_nedanovy: 0, prevody: 0, private: 0, nezarazeno: 123, net: 777 },
     checks: null as unknown as CashJournalReport['checks'],
-    warnings: [{ source_type: 'bank', source_id: 9, date: '2026-01-02', direction: 'in', amount: 123, blocking: true, message: 'Global warning' }],
+    warnings: [{ type: 'bank_allocation_exceeds_movement', source_type: 'bank', source_id: 9, date: '2026-01-02', direction: 'in', amount: 123, blocking: true, message: 'Global warning' }],
     rows: [{ source_type: 'bank', source_id: 1, invoice_id: null, purchase_invoice_id: null, date: '2026-01-01', doc_no: 'SYNTH-1', partner: '', description: '', direction: 'in', income: 10, expense: null, running_balance: 555, bucket: 'income_taxable', base: 10, vat: 0, unclassified: false, blocking: false, fx_rate_missing: false, instrument: 'bank', gopay_clearing_id: null }],
     ...overrides,
   }
@@ -59,6 +62,35 @@ beforeEach(() => {
 })
 
 describe('cash journal classification filter', () => {
+  it('uses the opening tab without loading movements, then restores the selected dates and filter', async () => {
+    const { wrapper, router } = await setup('?tab=opening-balances&year=2026&from=2026-03-01&to=2026-04-30&classification=private')
+    expect(api.cashJournal).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-test=opening-date]').text()).toBe('2026-03-01')
+    await wrapper.get('[role=tab]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBeUndefined()
+    expect(api.cashJournal).toHaveBeenLastCalledWith({ from: '2026-03-01', to: '2026-04-30', classification: 'private' })
+    await wrapper.findAll('[role=tab]')[1]!.trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test=opening-date]').trigger('click')
+    await wrapper.get('[role=tab]').trigger('click')
+    await flushPromises()
+    expect(api.cashJournal).toHaveBeenCalledTimes(2)
+  })
+
+  it('explains mid-period opening changes separately from movements and the tax base', async () => {
+    api.cashJournal.mockResolvedValue(report({
+      balance_adjustment: 10000,
+      balance_changes: [{ effective_on: '2026-04-01', instrument: 'bank', account_key: 'bank:7', label: 'SYNTH', currency: 'CZK', previous_czk: 2000, amount_czk: 12000, difference_czk: 10000 }],
+      balances: [{ instrument: 'bank', opening: 2000, movement: 500, balance_adjustment: 10000, closing: 12500 }],
+    }))
+    const { wrapper } = await setup()
+    const summary = wrapper.get('[data-test=balance-changes]').text()
+    for (const amount of ['2026-04-01', 'SYNTH', '2000', '12000', '10000']) expect(summary).toContain(amount)
+    expect(wrapper.get('[data-test=balance-adjustment]').text()).toBe('10000')
+    expect(wrapper.text()).toContain('777')
+  })
+
   it('places the source detail action in the final actions column, separately from the document', async () => {
     const { wrapper } = await setup()
     expect(wrapper.findAll('thead th').at(-1)?.text()).toBe('')
@@ -67,6 +99,19 @@ describe('cash journal classification filter', () => {
     expect(cells.at(-1)?.find('cash-journal-source-link-stub').exists()).toBe(true)
     expect(cells[1]?.text()).toContain('SYNTH-1')
     expect(cells[1]?.find('cash-journal-source-link-stub').exists()).toBe(false)
+  })
+
+  it('shows the taxable part next to the class when it differs from the whole payment (#555)', async () => {
+    const base = report().rows[0]!
+    api.cashJournal.mockResolvedValue(report({ rows: [
+      { ...base, source_id: 2, direction: 'out', income: null, expense: 6085.84, bucket: 'expense_taxable', base: 4868.67, vat: 1217.17 },
+      { ...base, source_id: 3, direction: 'out', income: null, expense: 500, bucket: 'expense_taxable', base: 500, vat: 0 },
+    ] }))
+    const { wrapper } = await setup()
+    const parts = wrapper.findAll('[data-test=cash-journal-taxable-part]')
+    expect(parts).toHaveLength(1)
+    expect(parts[0]!.text()).toContain('tax_evidence.cash_journal.taxable_part')
+    expect(parts[0]!.text()).toContain('4')
   })
 
   it('loads URL classification and dates once, preserving period when its chip is removed', async () => {
@@ -126,6 +171,19 @@ describe('cash journal classification filter', () => {
     expect(wrapper.text()).toContain('tax_evidence.cash_journal.rows_shown{"shown":1,"total":9}')
     await button(wrapper, 'tax_evidence.cash_journal.show_unclassified').trigger('click'); await flushPromises()
     expect(api.cashJournal).toHaveBeenLastCalledWith({ year: 2026, classification: 'nezarazeno' })
+  })
+
+  it('summarises unclassified movements once and groups repeated warnings', async () => {
+    const unclassified = (id: number) => ({ source_type: 'bank', source_id: id, date: '2026-01-02', direction: 'in', amount: 10, blocking: true, message: 'Unclassified movement' })
+    const gopay = (id: number) => ({ source_type: 'gopay', source_id: id, date: '2026-01-03', direction: 'in', amount: 5, blocking: true, message: 'GoPay warning' })
+    api.cashJournal.mockResolvedValue(report({ blocking_unclassified_count: 58, warnings: [...Array.from({ length: 58 }, (_, i) => unclassified(i + 1)), gopay(1), gopay(2)] }))
+    const { wrapper } = await setup()
+    const list = wrapper.get('[data-test="cash-journal-warning-list"]')
+    expect(wrapper.text()).toContain('tax_evidence.cash_journal.unclassified_warning{"n":58}')
+    expect(list.text()).not.toContain('Unclassified movement')
+    expect(list.findAll('li')).toHaveLength(1)
+    expect(list.text()).toContain('GoPay warning')
+    expect(list.text()).toContain('tax_evidence.cash_journal.warning_times{"n":2}')
   })
 
   it('distinguishes an empty filtered result and clears only classification', async () => {
@@ -283,7 +341,7 @@ describe('cash journal movement focus', () => {
     otherPane.dataset.cashJournalSource = 'bank-1'
     document.body.appendChild(otherPane)
     const scroll = vi.fn()
-    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll })
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, writable: true, value: scroll })
     vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList)
     const { wrapper } = await setup('?year=2010&source_type=bank&source_id=1&classification=private&from=2026-01-01&to=2026-01-31')
     expect(api.cashJournal).toHaveBeenLastCalledWith({ year: 2010 })
@@ -329,7 +387,7 @@ describe('cash journal movement focus', () => {
     let finishOld!: (value: CashJournalReport) => void
     api.cashJournal.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
     const scroll = vi.fn()
-    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll })
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, writable: true, value: scroll })
     vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList)
     const { wrapper, router } = await setup('?year=2010&source_type=bank&source_id=8')
     await router.push({ query: { year: '2026', source_type: 'bank', source_id: '1' } })
@@ -345,7 +403,7 @@ describe('cash journal movement focus', () => {
     const row = report().rows[0]!
     api.cashJournal.mockResolvedValue(report({ rows: [row, { ...row, source_id: 2 }] }))
     const scroll = vi.fn()
-    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll })
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, writable: true, value: scroll })
     vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList)
     const { wrapper, router } = await setup('?year=2026&source_type=bank&source_id=1')
     await router.push({ query: { year: '2026', source_type: 'bank', source_id: '2' } })

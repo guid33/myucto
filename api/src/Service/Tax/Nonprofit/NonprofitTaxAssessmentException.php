@@ -4,10 +4,81 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Tax\Nonprofit;
 
+/**
+ * Chyba daňového posouzení. `field` je pole řádku nebo tečková cesta pole v rozhodnutí řádku (např. `facts.receipt.regime`,
+ * `activity_kind_id`), které chybu způsobilo, `sourceId` řádek podkladu, jehož rozhodnutí pravidla odmítla; editor podle nich
+ * ukáže chybu u pole a plocha označí řádek. Obojí je volitelné (chyba bez řádku patří k celému posouzení).
+ */
 final class NonprofitTaxAssessmentException extends \RuntimeException
 {
-    public function __construct(public readonly string $errorCode, string $message, public readonly int $httpStatus = 422)
+    /** Aktuální podklady se zjištěním; stejný text hlásí posouzení J6 i výpočet DPPO 504. */
+    public const MSG_SOURCES_INCOMPLETE = 'Některé účetní řádky nejdou použít pro daňové posouzení: jejich členění je neúplné, chybné nebo nedoložené, nebo je zápis nejednoznačný. Které to jsou a jak je opravit, ukáže Zjištění podkladů v daňovém posouzení období.';
+
+    /** Zjištění v neměnném podkladu konceptu: aktuální podklady už mohou být opravené, koncept se musí obnovit vždy. */
+    public const MSG_DRAFT_SOURCES_INCOMPLETE = 'Podklady zachycené v konceptu obsahují řádky, které nejdou použít pro daňové posouzení: jejich členění je neúplné, chybné nebo nedoložené, nebo je zápis nejednoznačný. Opravte je podle části Zjištění podkladů a koncept obnovte. Pokud už podklady žádná zjištění nemají, stačí koncept obnovit.';
+
+    /** Řádky fondu ve starší cestě posouzení: členění jim nechybí, tato cesta je jen neumí posoudit. */
+    public const MSG_FUND_REQUIRES_PAGED = 'Účetní podklady obsahují řádky fondu (účet 911), které toto posouzení nezná. Posuďte období v daňovém posouzení po řádcích.';
+
+    public function __construct(
+        public readonly string $errorCode,
+        string $message,
+        public readonly int $httpStatus = 422,
+        public readonly ?string $field = null,
+        public readonly ?string $sourceId = null,
+        ?\Throwable $previous = null,
+        public readonly array $context = [],
+    ) {
+        parent::__construct($message, 0, $previous);
+    }
+
+    public static function unlinkedFundingCorrection(string $sourceId): self
     {
-        parent::__construct($message);
+        return new self('nonprofit_tax_review_required',
+            'Vrácení zdroje nebo nákladu musí mít doloženou vazbu na původní řádek financování. Přidejte vratku do fondu s původním řádkem.',
+            sourceId: $sourceId);
+    }
+
+    public static function previewChanged(): self
+    {
+        return new self('nonprofit_tax_preview_changed',
+            'Náhled neodpovídá aktuálním podkladům financování. Vytvořte nový náhled a výsledek znovu zkontrolujte.', 409);
+    }
+
+    /**
+     * Spustí zpracování řádku podkladu a chybě řádku bez řádku doplní řádek (`sourceId`), viz {@see forSource()}.
+     *
+     * @template T
+     * @param callable():T $work
+     * @return T
+     */
+    public static function atSource(mixed $sourceId, callable $work): mixed
+    {
+        try {
+            return $work();
+        } catch (NonprofitTaxAssessmentException $error) {
+            if (!is_string($sourceId) || $sourceId === '') throw $error;
+            throw $error->forSource($sourceId);
+        }
+    }
+
+    /**
+     * Neúplné posouzení nebo chyba pole zjištěná při zpracování zdrojového řádku jako chyba toho řádku. Řádek, který už
+     * chyba nese, i jiné kódy bez pole zůstávají beze změny.
+     */
+    public function forSource(string $sourceId): self
+    {
+        if ($this->sourceId !== null || ($this->field === null && $this->errorCode !== 'nonprofit_tax_facts_incomplete')) return $this;
+        return new self($this->errorCode, $this->getMessage(), $this->httpStatus, $this->field, $sourceId, $this, $this->context);
+    }
+
+    /**
+     * Doplňující pole chybové odpovědi (`source_id`, `field` a kontext chyby, např. `joint` u nonprofit_tax_joint_changed,
+     * {@see J6JointChangeDetails}); u chyby bez řádku, pole a kontextu prázdné.
+     * @return array<string,mixed>
+     */
+    public function details(): array
+    {
+        return array_filter(['source_id' => $this->sourceId, 'field' => $this->field], static fn (?string $value): bool => $value !== null) + $this->context;
     }
 }

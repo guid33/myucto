@@ -11,10 +11,28 @@ use PHPUnit\Framework\TestCase;
 
 final class RoutePermissionMapTest extends TestCase
 {
+    public function testNaceCodebookSupportsEetSettingsWithoutCompanySettings(): void
+    {
+        $map = new RoutePermissionMap();
+        $read = $map->match('GET', '/api/settings/nace-codes');
+
+        self::assertSame('settings.company', $read?->key);
+        self::assertSame(AccessLevel::READ, $read?->minimum);
+        self::assertSame(['eet.settings'], $read?->alternativeKeys);
+        self::assertSame([], $map->match('GET', '/api/settings/supplier')?->alternativeKeys);
+        self::assertSame([], $map->match('PUT', '/api/settings/nace-codes')?->alternativeKeys);
+    }
+
     public function testSpecificActionsPrecedeModuleFallbacks(): void
     {
         $map = new RoutePermissionMap();
         $cases = [
+            ['PUT', '/api/purchase-invoices/cash-intake/settings', 'settings.company.write', AccessLevel::WRITE],
+            ['POST', '/api/purchase-invoices/cash-intake/preview', 'cash.document.write', AccessLevel::WRITE],
+            ['POST', '/api/purchase-invoices/cash-intake/process', 'cash.document.write', AccessLevel::WRITE],
+            ['POST', '/api/stock/items/7/serial-assignments', 'stock.documents.write', AccessLevel::WRITE],
+            ['GET', '/api/settings/client/invoice-defaults', 'settings.invoice_defaults', AccessLevel::WRITE],
+            ['PUT', '/api/settings/client/invoice-defaults', 'settings.invoice_defaults', AccessLevel::WRITE],
             ['POST', '/api/accounting/assets/7/depreciation/revision', 'assets.depreciation', AccessLevel::WRITE],
             ['POST', '/api/accounting/assets/7/depreciation/revision/preview', 'assets.depreciation', AccessLevel::WRITE],
             ['POST', '/api/recurring/7/reschedule', 'recurring', AccessLevel::WRITE],
@@ -24,6 +42,9 @@ final class RoutePermissionMapTest extends TestCase
             ['POST', '/api/invoices/bulk-reissue', 'invoices.clone', AccessLevel::WRITE],
             ['DELETE', '/api/invoices/7', 'invoices.delete', AccessLevel::WRITE],
             ['GET', '/api/invoices/7', 'invoices', AccessLevel::READ],
+            ['GET', '/api/invoices/7/tax-document-advance-candidates', 'invoices', AccessLevel::READ],
+            ['POST', '/api/invoices/7/tax-document-advance', 'invoices', AccessLevel::WRITE],
+            ['DELETE', '/api/invoices/7/tax-document-advance', 'invoices', AccessLevel::WRITE],
             ['GET', '/api/purchase-invoices/payment-orders/history', 'purchase_invoices.payment_orders', AccessLevel::READ],
             ['POST', '/api/purchase-invoices/scan-inbox', 'purchase_invoices.scan', AccessLevel::WRITE],
             ['POST', '/api/purchase-invoices/import-structured', 'purchase_invoices.create', AccessLevel::WRITE],
@@ -32,8 +53,11 @@ final class RoutePermissionMapTest extends TestCase
             ['POST', '/api/purchase-invoice-submissions', 'documents.inbox', AccessLevel::WRITE],
             ['DELETE', '/api/purchase-invoice-submissions/7', 'documents.inbox.delete', AccessLevel::WRITE],
             ['GET', '/api/purchase-invoice-submissions/7/preview', 'documents.inbox', AccessLevel::READ],
+            ['GET', '/api/purchase-invoice-submissions/email-status', 'documents.inbox', AccessLevel::READ],
+            ['POST', '/api/purchase-invoice-submissions/email-oversized/7/dismiss', 'documents.inbox', AccessLevel::WRITE],
             ['POST', '/api/purchase-invoice-submissions/7/extract', 'documents.inbox', AccessLevel::WRITE],
-            ['GET', '/api/portal/purchase-invoice-submissions', 'documents.submit', AccessLevel::READ],
+            ['GET', '/api/portal/purchase-invoice-submissions', 'documents.submit', AccessLevel::WRITE],
+            ['GET', '/api/portal/purchase-invoice-submissions/7/preview', 'documents.submit', AccessLevel::WRITE],
             ['POST', '/api/portal/purchase-invoice-submissions/7/resubmit', 'documents.submit', AccessLevel::WRITE],
             ['GET', '/api/portal/document-requests', 'documents.submit', AccessLevel::READ],
             ['POST', '/api/portal/document-requests/7/upload', 'documents.submit', AccessLevel::WRITE],
@@ -121,6 +145,8 @@ final class RoutePermissionMapTest extends TestCase
             ['POST', '/api/accounting/setup-assistant/analysis', 'accounting.templates', AccessLevel::WRITE],
             ['PUT', '/api/accounting/setup-assistant/runs/7/proposals/9', 'accounting.templates', AccessLevel::WRITE],
             ['POST', '/api/accounting/setup-assistant/runs/7/approve', 'accounting.templates', AccessLevel::WRITE],
+            ['POST', '/api/accounting/setup-assistant/runs/7/approval-preview', 'accounting.templates', AccessLevel::WRITE],
+            ['POST', '/api/accounting/setup-assistant/runs/7/reject', 'accounting.templates', AccessLevel::WRITE],
             ['POST', '/api/accounting/setup-assistant/bundles/7/reclassification', 'accounting.journal.post', AccessLevel::WRITE],
             ['POST', '/api/accounting/setup-assistant/jobs/7/cancel', 'accounting', AccessLevel::READ],
             ['POST', '/api/accounting/setup-assistant/jobs/7/rollback', 'accounting.journal.post', AccessLevel::WRITE],
@@ -155,6 +181,8 @@ final class RoutePermissionMapTest extends TestCase
             ['GET', '/api/settings/client/branding', 'settings.branding', AccessLevel::WRITE],
             ['PUT', '/api/settings/client/branding', 'settings.branding', AccessLevel::WRITE],
             ['POST', '/api/settings/client/branding/profiles/7/logo', 'settings.branding', AccessLevel::WRITE],
+            ['DELETE', '/api/settings/client/branding/profiles/default', 'settings.branding', AccessLevel::WRITE],
+            ['DELETE', '/api/settings/branding-profiles/default', 'settings.branding', AccessLevel::WRITE],
             ['GET', '/api/settings/client/payment-qr', 'settings.payment_qr', AccessLevel::WRITE],
             ['PUT', '/api/settings/client/payment-qr', 'settings.payment_qr', AccessLevel::WRITE],
             ['PUT', '/api/settings/supplier', 'settings.company.write', AccessLevel::WRITE],
@@ -163,6 +191,7 @@ final class RoutePermissionMapTest extends TestCase
             ['GET', '/api/price-list-items', 'price_list', AccessLevel::READ],
             ['GET', '/api/price-list-items/7/resolve', 'price_list', AccessLevel::READ],
             ['GET', '/api/bank-statements/7/match-suggestions', 'bank', AccessLevel::READ],
+            ['GET', '/api/bank-match-suggestions', 'bank', AccessLevel::READ],
             ['POST', '/api/bank-match-suggestions/7/accept', 'bank.match', AccessLevel::WRITE],
             ['POST', '/api/bank-match-suggestions/7/reject', 'bank.match', AccessLevel::WRITE],
             ['GET', '/api/payroll/capabilities', 'payroll', AccessLevel::READ],
@@ -250,9 +279,16 @@ final class RoutePermissionMapTest extends TestCase
             ['PUT', '/api/payroll/settings/institution-accounts/42', 'payroll.settings', AccessLevel::WRITE],
             ['GET', '/api/payroll/time/month', 'payroll', AccessLevel::READ],
             ['PUT', '/api/payroll/time/calendars/42', 'payroll.time.write', AccessLevel::WRITE],
+            ['GET', '/api/payroll/time/calendars/42/draft', 'payroll.time.write', AccessLevel::WRITE],
+            ['POST', '/api/payroll/time/absences/batch-approval/preview', 'payroll.time.write', AccessLevel::WRITE],
+            ['POST', '/api/payroll/time/absences/batch-approval', 'payroll.time.write', AccessLevel::WRITE],
+            ['POST', '/api/payroll/time/absences/sickness-window-carried/batch', 'payroll.time.write', AccessLevel::WRITE],
+            ['GET', '/api/payroll/imports/attendance/batches/42/report.xlsx', 'payroll.inputs.write', AccessLevel::WRITE],
+            ['GET', '/api/payroll/runs/42/component-summary', 'payroll', AccessLevel::READ],
             ['POST', '/api/payroll/time/shifts', 'payroll.time.write', AccessLevel::WRITE],
             ['POST', '/api/payroll/time/entries', 'payroll.time.write', AccessLevel::WRITE],
             ['POST', '/api/payroll/time/entries/batch', 'payroll.time.write', AccessLevel::WRITE],
+            ['GET', '/api/payroll/time/imports/template', 'payroll', AccessLevel::READ],
             ['POST', '/api/payroll/time/imports/preview', 'payroll.time.write', AccessLevel::WRITE],
             ['POST', '/api/payroll/time/imports', 'payroll.time.write', AccessLevel::WRITE],
             ['POST', '/api/payroll/time/months/2026-05/approve', 'payroll.approve', AccessLevel::WRITE],
@@ -467,6 +503,7 @@ final class RoutePermissionMapTest extends TestCase
         self::assertSame(RoutePermissionMap::ADMIN_PLUS, $map->match('GET', '/api/suppliers/carry-over')?->kind);
         self::assertSame(RoutePermissionMap::SUPERADMIN, $map->match('PUT', '/api/suppliers/7')?->kind);
         self::assertSame(RoutePermissionMap::SUPERADMIN, $map->match('DELETE', '/api/suppliers/7')?->kind);
+        self::assertSame(RoutePermissionMap::SUPERADMIN, $map->match('GET', '/api/suppliers/7/delete-preview')?->kind);
     }
 
     /** Metoda mimo pravidlo nesmí propadnout na permission větev (GET nespouští import). */

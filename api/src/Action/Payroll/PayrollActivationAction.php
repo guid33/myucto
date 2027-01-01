@@ -131,10 +131,10 @@ final class PayrollActivationAction
 
         $supplierId = $this->currentSupplierId($request);
         try {
-            $state = $this->state->setActivation(
+            $state = $this->migrationSetup->saveActivation(
                 $supplierId,
                 $enabled,
-                $startPeriod === null ? null : $startPeriod . '-01',
+                $startPeriod,
                 (int) $version,
                 $this->userId($request),
             );
@@ -144,6 +144,8 @@ final class PayrollActivationAction
             ]);
         } catch (PayrollStateLockedException $e) {
             return Json::error($response, 'payroll_state_locked', $e->getMessage(), 409);
+        } catch (\DomainException $e) {
+            return Json::error($response, 'payroll_start_change_blocked', $e->getMessage(), 409);
         }
 
         $this->logger->log(

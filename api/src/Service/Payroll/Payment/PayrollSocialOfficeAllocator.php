@@ -90,10 +90,11 @@ final class PayrollSocialOfficeAllocator
      *   employee_discount_person_count:int,
      *   employee_minor:int,
      *   employer_minor:int,
-     *   amount_minor:int
+     *   amount_minor:int,
+     *   employee_contributions?:array<int,int>
      * }>
      */
-    public function allocate(array $input, array $people, array $root): array
+    public function allocate(array $input, array $people, array $root, bool $byEmployee = false): array
     {
         $employeeTotal = $this->nonNegativeInt(
             $root['employee_contribution_minor_units'] ?? null,
@@ -122,7 +123,7 @@ final class PayrollSocialOfficeAllocator
         $officeByEmployment = $this->officeByEmployment($input);
         if ($officeByEmployment === []) {
             throw new \DomainException(
-                'Zmrazený vstup neobsahuje žádný pracovní vztah s účtárnou.',
+                'Uložený vstup neobsahuje žádný pracovní vztah s účtárnou.',
             );
         }
         $offices = array_values(array_unique(array_values($officeByEmployment)));
@@ -141,6 +142,7 @@ final class PayrollSocialOfficeAllocator
         foreach (array_keys($categories) as $category) {
             $categoryWeights[$category] = $zeroByOffice;
         }
+        $contributions = [];
         $seenEmployments = [];
         foreach ($people as $person) {
             $personWeights = $zeroByOffice;
@@ -158,7 +160,7 @@ final class PayrollSocialOfficeAllocator
                 $officeId = $officeByEmployment[$employmentId] ?? null;
                 if ($officeId === null) {
                     throw new \DomainException(
-                        "Vztah employment:{$employmentId} sociálního výsledku není ve zmrazeném vstupu.",
+                        "Vztah employment:{$employmentId} sociálního výsledku není v uloženém vstupu.",
                     );
                 }
                 $base = $relationship['capped_assessment_base_minor_units'];
@@ -258,6 +260,7 @@ final class PayrollSocialOfficeAllocator
                     $share,
                 );
             }
+            $discountShares = [];
             if ($personDiscount > 0) {
                 $discountShares = $exact
                     ? $relationshipDiscount
@@ -283,6 +286,14 @@ final class PayrollSocialOfficeAllocator
                             $employeeDiscountBaseByOffice[$officeId],
                             $personWeights[$officeId],
                         );
+                    }
+                }
+            }
+            if ($byEmployee) {
+                foreach ($beforeShares as $officeId => $share) {
+                    $minor = $share - ($discountShares[$officeId] ?? 0);
+                    if ($minor !== 0) {
+                        $contributions[$officeId][$person['employee_id']] = $minor;
                     }
                 }
             }
@@ -366,6 +377,7 @@ final class PayrollSocialOfficeAllocator
                     $employeeDiscountBaseByOffice[$officeId],
                 'employee_discount_person_count' =>
                     $employeeDiscountCountByOffice[$officeId],
+                ...($byEmployee ? ['employee_contributions' => $contributions[$officeId] ?? []] : []),
                 'employee_minor' => $employee,
                 'employer_minor' => $employer,
                 'amount_minor' => $this->add($employee, $employer),
@@ -449,30 +461,30 @@ final class PayrollSocialOfficeAllocator
     private function officeByEmployment(array $input): array
     {
         $map = [];
-        foreach ($this->rows($input['people'] ?? null, 'osoby zmrazeného vstupu') as $person) {
+        foreach ($this->rows($input['people'] ?? null, 'osoby uloženého vstupu') as $person) {
             foreach ($this->rows(
                 $person['employments'] ?? null,
-                'vztahy zmrazeného vstupu',
+                'vztahy uloženého vstupu',
             ) as $relationship) {
                 $employment = $this->object(
                     $relationship['employment'] ?? null,
-                    'vztah zmrazeného vstupu',
+                    'vztah uloženého vstupu',
                 );
                 $employmentId = $this->positiveInt(
                     $employment['id'] ?? null,
-                    'identifikátor vztahu zmrazeného vstupu',
+                    'identifikátor vztahu uloženého vstupu',
                 );
                 $officeId = $employment['office_id'] ?? null;
                 if ($officeId === null) {
                     throw new \DomainException(
                         "Pracovní vztah employment:{$employmentId} nemá mzdovou účtárnu."
-                        . ' Bez ní nelze vykázat odvod sociálního pojistného —'
+                        . ' Bez ní nelze vykázat odvod sociálního pojistného;'
                         . ' doplňte účtárnu u vztahu a přepočítejte mzdový běh.',
                     );
                 }
                 if (isset($map[$employmentId])) {
                     throw new \DomainException(
-                        "Zmrazený vstup obsahuje vztah employment:{$employmentId} vícekrát.",
+                        "Uložený vstup obsahuje vztah employment:{$employmentId} vícekrát.",
                     );
                 }
                 $map[$employmentId] = $this->positiveInt(

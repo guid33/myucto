@@ -1,6 +1,10 @@
 import { requestSupplierId } from '@/workspace/supplierContext'
+import { invalidateSharedAccounts } from './accountsShared'
 import { api } from './client'
+import { POSTING_PERIOD_ERROR_KEYS } from './errors'
+import { journalListFilterParams } from './listQueries'
 import type { AutomationProvenance } from './automation'
+import type { DocumentListFilterParams, DocumentListInsights } from './documentList'
 import type { DimensionRuleWarning, DimensionSplits } from './dimensions'
 
 /**
@@ -14,6 +18,24 @@ import type { DimensionRuleWarning, DimensionSplits } from './dimensions'
 export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense' | 'offbalance' | 'closing'
 export type NormalSide = 'debit' | 'credit'
 
+export type AccountRoleVerdict = 'consistent' | 'conflict' | 'unknown'
+
+/** Role účtu firmy a účet, na který ukazuje ({@see AccountRolesAction}). */
+export interface AccountRoleState {
+  key: string
+  kind: 'setting' | 'rule' | 'payroll'
+  default_code: string
+  editable: boolean
+  accounts: {
+    account_code: string
+    account_name: string
+    origin: 'setting' | 'firm_rule' | 'seeded_rule' | 'global_rule' | 'constant' | 'payroll_setting' | 'payroll_default'
+    own: boolean
+    rule_key: string | null
+    verdict: AccountRoleVerdict
+  }[]
+}
+
 export interface ChartAccount {
   id: number
   supplier_id: number
@@ -24,6 +46,8 @@ export interface ChartAccount {
   is_synthetic: boolean
   parent_id: number | null
   is_active: boolean
+  /** Daňová uznatelnost nákladového účtu (seznam osnovy a detail účtu). */
+  tax_deductibility?: 'deductible' | 'non_deductible'
   created_at: string
   /** Přítomné jen ve stromové variantě (?tree=1). */
   children?: ChartAccount[]
@@ -33,11 +57,26 @@ export interface CreateAccountPayload {
   parent_id: number
   account_code: string
   name: string
+  /** Jen nákladový účet; bez hodnoty analytika zdědí příznak syntetiky. */
+  tax_deductibility?: 'deductible' | 'non_deductible'
+}
+
+/** Vlastní syntetika: v rámci 500 se do výkazů zařadí jako `statement_like`. */
+export interface CreateSyntheticPayload {
+  account_code: string
+  name: string
+  account_type: AccountType
+  normal_side?: NormalSide | null
+  tax_deductibility?: 'deductible' | 'non_deductible'
+  statement_like?: string
 }
 
 export interface UpdateAccountPayload {
   name?: string
   is_active?: boolean
+  tax_deductibility?: 'deductible' | 'non_deductible'
+  /** Od kdy příznak platí; bez data od začátku otevřeného účetního období. */
+  effective_from?: string
 }
 
 /** PS / obraty / KS účtu za zvolený rozsah (kladné = MD). */
@@ -95,6 +134,16 @@ export interface AccountingPeriod {
   created_at: string
 }
 
+export type PeriodYearChangePayload =
+  | { kind: 'year_change'; ends_on: string; row_version: number }
+  | { kind: 'liquidation'; entered_on: string; row_version: number }
+
+export interface PeriodYearChangeResult {
+  period: AccountingPeriod
+  next: AccountingPeriod | null
+  moved_entries: number
+}
+
 export interface CreatePeriodPayload {
   fiscal_year: number
   starts_on: string
@@ -117,6 +166,10 @@ export interface JournalLine {
   amount_foreign: number | null
   cost_center: string | null
   line_no: number
+  /** Číslo dvojice v zápisu (jednoduchý zápis); null = složený zápis. */
+  pair_no?: number | null
+  /** Text řádku / dvojice (jednoduchý zápis). */
+  line_text?: string | null
   /** Dimenze řádku (Firma → Dimenze): typ → hodnota; chodí v detailu zápisu. */
   dimensions?: Record<number, number>
   /** Rozpad řádku mezi víc hodnot typu: typ → [{value_id, share}]; chodí v detailu zápisu. */
@@ -124,6 +177,16 @@ export interface JournalLine {
   /** Obohaceno v detailu (GET /journal/{id}). */
   account_code?: string | null
   account_name?: string | null
+}
+
+/** Části uloženého popisu zápisu (JournalDescriptionBuilder::parts). */
+export interface JournalDescriptionParts {
+  /** Druh dokladu, který jinde vidět není (Dobropis FV, Účtenka). */
+  kind: string | null
+  partner: string | null
+  vs: string | null
+  /** Věcný text bez hlavičky dokladu, protistrany a VS. */
+  text: string | null
 }
 
 export interface JournalEntry {
@@ -179,11 +242,32 @@ export interface JournalEntry {
    */
   source_settlement_doc_type?: 'invoice' | 'purchase_invoice' | null
   source_settlement_doc_id?: number | null
+  /** Číslo prvotního dokladu pro štítek zdroje (faktura, přijatá faktura, pokladní doklad, ostatní položka). */
+  source_ref?: string | null
+  /** Údaje prvotního dokladu pro volitelné sloupce deníku, jen v listu. */
+  partner_name?: string | null
+  partner_ic?: string | null
+  variable_symbol?: string | null
+  vendor_document_no?: string | null
+  /** Číslo dokladu, ke kterému zápis vede (spárovaná úhrada, GoPay); pojistka prázdného popisu. */
+  linked_document_no?: string | null
+  tax_date?: string | null
+  received_date?: string | null
+  due_date?: string | null
+  paid_date?: string | null
+  counterparty_account?: string | null
+  /** Rozklad popisu na části, které deník ukazuje i samostatnými sloupci (jen v listu). */
+  description_parts?: JournalDescriptionParts
   /**
    * Obohaceno v listu — zápis má protějšek v grafu doklad ↔ úhrada (banka/pokladna/
    * zápočet). Podklad pro odznak ve sloupci Zdroj; obsah panelu dodá /journal/{id}/related.
    */
   has_related?: boolean
+  /**
+   * Posouzení zápisu bez dvojic, jen u firem s jednoduchou formou: `composite_mn` = nejde
+   * rozdělit (M : N, k ruční úpravě), `ineligible` = převod ho fyzicky nedělí; null = dvojice má.
+   */
+  pair_status?: 'composite_mn' | 'ineligible' | null
   /** Interní doklad, jehož zaúčtováním (posting) nebo stornem (reversal) zápis je (migrace 2193). */
   internal_document?: { id: number; document_no: string | null; status: 'draft' | 'posted' | 'reversed'; role: 'posting' | 'reversal' } | null
   automation?: AutomationProvenance | null
@@ -202,34 +286,51 @@ export interface JournalEntry {
 /** Doklad, ke kterému se hledá zaúčtování — segment URL /journal/for-document/{source}/{id}. */
 export type JournalDocumentSource = 'invoices' | 'purchase-invoices'
 
+/** Doklad, ke kterému jde vytisknout stranu „Účetní doklad" (předkontace s dimenzemi). */
+export type AccountingDocumentSource = 'purchase-invoices' | 'internal-documents' | 'cash-documents' | 'other-items'
+
+/**
+ * Doklad se sekcí Zaúčtování. Ostatní položka zápis v deníku má, přeúčtuje se ale vlastním
+ * dialogem položky (saldokonto, rozpad), takže do {@link JournalPostingSource} nepatří.
+ */
+export type JournalSectionSource = JournalDocumentSource | 'other-items'
+
 /**
  * Doklad, jehož ZÁPIS se přeúčtovává nebo u kterého se ptáme na původ kontace.
  * Širší než {@link JournalDocumentSource}: bankovní pohyb vlastní sekci Zaúčtování
  * nemá (kontace visí na řádku výpisu), ale zápis v deníku má a opravit se dá taky.
  */
 export type JournalPostingSource = JournalDocumentSource | 'bank-transactions'
+export type JournalInPlaceSource = 'internal-documents' | 'cash-documents'
+export type JournalRepostSource = JournalPostingSource | JournalInPlaceSource
 
 /**
  * Vztah zápisu k dokladu v sekci Zaúčtování. Záloha (zálohová PF, proforma) vlastní
  * zápis nemá, její zaúčtování tvoří úhrada (314/221, 221/324) a zúčtování v konečné
  * faktuře. Takové zápisy se jen ukazují, přeúčtovávají se u svého dokladu.
  */
-export type JournalEntryRelation = 'own' | 'advance_payment' | 'advance_final'
+export type JournalEntryRelation = 'own' | 'advance_payment' | 'advance_final' | 'other_item'
 
 /** Zápis i s řádky, jak ho vrací /journal/for-document/{source}/{id}. */
 export interface JournalEntryWithLines extends JournalEntry {
   lines: JournalLine[]
   relation?: JournalEntryRelation
+  /** U vztahu `other_item`: ostatní pohledávka, jejíž zápis fakturu účtuje. */
+  other_item_id?: number
+  other_item_document_no?: string | null
 }
 
 /** Jeden navržený řádek kontace — MD/DAL s názvem účtu, ať uživatel nepotvrzuje holá čísla. */
 export interface PostingPreviewLine {
   account_code: string
+  /** Číslo dvojice, když firma k datu účtuje jednoduchým zápisem. */
+  pair_no?: number | null
   account_name: string | null
   side: 'debit' | 'credit'
   is_red_storno?: boolean
   amount: number
   cost_center?: string | null
+  line_text?: string | null
 }
 
 /**
@@ -242,8 +343,15 @@ export interface PostingPreview {
   source_type: 'invoice' | 'purchase_invoice'
   doc_id: number
   entry_date: string
+  entry_form?: EntryForm
+  document_date: string
   lines: PostingPreviewLine[]
+  editable_lines?: PostingPreviewLine[]
   balanced: boolean
+  /** Syntetiky, pod kterými má osnova víc analytik — zápis na ně je podezřelý (varování). */
+  synthetic_with_analytics?: string[]
+  /** Zápis ke dni přijetí v jiném měsíci, než do kterého doklad patří v DPH (jen upozornění). */
+  vat_period_mismatch?: { entry_date: string; vat_date: string } | null
   /** Účet z AI klasifikace, pokud ji doklad má — návrh z ní vychází. */
   ai_override: string | null
   /** Účtotvorná dimenze: kam zaúčtování přesune výsledkové syntetiky návrhu. */
@@ -262,8 +370,71 @@ export interface PostingPreview {
   rule_basis: { vendor_client_id: number; vendor_name: string; expense_kind: string } | null
 }
 
-export interface JournalEntryDetail extends JournalEntry {
+/**
+ * Náhled zápisu v editoru faktury z neuloženého stavu. Server doklad uloží akcí Uložit
+ * v transakci, která se odvolá, takže návrh je tentýž, jaký pak vznikne zaúčtováním.
+ */
+export interface DraftPostingPreview {
+  source_type: 'invoice' | 'purchase_invoice'
+  doc_id: number | null
+  entry_date: string | null
+  lines: PostingPreviewLine[]
+  balanced: boolean
+  /** Id živého zápisu, když je doklad už zaúčtovaný (pak se nesimuluje a `lines` je prázdné). */
+  already_posted: number | null
+  item_defaults?: Array<{ order_index: number, account_code: string }>
+  /** Syntetiky, pod kterými má osnova víc analytik — zápis na ně je podezřelý (varování). */
+  synthetic_with_analytics?: string[]
+  /** Zápis ke dni přijetí v jiném měsíci, než do kterého doklad patří v DPH (jen upozornění). */
+  vat_period_mismatch?: { entry_date: string; vat_date: string } | null
+}
+
+/**
+ * Stav řádku v opisu účtu, hlavní knize a otevřených položkách (firma s jednoduchým zápisem):
+ * `paired` = řádek nese `pair_no`, `derived` = starší zápis 1 : N rozložený za běhu,
+ * `composite_mn` = M : N, protiúčty zůstávají v původním tvaru.
+ */
+export type JournalLineStatus = 'paired' | 'derived' | 'composite_mn'
+
+/** Posouzení zápisu bez fyzických dvojic v detailu: `composite_mn` = M : N k ruční úpravě, `ineligible` = převod nepřipadá v úvahu. */
+export type JournalPairAssessment = 'composite_mn' | 'ineligible'
+
+/** Posouzení zápisu bez dvojic z tabulky `journal_entry_pair_status` (detail zápisu). */
+export interface JournalPairAssessmentInfo {
+  status: JournalPairAssessment
+  reason: string | null
+}
+
+/** Stav zápisu v exportu deníku (`layout: "pairs"`). */
+export type JournalExportPairStatus = JournalLineStatus
+
+/** Forma účetního zápisu firmy: složený (dosavadní) nebo jednoduchý (po dvojicích). */
+export type EntryForm = 'composite' | 'single'
+
+/** Dvojice jednoduchého zápisu: účet MD proti účtu Dal se stejnou částkou. */
+export interface JournalEntryPair {
+  pair_no: number
+  debit_line_id: number
+  credit_line_id: number
+  debit_account_code: string
+  credit_account_code: string
+  debit_account_name?: string | null
+  credit_account_name?: string | null
+  amount: number
+  is_red_storno?: boolean
+  line_text?: string | null
+  /** Zápis, který dvojici stornoval (storno dvojice nebo přeúčtování). */
+  reversed_by_entry_id?: number | null
+}
+
+export interface JournalEntryDetail extends Omit<JournalEntry, 'pair_status'> {
   lines: JournalLine[]
+  /** Forma zápisu k datu zápisu; backend ji v detailu dnes nevrací (forma firmy je v GET /accounting/entry-form). */
+  entry_form?: EntryForm
+  /** Dvojice zápisu; u zápisu bez dvojic klíč chybí. */
+  pairs?: JournalEntryPair[]
+  /** Posouzení zápisu bez fyzických dvojic; klíč chybí u zápisu s dvojicemi i u složeného zápisu bez posouzení. */
+  pair_status?: JournalPairAssessmentInfo
   /** Měkké vazby na doklady (migrace 1514); chodí s detailem zápisu. */
   links?: JournalDocumentLink[]
   /** Varování pravidel dimenzí (vynucení „varovat") po zaúčtování. */
@@ -287,6 +458,7 @@ export interface JournalDocumentLink {
   created_by: number | null
   created_by_name: string | null
   created_at: string
+  fx_revaluation?: boolean
   /** Popis navázaného dokladu; null = doklad byl mezitím smazán. */
   document?: JournalRelatedItem | null
 }
@@ -407,7 +579,7 @@ export interface SourceAction {
  */
 export interface JournalRelatedItem {
   relation: 'payment' | 'document' | 'linked_document' | 'linked_entry'
-  source_type: 'invoice' | 'purchase_invoice' | 'bank' | 'cash' | 'settlement' | 'journal_entry'
+  source_type: 'invoice' | 'purchase_invoice' | 'bank' | 'cash' | 'settlement' | 'gopay' | 'other_item' | 'journal_entry'
   source_id: number
   /** Právo, které FE ověří přes auth.canRead() než vykreslí proklik na doklad. */
   permission: string
@@ -466,6 +638,7 @@ export interface JournalListResponse {
   total: number
   page: number
   per_page: number
+  insights?: DocumentListInsights
 }
 
 // ── Historie zápisu — SYSTEM VERSIONING timeline (audit 2026-07) ───────────
@@ -477,6 +650,7 @@ export interface JournalHistoryLine {
   amount: number
   cost_center: string | null
   line_no: number
+  pair_no?: number
 }
 
 export interface JournalHistoryHeader {
@@ -539,7 +713,7 @@ export interface JournalHistoryResponse {
   activity: JournalHistoryActivityEntry[]
 }
 
-export interface JournalFilters {
+export interface JournalFilters extends DocumentListFilterParams {
   include_vat_breakdown?: boolean
   include_posting_accounts?: boolean
   include_dimensions?: boolean
@@ -567,8 +741,13 @@ export interface JournalFilters {
   amount_to?: number
   /** Jen zápisy s nálezem noční kontroly integrity deníku (JournalIntegrityService). */
   integrity?: 'amount_mismatch'
-  /** Hodnota dimenze; zápis projde, nese-li ji (nebo podřízenou) aspoň jeden řádek. */
-  dimension_value_id?: number
+  /** Jen zápisy označené k ruční úpravě (M : N, které nejde rozdělit na dvojice). */
+  pair_status?: 'composite_mn'
+  /**
+   * Hodnoty dimenzí oddělené čárkou; zápis projde, nese-li je (nebo podřízené) aspoň jeden
+   * jeho řádek. Různé typy musí platit na témže řádku, u stejného typu stačí kterákoli.
+   */
+  dimension_value_id?: number | string
   /** false = jen hodnota sama, bez podřízených (výchozí je celá větev). */
   dimension_descendants?: boolean
   page?: number
@@ -585,14 +764,31 @@ export interface ManualLinePayload {
   dimensions?: Record<number, number>
   /** Rozpad řádku mezi víc hodnot typu: typ → [{value_id, share}], součet 100 %. */
   dimension_splits?: DimensionSplits
+  /** Číslo dvojice (jednoduchý zápis). */
+  pair_no?: number
+  line_text?: string
 }
+
+/** Dvojice ručního zápisu: účet MD, účet Dal, kladná částka, text. */
+export interface ManualPairPayload {
+  debit_account_code: string
+  credit_account_code: string
+  amount: number
+  is_red_storno?: boolean
+  line_text?: string
+  cost_center?: string
+  dimensions?: Record<number, number>
+  dimension_splits?: DimensionSplits
+}
+
+export type EditedPostingLine = Pick<ManualLinePayload, 'account_code' | 'side' | 'amount' | 'is_red_storno' | 'pair_no' | 'cost_center' | 'line_text'>
 
 /** Tělo zaúčtování dokladu. `lines` = kontace upravená v popupu; bez nich staví server. */
 export interface PostDocumentPayload {
   entry_date?: string
   description?: string
   document_no?: string
-  lines?: { account_code: string; side: JournalSide; amount: number; is_red_storno?: boolean }[]
+  lines?: EditedPostingLine[]
 }
 
 /** Odpověď „Zeptat se AI na kontaci". Vrací JEN nákladový účet — protistrana je daná. */
@@ -601,20 +797,138 @@ export interface PurchaseAiSuggestion {
   debit_account_code: string
   reasoning: string
   confidence: number
+  /** Jistota modelu nebo KNN 0..1 (uložená `confidence` je škálovaná do 0,40). */
+  raw_confidence?: number | null
+  confidence_band?: 'suggest' | 'review' | null
+  source?: 'knn' | 'llm'
 }
+
+/** Automatický návrh pro editor konceptu: buď návrh, nebo důvod, proč nevznikl. */
+export type PurchaseAutoSuggestion =
+  | (PurchaseAiSuggestion & { reason?: undefined })
+  | { suggestion_id: null; reason: string }
 
 export interface ManualEntryPayload {
   entry_date: string
   description?: string
   document_no?: string
-  lines: ManualLinePayload[]
+  /** Složený zápis: řádky. Jednoduchý zápis posílá `pairs`. */
+  lines?: ManualLinePayload[]
+  /** Jednoduchý zápis: dvojice. */
+  pairs?: ManualPairPayload[]
   /** Doklady, se kterými zápis souvisí. Neplatná vazba zápis vůbec nezaloží. */
   links?: JournalLinkPayload[]
+}
+
+// ── Forma účetního zápisu a převod na dvojice (bod 6) ─────────────────────
+export interface EntryFormHistoryRow {
+  valid_from: string
+  entry_form: EntryForm
+  created_by: number | null
+  created_at: string
+  note: string | null
+}
+
+export interface EntryFormState {
+  /** Forma k dnešnímu dni. */
+  entry_form: EntryForm
+  history: EntryFormHistoryRow[]
+}
+
+export interface ScheduleEntryFormPayload {
+  valid_from: string
+  entry_form: EntryForm
+  conversion_preview_id?: number
+  note?: string
+}
+
+export type PairConversionStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+
+/** Počty klasifikace zápisů v běhu převodu (náhled nanečisto i provedení). */
+export interface PairConversionCounts {
+  /** Zápisy v rozsahu běhu a kolik jich běh zpracoval. */
+  total?: number
+  processed?: number
+  /** Už po dvojicích (nic se nemění). */
+  paired?: number
+  /** Rozdělí se na dvojice automaticky (1 : N). */
+  auto?: number
+  /** Zůstanou složené M : N (k ruční úpravě). */
+  composite_mn?: number
+  /** Beze změny (uzavřené období, vazby, mzdy). */
+  ineligible?: number
+  /** Důvod -> počet zápisů M : N / nezpůsobilých zápisů. */
+  composite_mn_reasons?: Record<string, number>
+  ineligible_reasons?: Record<string, number>
+  /** Zdrojový typ -> klasifikace -> počet. */
+  by_source_type?: Record<string, Partial<Record<'paired' | 'auto' | 'composite_mn' | 'ineligible', number>>>
+  /** Jen provedení: převedené, přeskočené (složená forma) a neúspěšné zápisy. */
+  converted?: number
+  skipped_composite_form?: number
+  failed?: number
+}
+
+export interface PairConversionSampleItem {
+  entry_id: number
+  entry_date?: string
+  document_no?: string | null
+  source_type?: string
+  source_id?: number | null
+  status: 'composite_mn' | 'ineligible'
+  reason?: string | null
+}
+
+export interface PairConversionRun {
+  id: number
+  mode: 'preview' | 'apply'
+  status: PairConversionStatus
+  date_from: string | null
+  date_to: string | null
+  counts: PairConversionCounts | null
+  sample: PairConversionSampleItem[] | null
+  error: string | null
+  created_by: number | null
+  created_at: string
+  finished_at: string | null
+}
+
+export interface PairConversionRange {
+  date_from?: string
+  date_to?: string
+}
+
+export interface ReversePairsPayload {
+  pair_nos: number[]
+  entry_date?: string
+  description?: string
+}
+
+export interface RepostPairPayload {
+  debit_account_code: string
+  credit_account_code: string
+  line_text?: string
+  entry_date?: string
+  description?: string
+}
+
+/**
+ * Jak se dvojice přeúčtovala: na místě, daňově neutrálně v zamčeném datu, nebo opravným zápisem.
+ * `entry` je přeúčtovaný zápis (`in_place`, `tax_neutral`) nebo nový opravný zápis (`correction_entry`),
+ * `pair_no` je číslo dvojice v něm (u opravného zápisu vždy 2, dvojice 1 je zrcadlo původní).
+ */
+export interface RepostPairResult {
+  mode: 'in_place' | 'tax_neutral' | 'correction_entry'
+  pair_no: number
+  /** Zápis tak, jak ho vrací `JournalEntryRepository::find` (hlavička a řádky, bez `pairs`). */
+  entry: JournalEntry & { lines?: JournalLine[] }
 }
 
 // ── Šablony ručních zápisů (Fáze F, mzdový můstek, audit 2026-07) ──────────
 export interface JournalTemplateLine {
   line_no: number
+  /** Číslo dvojice (šablona po dvojicích); null = řádková šablona. */
+  pair_no?: number | null
+  line_text?: string | null
   label: string | null
   account_code: string
   side: JournalSide
@@ -644,6 +958,8 @@ export interface JournalTemplateDetail {
 }
 
 export interface JournalTemplateLinePayload {
+  pair_no?: number | null
+  line_text?: string | null
   account_code: string
   side: JournalSide
   amount?: number | null
@@ -698,6 +1014,10 @@ export interface PostingRule {
   credit_account_code: string | null
   priority: number
   is_active: boolean
+  /** Hodí se na řádek přijaté faktury (určuje server z předkontace). */
+  line_purchase?: boolean
+  /** Hodí se na řádek vydané faktury. */
+  line_sale?: boolean
 }
 
 /** GET /posting-rules vrací objekt keyed rule_key → pravidlo (prázdné → {}). */
@@ -923,14 +1243,22 @@ export interface LedgerReportParams {
   client?: string
   /** Hledání dle textu položky faktury (vydané i přijaté) — jen General ledger. */
   item?: string
+  /** Rozsah účtů (prefixový včetně krajů, např. 5 až 5 = třída 5) — jen General ledger. */
+  account_from?: string
+  account_to?: string
   /**
    * Stav PO uzavření knih. Výchozí (nezadáno) je stav PŘED uzavřením — po uzavření
    * jsou rozvahové účty převedené na 702 a konečné stavy vycházejí nulové, takže
    * účetní by k rozvahovému dni neviděla žádné zůstatky.
    */
   after_closing?: 0 | 1
-  /** Filtr na hodnotu dimenze (Firma → Dimenze); bere jen řádky deníku s touto hodnotou. */
-  dimension_value_id?: number
+  /** Skrýt účty s nulovým obratem i zůstatkem (pohyby se v období vyrušily) — jen General ledger. */
+  hide_zero?: 1
+  /**
+   * Filtr na hodnoty dimenzí (Firma → Dimenze), víc hodnot oddělených čárkou; bere jen řádky
+   * deníku, které nesou všechny vybrané typy (u stejného typu kteroukoli z hodnot).
+   */
+  dimension_value_id?: number | string
   /** 0 = jen hodnota sama, bez podřízených (výchozí je celá větev). */
   dimension_descendants?: 0 | 1
 }
@@ -973,6 +1301,9 @@ export interface GeneralLedgerReport {
   vendor?: string | null
   client?: string | null
   item?: string | null
+  /** Použitý rozsah účtů (prázdný = bez omezení). */
+  account_from?: string
+  account_to?: string
   draft_count: number
   months: string[]
   accounts: GeneralLedgerAccount[]
@@ -1045,13 +1376,65 @@ export interface BalanceInventoryRow {
   item_note?: string | null
   /** EP-6: účet je vyřešený (potvrzen nebo diff=0) — nevyřešené blokují uzavření knih. */
   resolved?: boolean
-  /** Skutečný stav odvozen z účetního u uzavřeného období (uzávěrka už zůstatky ověřila). */
-  back_filled?: boolean
+  /** Syntetika, pod kterou účet patří; null = účet je sám syntetika. */
+  parent_id?: number | null
+  parent_code?: string | null
+  parent_name?: string | null
+  parent_normal_side?: NormalSide | null
+  /** Protokol uložený ještě za syntetiku: řádek je součet analytik. */
+  rolled_up?: boolean
+  book_display?: number
+  counted_display?: number | null
+  difference_display?: number | null
+}
+
+export interface AccountInventoryReport {
+  account: { id: number; code: string; name: string; type: AccountType; normal_side: NormalSide | null }
+  /** Výsledkový účet se neinventarizuje. */
+  inventoriable: boolean
+  period: ReportPeriod | null
+  as_of: string | null
+  inventory: BalanceInventoryHeader | null
+  rows: BalanceInventoryRow[]
+}
+
+export interface OpenItemsListAccount {
+  account: OpenItemsReport['account']
+  items: OpenItemLine[]
+  total: number
+  line_count: number
+  open_count: number
+  open_md: number
+  open_d: number
+  open_total: number
+  open_total_signed: number
+  balance: number
+  balance_signed: number
+  balance_unusual: boolean
+  difference: number
+  matches: boolean
+  truncated: boolean
+}
+
+export interface OpenItemsListReport {
+  as_of: string
+  accounts: OpenItemsListAccount[]
+  totals: { open_count: number; open_md: number; open_d: number; unmatched: number }
+}
+
+/** Součet účtu podle protiúčtu; dvojice se shodnou částkou patří své dvojici, ostatní řádky se dělí poměrem. */
+export interface AccountCounterTotal {
+  account_id: number | null
+  account_code: string | null
+  name: string | null
+  parent_id: number | null
+  md: number
+  d: number
 }
 
 /** EP-6: hlavička uložené inventarizace rozvahových účtů. */
 export interface BalanceInventoryHeader {
-  status: 'in_progress' | 'completed'
+  status: 'not_started' | 'in_progress' | 'completed'
   responsible_person: string | null
   inventory_date: string | null
   protocol_ref: string | null
@@ -1061,8 +1444,6 @@ export interface BalanceInventoryHeader {
   completed_at?: string | null
   completed?: boolean
   can_close?: boolean
-  /** Inventura byla dopočtena z účetních zůstatků uzavřeného období (žádná ruční inventura uložena). */
-  back_filled?: boolean
 }
 
 /** Jeden pohyb peněžních prostředků zařazený podle protiúčtu (§ 40–43 vyhl. 500/2002). */
@@ -1159,6 +1540,26 @@ export interface BalanceInventorySaveResult {
   row_version: number
 }
 
+export interface AccountStatementParams {
+  from: string
+  to: string
+  page?: number
+  per_page?: number
+  counter_account_id?: number
+  after_closing?: 1
+  /** Den, jehož otevírací zápis patří do PS (rozbalený měsíc hlavní knihy: začátek knihy). */
+  opening_date?: string
+  /** 0 = jen účet sám, bez analytik (řádek syntetiky v knize s rozpadem). */
+  include_analytics?: 0 | 1
+  /** Filtry hlavní knihy: zúží řádky i počáteční stav; nejdou kombinovat s protiúčtem. */
+  vendor?: string
+  client?: string
+  item?: string
+  dimension_value_id?: number | string
+  dimension_descendants?: 0 | 1
+  group_by_dimension_type?: number
+}
+
 export interface AccountStatementItem {
   entry_id: number
   entry_date: string
@@ -1168,7 +1569,11 @@ export interface AccountStatementItem {
   source_id: number | null
   side: JournalSide
   amount: number
+  /** Běžící zůstatek MD − D. */
   balance: number
+  /** Zůstatek se znaménkem podle typu účtu. */
+  balance_signed: number
+  balance_unusual: boolean
   /** Účet ŘÁDKU — u syntetiky je opis složený z jejích analytik. */
   account_id: number
   account_code: string
@@ -1184,8 +1589,16 @@ export interface AccountStatementItem {
   source_settlement_doc_id: number | null
   line_id: number
   line_no: number
-  /** Účty opačné strany téhož zápisu. */
+  /** Účty opačné strany téhož zápisu; u řádku s dvojicí jediný protiúčet. */
   counter_accounts: string | null
+  /** Protiúčet dvojice (jednoduchý zápis); null = protiúčet z heuristiky složeného zápisu. */
+  counter_account_id?: number | null
+  /** Číslo dvojice řádku; null u řádku složeného zápisu (jen u firmy s jednoduchým zápisem). */
+  pair_no?: number | null
+  /** Stav řádku (jen u firmy s jednoduchým zápisem). */
+  pair_status?: JournalLineStatus | null
+  /** Pořadí dílu starší 1 : N rozložené na víc pohybů (1..n); jinak null (jen v opisu účtu). */
+  pair_piece?: number | null
   partner: string | null
   variable_symbol: string | null
   currency: string
@@ -1208,7 +1621,10 @@ export interface OpenItemLine {
   is_red_storno?: boolean
   open_amount: number
   open_balance: number
+  open_balance_signed: number
   balance: number
+  balance_signed: number
+  balance_unusual: boolean
   account_id: number
   account_code: string
   account_name: string
@@ -1220,6 +1636,9 @@ export interface OpenItemLine {
   source_settlement_doc_type: string | null
   source_settlement_doc_id: number | null
   counter_accounts: string | null
+  counter_account_id?: number | null
+  pair_no?: number | null
+  pair_status?: JournalLineStatus | null
   partner: string | null
   variable_symbol: string | null
   currency: string
@@ -1240,7 +1659,10 @@ export interface OpenItemsReport {
   open_md: number
   open_d: number
   open_total: number
+  open_total_signed: number
   balance: number
+  balance_signed: number
+  balance_unusual: boolean
   difference: number
 }
 
@@ -1283,6 +1705,13 @@ export interface PairingSuggestion {
   lines: Array<{ line_id: number; entry_id: number; entry_date: string; document_no: string | null; description: string | null; side: JournalSide; amount: number }>
 }
 
+export interface AccountStatementDimensionAmounts {
+  opening_balance_signed: number
+  turnover_md: number
+  turnover_d: number
+  closing_balance_signed: number
+}
+
 export interface AccountStatementReport {
   account: {
     id: number
@@ -1290,15 +1719,40 @@ export interface AccountStatementReport {
     name: string
     type: AccountType
     normal_side: NormalSide | null
+    balance_sign: 1 | -1
   }
   opening_balance: number
+  opening_balance_signed: number
+  opening_balance_unusual: boolean
   items: AccountStatementItem[]
   total: number
   page: number
   per_page: number
   closing_balance: number
+  closing_balance_signed: number
+  closing_balance_unusual: boolean
   turnover_md: number
   turnover_d: number
+  /** Jen na první stránce (na dalších null): součty stránkování nemění. */
+  counter_totals: AccountCounterTotal[] | null
+  /** Vybraný protiúčet: podíl na obratu účtu, ne součet zobrazených řádků. Jen na první stránce. */
+  counter_filter: { account_id: number; account_code: string; name: string; md: number; d: number } | null
+  /** `pairs` u firmy s jednoduchým zápisem: řádky nesou `pair_no`, `pair_status`, `pair_piece`; jinak klíč chybí. */
+  layout?: 'pairs'
+  /** Použité zúžení podle hlavní knihy (viz AccountStatementParams). */
+  vendor?: string | null
+  client?: string | null
+  item?: string | null
+  dimension?: ReportDimensionFilter | null
+  opening_date?: string | null
+  include_analytics?: boolean
+  dimension_breakdown?: {
+    type_id: number
+    type_name: string
+    rows: Array<AccountStatementDimensionAmounts & { value_id: number | null; code: string | null; name: string | null }>
+    totals: AccountStatementDimensionAmounts
+    matches: boolean
+  }
 }
 
 export type StatementScope = 'auto' | 'full' | 'small' | 'micro'
@@ -1308,14 +1762,42 @@ export interface StatementParams {
   period_id: number
   as_of?: string
   scope?: StatementScope
-  /** Filtr výsledovky i rozvahy na hodnotu dimenze (řádek s rozpadem jen svým dílem). */
-  dimension_value_id?: number
+  /** Filtr výsledovky i rozvahy na hodnoty dimenzí oddělené čárkou (řádek s rozpadem jen svým dílem). */
+  dimension_value_id?: number | string
   dimension_descendants?: 0 | 1
-  /** Průběžné časové rozlišení mimo deník (381/384 k rozvahovému dni), jen pohled výkazu. */
+  /** Sloupcový pohled po účtech (aktiva vedle pasiv, náklady vedle výnosů). */
+  columns?: 0 | 1
+  hide_zero?: 0 | 1
+  analytics?: 0 | 1
+  /** Průběžné časové rozlišení (381/384) a odpisy k rozvahovému dni mimo deník (výkaz i pohled po účtech, včetně exportu). */
   accrual_spread?: 0 | 1
+  /** Průběžné ocenění zásob (sklad způsobem B) k rozvahovému dni mimo deník; nezávislé na `accrual_spread`. */
+  inventory_valuation?: 0 | 1
 }
 
-/** Souhrn průběžného časového rozlišení; ve výkazu jen při `accrual_spread=1`. */
+/** Stav zásob po druzích (materiál, zboží, výrobky). */
+export interface StockKindAmounts { material: number; goods: number; product: number }
+
+/**
+ * Průběžné ocenění zásob. Klíč je ve výkazu jen u firmy, které se volba nabízí (sklad způsobem B),
+ * i s vypnutou volbou (`requested: false`), aby stránka věděla, že má ukázat přepínač.
+ */
+export interface StatementInventoryValuation {
+  offered: true
+  requested: boolean
+  applied: boolean
+  /** `posted` = krok Zásoby za období už proběhl, `unavailable` = ocenění k datu není k dispozici. */
+  status: 'off' | 'applied' | 'posted' | 'unavailable' | 'dimension'
+  reason: 'stock_import_running' | 'stock_negative_value' | 'posting_rule_missing' | null
+  closing?: StockKindAmounts
+  booked?: StockKindAmounts
+  shortage?: number
+  surplus?: number
+  vh_effect?: number
+  valuation_method?: { method: 'fifo' | 'mixed'; fifo_from: string | null }
+}
+
+/** Souhrn průběžného časového rozlišení; ve výkazu i pohledu po účtech jen při `accrual_spread=1`. */
 export interface StatementAccrualSpread {
   /** false = volba se neuplatnila (výkaz za hodnotu dimenze). */
   applied: boolean
@@ -1323,7 +1805,16 @@ export interface StatementAccrualSpread {
   prepaid_expense: number
   deferred_revenue: number
   documents: number
-  prev: { prepaid_expense: number; deferred_revenue: number; documents: number } | null
+  /** Průběžný účetní odpis za uplynulé celé měsíce u karet, jejichž odpis roku ještě není zaúčtovaný. */
+  depreciation: number
+  depreciation_assets: number
+  prev: { prepaid_expense: number; deferred_revenue: number; documents: number; depreciation: number; depreciation_assets: number } | null
+  /** Úpravy z agendy časového rozlišení (karty rozlišení). */
+  accrual_agenda?: number
+  /** O kolik úpravy mění výsledek hospodaření. */
+  vh_effect?: number
+  /** Uplynulá část zápisů rozpuštění 384/381 a odpisů zaúčtovaných s datem po dni výkazu. */
+  later_dated?: { deferred_revenue: number; prepaid_expense: number; depreciation: number; entries: number }
 }
 
 export interface StatementRowAccount {
@@ -1408,11 +1899,36 @@ export interface Statement504Report {
   rows?: Statement504Row[]
   profit_loss?: Statement504Row[]
   balances?: { account_id: number; code: string; name: string; account_type: string; opening_debit_balance: number; closing_debit_balance: number }[]
-  checks: Record<string, number | boolean>
+  checks: Record<string, number | boolean | StatementLaterEntries | null>
 }
 
 export function isStatement504(value: object): value is Statement504Report {
   return 'accounting_framework' in value && value.accounting_framework === 'cz_504'
+}
+
+/** Zaúčtované zápisy období s datem po dni výkazu, které výkaz nezahrnuje. */
+export interface StatementLaterEntries {
+  entries: number
+  profit_entries: number
+  last_date: string | null
+  /** Vliv na výsledek hospodaření (výnosy − náklady). */
+  profit_effect: number
+  period_ends_on: string
+}
+
+/** Účet se zůstatkem, který výkaz nezařadil do žádného řádku. */
+export interface StatementUnmappedAccount {
+  account_id: number
+  account_code: string
+  name: string
+  balance: number
+}
+
+/** Kontroly úplnosti výkazu sdílené rozvahou, VZZ, pohledem po účtech i výkazy 504. */
+export interface StatementCompletenessChecks {
+  profit_matches?: boolean
+  unmapped_accounts?: StatementUnmappedAccount[]
+  later_entries?: StatementLaterEntries | null
 }
 
 export interface BalanceSheetReport {
@@ -1427,11 +1943,13 @@ export interface BalanceSheetReport {
   assets: BalanceSheetAssetRow[]
   liabilities: StatementRow[]
   accrual_spread?: StatementAccrualSpread
-  checks: {
+  inventory_valuation?: StatementInventoryValuation
+  checks: StatementCompletenessChecks & {
     assets_net: number
     liabilities_total: number
     balanced: boolean
     negative_net_rows?: BalanceSheetNegativeNetRow[]
+    open_previous_result?: number
   }
 }
 
@@ -1536,6 +2054,8 @@ export interface StatementOverrideOverview {
   as_of: string
   rows: StatementOverrideRow[]
   overrides: StatementOverride[]
+  /** Roky, ve kterých výjimky účtu pokrývají jen jednu stranu zůstatku a výkaz se nesestaví. */
+  one_sided?: { account_prefix: string; missing_side: 'debit' | 'credit'; valid_from_year: number | null; valid_to_year: number | null }[]
   accounts: StatementOverrideAccount[]
   filed_return: StatementFiledReturn | null
 }
@@ -1555,6 +2075,8 @@ export interface StatementOverridePreview {
   statement_type: StatementOverrideType
   version_id: number
   rows: StatementOverridePreviewRow[]
+  /** Výkaz s uloženými výjimkami se nesestaví, sloupec „Dnes“ proto nemá hodnoty. */
+  before_unavailable?: boolean
   balanced_before: boolean | null
   balanced_after: boolean | null
 }
@@ -1602,6 +2124,8 @@ export interface StatementOverrideSuggestions {
   suggestions: StatementOverrideSuggestion[]
   differences: StatementOverrideDifference[]
   source: { type: 'filed_return' | 'upload'; submission_id?: number; status?: string; submitted_at?: string | null }
+  /** Přiznání začíná jiným dnem než účetní období, nebo se neporovnalo minulé období; null = bez upozornění. */
+  period_notice?: string | null
   /** Návrhy pro sloupec minulého období (výjimky platné do minulého roku); null = podání ho nenese. */
   prior_period?: { period_id: number; year: number; suggestions: StatementOverrideSuggestion[]; differences: StatementOverrideDifference[] } | null
 }
@@ -1617,7 +2141,8 @@ export interface IncomeStatementReport {
   prev_period: ReportPeriod | null
   rows: StatementRow[]
   accrual_spread?: StatementAccrualSpread
-  checks: {
+  inventory_valuation?: StatementInventoryValuation
+  checks: StatementCompletenessChecks & {
     profit_current: number
     net_turnover: number
   }
@@ -1635,6 +2160,58 @@ export interface StatementAccountLine {
 }
 
 export type StatementAccountSectionKey = 'operating' | 'financial' | 'unassigned' | 'tax' | 'transfer'
+
+/** Se znaménkem podle typu účtu: PS + ytd = ks. */
+export interface StatementColumnAmounts {
+  ps: number
+  month: number
+  ytd: number
+  ks: number
+}
+
+export interface StatementColumnAccount extends StatementColumnAmounts {
+  kind: 'synthetic' | 'analytic'
+  account_id: number
+  account_code: string
+  name: string
+  account_type: string
+  normal_side: NormalSide | null
+  ps_unusual: boolean
+  ks_unusual: boolean
+  is_zero: boolean
+  /** Úprava průběžného rozlišení a odpisů obsažená v obratech a KS (mimo deník); chybí bez úpravy. */
+  spread?: number
+}
+
+export interface StatementColumnClass extends StatementColumnAmounts {
+  kind: 'class'
+  class: string
+}
+
+export type StatementColumnCell = StatementColumnAccount | StatementColumnClass
+
+export type StatementColumnLine =
+  | { kind: 'cells'; left: StatementColumnCell | null; right: StatementColumnCell | null }
+  | { kind: 'section'; key: StatementAccountSectionKey }
+  | { kind: 'total'; key: 'balance' | 'balance_with_result' | 'section' | 'activities'; section?: StatementAccountSectionKey; left: StatementColumnAmounts; right: StatementColumnAmounts }
+  | { kind: 'result'; key: string; amounts: StatementColumnAmounts }
+
+export interface StatementColumnPart {
+  lines: StatementColumnLine[]
+  left_total: StatementColumnAmounts
+  right_total: StatementColumnAmounts
+  result: StatementColumnAmounts
+}
+
+export interface StatementAccountColumns {
+  as_of: string
+  month_from: string
+  ytd_from: string
+  hide_zero: boolean
+  analytics: boolean
+  balance: StatementColumnPart
+  profit_loss: StatementColumnPart
+}
 
 export interface StatementAccountsReport {
   version_code: string
@@ -1670,7 +2247,13 @@ export interface StatementAccountsReport {
     profit_matches: boolean
     technical_residual: number
     unassigned_count: number
+    later_entries?: StatementLaterEntries | null
   }
+  columns?: StatementAccountColumns
+  /** Jen při `accrual_spread=1`: úpravy jsou přímo v obratech a KS účtů. */
+  accrual_spread?: StatementAccrualSpread
+  /** Průběžné ocenění zásob; s `inventory_valuation=1` jsou úpravy také v obratech a KS účtů (klíč `spread`). */
+  inventory_valuation?: StatementInventoryValuation
 }
 
 /** Nezaúčtovaná uzávěrková operace z projekce náhledu DPPO (ClosingProjectionCalculator). */
@@ -1691,6 +2274,10 @@ export interface YearEndTaxEstimate {
   return_status?: 'none' | 'draft' | 'final'
   vh_posted?: number
   closing_items?: YearEndClosingItem[]
+  /** Kroky uzávěrky, jejichž náhled selhal; projekce je bez nich neúplná. */
+  projection_warnings?: { source: string; reason: string }[]
+  depreciation_warnings?: string[]
+  advances_warnings?: string[]
   is_projection?: boolean
   vh_before_tax?: number
   increases?: number
@@ -1701,6 +2288,39 @@ export interface YearEndTaxEstimate {
   advances_source?: 'return' | 'schedules' | 'none'
   balance_due?: number
   vh_after_tax?: number
+  /** Můstek od VH k datu výkazu k zaúčtovanému VH období; null bez as_of nebo k poslednímu dni. */
+  bridge?: YearEndProfitBridge | null
+  /** Odhadované změny rozvahy z návrhů uzávěrky a daň na 341. */
+  balance_effects?: YearEndBalanceEffect[]
+  balance_check?: { assets: number; liabilities: number; difference: number; expected: number; matches: boolean }
+}
+
+export type YearEndBridgeGroupKey = 'deferred_revenue' | 'prepaid_expenses' | 'accruals' | 'depreciation' | 'other'
+
+export interface YearEndProfitBridge {
+  as_of: string
+  ends_on: string
+  /** VH k datu; s průběžným rozlišením včetně úprav. */
+  vh_as_of: number
+  /** VH k datu jen ze zaúčtovaných zápisů (bez úprav). */
+  vh_as_of_posted?: number
+  /** Dopad úprav průběžného rozlišení na VH; null bez volby. */
+  accrual_spread?: number | null
+  /** Dopad průběžného ocenění zásob na VH; null bez volby. */
+  inventory_valuation?: number | null
+  /** `amount` je bez části, kterou už započetlo průběžné rozlišení (`spread`). */
+  groups: { key: YearEndBridgeGroupKey; amount: number; spread?: number }[]
+  vh_posted: number
+}
+
+export interface YearEndBalanceEffect {
+  key: string
+  label_key: string
+  accounts: string | null
+  side: 'asset' | 'liability' | 'net'
+  assets: number
+  liabilities: number
+  optional: boolean
 }
 
 // ── Saldokonto (audit 2026-07, D6/1)───────────────────────────────────────
@@ -1720,10 +2340,13 @@ export interface SaldoItem {
   doc_type: 'invoice' | 'purchase_invoice' | 'other_item'
   doc_id: number
   doc_no: string
+  /** Druhé číslo přijaté faktury vedle doc_no; null, když není nebo je stejné. */
+  other_doc_no?: string | null
   issue_date: string
   due_date: string
   currency_code: string
   amount_foreign: number
+  remaining_foreign?: number | null
   booked_czk: number
   paid_czk: number
   remaining_czk: number
@@ -1815,6 +2438,9 @@ export interface SaldoSettlementLine {
   description: string | null
   line_amount: number
   free_amount: number
+  currency_code?: string | null
+  amount_foreign?: number | null
+  fx_rate?: number | null
   links: { doc_type: SaldoSettleDocType; doc_id: number }[]
   amount_match: boolean
   doc_match: boolean
@@ -1906,15 +2532,19 @@ export interface SaldoAdvanceFinal {
 }
 
 export interface SaldoAdvanceDeduction {
-  id: number
+  /** null = čerpání odpočtovým řádkem faktury s víc zálohami (v saldokontu se neruší). */
+  id: number | null
   doc_type: SaldoSettleDocType
   final_id: number
   final_no: string
   advance_id: number
   advance_no: string
   amount: number
-  /** import = převzaté z převodu (v saldokontu se neruší), saldo = zadané v saldokontu. */
-  source: 'import' | 'saldo'
+  /**
+   * import = převzaté z převodu (v saldokontu se neruší), saldo = zadané v saldokontu,
+   * invoice = odpočtový řádek faktury, která čerpá víc záloh (mění ho jen oprava faktury).
+   */
+  source: 'import' | 'saldo' | 'invoice'
   posted_on: string | null
   deletable: boolean
 }
@@ -1983,6 +2613,9 @@ export interface EntityCategory {
   thresholds: Record<string, unknown>
   scope: EffectiveScope
   scope_override: string | null
+  /** Odkud je počet zaměstnanců (AverageEmployeesService): údaj období, výchozí firmy, návrh ze mezd, nic. */
+  employees_source?: 'period' | 'supplier' | 'payroll' | 'none'
+  employees_warning?: string | null
 }
 
 export interface ReportingSettings {
@@ -1998,9 +2631,12 @@ export interface ReportingSettings {
 export const POSTING_ERROR_CODES = [
   'not_found', 'entry_not_found', 'document_not_postable', 'advance_payment_only', 'missing_exchange_rate',
   'no_accounting_period', 'period_not_open', 'unbalanced_entry', 'unknown_account',
+  ...Object.keys(POSTING_PERIOD_ERROR_KEYS),
   // Odpisy majetku u hospodářského roku hlásí totéž jako `no_accounting_period`,
   // jen pod vlastním kódem (DepreciationPostingService) — bez něj spadl na `generic`.
   'period_missing',
+  // Zaúčtovaný odpis roku nemá v deníku svůj zápis (deník roku nahradil převod) - znovu se neúčtuje.
+  'depreciation_journal_missing',
   'entry_reversed', 'empty_entry',
   // Vyúčtování zálohy má víc kandidátů → nelze jednoznačně odečíst zálohovou DPH.
   'advance_settlement_ambiguous',
@@ -2015,6 +2651,12 @@ export const POSTING_ERROR_CODES = [
   // Přeúčtování: datum je zamčené (§35 soft-close) resp. storno i oprava by padly
   // na jiné datum než původní zápis a uživatel to ještě nepotvrdil.
   'date_locked', 'repost_date_shift_confirmation_required', 'version_conflict',
+  'repost_cash_lines_fixed', 'repost_cash_account_fixed', 'repost_invalid_fields',
+  // Protiúčet a předkontace řádku faktury (zaúčtování už při zadání dokladu).
+  'mixed_counter_accounts', 'invalid_counter_account', 'counter_account_with_advance',
+  'counter_account_not_applicable', 'invalid_posting_rule',
+  // Automatický zápis v jednoduché formě nejde rozložit na dvojice; text ze serveru má přednost.
+  'automatic_pairing_failed',
 ] as const
 
 /** Vrátí i18n klíč pro hlášku k chybovému kódu zaúčtování (fallback = generic). */
@@ -2031,6 +2673,9 @@ export function postingErrorI18nKey(code: string | null | undefined): string {
 export function postingErrorMessage(t: (key: string) => string, e: any): string {
   const err = e?.response?.data?.error
   const code = typeof err?.code === 'string' ? err.code : null
+  const serverMessage = typeof err?.message === 'string' && err.message !== '' ? err.message : null
+  // Protiúčet a předkontace: server říká, který účet či klíč a proč nejde použít.
+  if (serverMessage && (code === 'invalid_counter_account' || code === 'invalid_posting_rule' || code === 'automatic_pairing_failed')) return serverMessage
   if ((POSTING_ERROR_CODES as readonly string[]).includes(code ?? '')) {
     return t(`accounting.posting_errors.${code}`)
   }
@@ -2112,7 +2757,13 @@ export type FixedRate = {
   source: string
   updated_at: string
 }
-export type FxRateSettings = { mode: FxRateMode; rates: FixedRate[] }
+/** Roční kurz platí po celé účetní období; hospodářská firma se staršími ročními kurzy sama zvolí, od kterého. */
+export type FxAnnualPeriods = {
+  annual_period_from: string | null
+  annual_period_undecided: boolean
+  periods: { fiscal_year: number; label: string; starts_on: string; ends_on: string }[]
+}
+export type FxRateSettings = { mode: FxRateMode; rates: FixedRate[] } & FxAnnualPeriods
 
 /** Repo sazba ČNB (číselník pro úrok z prodlení, NV 351/2013). */
 export type RepoRate = {
@@ -2178,14 +2829,25 @@ export interface RepostPlan {
   needs_reversal: boolean
   target_date: string | null
   date_shifted: boolean
-  reason_code: 'period_not_open' | 'date_locked' | 'entry_reversed' | 'tax_neutral_rewrite' | 'posting_group' | null
+  reason_code: 'period_not_open' | 'date_locked' | 'entry_reversed' | 'tax_neutral_rewrite' | 'posting_group' | 'repost_vat_filed' | 'repost_offset' | 'repost_managed_entry' | null
   posting_entries?: Array<{ id: number; entry_date: string; row_version: number }>
   suggested_lines?: RepostPlan['lines']
   /** Zamčené datum v otevřeném roce: přesun mezi účty téže třídy bez daňového dopadu se přepíše na místě. */
   tax_neutral_available: boolean
   /** Proč opravené řádky nejdou přepsat na místě (jen u plánu počítaného nad řádky). */
   tax_neutral_violation?: RepostTaxNeutralViolation | null
-  lines: Array<{ account_code: string | null; account_name: string | null; side: 'debit' | 'credit'; amount: number; is_red_storno?: boolean }>
+  posting_form?: EntryForm
+  lines: Array<{
+    account_code: string | null
+    account_name: string | null
+    side: 'debit' | 'credit'
+    amount: number
+    is_red_storno?: boolean
+    account_locked?: boolean
+    pair_no?: number | null
+    line_text?: string | null
+    cost_center?: string | null
+  }>
 }
 
 export type RepostTaxNeutralViolation =
@@ -2203,7 +2865,7 @@ export interface RepostResult {
 }
 
 export interface RepostPayload {
-  lines: Array<{ account_code: string; side: 'debit' | 'credit'; amount: number; is_red_storno?: boolean }>
+  lines: EditedPostingLine[]
   description?: string | null
   confirm_date_shift?: boolean
   expected_posting_entries?: Array<{ id: number; row_version: number }>
@@ -2263,24 +2925,76 @@ export interface PostingOriginItemAccount {
   used: boolean
 }
 
+/**
+ * Náhled serveru, zda jde zaúčtovaný doklad (interní doklad, ostatní položka) smazat
+ * i se zápisem v deníku. `needs_ack` = uzamčené datum, smazání chce vědomé potvrzení;
+ * `allowed: false` nese důvod, proč zbývá storno. Rozhoduje až samotné smazání.
+ */
+export interface PostedDeletion {
+  allowed: boolean
+  needs_ack: boolean
+  code: string | null
+  message: string | null
+}
+
+/** Úloha „Balíček podkladů“ z Deníku (#356). */
+export interface JournalDocumentPackageJob {
+  id: number
+  status: 'queued' | 'running' | 'completed' | 'completed_with_warnings' | 'failed' | 'cancelled'
+  total_items: number | null
+  processed: number
+  created_count: number
+  failed_count: number
+  current_step: string | null
+  last_error: string | null
+  cancel_requested: boolean
+  result_name: string | null
+  result_size: number | null
+  created_at: string
+  finished_at: string | null
+  expires_at: string | null
+  date_from: string | null
+  date_to: string | null
+  include_accounting_document: boolean
+  include_payments: boolean
+  /** Balíček má mít i sloučené PDF podkladů. */
+  merged_pdf: boolean
+  /** Úloha právě skládá sloučené PDF. */
+  merging_pdf: boolean
+  /** Proč v hotovém balíčku sloučené PDF není, jinak null. */
+  merged_pdf_error: string | null
+  line_account_from: string | null
+  line_account_to: string | null
+  /** Další použité filtry Deníku (klíče), kromě období a rozsahu účtů soupisky. */
+  other_filters: string[]
+  /** Zdroj v Grantech, ze kterého balíček vznikl; null nebo chybí = filtr Deníku. */
+  funding?: { basis: 'work' | 'confirmed'; title: string; period_from: string | null; period_to: string | null } | null
+  /** Proč hotový balíček teď nejde stáhnout (access_changed, framework_changed, file_unavailable), jinak null. */
+  download_error: string | null
+}
+
 export const accountingApi = {
   // Účtová osnova
-  listAccounts: (opts?: { tree?: boolean; includeInactive?: boolean; supplierId?: number }) => {
+  listAccounts: (opts?: { tree?: boolean; includeInactive?: boolean; supplierId?: number; asOf?: string }) => {
     const params: Record<string, string> = {}
     if (opts?.tree) params.tree = '1'
     if (opts?.includeInactive) params.include_inactive = '1'
+    if (opts?.asOf) params.as_of = opts.asOf
     return api.get<ChartAccount[]>('/accounting/accounts', { params, ...(opts?.supplierId ? { headers: { 'X-Supplier-Id': String(opts.supplierId) } } : {}) }).then(r => r.data)
   },
   /** Karta účtu: kmen + analytiky se zůstatky + PS/obraty/KS za rozsah. */
   getAccountDetail: (id: number, params?: { from?: string; to?: string; after_closing?: 0 | 1 }) =>
     api.get<AccountDetailReport>(`/accounting/accounts/${id}`, { params }).then(r => r.data),
   createAccount: (payload: CreateAccountPayload) =>
-    api.post<ChartAccount>('/accounting/accounts', payload).then(r => r.data),
+    api.post<ChartAccount>('/accounting/accounts', payload).then(r => { invalidateSharedAccounts(); return r.data }),
+  createSynthetic: (payload: CreateSyntheticPayload) =>
+    api.post<ChartAccount & { statement_mapped_from: string | null }>('/accounting/accounts', { ...payload, is_synthetic: true })
+      .then(r => { invalidateSharedAccounts(); return r.data }),
   updateAccount: (id: number, payload: UpdateAccountPayload) =>
-    api.patch<ChartAccount>(`/accounting/accounts/${id}`, payload).then(r => r.data),
+    api.patch<ChartAccount>(`/accounting/accounts/${id}`, payload).then(r => { invalidateSharedAccounts(); return r.data }),
   /** Smaže analytiku bez pohybů — kód účtu nejde přejmenovat, tohle je jediná oprava překlepu. */
   deleteAccount: (id: number) =>
-    api.delete<{ deleted: boolean }>(`/accounting/accounts/${id}`).then(r => r.data),
+    api.delete<{ deleted: boolean }>(`/accounting/accounts/${id}`).then(r => { invalidateSharedAccounts(); return r.data }),
 
   // Účetní období
   listPeriods: () => api.get<AccountingPeriod[]>('/accounting/periods').then(r => r.data),
@@ -2291,6 +3005,18 @@ export const accountingApi = {
   /** Začátek prvního účetního období (firma vzniklá v průběhu roku, § 3 ZoÚ). */
   updatePeriodStart: (id: number, startsOn: string, rowVersion: number) =>
     api.patch<AccountingPeriod>(`/accounting/periods/${id}`, { starts_on: startsOn, row_version: rowVersion }).then(r => r.data),
+  /** Hranice prvního účetního období včetně prodlouženého konce (§ 3 odst. 2 ZoÚ). */
+  updatePeriodBounds: (id: number, startsOn: string, endsOn: string, rowVersion: number) =>
+    api.patch<AccountingPeriod>(`/accounting/periods/${id}`, { starts_on: startsOn, ends_on: endsOn, row_version: rowVersion }).then(r => r.data),
+  /** Změna účetního roku nebo vstup do likvidace: období skončí dřív (nebo později) a naváže na něj další. */
+  changePeriodYear: (id: number, payload: PeriodYearChangePayload) =>
+    api.post<PeriodYearChangeResult>(`/accounting/periods/${id}/year-change`, payload).then(r => r.data),
+  /** Vrátí změnu účetního roku nebo vstup do likvidace. */
+  undoPeriodYearChange: (id: number, rowVersion: number) =>
+    api.delete<PeriodYearChangeResult>(`/accounting/periods/${id}/year-change`, { params: { row_version: rowVersion } }).then(r => r.data),
+  /** Smaže prázdné omylem vzniklé období (jen kde seznam vrací `deletable`). */
+  deletePeriod: (id: number, rowVersion: number) =>
+    api.delete<{ deleted: boolean, id: number }>(`/accounting/periods/${id}`, { params: { row_version: rowVersion } }).then(r => r.data),
 
   // Deník
   listJournal: (filters?: JournalFilters) => {
@@ -2302,26 +3028,7 @@ export const accountingApi = {
     if (filters?.include_documents) params.include_documents = 1
     if (filters?.sort_key) params.sort_key = filters.sort_key
     if (filters?.sort_dir) params.sort_dir = filters.sort_dir
-    if (filters?.document_no) params.document_no = filters.document_no
-    if (filters?.period_id) params.period_id = filters.period_id
-    if (filters?.date_from) params.date_from = filters.date_from
-    if (filters?.date_to) params.date_to = filters.date_to
-    if (filters?.source_type) params.source_type = filters.source_type
-    if (filters?.source_id) params.source_id = filters.source_id
-    if (filters?.entry_id) params.entry_id = filters.entry_id
-    if (filters?.posted !== undefined) params.posted = filters.posted ? '1' : '0'
-    if (filters?.reversal) params.reversal = filters.reversal
-    if (filters?.automation) params.automation = filters.automation
-    if (filters?.q) params.q = filters.q
-    if (filters?.account_from) params.account_from = filters.account_from
-    if (filters?.account_to) params.account_to = filters.account_to
-    if (filters?.amount_from !== undefined) params.amount_from = filters.amount_from
-    if (filters?.amount_to !== undefined) params.amount_to = filters.amount_to
-    if (filters?.integrity) params.integrity = filters.integrity
-    if (filters?.dimension_value_id) {
-      params.dimension_value_id = filters.dimension_value_id
-      if (filters.dimension_descendants === false) params.dimension_descendants = 0
-    }
+    Object.assign(params, journalListFilterParams(filters))
     if (filters?.page) params.page = filters.page
     if (filters?.per_page) params.per_page = filters.per_page
     return api.get<JournalListResponse>('/accounting/journal', { params }).then(r => r.data)
@@ -2339,14 +3046,22 @@ export const accountingApi = {
   // „Zeptat se AI na kontaci" u přijaté faktury — protějšek bankovního ai-suggest.
   purchaseAiSuggest: (id: number, query: string) =>
     api.post<PurchaseAiSuggestion>(`/purchase-invoices/${id}/ai-suggest`, { query }).then(r => r.data),
+  // Bez dotazu: návrh pro editor konceptu (deterministika a KNN napřed, model jen se zapnutou AI).
+  purchaseAutoSuggest: (id: number) =>
+    api.post<PurchaseAutoSuggestion>(`/purchase-invoices/${id}/ai-suggest`, {}).then(r => r.data),
   purchaseAiAvailability: () =>
     api.get<{ available: boolean }>('/purchase-ai-suggestion-availability').then(r => r.data),
   /**
    * Náhled kontace PŘED zaúčtováním — tatáž cesta jako post, jen bez zápisu.
    * Volá stejné buildery, takže se návrh nemůže rozejít s tím, co se opravdu zaúčtuje.
    */
-  postingPreview: (source: 'invoices' | 'purchase-invoices', id: number) =>
-    api.get<PostingPreview>(`/accounting/journal/posting-preview/${source}/${id}`).then(r => r.data),
+  postingPreview: (source: 'invoices' | 'purchase-invoices', id: number, entryDate?: string, signal?: AbortSignal) =>
+    api.get<PostingPreview>(`/accounting/journal/posting-preview/${source}/${id}`, { params: { entry_date: entryDate }, signal })
+      .then(r => r.data),
+  /** Náhled zápisu v editoru faktury: tělo dokladu jako při uložení, nic se neuloží. */
+  draftPostingPreview: (source: 'invoices' | 'purchase-invoices', docId: number | null, document: object, signal?: AbortSignal) =>
+    api.post<DraftPostingPreview>(`/accounting/journal/draft-posting-preview/${source}`, { doc_id: docId, document }, { signal })
+      .then(r => r.data),
   // Hromadné zaúčtování z výběru v seznamu (A2) — vrací souhrnný report ok/fail.
   postInvoicesBulk: (ids: number[]) =>
     api.post<BulkPostReport>('/accounting/journal/post-invoices-bulk', { ids }).then(r => r.data),
@@ -2354,12 +3069,12 @@ export const accountingApi = {
     api.post<BulkPostReport>('/accounting/journal/post-purchases-bulk', { ids }).then(r => r.data),
   // Přeúčtování už zaúčtovaného dokladu. Plán se ptá TÉŽE služby, která operaci
   // provede, takže se náhled s výsledkem nemůže rozejít.
-  repostPlan: (source: JournalPostingSource, id: number) =>
+  repostPlan: (source: JournalRepostSource, id: number) =>
     api.get<RepostPlan>(`/accounting/journal/repost-plan/${source}/${id}`).then(r => r.data),
   /** Totéž rozhodnutí nad opravenými řádky z dialogu (na místě × storno), bez zápisu. */
-  repostPlanForLines: (source: JournalPostingSource, id: number, lines: RepostPayload['lines']) =>
+  repostPlanForLines: (source: JournalRepostSource, id: number, lines: RepostPayload['lines']) =>
     api.post<RepostPlan>(`/accounting/journal/repost-plan/${source}/${id}`, { lines }).then(r => r.data),
-  repost:(source: JournalPostingSource, id: number, payload: RepostPayload) =>
+  repost:(source: JournalRepostSource, id: number, payload: RepostPayload) =>
     api.post<JournalEntryDetail & { repost: RepostResult }>(
       `/accounting/journal/repost/${source}/${id}`, payload).then(r => r.data),
   /** Podle jaké šablony kontace vznikla a kde se ta šablona opraví. */
@@ -2367,6 +3082,29 @@ export const accountingApi = {
     api.get<PostingOrigin>(`/accounting/journal/posting-origin/${source}/${id}`).then(r => r.data),
   reverseEntry: (id: number) =>
     api.post<JournalEntryDetail>(`/accounting/journal/${id}/reverse`).then(r => r.data),
+  /** Storno vybraných dvojic jednoduchého zápisu: vznikne opravný zápis, původní zápis zůstává. */
+  reversePairs: (id: number, payload: ReversePairsPayload) =>
+    api.post<JournalEntryDetail>(`/accounting/journal/${id}/pairs/reverse`, payload).then(r => r.data),
+  /** Přeúčtování jedné dvojice (jiné účty MD/Dal); server rozhodne na místě × opravným zápisem. */
+  repostPair: (id: number, pairNo: number, payload: RepostPairPayload) =>
+    api.post<RepostPairResult>(`/accounting/journal/${id}/pairs/${pairNo}/repost`, payload).then(r => r.data),
+  /** Forma účetního zápisu firmy dnes + historie změn. */
+  getEntryForm: () =>
+    api.get<EntryFormState>('/accounting/entry-form').then(r => r.data),
+  /** Naplánuje změnu formy od data (jen admin firmy). */
+  scheduleEntryForm: (payload: ScheduleEntryFormPayload) =>
+    api.post<EntryFormState & { conversion: { run_id: number | null; error: string | null } | null }>('/accounting/entry-form', payload).then(r => r.data),
+  listPairConversions: () =>
+    api.get<{ runs: PairConversionRun[] }>('/accounting/pair-conversion').then(r => r.data.runs ?? []),
+  /** Náhled převodu nanečisto; vrací id běhu, výsledek se čte pollingem. */
+  previewPairConversion: (range: PairConversionRange = {}) =>
+    api.post<{ run_id: number }>('/accounting/pair-conversion/preview', range).then(r => r.data.run_id),
+  applyPairConversion: (range: PairConversionRange = {}) =>
+    api.post<{ run_id: number }>('/accounting/pair-conversion/apply', range).then(r => r.data.run_id),
+  getPairConversion: (id: number) =>
+    api.get<PairConversionRun>(`/accounting/pair-conversion/${id}`).then(r => r.data),
+  cancelPairConversion: (id: number) =>
+    api.post<{ cancelled: boolean }>(`/accounting/pair-conversion/${id}/cancel`).then(r => r.data),
   /** `ackLocked` = účetní potvrdil zásah do uzamčeného období (odpověď 409 `date_locked` s `can_acknowledge`). */
   deleteEntry: (id: number, ackLocked = false) =>
     api.delete<{ ok: boolean }>(`/accounting/journal/${id}`, {
@@ -2411,6 +3149,15 @@ export const accountingApi = {
       .then(r => r.data),
   deleteJournalAttachment: (id: number, attId: number) =>
     api.delete<{ ok: boolean }>(`/accounting/journal/${id}/attachments/${attId}`).then(r => r.data),
+  /**
+   * PDF „Účetní doklad": souhrn dokladu s předkontací, dimenzemi a úhradami.
+   * Přímá navigace v prohlížeči — supplier_id v query param.
+   */
+  accountingDocumentPdfUrl: (source: AccountingDocumentSource, docId: number) => {
+    const s = requestSupplierId()
+    const qs = s && /^\d+$/.test(s) ? `?supplier_id=${s}` : ''
+    return `/api/accounting/journal/for-document/${source}/${docId}/accounting-document.pdf${qs}`
+  },
   /** Přímá navigace v prohlížeči — supplier_id v query param (X-Supplier-Id header se neposílá). */
   journalAttachmentDownloadUrl: (id: number, attId: number) => {
     const s = requestSupplierId()
@@ -2442,7 +3189,7 @@ export const accountingApi = {
    * seznam znamená „nezaúčtováno" nebo firmu mimo podvojné účetnictví; sekce
    * se v obou případech nezobrazí.
    */
-  journalForDocument: (source: JournalDocumentSource, docId: number) =>
+  journalForDocument: (source: JournalSectionSource, docId: number) =>
     api.get<{ items: JournalEntryWithLines[] }>(`/accounting/journal/for-document/${source}/${docId}`)
       .then(r => r.data.items ?? []),
 
@@ -2552,7 +3299,11 @@ export const accountingApi = {
     api.get<BalanceInventoryReport>(`/accounting/periods/${periodId}/closing/inventory`).then(r => r.data),
   saveClosingInventory: (periodId: number, payload: BalanceInventorySavePayload) =>
     api.post<BalanceInventorySaveResult>(`/accounting/periods/${periodId}/closing/inventory`, payload).then(r => r.data),
-  getAccountStatement: (accountId: number, params: { from: string; to: string; page?: number; per_page?: number }) =>
+  getAccountInventory: (accountId: number, asOf: string) =>
+    api.get<AccountInventoryReport>(`/accounting/reports/balance-inventory/account/${accountId}`, { params: { as_of: asOf } }).then(r => r.data),
+  getOpenItemsList: (params: { as_of: string; codes?: string }) =>
+    api.get<OpenItemsListReport>('/accounting/reports/open-items-list', { params }).then(r => r.data),
+  getAccountStatement: (accountId: number, params: AccountStatementParams) =>
     api.get<AccountStatementReport>(`/accounting/reports/account-statement/${accountId}`, { params }).then(r => r.data),
   getOpenItems: (accountId: number, params: { as_of: string; only_open: 0 | 1; page?: number; per_page?: number }) =>
     api.get<OpenItemsReport>(`/accounting/open-items/${accountId}`, { params }).then(r => r.data),
@@ -2578,8 +3329,9 @@ export const accountingApi = {
   getStatementAccounts: (params: Omit<StatementParams, 'scope'>) =>
     api.get<StatementAccountsReport | Statement504Report>('/accounting/reports/statement-accounts', { params }).then(r => r.data),
   /** Odhad do konce otevřeného roku (náhled DPPO, uzávěrka, odpisy, zálohy) — samostatný request. */
-  getYearEndTaxEstimate: (periodId: number) =>
-    api.get<YearEndTaxEstimate>('/accounting/reports/statement-accounts/tax-estimate', { params: { period_id: periodId } }).then(r => r.data),
+  getYearEndTaxEstimate: (periodId: number, asOf?: string, accrualSpread = false, inventoryValuation = false) =>
+    api.get<YearEndTaxEstimate>('/accounting/reports/statement-accounts/tax-estimate',
+      { params: { period_id: periodId, as_of: asOf || undefined, ...(accrualSpread ? { accrual_spread: 1 } : {}), ...(inventoryValuation ? { inventory_valuation: 1 } : {}) } }).then(r => r.data),
   /**
    * VZZ v ÚČELOVÉM členění. Bez úplné mapy funkcí backend výkaz NESESTAVÍ a vrátí
    * `function_map_incomplete` s výčtem nepřiřazených účtů — nepřiřazený náklad by z výkazu
@@ -2660,6 +3412,28 @@ export const accountingApi = {
       '/accounting/saldo-settlements/other-item', payload, { params: force ? { force: 1 } : {} }).then(r => r.data),
   getEntityCategory: (periodId: number) =>
     api.get<EntityCategory>('/accounting/reports/entity-category', { params: { period_id: periodId } }).then(r => r.data),
+  // Balíček podkladů k vyúčtování (#356): ZIP se soupiskou a originály dokladů z filtru Deníku.
+  // Úloha na pozadí; vidí a stahuje ji jen ten, kdo ji spustil.
+  journalDocumentPackageStart: (params: Record<string, unknown>, includeAccountingDocument: boolean, includePayments: boolean, mergedPdf: boolean) =>
+    api.post<{ job_id: number; status: string; documents: number }>(
+      '/accounting/reports/journal/document-package/start',
+      { ...params, include_accounting_document: includeAccountingDocument, include_payments: includePayments, merged_pdf: mergedPdf },
+    ).then(r => r.data),
+  journalDocumentPackageJobs: (signal?: AbortSignal) =>
+    api.get<JournalDocumentPackageJob[]>('/accounting/reports/journal/document-package/jobs', { signal }).then(r => r.data),
+  /** Stav jedné úlohy; `download_error` řekne předem, proč balíček teď nejde stáhnout. */
+  journalDocumentPackageJob: (id: number) =>
+    api.get<JournalDocumentPackageJob>(`/accounting/reports/journal/document-package/jobs/${id}`).then(r => r.data),
+  journalDocumentPackageCancel: (id: number) =>
+    api.post<{ ok: boolean; cancel_requested: boolean }>(`/accounting/reports/journal/document-package/jobs/${id}/cancel`).then(r => r.data),
+  journalDocumentPackageDelete: (id: number) =>
+    api.delete<{ ok: boolean; deleted: boolean }>(`/accounting/reports/journal/document-package/jobs/${id}`).then(r => r.data),
+  /** Přímá navigace v prohlížeči — supplier_id v query param (X-Supplier-Id header se neposílá). */
+  journalDocumentPackageDownloadUrl: (id: number) => {
+    const s = requestSupplierId()
+    const qs = s && /^\d+$/.test(s) ? `?supplier_id=${s}` : ''
+    return `/api/accounting/reports/journal/document-package/jobs/${id}/download${qs}`
+  },
   // Pozn.: reporting-settings klient žije v closing.ts (closingSettingsApi) —
   // duplicitní varianta odsud byla odstraněna (audit UI mezer 2026-07).
   // Vrací celou odpověď (blob) — komponenta si sestaví název souboru dle konvence.
@@ -2689,6 +3463,8 @@ export const accountingApi = {
     api.get<FxRateSettings>('/accounting/fx-rate-settings', { params: fiscalYear ? { fiscal_year: fiscalYear } : {} }).then(r => r.data),
   setFxRateMode: (mode: FxRateMode) =>
     api.put<{ mode: FxRateMode }>('/accounting/fx-rate-settings', { mode }).then(r => r.data),
+  setFxAnnualPeriod: (fiscalYear: number) =>
+    api.put<FxAnnualPeriods>('/accounting/fx-rate-settings/annual-period', { fiscal_year: fiscalYear }).then(r => r.data),
   upsertFixedRate: (payload: { currency: string; fiscal_year: number; month: number; rate: number }) =>
     api.put<{ rates: FixedRate[] }>('/accounting/fx-rate-settings/rates', payload).then(r => r.data.rates),
   deleteFixedRate: (id: number) =>
@@ -2696,6 +3472,12 @@ export const accountingApi = {
   cnbPrefillRate: (currency: string, fiscalYear: number, month: number) =>
     api.get<{ currency: string; rate: number; rate_date: string; fallback_used: boolean }>(
       '/accounting/fx-rate-settings/cnb-prefill', { params: { currency, fiscal_year: fiscalYear, month } }).then(r => r.data),
+
+  // Role účtů (PHM, DPH, OSS, mzdy): účet role a posouzení jeho názvu
+  getAccountRoles: () =>
+    api.get<{ roles: AccountRoleState[] }>('/accounting/account-roles').then(r => r.data.roles),
+  setAccountRole: (role: string, accountCode: string | null) =>
+    api.put<{ roles: AccountRoleState[] }>(`/accounting/account-roles/${role}`, { account_code: accountCode }).then(r => r.data.roles),
 
   // Repo sazba ČNB (úrok z prodlení, NV 351/2013)
   getRepoRates: () =>

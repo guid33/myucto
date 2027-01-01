@@ -159,7 +159,7 @@ export interface UploadResult {
 export interface DocJob {
   id: number
   source: 'document_zip_import' | 'document_zip_export'
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  status: 'queued' | 'running' | 'completed' | 'completed_with_warnings' | 'failed' | 'cancelled'
   total_items: number | null
   processed: number
   created_count: number
@@ -172,6 +172,12 @@ export interface DocJob {
   result_size: number | null
   created_at: string
   finished_at: string | null
+  /** Přeskočené soubory importu ZIP s důvodem (např. file_too_large). */
+  skipped?: Array<{ name: string; reason: string; size: number | null }>
+  /** Limit jednoho dokumentu v době importu (B). */
+  max_file_bytes?: number | null
+  /** ZIP uložený jako celek, když se z něj některý soubor nerozbalil. */
+  archive_name?: string | null
 }
 
 function sid(): string {
@@ -299,9 +305,9 @@ export const documentsApi = {
   exportZip: (ids: number[], folderIds: number[] = []) =>
     api.post<{ job_id: number; status: string }>('/documents/export', { ids, folder_ids: folderIds }).then(r => r.data),
   // Chunkovaný upload (obchází PHP post_max_size) — velký ZIP / složka / velký soubor
-  uploadStart: (mode: 'zip-explode' | 'folder' | 'single', folderId: number | null, name?: string) =>
+  uploadStart: (mode: 'zip-explode' | 'folder' | 'single', folderId: number | null, name?: string, size?: number) =>
     api.post<{ job_id: number; mode: string }>('/documents/upload/start', {
-      mode, folder_id: folderId, ...(name ? { name } : {}),
+      mode, folder_id: folderId, ...(name ? { name } : {}), ...(size !== undefined ? { size } : {}),
     }).then(r => r.data),
   uploadChunkBytes: (jobId: number, chunk: Blob) =>
     api.post<{ size: number }>(`/documents/upload/chunk-bytes?job_id=${jobId}`, chunk, {

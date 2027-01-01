@@ -47,6 +47,25 @@ final class NonprofitTaxDocumentRendererTest extends TestCase
         } finally { @unlink($path); }
     }
 
+    /** A6: upozornění uzamčeného období na zastaralá pravidla darů přes fond dokument posouzení nezamlčí. */
+    public function testExportDisclosesFundRulesWarning(): void
+    {
+        $payload = self::payload();
+        $renderer = new NonprofitTaxDocumentRenderer();
+        self::assertArrayNotHasKey('Upozornění', array_column($renderer->tables($payload)['Posouzení'][1], 1, 0));
+        $payload['current_check']['warnings'] = [['code' => 'fund_rules_outdated', 'message' => 'Syntetické upozornění']];
+        self::assertStringContainsString('dary přes fond', array_column($renderer->tables($payload)['Posouzení'][1], 1, 0)['Upozornění']);
+    }
+
+    /** Změněný dřívější rok dokument pojmenuje stejně jako uzávěrka, i když ho posouzení jen vracelo a nečerpalo. */
+    public function testExportNamesStalePriorYear(): void
+    {
+        $payload = self::payload();
+        $payload['current_check'] = ['complete' => false, 'findings' => [['code' => 'assessment_prior_year_stale', 'prior_years' => []]]] + $payload['current_check'];
+        self::assertSame('Změnil se dřívější rok, na jehož zdroj posouzení navazuje',
+            array_column((new NonprofitTaxDocumentRenderer())->tables($payload)['Posouzení'][1], 1, 0)['Kontrola aktuálních podkladů']);
+    }
+
     public function testManualExportClearlyDisclosesItsEvidenceAndUnverifiedTaxRegime(): void
     {
         $payload = self::payload();
@@ -60,6 +79,16 @@ final class NonprofitTaxDocumentRendererTest extends TestCase
         self::assertSame('Synthetic law applicable to historical period', $meta['Právní důvod ruční metody']);
         self::assertSame('Synthetic signed classification', $meta['Podklad ruční metody']);
         self::assertSame('2023-01-01 - 2023-12-31', $meta['Účinnost ruční metody']);
+    }
+
+    /** Hrubý úrok a sražená daň platí za řádek: export to u obou údajů říká. */
+    public function testInterestFactsAreLabelledAsAmountsOfTheRow(): void
+    {
+        $payload = self::payload();
+        $payload['revision']['result']['rows'][0]['decision']['facts'] = ['gross_interest_cents' => 0, 'withholding_cents' => 1900];
+        $cells = array_merge(...array_merge(...array_column((new NonprofitTaxDocumentRenderer())->tables($payload), 1)));
+        self::assertContains('Hrubý úrok na tomto řádku v haléřích', $cells);
+        self::assertContains('Sražená daň na tomto řádku v haléřích', $cells);
     }
 
     public function testMissingTotalCannotBecomeZeroInPdfOrWorkbook(): void

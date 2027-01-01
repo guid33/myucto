@@ -17,6 +17,8 @@ use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Bank\BankMovementListService;
 use MyInvoice\Service\IpMatcher;
 use Psr\Http\Message\ResponseInterface as Response;
+use MyInvoice\Service\Accounting\Dimension\DimensionService;
+use MyInvoice\Service\DocumentList\DocumentListQuery;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
 /**
@@ -41,6 +43,7 @@ final class BankPostingSuggestionAction
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
         private readonly BankMovementListService $movements,
+        private readonly DimensionService $dimensions,
     ) {}
 
     public function list(Request $request, Response $response): Response
@@ -53,7 +56,8 @@ final class BankPostingSuggestionAction
         $page = max(1, (int) ($q['page'] ?? 1));
         $perPage = max(1, min(self::MAX_PER_PAGE, (int) ($q['per_page'] ?? 50)));
 
-        $res = $this->suggestions->paginate($supplierId, $status, $account, $perPage, ($page - 1) * $perPage);
+        $aiBand = in_array($q['ai_band'] ?? null, ['review', 'confident'], true) ? (string) $q['ai_band'] : null;
+        $res = $this->suggestions->paginate($supplierId, $status, $account, $perPage, ($page - 1) * $perPage, $aiBand);
         return Json::ok($response, [
             'items'    => $res['items'],
             'total'    => $res['total'],
@@ -77,7 +81,12 @@ final class BankPostingSuggestionAction
         // Fronta k zaúčtování. scope=all zůstává kvůli zpětné kompatibilitě; záložka
         // „Všechny pohyby" čte GET /api/bank-transactions, který není vázaný na režim účetnictví.
         $scope = ($q['scope'] ?? '') === 'all' ? 'all' : 'unposted';
-        return Json::ok($response, $this->movements->list($supplierId, $q, $scope));
+        try {
+            $documentQuery = DocumentListQuery::fromRequest($request, DocumentListQuery::BANK, $this->dimensions);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+        return Json::ok($response, $this->movements->list($supplierId, $q, $scope, false, $documentQuery));
     }
 
     public function unpostedCount(Request $request, Response $response): Response
@@ -115,14 +124,13 @@ final class BankPostingSuggestionAction
         $rule = $ruleId !== null ? $this->rules->find($supplierId, (int) $ruleId) : null;
         return Json::ok($response, [
             'journal_entry_id' => $entryId,
-            'document_no' => $this->documentNo($supplierId, $entryId),
             'rule_progress' => $rule === null ? null : [
                 'rule_id' => (int) $rule['id'],
                 'rule_name' => (string) $rule['name'],
                 'approved_streak' => (int) $rule['approved_streak'],
                 'promotion_candidate' => RulePromotionService::isCandidate($rule),
             ],
-        ]);
+        ] + $this->postedAccounts($supplierId, $entryId));
     }
 
     public function reject(Request $request, Response $response, array $args): Response
@@ -432,12 +440,30 @@ final class BankPostingSuggestionAction
         }
     }
 
-    private function documentNo(int $supplierId, int $entryId): ?string
+    /** @return array{document_no:?string,debit_account_codes:list<string>,credit_account_codes:list<string>} */
+    private function postedAccounts(int $supplierId, int $entryId): array
     {
-        $stmt = $this->db->pdo()->prepare('SELECT document_no FROM journal_entries WHERE id = ? AND supplier_id = ?');
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT je.document_no, jel.side, coa.account_code
+               FROM journal_entries je
+               LEFT JOIN journal_entry_lines jel ON jel.entry_id = je.id AND jel.supplier_id = je.supplier_id
+               LEFT JOIN chart_of_accounts coa ON coa.id = jel.account_id AND coa.supplier_id = jel.supplier_id
+              WHERE je.id = ? AND je.supplier_id = ? ORDER BY jel.line_no, jel.id'
+        );
         $stmt->execute([$entryId, $supplierId]);
-        $v = $stmt->fetchColumn();
-        return $v === false || $v === null ? null : (string) $v;
+        $documentNo = null;
+        $accounts = ['debit' => [], 'credit' => []];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $documentNo = $row['document_no'];
+            if ($row['account_code'] !== null) {
+                $accounts[$row['side']][] = (string) $row['account_code'];
+            }
+        }
+        return [
+            'document_no' => $documentNo,
+            'debit_account_codes' => array_values(array_unique($accounts['debit'])),
+            'credit_account_codes' => array_values(array_unique($accounts['credit'])),
+        ];
     }
 
     private function log(Request $request, string $action, int $id, array $payload): void

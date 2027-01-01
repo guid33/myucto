@@ -14,7 +14,10 @@ import {
 import { usePaneDom } from '@/composables/usePaneDom'
 import { requestSupplierId } from '@/workspace/supplierContext'
 import { useToast } from '@/composables/useToast'
-import { formatMoney } from '@/composables/useFormat'
+import { formatDate, formatMoney } from '@/composables/useFormat'
+import LocalTabs from '@/components/ui/LocalTabs.vue'
+import CashJournalOpenings from '@/components/tax-evidence/CashJournalOpenings.vue'
+import { useReturnRefresh } from '@/composables/useReturnRefresh'
 import FilterBar, { type FilterChip } from '@/components/ui/FilterBar.vue'
 import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
@@ -31,6 +34,14 @@ const toast = useToast()
 const route = useRoute()
 const router = useRouter()
 const paneDom = usePaneDom()
+const tabs = computed(() => [
+  { key: 'journal', label: t('tax_evidence.openings.journal'), icon: 'book' },
+  { key: 'opening-balances', label: t('tax_evidence.openings.title'), icon: 'coin' },
+] as const)
+const tab = computed<'journal' | 'opening-balances'>({
+  get: () => route.query.tab === 'opening-balances' ? 'opening-balances' : 'journal',
+  set: (value) => { void router.replace({ query: { ...route.query, tab: value === 'journal' ? undefined : value } }) },
+})
 let disposed = false
 onBeforeUnmount(() => { disposed = true; ++loadSeq })
 
@@ -150,7 +161,7 @@ const filterChips = computed<FilterChip[]>(() => [
 ])
 
 let requestedParams = ''
-watch(() => JSON.stringify([route.query.year, route.query.from, route.query.to, route.query.classification, focusedSource.value]), () => {
+watch(() => JSON.stringify([tab.value, route.query.year, route.query.from, route.query.to, route.query.classification, focusedSource.value]), () => {
   const year = Number(route.query.year)
   filters.year = Number.isInteger(year) && year >= 1900 && year <= 9999 ? year : currentYear
   filters.from = typeof route.query.from === 'string' ? route.query.from : ''
@@ -167,12 +178,20 @@ watch(() => JSON.stringify([route.query.year, route.query.from, route.query.to, 
       void router.replace({ query: { ...route.query, from: undefined, to: undefined, classification: undefined } })
     }
   }
+  if (tab.value === 'opening-balances') {
+    ++loadSeq
+    loading.value = false
+    requestedParams = ''
+    return
+  }
   const params = JSON.stringify(queryParams())
   if (params !== requestedParams || (!loading.value && (!report.value || params !== JSON.stringify(loadedParams.value)))) {
     requestedParams = params
     void load()
   }
 }, { immediate: true })
+
+useReturnRefresh(() => { if (tab.value === 'journal' && !loading.value && !movementRow.value && !classifyingKey.value) void load() })
 
 watch([report, focusedSource, loading], async () => {
   const target = focusedSource.value
@@ -183,6 +202,18 @@ watch([report, focusedSource, loading], async () => {
     .find(el => el.getClientRects().length > 0)
   row?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
 }, { flush: 'post' })
+
+/**
+ * Daňová část pohybu, když se liší od celé platby: rozdělení přijaté faktury na
+ * podnikatelskou a osobní část, DPH plátce, krácení. Sloupec Základ je ve výchozím
+ * zobrazení skrytý, bez tohoto údaje by řádek působil, že daňová je celá platba.
+ */
+function taxablePart(row: CashJournalRow): number | null {
+  if (row.bucket !== 'expense_taxable' && row.bucket !== 'income_taxable') return null
+  const amount = row.bucket === 'expense_taxable' ? row.expense : row.income
+  if (amount == null || row.base == null) return null
+  return Math.abs(Math.abs(row.base) - Math.abs(amount)) >= 0.005 ? Math.abs(row.base) : null
+}
 
 function classLabel(bucket: string): string {
   const key = CLASS_KEY[bucket]
@@ -256,6 +287,21 @@ async function onClassify(row: CashJournalRow, value: string, select: HTMLSelect
 // R10: blokující varování (nezařazené příchozí pohyby mimo daňový základ).
 const blockingWarnings = computed(() => (report.value?.warnings ?? []).filter(w => w.blocking))
 const unclassifiedCount = computed(() => report.value?.blocking_unclassified_count ?? 0)
+const payrollOverrideSources = computed(() => new Set(
+  (report.value?.warnings ?? []).filter(w => w.type === 'payroll_manual_override').map(w => `${w.source_type}-${w.source_id}`),
+))
+// Nezařazené pohyby shrnuje nadpis s počtem a tlačítkem, po jednom se nevypisují.
+// Ostatní varování se seskupí podle textu, aby se stejná věta neopakovala.
+const WARNING_LIST_LIMIT = 10
+const warningGroups = computed(() => {
+  const groups = new Map<string, number>()
+  for (const w of blockingWarnings.value) {
+    if (unclassifiedCount.value > 0 && !w.type && (w.source_type === 'bank' || w.source_type === 'cash')) continue
+    groups.set(w.message, (groups.get(w.message) ?? 0) + (w.count ?? 1))
+  }
+  return [...groups].map(([message, count]) => ({ message, count }))
+})
+const warningGroupsShown = computed(() => warningGroups.value.slice(0, WARNING_LIST_LIMIT))
 
 const checksOpen = ref(false)
 
@@ -287,6 +333,7 @@ function downloadBlob(blob: Blob, filename: string) {
 const COLUMNS: ColumnDef[] = [
   { key: 'date', labelKey: 'tax_evidence.cash_journal.col_date', required: true },
   { key: 'doc', labelKey: 'tax_evidence.cash_journal.col_doc', required: true },
+  { key: 'vendor_doc', labelKey: 'tax_evidence.cash_journal.col_vendor_doc', defaultHidden: true },
   { key: 'partner', labelKey: 'tax_evidence.cash_journal.col_partner' },
   { key: 'desc', labelKey: 'tax_evidence.cash_journal.col_desc' },
   { key: 'income', labelKey: 'tax_evidence.cash_journal.col_income' },
@@ -316,7 +363,7 @@ function onNotesChanged(notes: CashJournalNote[]) {
         <h1 class="text-2xl font-semibold">{{ t('tax_evidence.cash_journal.title') }}</h1>
         <p class="text-sm text-neutral-500 mt-0.5">{{ t('tax_evidence.cash_journal.subtitle') }}</p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
+      <div v-if="tab === 'journal'" class="flex flex-wrap items-center gap-2">
         <ColumnPicker class="hidden md:block" :ctrl="tbl" />
         <DensityToggle class="hidden md:block" :ctrl="tbl" />
         <button :disabled="!report || exporting || loading || classifyingKey !== null" @click="exportFile('pdf')" :class="btnOutline('primary')">
@@ -330,6 +377,9 @@ function onNotesChanged(notes: CashJournalNote[]) {
       </div>
     </div>
 
+    <LocalTabs v-model="tab" :items="tabs" :label="t('tax_evidence.cash_journal.title')">
+    <CashJournalOpenings v-if="tab === 'opening-balances'" :initial-date="filters.from || `${filters.year}-01-01`" class="mt-4" />
+    <div v-else class="mt-4">
     <div v-if="focusMissing" role="status" class="mb-4 rounded-lg border border-primary-200 bg-primary-50 p-3 text-sm text-primary-700">
       {{ t('tax_evidence.cash_journal.source_not_found') }}
     </div>
@@ -372,12 +422,17 @@ function onNotesChanged(notes: CashJournalNote[]) {
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.search" /></svg>
             {{ t('tax_evidence.cash_journal.show_unclassified') }}
           </button>
-          <ul class="mt-1.5 space-y-0.5 text-danger-500">
-            <li v-for="(w, i) in blockingWarnings" :key="i">{{ w.message }}</li>
+          <ul v-if="warningGroupsShown.length > 0" class="mt-1.5 space-y-0.5 text-danger-500" data-test="cash-journal-warning-list">
+            <li v-for="g in warningGroupsShown" :key="g.message">{{ g.message }}<span v-if="g.count > 1" class="ml-1 font-medium">({{ t('tax_evidence.cash_journal.warning_times', { n: g.count }) }})</span></li>
+            <li v-if="warningGroups.length > warningGroupsShown.length" class="text-danger-400">{{ t('tax_evidence.cash_journal.warning_more', { n: warningGroups.length - warningGroupsShown.length }) }}</li>
           </ul>
         </div>
       </div>
     </div>
+
+    <p v-if="payrollOverrideSources.size" role="status" class="mb-4 rounded-lg border border-warning-200 bg-warning-50 p-3 text-sm text-warning-700">
+      {{ t('tax_evidence.cash_journal.payroll_manual_override_warning', { n: payrollOverrideSources.size }) }}
+    </p>
 
     <!-- Souhrn (totály) -->
     <div v-if="report" data-test="cash-journal-summary" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3 mb-4 transition-opacity" :class="{ 'opacity-60': loading }">
@@ -431,7 +486,7 @@ function onNotesChanged(notes: CashJournalNote[]) {
     </div>
 
     <!-- Zůstatky po peněžních prostředcích (pokladna, banka, GoPay, úhrady bez pohybu) -->
-    <div v-if="report && report.balances && report.balances.length > 1" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3 mb-4 transition-opacity" :class="{ 'opacity-60': loading }">
+    <div v-if="report && (report.balances?.length > 1 || report.balance_changes?.length)" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3 mb-4 transition-opacity" :class="{ 'opacity-60': loading }">
       <div class="text-xs text-neutral-500 uppercase tracking-wide font-medium mb-2">{{ t('tax_evidence.cash_journal.balances_title') }}</div>
       <div class="overflow-x-auto">
         <table class="w-full text-sm">
@@ -440,6 +495,7 @@ function onNotesChanged(notes: CashJournalNote[]) {
               <th class="py-1 pr-3 font-medium">{{ t('tax_evidence.cash_journal.balances_instrument') }}</th>
               <th class="py-1 pr-3 font-medium text-right">{{ t('tax_evidence.cash_journal.opening_balance') }}</th>
               <th class="py-1 pr-3 font-medium text-right">{{ t('tax_evidence.cash_journal.balances_movement') }}</th>
+              <th v-if="report.balance_changes?.length" class="py-1 pr-3 font-medium text-right">{{ t('tax_evidence.openings.adjustment') }}</th>
               <th class="py-1 font-medium text-right">{{ t('tax_evidence.cash_journal.closing_balance') }}</th>
             </tr>
           </thead>
@@ -448,11 +504,19 @@ function onNotesChanged(notes: CashJournalNote[]) {
               <td class="py-1.5 pr-3 whitespace-nowrap">{{ instrumentLabel(b.instrument) }}</td>
               <td class="py-1.5 pr-3 text-right font-mono whitespace-nowrap">{{ formatMoney(b.opening) }}</td>
               <td class="py-1.5 pr-3 text-right font-mono whitespace-nowrap">{{ formatMoney(b.movement) }}</td>
+              <td v-if="report.balance_changes?.length" class="py-1.5 pr-3 text-right font-mono whitespace-nowrap" data-test="balance-adjustment">{{ formatMoney(b.balance_adjustment ?? 0) }}</td>
               <td class="py-1.5 text-right font-mono font-medium whitespace-nowrap">{{ formatMoney(b.closing) }}</td>
             </tr>
           </tbody>
         </table>
       </div>
+      <details v-if="report.balance_changes?.length" class="mt-2 text-sm" data-test="balance-changes">
+        <summary class="cursor-pointer text-primary-700">{{ t('tax_evidence.openings.changes', { amount: formatMoney(report.balance_adjustment) }) }}</summary>
+        <p class="my-2 text-neutral-600">{{ t('tax_evidence.openings.balance_hint') }}</p>
+        <p v-for="change in report.balance_changes" :key="change.effective_on + change.account_key" class="break-words">
+          {{ formatDate(change.effective_on) }} · {{ instrumentLabel(change.instrument) }} · {{ change.label }} · {{ formatMoney(change.previous_czk) }} → {{ formatMoney(change.amount_czk) }} ({{ formatMoney(change.difference_czk) }})
+        </p>
+      </details>
       <p v-if="report.balances.some(b => b.instrument === 'gopay')" class="mt-2 text-xs text-neutral-500">{{ t('tax_evidence.cash_journal.balances_gopay_hint') }}</p>
     </div>
 
@@ -499,6 +563,7 @@ function onNotesChanged(notes: CashJournalNote[]) {
             <tr>
               <th v-if="tbl.isVisible('date')" class="px-3 py-2 text-left font-medium w-24">{{ t('tax_evidence.cash_journal.col_date') }}</th>
               <th v-if="tbl.isVisible('doc')" class="px-3 py-2 text-left font-medium">{{ t('tax_evidence.cash_journal.col_doc') }}</th>
+              <th v-if="tbl.isVisible('vendor_doc')" class="px-3 py-2 text-left font-medium">{{ t('tax_evidence.cash_journal.col_vendor_doc') }}</th>
               <th v-if="tbl.isVisible('partner')" class="px-3 py-2 text-left font-medium">{{ t('tax_evidence.cash_journal.col_partner') }}</th>
               <th v-if="tbl.isVisible('desc')" class="px-3 py-2 text-left font-medium">{{ t('tax_evidence.cash_journal.col_desc') }}</th>
               <th v-if="tbl.isVisible('income')" class="px-3 py-2 text-right font-medium">{{ t('tax_evidence.cash_journal.col_income') }}</th>
@@ -527,6 +592,7 @@ function onNotesChanged(notes: CashJournalNote[]) {
                 </RouterLink>
                 <span v-else class="font-mono text-neutral-600">{{ row.doc_no || '—' }}</span>
               </td>
+              <td v-if="tbl.isVisible('vendor_doc')" class="px-3 py-2 font-mono text-neutral-600" data-test="cash-journal-vendor-doc">{{ row.vendor_doc_no || '—' }}</td>
               <td v-if="tbl.isVisible('partner')" class="px-3 py-2">{{ row.partner || '—' }}</td>
               <td v-if="tbl.isVisible('desc')" class="px-3 py-2 text-neutral-600">{{ row.description || '—' }}</td>
               <td v-if="tbl.isVisible('income')" class="px-3 py-2 text-right font-mono text-success-600">{{ row.income != null ? formatMoney(row.income) : '' }}</td>
@@ -535,6 +601,12 @@ function onNotesChanged(notes: CashJournalNote[]) {
               <td v-if="tbl.isVisible('class')" class="px-3 py-2 whitespace-nowrap">
                 <div class="flex items-center gap-1.5">
                   <span class="inline-block px-2 py-0.5 rounded-full text-xs font-medium" :class="classBadge(row)">{{ classLabel(row.bucket) }}</span>
+                  <span v-if="taxablePart(row) !== null" class="text-xs text-neutral-500" data-test="cash-journal-taxable-part">
+                    {{ t('tax_evidence.cash_journal.taxable_part', { amount: formatMoney(taxablePart(row)!) }) }}
+                  </span>
+                  <span v-if="payrollOverrideSources.has(rowKey(row))" class="text-xs text-warning-700">
+                    {{ t('tax_evidence.cash_journal.payroll_manual_override_row') }}
+                  </span>
                   <select
                     v-if="isClassifiable(row)"
                     class="h-6 text-xs border border-neutral-200 rounded px-1 bg-surface text-neutral-500 disabled:opacity-50"
@@ -569,5 +641,7 @@ function onNotesChanged(notes: CashJournalNote[]) {
       </div>
     </div>
     <CashJournalMovementModal v-if="movementRow" :row="movementRow" @changed="onNotesChanged" @close="movementRow = null; load()" />
+    </div>
+    </LocalTabs>
   </div>
 </template>

@@ -66,7 +66,7 @@ final class AttendancePersonAggregator
                 }
             }
             if (count($numbers) <= 1) {
-                $persons[] = $this->person((string) $nameKey, (string) $nameKey, $group, $merged);
+                array_push($persons, ...$this->byRelation((string) $nameKey, (string) $nameKey, $group, $merged));
                 continue;
             }
             $bySplit = [];
@@ -81,7 +81,7 @@ final class AttendancePersonAggregator
             $warning = 'Jméno „' . $group[0]['name'] . '“ je v podkladech s více osobními čísly ('
                 . implode(', ', array_values($numbers)) . '). Osoby se nesloučily; zkontrolujte, zda jde o různé lidi.';
             foreach ($bySplit as $number => $subgroup) {
-                $persons[] = $this->person((string) $nameKey . '#' . $number, (string) $nameKey, $subgroup, [$warning, ...$merged]);
+                array_push($persons, ...$this->byRelation((string) $nameKey . '#' . $number, (string) $nameKey, $subgroup, [$warning, ...$merged]));
             }
             if ($unassigned !== []) {
                 $persons[] = $this->person((string) $nameKey, (string) $nameKey, $unassigned, [
@@ -94,6 +94,30 @@ final class AttendancePersonAggregator
             $persons,
             static fn (array $a, array $b): int => strcmp((string) $a['_sort'], (string) $b['_sort']),
         );
+
+        return $persons;
+    }
+
+    private function byRelation(string $key, string $nameKey, array $group, array $warnings): array
+    {
+        $byType = [];
+        foreach ($group as $row) {
+            $types = AttendancePersonMatcher::relationTypes($row['identity']['relation_label'] ?? '');
+            $byType[$types[0] ?? ''][] = $row;
+        }
+        if (count($byType) - (int) isset($byType['']) <= 1) {
+            return [$this->person($key, $nameKey, $group, $warnings)];
+        }
+
+        $persons = [];
+        foreach ($byType as $type => $rows) {
+            $person = $this->person($key . '#type:' . $type, $nameKey, $rows, $warnings);
+            $person['_parallel'] = true;
+            if ($type === '') {
+                $person['_identity_conflict'] = 'V podkladech je více druhů vztahů téhož jména. U tohoto řádku chybí druh vztahu. Vyberte vztah ručně.';
+            }
+            $persons[] = $person;
+        }
 
         return $persons;
     }
@@ -126,10 +150,11 @@ final class AttendancePersonAggregator
             if (AttendanceMeaning::isIdentity($meaning)) {
                 $text = $this->identityText($cell, $meaning);
                 if ($text !== '' && (!isset($identity[$meaning]) || $priority < $identity[$meaning]['priority'])) {
-                    $identity[$meaning] = ['value' => $text, 'priority' => $priority];
+                    $identity[$meaning] = ['value' => $text, 'priority' => $priority, 'source' => $sheet->source($row, $column)];
                 }
                 continue;
             }
+            $dated = $sheet->datedAbsences[$row][$column] ?? null;
             $values[] = [
                 'meaning' => $meaning,
                 'component_code' => $binding['component_code'],
@@ -137,6 +162,7 @@ final class AttendancePersonAggregator
                 'header' => $binding['header'],
                 'priority' => $priority,
                 'cell' => $cell,
+                'absence_days' => ($dated['meaning'] ?? null) === $meaning ? $dated['days'] : [],
                 'source' => $sheet->source($row, $column),
             ];
         }
@@ -148,6 +174,7 @@ final class AttendancePersonAggregator
             'personal_number' => $personalNumber,
             'identity' => array_map(static fn (array $item): string => $item['value'], $identity),
             'identity_priority' => array_map(static fn (array $item): array => $item['priority'], $identity),
+            'identity_source' => array_map(static fn (array $item): string => $item['source'], $identity),
             'values' => $values,
             'sheet_id' => $sheet->id(),
             'row' => $row,
@@ -166,6 +193,7 @@ final class AttendancePersonAggregator
 
         $identity = [];
         $identityPriority = [];
+        $identitySource = [];
         $sources = [];
         $candidates = [];
         $seenRows = [];
@@ -177,6 +205,7 @@ final class AttendancePersonAggregator
                 if (!isset($identity[$meaning])) {
                     $identity[$meaning] = $value;
                     $identityPriority[$meaning] = $priority;
+                    $identitySource[$meaning] = $observation['identity_source'][$meaning];
                     continue;
                 }
                 if ($meaning === 'birth_number'
@@ -187,6 +216,7 @@ final class AttendancePersonAggregator
                 if ($priority < $identityPriority[$meaning]) {
                     $identity[$meaning] = $value;
                     $identityPriority[$meaning] = $priority;
+                    $identitySource[$meaning] = $observation['identity_source'][$meaning];
                 }
             }
             foreach ($observation['values'] as $value) {
@@ -220,6 +250,7 @@ final class AttendancePersonAggregator
             $money = AttendanceMeaning::isMoney($meaning);
             $primary = null;
             $conflicts = [];
+            $datedConflict = false;
             foreach ($items as $item) {
                 $parsed = $money
                     ? self::amountMinor($item['cell'])
@@ -230,8 +261,13 @@ final class AttendancePersonAggregator
                 }
                 $value = (int) $parsed['value'];
                 if ($primary === null) {
-                    $primary = ['value' => $value, 'source' => $item['source'], 'header' => $item['header']];
+                    $primary = ['value' => $value, 'source' => $item['source'], 'header' => $item['header'], 'absence_days' => $item['absence_days']];
                     continue;
+                }
+                if ($item['absence_days'] !== [] && $primary['absence_days'] !== []
+                    && self::dayEvidence($item['absence_days']) !== self::dayEvidence($primary['absence_days'])
+                ) {
+                    $datedConflict = true;
                 }
                 if ($value !== $primary['value'] && !in_array($value, array_column($conflicts, 'value'), true)) {
                     $conflicts[] = ['value' => $value, 'source' => $item['source']];
@@ -312,6 +348,9 @@ final class AttendancePersonAggregator
                 ], $conflicts),
             ];
             $internalMetrics[$meaning] = ['millihours' => $primary['value'], 'source' => $primary['source']];
+            if (!$datedConflict && $conflicts === [] && $primary['absence_days'] !== []) {
+                $internalMetrics[$meaning]['absence_days'] = $primary['absence_days'];
+            }
         }
         usort(
             $metrics,
@@ -319,8 +358,21 @@ final class AttendancePersonAggregator
                 <=> array_search($b['meaning'], AttendanceMeaning::HOURS, true),
         );
 
-        $birthNumber = isset($identity['_birth_conflict']) ? null : ($identity['birth_number'] ?? null);
         $birthDate = self::isoDate((string) ($identity['birth_date'] ?? ''));
+        $birthRead = AttendanceBirthNumber::read(
+            isset($identity['_birth_conflict']) ? null : ($identity['birth_number'] ?? null),
+            $birthDate,
+        );
+        $birthNumber = $birthRead['value'];
+        array_push($warnings, ...$birthRead['warnings']);
+        $workedDays = null;
+        $workedDaysText = trim((string) ($identity['worked_days'] ?? ''));
+        if ($workedDaysText !== '') {
+            $workedDays = self::workedDays($workedDaysText);
+            if ($workedDays === null) {
+                $warnings[] = "Odpracované dny „{$workedDaysText}“ nejde přečíst. Zapište celé číslo 0 až 31; počet dnů se nepoužil.";
+            }
+        }
         $insurerCode = trim((string) ($identity['health_insurer_code'] ?? ''));
         $person = [
             'key' => $key,
@@ -354,6 +406,17 @@ final class AttendancePersonAggregator
             }
         }
         $bankAccount = trim((string) ($identity['bank_account'] ?? ''));
+        // Údaje pro registraci ČSSZ (adresa, občanství…) klient celé nedostane;
+        // náhled z nich ukáže jen to, co se zapíše ({@see AttendanceRegistrationData}).
+        $registration = [];
+        foreach (AttendanceMeaning::REGISTRATION as $field) {
+            $value = trim((string) ($identity[$field] ?? ''));
+            if ($value !== '') {
+                $registration[$field] = $value;
+            }
+        }
+
+        $person['worked_days'] = $workedDays;
 
         return $person + [
             'sources' => $sources,
@@ -364,15 +427,30 @@ final class AttendancePersonAggregator
             'reference' => $reference,
             'warnings' => array_values(array_unique($warnings)),
             '_name_key' => $nameKey,
+            '_identity_conflict' => isset($identity['_birth_conflict'])
+                ? 'Podklady obsahují u stejného jména různá rodná čísla. Rozlište osoby v podkladech osobním číslem.'
+                : null,
             '_birth_number' => $birthNumber,
+            '_birth_number_error' => $birthRead['error'],
+            '_worked_days_source' => $workedDays === null ? null : ($identitySource['worked_days'] ?? null),
             '_birth_date' => $birthDate,
             '_health_insurer_code' => $insurerCode === '' ? null : $insurerCode,
             '_bank_account' => $bankAccount === '' ? null : $bankAccount,
+            '_registration' => $registration,
             '_metrics' => $internalMetrics,
             '_components' => $internalComponents,
             '_deductions' => $internalDeductions,
             '_sort' => AttendanceText::normalize((string) $group[0]['name']) . "\0" . $key,
         ];
+    }
+
+    /** @param list<array{date:string,minutes:int,fund:int,source:string}> $days @return list<array{string,int,int}> */
+    private static function dayEvidence(array $days): array
+    {
+        $values = array_map(static fn (array $day): array => [$day['date'], $day['minutes'], $day['fund']], $days);
+        sort($values);
+
+        return $values;
     }
 
     /**
@@ -495,7 +573,7 @@ final class AttendancePersonAggregator
                 }
             }
         }
-        if (in_array($meaning, ['birth_date', 'start_date', 'end_date'], true) && $cell->kind === AttendanceCell::NUMBER) {
+        if (in_array($meaning, ['birth_date', 'start_date', 'end_date', 'tax_declaration_from'], true) && $cell->kind === AttendanceCell::NUMBER) {
             return self::excelDate((float) $cell->number) ?? '';
         }
         if ($cell->kind === AttendanceCell::ERROR) {
@@ -503,6 +581,18 @@ final class AttendancePersonAggregator
         }
 
         return trim((string) preg_replace('/\s+/u', ' ', $cell->textValue()));
+    }
+
+    /** Počet odpracovaných dnů v měsíci: celé číslo 0 až 31, jinak null. */
+    public static function workedDays(string $value): ?int
+    {
+        $value = str_replace(',', '.', trim($value));
+        if (preg_match('/^\d{1,2}(?:\.0+)?$/D', $value) !== 1) {
+            return null;
+        }
+        $days = (int) $value;
+
+        return $days <= 31 ? $days : null;
     }
 
     /** Pořadové číslo dne z Excelu (1900 systém) jako YYYY-MM-DD. */
@@ -588,10 +678,10 @@ final class AttendancePersonAggregator
     private static function errorMessage(AttendanceCell $cell): string
     {
         if ($cell->text === AttendanceCell::NO_CACHED_VALUE) {
-            return 'vzorec nemá uloženou hodnotu — otevřete sešit v Excelu, nechte ho přepočítat, uložte a nahrajte znovu.';
+            return 'vzorec nemá uloženou hodnotu; otevřete sešit v Excelu, nechte ho přepočítat, uložte a nahrajte znovu.';
         }
 
-        return "vzorec končí chybou {$cell->text} — opravte ho v sešitu.";
+        return "vzorec končí chybou {$cell->text}; opravte ho v sešitu.";
     }
 
     private static function digits(string $value): string

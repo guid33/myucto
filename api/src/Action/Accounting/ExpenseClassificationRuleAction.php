@@ -8,10 +8,14 @@ use MyInvoice\Http\GuardsAccountingMode;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ExpenseClassificationRuleRepository;
+use MyInvoice\Repository\PostingRuleRepository;
 use MyInvoice\Service\Accounting\Expense\ExpenseClassificationService;
 use MyInvoice\Service\Accounting\Expense\ExpenseKind;
+use MyInvoice\Service\Accounting\Expense\ExpenseRuleText;
 use MyInvoice\Service\Accounting\Expense\RecurringPrepaidSuggestionService;
+use MyInvoice\Service\Accounting\Expense\SupplierPostingHistory;
 use MyInvoice\Service\Accounting\PostingException;
+use MyInvoice\Service\Accounting\Product\ProductPostingDefaults;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -38,6 +42,8 @@ final class ExpenseClassificationRuleAction
         private readonly Connection $db,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly SupplierPostingHistory $history,
+        private readonly PostingRuleRepository $postingRules,
     ) {}
 
     public function list(Request $request, Response $response): Response
@@ -137,6 +143,9 @@ final class ExpenseClassificationRuleAction
             'purchase_invoice_id' => $id,
             'items' => (object) $suggestions,
             'recurring_prepaid' => (object) $recurring,
+            'vendor_history' => $this->vendorHistory($supplierId, $id),
+            'default_account_code' => (string) ($this->postingRules->effectiveMap($supplierId)[ExpenseKind::Service->ruleKey()]['debit_account_code']
+                ?? ExpenseKind::Service->fallbackAccount()),
         ]);
     }
 
@@ -153,8 +162,8 @@ final class ExpenseClassificationRuleAction
             throw $this->err('invalid_expense_kind', 'Neplatný druh výdaje.');
         }
         $vendorClientId = $this->assertVendor($supplierId, $body['vendor_client_id'] ?? null);
-        $vendorName = self::nn($body['vendor_name_contains'] ?? null);
-        $description = self::nn($body['description_contains'] ?? null);
+        $vendorName = ExpenseRuleText::normalize('vendor_name_contains', $body['vendor_name_contains'] ?? null);
+        $description = ExpenseRuleText::normalize('description_contains', $body['description_contains'] ?? null);
         // Cenové rozpětí samo nematchuje (viz chk_ecr_criteria v 1093) — pravidlo bez
         // dodavatele i textu by chytalo všechno v pásmu.
         if ($vendorClientId === null && $vendorName === null && $description === null) {
@@ -167,7 +176,7 @@ final class ExpenseClassificationRuleAction
         $this->assertTaxEvidenceFields($supplierId, $body['target_account_code'] ?? null, $recurringPrepaid);
 
         return [
-            'name' => self::nn($body['name'] ?? null) ?? 'Pravidlo',
+            'name' => ExpenseRuleText::normalize('name', $body['name'] ?? null) ?? 'Pravidlo',
             'vendor_client_id' => $vendorClientId,
             'vendor_name_contains' => $vendorName,
             'description_contains' => $description,
@@ -194,7 +203,7 @@ final class ExpenseClassificationRuleAction
     {
         $fields = [];
         if (array_key_exists('name', $body)) {
-            $fields['name'] = self::nn($body['name']) ?? 'Pravidlo';
+            $fields['name'] = ExpenseRuleText::normalize('name', $body['name']) ?? 'Pravidlo';
         }
         if (array_key_exists('is_active', $body)) {
             $fields['is_active'] = (bool) filter_var($body['is_active'], FILTER_VALIDATE_BOOLEAN);
@@ -228,7 +237,7 @@ final class ExpenseClassificationRuleAction
         }
         foreach (['vendor_name_contains', 'description_contains'] as $key) {
             if (array_key_exists($key, $body)) {
-                $fields[$key] = self::nn($body[$key]);
+                $fields[$key] = ExpenseRuleText::normalize($key, $body[$key]);
             }
         }
         // Kritéria se validují proti VÝSLEDNÉMU stavu, ne proti tělu: vynulování jediného
@@ -255,28 +264,17 @@ final class ExpenseClassificationRuleAction
      * Účet, na který pravidlo cílí adresně (NULL = odvodí se z druhu výdaje).
      *
      * Ověřuje se TADY, ne až při účtování: neplatný účet v pravidle by se projevil až
-     * `unknown_account` u nic netušícího uživatele nad cizím dokladem. Zakázané prefixy
-     * určuje {@see \MyInvoice\Service\Accounting\SettlementAccounts}: saldokonta, DPH,
-     * banka ani pokladna nákladem přijaté faktury nejsou.
+     * `unknown_account` u nic netušícího uživatele nad cizím dokladem. Rozsah účtů je
+     * stejný jako u pravidel výnosů ({@see ProductPostingDefaults::validateDocumentItemAccount()}):
+     * i rozvahový účet (131, 395, 042), jen ne saldokontní, daňový ani peněžní.
      */
     private function assertTargetAccount(int $supplierId, mixed $value): ?string
     {
-        $code = self::nn($value);
-        if ($code === null) {
-            return null;
+        try {
+            return (new ProductPostingDefaults($this->db))->validateDocumentItemAccount($supplierId, self::nn($value));
+        } catch (\InvalidArgumentException $e) {
+            throw $this->err('invalid_target_account', $e->getMessage());
         }
-        if (\MyInvoice\Service\Accounting\SettlementAccounts::isSettlement($code)) {
-            throw $this->err('invalid_target_account', 'Tento účet nelze použít jako náklad přijaté faktury.');
-        }
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT is_active FROM chart_of_accounts WHERE supplier_id = ? AND account_code = ?'
-        );
-        $stmt->execute([$supplierId, $code]);
-        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
-        if ($row === false || !(bool) $row['is_active']) {
-            throw $this->err('invalid_target_account', 'Účet není aktivní v účtové osnově firmy.');
-        }
-        return $code;
     }
 
     private function assertVendor(int $supplierId, mixed $value): ?int
@@ -347,6 +345,21 @@ final class ExpenseClassificationRuleAction
             return null;
         }
         return (bool) filter_var($value, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /** @return array<string,mixed>|null */
+    private function vendorHistory(int $supplierId, int $id): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT vendor_id FROM purchase_invoices
+              WHERE id = ? AND supplier_id = ? AND document_kind = "invoice" AND COALESCE(is_fixed_asset, 0) = 0'
+        );
+        $stmt->execute([$id, $supplierId]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if (!is_array($row) || (int) ($row['vendor_id'] ?? 0) <= 0) {
+            return null;
+        }
+        return $this->history->forInvoice($supplierId, $id);
     }
 
     private function ownsPurchaseInvoice(int $supplierId, int $id): bool

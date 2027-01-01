@@ -9,9 +9,9 @@ use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 final class JmhzOfficialExampleSourceCatalog
 {
     public const CATALOG_KEY = 'jmhz-official-xml-examples-2026-04-13-source-v1';
-    public const MANIFEST_SHA256 = 'c40c4f35d7365eb5436c7cb54f9276076cc355497c0e218b2452a3735881a4db';
+    public const MANIFEST_SHA256 = 'd583ab34586ce278b54ec630ad97c0f63e4afc4b4c62354cded251ed5c03d235';
     public const ARCHIVE_SHA256 = 'd31c89be8e2f0e4e93b20edd0beda05030e48884aa45dbfb4db0ee88e313a507';
-    public const XSD_INVENTORY_SHA256 = '7a7be1c395125c683c28d6cd7aa7899b4acf5f3a791389b75c2fe51ad94c605a';
+    public const XSD_INVENTORY_SHA256 = 'cae8404dff6292810750ac1b5f2fefef11bbb63b0ac036c24d88ad8d16e19fa5';
 
     private const EXPECTED_COUNTS = [
         'archive_entries' => 40,

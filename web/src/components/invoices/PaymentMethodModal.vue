@@ -28,9 +28,13 @@ const props = defineProps<{
   docType: SettlementDocType
   docId: number
   docNumber: string
+  isProforma?: boolean
   /** Zbytek k úhradě (u přijaté faktury celková částka). */
   amount: number
+  roundedCashPayment?: boolean
   partnerName?: string | null
+  /** Výchozí datum úhrady (doklad z importu: pozdější z vystavení a splatnosti); jinak dnes. */
+  defaultDate?: string
   /** Jen u vydané faktury — děkovný e-mail za úhradu. */
   thanks?: { enabled: boolean; hasRecipient: boolean; defaultChecked: boolean }
   /** Rodič právě běží (mark-paid/transition) → zamknout tlačítko. */
@@ -48,6 +52,11 @@ const props = defineProps<{
   currency?: string
   /** Předvolený protiúčet místo předvolby z kontací (např. 648 / 663 u vyrovnání zbytku). */
   defaultAccountCode?: string
+  /**
+   * Dobropis: zápočet proti účtu nenabízet. Kontace uzavírá pohledávku/závazek, dobropis
+   * saldo snižuje opačně (server ho odmítne `credit_note_not_supported`).
+   */
+  isCreditNote?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -60,7 +69,7 @@ const { t } = useI18n()
 const toast = useToast()
 
 const method = ref<Method>(props.settlementOnly ? 'settlement' : 'plain')
-const settledOn = ref(appIsoDate())
+const settledOn = ref(props.defaultDate || appIsoDate())
 const amount = ref(props.amount)
 const note = ref('')
 const sendThanks = ref(!!props.thanks?.enabled && !!props.thanks?.hasRecipient && !!props.thanks?.defaultChecked)
@@ -81,11 +90,12 @@ const activeRegisters = computed(() => registers.value.filter(r => r.is_active))
 const methods = computed<{ key: Method; label: string; hint: string }[]>(() => [
   { key: 'plain', label: t('invoice.pay_method.plain'), hint: t('invoice.pay_method.plain_hint') },
   { key: 'cash', label: t('invoice.pay_method.cash'), hint: t('invoice.pay_method.cash_hint') },
-  { key: 'settlement', label: t('invoice.pay_method.settlement'), hint: t('invoice.pay_method.settlement_hint') },
+  ...(props.isCreditNote ? [] : [{ key: 'settlement' as const, label: t('invoice.pay_method.settlement'), hint: t('invoice.pay_method.settlement_hint') }]),
 ])
 
 const postingHint = computed(() => {
   if (method.value === 'cash') {
+    if (props.roundedCashPayment) return ''
     const reg = activeRegisters.value.find(r => r.id === registerId.value)
     if (!reg) return ''
     return props.docType === 'invoice' ? `${reg.account_code} MD / 311 D` : `321 MD / ${reg.account_code} D`
@@ -165,7 +175,9 @@ async function submit() {
         doc_type: props.docType === 'invoice' ? 'in' : 'out',
         purpose: props.docType === 'invoice' ? 'invoice_payment' : 'purchase_payment',
         issue_date: settledOn.value,
-        description: t('invoice.pay_cash.description', { number: props.docNumber }),
+        description: props.docType === 'invoice' && props.isProforma
+          ? t('invoice.pay_cash.proforma', { number: props.docNumber })
+          : t('invoice.pay_cash.description', { number: props.docNumber }),
         vat_mode: 'none',
         total_amount: amount.value,
         partner_name: props.partnerName || null,

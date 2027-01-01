@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
@@ -40,7 +39,7 @@ final class PayrollSicknessNempriPreviewTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->container = Bootstrap::buildContainer();
+        $this->container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $this->container->get(Connection::class);
         self::assertInstanceOf(Connection::class, $connection);
         $this->db = $connection;
@@ -131,6 +130,41 @@ final class PayrollSicknessNempriPreviewTest extends TestCase
 
         self::assertStringContainsString('<VSZamestnavatel>8880001234</VSZamestnavatel>', $xml);
         self::assertStringNotContainsString('1234567890', $xml);
+    }
+
+    /** ÚSSZ podle těchto údajů sráží z dávky, evidované srážky proto případ převezme sám. */
+    public function testNewCaseTakesOverRecordedEnforcementAndInsolvency(): void
+    {
+        [$employeeId, $employmentId] = $this->employee();
+        $pdo = $this->db->pdo();
+        $flags = function (string $from, array $input = []) use ($employmentId): array {
+            $case = $this->service(SicknessCaseService::class)->create(
+                $this->supplierId, 'test', $employmentId, 'NEM',
+                ['incapacity_from' => $from, 'incapacity_to' => $from, ...$input],
+                $this->userId,
+            );
+
+            return [(int) $case['enforcement'], (int) $case['insolvency']];
+        };
+
+        self::assertSame([0, 0], $flags('2026-02-02'));
+
+        $pdo->prepare(
+            "INSERT INTO payroll_enforcement_cases (supplier_id, employee_id, case_key, case_kind, status, effective_from)
+             VALUES (?, ?, 'synthetic-order', 'enforcement', 'remit', '2026-02-03')"
+        )->execute([$this->supplierId, $employeeId]);
+        $pdo->prepare(
+            "INSERT INTO payroll_enforcement_person_month_evidence (supplier_id, employee_id, period_start, insolvency_mode, updated_by)
+             VALUES (?, ?, '2026-03-01', 'approved_standard', ?)"
+        )->execute([$this->supplierId, $employeeId, $this->userId]);
+
+        self::assertSame([0, 0], $flags('2026-02-01'));
+        self::assertSame([1, 0], $flags('2026-02-04'));
+        self::assertSame([1, 1], $flags('2026-03-04'));
+        self::assertSame([0, 1], $flags('2026-03-06', ['enforcement' => false]));
+
+        $pdo->prepare("UPDATE payroll_enforcement_cases SET status = 'paid' WHERE supplier_id = ?")->execute([$this->supplierId]);
+        self::assertSame([0, 1], $flags('2026-03-09'));
     }
 
     public function testCareBenefitCaseBuildsCompleteSubmission(): void
@@ -911,6 +945,59 @@ final class PayrollSicknessNempriPreviewTest extends TestCase
         ]);
         self::assertNull($case['nempri_transfer_status']);
         self::assertSame('draft', $case['status']);
+    }
+
+    /**
+     * Čl. XXV bod 1 zák. č. 360/2025 Sb.: rozhodné období nese tiskopis jen
+     * u události do 31. 3. 2027, nebo když období zasahuje před 1. 4. 2026.
+     * Jinak ho ČSSZ bere z JMHZ; seznam i náhled to řeknou. Oznámení samo
+     * (a jeho lhůta) trvá a NEMPRI25 období dál nese, datová věta ho vyžaduje.
+     */
+    public function testDecisiveIncomeRequirementFollowsJmhzTransition(): void
+    {
+        [, $employmentId] = $this->employee();
+        $cases = $this->service(SicknessCaseService::class);
+        $submissions = $this->service(SicknessSubmissionService::class);
+        $periods = static function (string $from): array {
+            $cursor = new \DateTimeImmutable($from . '-01');
+            $list = [];
+            for ($i = 0; $i < 12; $i++) {
+                $list[] = $cursor->format('Y-m');
+                $cursor = $cursor->modify('+1 month');
+            }
+
+            return $list;
+        };
+        $transition = $cases->create($this->supplierId, 'test', $employmentId, 'NEM', [
+            'incapacity_from' => '2027-03-15',
+            'incapacity_to' => '2027-04-05',
+            'issued_on' => '2027-04-05',
+            'decision_number' => 'E1234567',
+            'daily_working_hours' => '8',
+            'decisive_months' => self::months($periods('2026-03')),
+        ], $this->userId);
+        $jmhz = $cases->create($this->supplierId, 'test', $employmentId, 'NEM', [
+            'incapacity_from' => '2027-04-10',
+            'decision_number' => 'E1234568',
+            'daily_working_hours' => '8',
+            'decisive_months' => self::months($periods('2026-04')),
+        ], $this->userId);
+
+        $listed = [];
+        foreach ($cases->list($this->supplierId, 'test', $employmentId) as $row) {
+            $listed[(int) $row['id']] = $row['decisive_income'];
+        }
+        self::assertTrue($listed[(int) $transition['id']]['required']);
+        self::assertFalse($listed[(int) $jmhz['id']]['required']);
+        self::assertSame('nempri_decisive_income_from_jmhz', $listed[(int) $jmhz['id']]['code']);
+
+        $first = $submissions->preview($this->supplierId, 'test', (int) $transition['id'], SicknessDocumentKind::Nempri);
+        $second = $submissions->preview($this->supplierId, 'test', (int) $jmhz['id'], SicknessDocumentKind::Nempri);
+        self::assertTrue($first['decisive_income']['required']);
+        self::assertSame('nempri_decisive_income_transition_event', $first['decisive_income']['code']);
+        self::assertFalse($second['decisive_income']['required']);
+        self::assertStringContainsString('<rozhodneObdobiOd>2026-04-01</rozhodneObdobiOd>', (string) $second['xml']);
+        self::assertNotNull($second['window']['due_on']);
     }
 
     /**

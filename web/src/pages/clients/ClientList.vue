@@ -6,6 +6,8 @@ import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
 import { clientsApi, type Client, type ClientDuplicateGroup } from '@/api/clients'
 import Modal from '@/components/ui/Modal.vue'
+import ClientMergeDialog from '@/components/clients/ClientMergeDialog.vue'
+import ToggleSwitch from '@/components/ui/ToggleSwitch.vue'
 import { expenseCategoriesApi, type ExpenseCategory } from '@/api/expenseCategories'
 import { formatMoney, formatDate, paymentDueLabel } from '@/composables/useFormat'
 import { useSupplierStore } from '@/stores/supplier'
@@ -20,7 +22,7 @@ import SortableTh from '@/components/ui/SortableTh.vue'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
 import { useSavedFilters, savedFilterTone, type SavedFilterTone } from '@/composables/useSavedFilters'
 import type { SavedFilter } from '@/api/preferences'
-import { ICONS, btnFilled } from '@/components/ui/buttonStyles'
+import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import { eshopApi, type PriceLevel } from '@/api/eshop'
 
 type RoleFilter = 'all' | 'customers' | 'vendors'
@@ -81,17 +83,47 @@ const roleCounts = ref<{ all: number; customers: number; vendors: number }>({
 })
 
 // FR 2 (vendor bugreport 2026-08-06) — report existujících duplicit (stejné IČO/DIČ
-// po normalizaci). Nezávislé na aktuálním filtru/stránkování seznamu — počítá se
-// přes všechny aktivní karty tenanta, banner se zobrazí jen když nějaké najde.
+// po normalizaci). Nezávislé na stránkování seznamu — počítá se přes všechny aktivní
+// karty tenanta (s filtrem archivovaných i přes archivované), banner se zobrazí jen
+// když nějaké najde. Ve skupině lze karty sloučit (ClientMergeDialog).
 const duplicateGroups = ref<ClientDuplicateGroup[]>([])
 const showDuplicatesModal = ref(false)
+// Přepínač v okně duplicit: i archivované karty, aby šla sloučit i archivovaná duplicita.
+const duplicatesIncludeArchived = ref(false)
+const modalDuplicateGroups = ref<ClientDuplicateGroup[]>([])
+const mergeGroup = ref<ClientDuplicateGroup | null>(null)
+const canMergeClients = computed(() => auth.canWrite('clients') && auth.canWrite('clients.archive'))
 async function loadDuplicates() {
   try {
-    const r = await clientsApi.duplicates()
+    // S filtrem archivovaných karet počítá pruh i archivované duplicity.
+    const r = await clientsApi.duplicates(showArchived.value)
     duplicateGroups.value = r.groups
   } catch {
     duplicateGroups.value = []
   }
+  await loadModalDuplicates()
+}
+async function loadModalDuplicates() {
+  if (duplicatesIncludeArchived.value === showArchived.value) {
+    modalDuplicateGroups.value = duplicateGroups.value
+    return
+  }
+  try {
+    modalDuplicateGroups.value = (await clientsApi.duplicates(duplicatesIncludeArchived.value)).groups
+  } catch {
+    modalDuplicateGroups.value = duplicateGroups.value
+  }
+}
+watch(duplicatesIncludeArchived, () => { void loadModalDuplicates() })
+function openDuplicates() {
+  showDuplicatesModal.value = true
+  if (duplicatesIncludeArchived.value !== showArchived.value) duplicatesIncludeArchived.value = showArchived.value
+  else void loadModalDuplicates()
+}
+function onMerged() {
+  mergeGroup.value = null
+  void loadDuplicates()
+  void load()
 }
 function duplicateGroupLabel(g: ClientDuplicateGroup): string {
   return g.key_type === 'ic'
@@ -208,7 +240,7 @@ onMounted(async () => {
   if (Object.keys(route.query).length === 0 && await saved.applyDefaultIfAny()) return
   load(true)
 })
-watch(showArchived, () => load(true))
+watch(showArchived, () => { load(true); void loadDuplicates() })
 watch(sort, () => load(true))
 watch(roleFilter, () => load(true))
 watch(categoryFilter, () => load(true))
@@ -242,7 +274,12 @@ function formatPaymentDue(c: Client): string {
     '—',
   )
 }
-useWindowRefresh(() => load(), () => !showDuplicatesModal.value)
+
+// Telefon: řádek karty bez posledního dokladu i bez počtu dokladů jen ukazuje „—", skryje se.
+function cardActivityEmpty(c: Client): boolean {
+  return !c.last_invoice_date && !(roleFilter.value === 'vendors' && c.purchase_count) && !c.invoice_count
+}
+useWindowRefresh(() => load(), () => !showDuplicatesModal.value && !mergeGroup.value)
 </script>
 
 <template>
@@ -260,26 +297,40 @@ useWindowRefresh(() => load(), () => !showDuplicatesModal.value)
     </div>
 
     <!-- FR 2 — report existujících duplicit (stejné IČO/DIČ v jiném zápisu). -->
-    <div v-if="duplicateGroups.length" class="mb-4 px-4 py-2.5 bg-warning-50 border border-warning-200 rounded-lg flex flex-wrap items-center gap-2 text-sm">
+    <div v-if="duplicateGroups.length" data-test="client-duplicates-banner"
+      class="mb-4 px-4 py-2.5 bg-warning-50 border border-warning-200 rounded-lg flex flex-wrap items-center gap-2 text-sm max-md:flex-nowrap max-md:px-3 max-md:py-2">
       <svg class="w-4 h-4 shrink-0 text-warning-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
       </svg>
-      <span class="text-warning-800 font-medium">{{ t('client.duplicates.banner_title', { count: duplicateGroups.length }) }}</span>
-      <span class="text-warning-700">{{ t('client.duplicates.banner_hint') }}</span>
-      <button type="button" @click="showDuplicatesModal = true"
+      <span class="text-warning-800 font-medium max-md:truncate max-md:min-w-0">{{ t('client.duplicates.banner_title', { count: duplicateGroups.length }) }}</span>
+      <span class="text-warning-700 max-md:hidden">{{ t('client.duplicates.banner_hint') }}</span>
+      <button type="button" @click="openDuplicates"
         class="cursor-pointer ml-auto shrink-0 text-warning-800 font-medium underline hover:no-underline whitespace-nowrap">
         {{ t('client.duplicates.view_link') }}
       </button>
     </div>
 
-    <Modal v-if="showDuplicatesModal" :title="t('client.duplicates.modal_title')" @close="showDuplicatesModal = false">
-      <div v-if="!duplicateGroups.length" class="text-sm text-neutral-500">{{ t('client.duplicates.no_duplicates') }}</div>
+    <Modal v-if="showDuplicatesModal && !mergeGroup" :title="t('client.duplicates.modal_title')" @close="showDuplicatesModal = false">
+      <div class="mb-3 flex items-center gap-2 text-sm text-neutral-700">
+        <ToggleSwitch v-model="duplicatesIncludeArchived" :label="t('client.duplicates.show_archived')" data-test="client-duplicates-archived" />
+        <span>{{ t('client.duplicates.show_archived') }}</span>
+      </div>
+      <div v-if="!modalDuplicateGroups.length" class="text-sm text-neutral-500">{{ t('client.duplicates.no_duplicates') }}</div>
       <div v-else class="space-y-4">
-        <div v-for="(g, gi) in duplicateGroups" :key="gi" class="border border-neutral-200 rounded-lg p-3">
-          <div class="text-sm font-medium text-neutral-700 mb-2">{{ duplicateGroupLabel(g) }}</div>
+        <div v-for="(g, gi) in modalDuplicateGroups" :key="gi" class="border border-neutral-200 rounded-lg p-3" data-test="client-duplicate-group">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div class="text-sm font-medium text-neutral-700">{{ duplicateGroupLabel(g) }}</div>
+            <button v-if="canMergeClients" type="button" :class="btnOutline('warning')" class="whitespace-nowrap" data-test="client-duplicate-merge" @click="mergeGroup = g">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.link" /></svg>
+              {{ t('client.duplicates.merge') }}
+            </button>
+          </div>
           <ul class="space-y-1">
             <li v-for="c in g.clients" :key="c.id" class="flex items-center justify-between gap-2 text-sm">
-              <span class="truncate">{{ c.company_name }}</span>
+              <span class="truncate">
+                {{ c.company_name }}
+                <span v-if="c.archived" class="ml-1 rounded bg-neutral-100 px-1.5 py-0.5 text-xs text-neutral-600">{{ t('client.duplicates.archived') }}</span>
+              </span>
               <RouterLink :to="`/clients/${c.id}`" class="shrink-0 text-primary-600 hover:underline" @click="showDuplicatesModal = false">
                 {{ t('client.duplicates.open_card') }}
               </RouterLink>
@@ -288,6 +339,7 @@ useWindowRefresh(() => load(), () => !showDuplicatesModal.value)
         </div>
       </div>
     </Modal>
+    <ClientMergeDialog v-if="mergeGroup" :cards="mergeGroup.clients" @close="mergeGroup = null" @merged="onMerged" />
 
     <!-- Řádek pohledů. Bez jediného uloženého pohledu se nevykresluje vůbec —
          osamocené „Vše" nad seznamem nic neříká a jen ubírá výšku. -->
@@ -348,15 +400,15 @@ useWindowRefresh(() => load(), () => !showDuplicatesModal.value)
         </button>
       </div>
 
-      <div class="px-4 py-3 border-b border-neutral-200 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-3">
+      <div class="px-4 py-3 border-b border-neutral-200 flex flex-row flex-wrap items-center gap-3">
         <input
           v-model="search"
           type="search"
           :placeholder="t('common.search')"
-          class="flex-1 h-9 px-3 border border-neutral-300 rounded-md text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"
+          class="flex-1 h-9 px-3 border border-neutral-300 rounded-md text-sm max-sm:basis-full max-sm:h-10 max-md:text-base focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"
         />
-        <label class="flex items-center gap-2 text-sm text-neutral-700">
-          <input v-model="showArchived" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
+        <label class="flex items-center gap-2 text-sm text-neutral-700 max-sm:order-last max-sm:basis-full max-sm:min-h-10">
+          <input v-model="showArchived" type="checkbox" class="rounded border-neutral-300 text-primary-600 max-sm:w-5 max-sm:h-5" />
           {{ t('client.show_archived') }}
         </label>
         <select v-if="roleFilter === 'vendors'" v-model.number="categoryFilter"
@@ -372,13 +424,13 @@ useWindowRefresh(() => load(), () => !showDuplicatesModal.value)
           <option :value="0">{{ t('client.price_level_default') }}</option>
           <option v-for="l in priceLevels.filter(pl => pl.is_active || pl.id === priceLevelFilter)" :key="l.id" :value="l.id">{{ l.name }}</option>
         </select>
-        <select v-model="sort" class="h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface"
+        <select v-model="sort" class="h-9 px-3 border border-neutral-300 rounded-md text-sm bg-surface max-sm:flex-1 max-sm:min-w-0"
           :title="t('common.sort_by')">
           <option value="name">{{ t('common.sort_name') }}</option>
           <option value="revenue">{{ t('common.sort_revenue') }}</option>
           <option value="last_activity">{{ t('common.sort_last_activity') }}</option>
         </select>
-        <div class="flex flex-wrap items-center gap-2 sm:ml-auto">
+        <div class="flex flex-wrap items-center gap-2 ml-auto">
           <SavedFiltersMenu :ctrl="saved" />
           <ColumnPicker class="hidden md:block" :ctrl="tbl" />
           <DensityToggle class="hidden md:block" :ctrl="tbl" />
@@ -431,6 +483,9 @@ useWindowRefresh(() => load(), () => !showDuplicatesModal.value)
                       :title="t('client.dual_role_tooltip')">K+D</span>
                 <span v-else-if="c.is_vendor === true"
                       class="inline-block px-1.5 py-0 text-[10px] bg-warning-50 text-warning-600 rounded font-medium uppercase tracking-wide">{{ t('client.vendor_badge') }}</span>
+                <span v-if="c.simplified_only === true" data-test="client-simplified-only-badge"
+                      class="inline-block px-1.5 py-0 text-[10px] bg-neutral-100 text-neutral-600 rounded font-medium uppercase tracking-wide"
+                      :title="t('client.simplified_only_hint')">{{ t('client.simplified_only_badge') }}</span>
               </div>
               <div v-if="c.archived_at" class="text-xs text-neutral-400 mt-0.5">{{ t('common.archived') }}</div>
             </td>
@@ -498,19 +553,21 @@ useWindowRefresh(() => load(), () => !showDuplicatesModal.value)
             <div class="font-mono text-sm whitespace-nowrap">
               <template v-if="roleFilter === 'vendors'">
                 <span v-if="c.costs && c.costs > 0">{{ formatMoney(c.costs, 'CZK') }}</span>
-                <span v-else class="text-neutral-300">—</span>
+                <span v-else class="text-neutral-300 max-md:hidden">—</span>
               </template>
               <template v-else>
                 <span v-if="c.revenue && c.revenue > 0">{{ formatMoney(c.revenue, c.currency_default) }}</span>
-                <span v-else class="text-neutral-300">—</span>
+                <span v-else class="text-neutral-300 max-md:hidden">—</span>
               </template>
             </div>
           </div>
           <div v-if="c.archived_at" class="text-xs text-neutral-400 mt-0.5">{{ t('common.archived') }}</div>
+          <span v-if="c.simplified_only === true"
+                class="inline-block mt-0.5 px-1.5 py-0 text-[10px] bg-neutral-100 text-neutral-600 rounded font-medium uppercase tracking-wide">{{ t('client.simplified_only_badge') }}</span>
           <div class="flex items-baseline justify-between gap-2 mt-1 text-xs text-neutral-500">
             <div class="truncate">
-              <span class="font-mono">{{ c.ic || '—' }}</span>
-              <span v-if="c.main_email" class="text-neutral-400"> · </span>
+              <span class="font-mono" :class="c.ic ? '' : 'max-md:hidden'">{{ c.ic || '—' }}</span>
+              <span v-if="c.main_email" class="text-neutral-400" :class="c.ic ? '' : 'max-md:hidden'"> · </span>
               <span v-if="c.main_email" class="truncate">{{ c.main_email }}</span>
             </div>
             <span class="flex items-center gap-1.5 whitespace-nowrap">
@@ -518,10 +575,11 @@ useWindowRefresh(() => load(), () => !showDuplicatesModal.value)
               <span class="font-mono">{{ c.currency_default }}</span>
             </span>
           </div>
-          <div class="flex items-center justify-between gap-2 mt-2 text-xs">
+          <div class="flex items-center justify-between gap-2 mt-2 text-xs" data-test="client-card-activity"
+            :class="cardActivityEmpty(c) ? 'max-md:hidden' : ''">
             <span class="text-neutral-600">
               <span v-if="c.last_invoice_date">{{ formatDate(c.last_invoice_date) }}</span>
-              <span v-else class="text-neutral-300">—</span>
+              <span v-else class="text-neutral-300 max-md:hidden">—</span>
             </span>
             <span v-if="roleFilter === 'vendors' && c.purchase_count" class="px-2 py-0.5 bg-warning-50 text-warning-700 rounded">
               {{ t('client.invoice_count_label') }}: {{ c.purchase_count }}

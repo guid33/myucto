@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Stock;
 
+use MyInvoice\Service\Integration\WebhookEvents;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\StockItemRepository;
 use MyInvoice\Service\Integration\IntegrationEventPublisher;
 use PDO;
 
@@ -19,6 +21,7 @@ final class SalesOrderService
         private readonly SalesOrderLineExpander $lineExpander,
         private readonly StockCommitmentService $commitments,
         private readonly IntegrationEventPublisher $events,
+        private readonly StockItemRepository $items,
     ) {}
 
     /** @return array{items:list<array<string,mixed>>,total:int,limit:int,offset:int} */
@@ -92,7 +95,7 @@ final class SalesOrderService
     {
         $where = is_int($id) || ctype_digit((string) $id) ? 'o.id = ?' : 'o.order_uuid = ?';
         $stmt = $this->db->pdo()->prepare(
-            'SELECT o.*, c.company_name AS client_name, l.invoice_id, ft.id AS fulfillment_task_id
+            'SELECT o.*, c.company_name AS client_name, l.invoice_id, ft.id AS fulfillment_task_id, ft.status AS fulfillment_task_status
                FROM sales_orders o
                JOIN clients c ON c.id = o.client_id AND c.supplier_id = o.supplier_id
           LEFT JOIN sales_order_invoice_links l ON l.order_id = o.id AND l.supplier_id = o.supplier_id
@@ -114,9 +117,27 @@ final class SalesOrderService
         $returns = $this->db->pdo()->prepare('SELECT * FROM sales_order_returns WHERE supplier_id = ? AND order_id = ? ORDER BY id');
         $returns->execute([$supplierId, $order['id']]);
 
+        $presentedReservations = array_map($this->presentReservation(...), $reservations->fetchAll(PDO::FETCH_ASSOC) ?: []);
+        $byLine = [];
+        foreach ($presentedReservations as $reservation) {
+            if ($reservation['component_no'] === 0) $byLine[$reservation['order_line_id']] = $reservation;
+        }
+        $presentedLines = [];
+        foreach ($lines->fetchAll(PDO::FETCH_ASSOC) ?: [] as $rawLine) {
+            $line = $this->presentLine($rawLine);
+            // Množství jen u řádku s jednou skladovou komponentou (stejné množství jako řádek);
+            // u sad by součet komponent míchal jednotky.
+            $reservation = self::isPlainLine($line) ? ($byLine[$line['id']] ?? null) : null;
+            $line['qty_reserved'] = $reservation['qty_reserved'] ?? null;
+            $line['qty_consumed'] = $reservation['qty_consumed'] ?? null;
+            $line['qty_released'] = $reservation['qty_released'] ?? null;
+            $line['qty_releasable'] = $reservation['remaining_qty'] ?? null;
+            $presentedLines[] = $line;
+        }
+
         return $this->presentHeader($order) + [
-            'lines' => array_map($this->presentLine(...), $lines->fetchAll(PDO::FETCH_ASSOC) ?: []),
-            'reservations' => array_map($this->presentReservation(...), $reservations->fetchAll(PDO::FETCH_ASSOC) ?: []),
+            'lines' => $presentedLines,
+            'reservations' => $presentedReservations,
             'returns' => array_map($this->presentReturn(...), $returns->fetchAll(PDO::FETCH_ASSOC) ?: []),
         ];
     }
@@ -125,14 +146,17 @@ final class SalesOrderService
     {
         $normalized = $this->normalizeDraft($supplierId, $data);
         $pdo = $this->db->pdo();
-        $pdo->beginTransaction();
+        // Převod z jiného programu zakládá objednávky uvnitř své transakce (krok převodu,
+        // zkouška nanečisto); transakci pak potvrzuje nebo vrací on.
+        $own = !$pdo->inTransaction();
+        if ($own) $pdo->beginTransaction();
         try {
             if ($normalized['external_source'] !== null && $normalized['external_id'] !== null) {
                 $existing = $pdo->prepare('SELECT id FROM sales_orders WHERE supplier_id = ? AND external_source = ? AND external_id = ? FOR UPDATE');
                 $existing->execute([$supplierId, $normalized['external_source'], $normalized['external_id']]);
                 $existingId = $existing->fetchColumn();
                 if ($existingId !== false) {
-                    $pdo->commit();
+                    if ($own) $pdo->commit();
                     return $this->detail($supplierId, (int) $existingId) ?? throw new \LogicException('Objednávka zmizela.');
                 }
             }
@@ -164,10 +188,10 @@ final class SalesOrderService
                 'payment_status' => 'unpaid',
                 'fulfillment_status' => 'unfulfilled',
             ]);
-            $pdo->commit();
+            if ($own) $pdo->commit();
             return $this->detail($supplierId, $id) ?? throw new \LogicException('Objednávka nevznikla.');
         } catch (\Throwable $e) {
-            if ($pdo->inTransaction()) $pdo->rollBack();
+            if ($own && $pdo->inTransaction()) $pdo->rollBack();
             throw $e;
         }
     }
@@ -295,7 +319,7 @@ final class SalesOrderService
             $reserved = $this->commitments->committedForPairs($supplierId, $pairs);
             $available = [];
             foreach ($levels as $key => $level) {
-                $available[$key] = $level['qtyT'] - ($reserved[$key] ?? 0);
+                $available[$key] = $level['qtyT'] - ($level['quarantineT'] ?? 0) - ($reserved[$key] ?? 0);
             }
             $shortages = [];
             $allocations = [];
@@ -370,6 +394,9 @@ final class SalesOrderService
                 ['fulfillment_status' => $fulfillment, 'reservations' => $reservations],
                 self::integrationOperationKey((string) $order['order_uuid'], 'confirm', $idempotencyKey),
             );
+            if ($isDraft) {
+                WebhookEvents::enqueue($pdo, $supplierId, WebhookEvents::SALES_ORDER_CONFIRMED, ['sales_order_id' => $id]);
+            }
             $pdo->commit();
             return $this->detail($supplierId, $id) ?? throw new \LogicException('Objednávka zmizela.');
         } catch (\Throwable $e) {
@@ -381,6 +408,126 @@ final class SalesOrderService
     public function cancel(int $supplierId, int $id, string $idempotencyKey): array
     {
         return $this->releaseAndClose($supplierId, $id, $idempotencyKey, false);
+    }
+
+    /**
+     * Uvolní část rezervace jednoho řádku potvrzené objednávky (zákazník část odřekl). Řádky ani
+     * snímek se nemění: uvolněné množství zůstává v qty_released a čtenáři rezervací ho odečítají.
+     */
+    public function releaseReservation(int $supplierId, int $id, string $lineUuid, string $quantity, string $idempotencyKey): array
+    {
+        $idempotencyKey = self::idempotencyKey($idempotencyKey);
+        $quantity = self::quantity($quantity);
+        $pdo = $this->db->pdo();
+        $pdo->exec('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+        $pdo->beginTransaction();
+        try {
+            if ($this->operationExists($supplierId, $id, 'release', $idempotencyKey)) {
+                $pdo->commit();
+                return $this->detail($supplierId, $id) ?? throw new SalesOrderException('not_found', 'Objednávka nenalezena.', 404);
+            }
+            $order = $this->lockOrder($supplierId, $id);
+            if ($order['commercial_status'] !== 'confirmed') {
+                throw new SalesOrderException('state_conflict', 'Rezervaci lze uvolnit jen u potvrzené objednávky.', 409);
+            }
+            $guard = $pdo->prepare('SELECT 1 FROM sales_order_invoice_links WHERE supplier_id = ? AND order_id = ?');
+            $guard->execute([$supplierId, $id]);
+            if ($guard->fetchColumn() !== false) {
+                throw new SalesOrderException('release_invoice_exists', 'K objednávce už existuje faktura, rezervaci nelze uvolnit.', 409);
+            }
+            // Úloha vychystání má očekávaná množství z doby převzetí; zmenšovat je za chodu nebezpečně
+            // (už naskenované a zabalené kusy), proto při živé úloze uvolnění odmítneme.
+            $guard = $pdo->prepare(
+                'SELECT 1 FROM fulfillment_tasks WHERE supplier_id = ? AND source_type = "sales_order" AND source_id = ? AND status <> "cancelled" FOR UPDATE'
+            );
+            $guard->execute([$supplierId, $order['order_uuid']]);
+            if ($guard->fetchColumn() !== false) {
+                throw new SalesOrderException('release_fulfillment_started', 'Objednávka se už vychystává. Po zahájení vychystání už rezervaci uvolnit nelze.', 409);
+            }
+            $lineStmt = $pdo->prepare('SELECT * FROM sales_order_lines WHERE supplier_id = ? AND order_id = ? AND line_uuid = ?');
+            $lineStmt->execute([$supplierId, $id, $lineUuid]);
+            $lineRow = $lineStmt->fetch(PDO::FETCH_ASSOC);
+            if ($lineRow === false) throw new SalesOrderException('line_not_found', 'Řádek objednávky nenalezen.', 404);
+            $line = $this->presentLine($lineRow);
+            if (!self::isPlainLine($line)) {
+                throw new SalesOrderException('release_line_unsupported', 'Rezervaci lze uvolnit jen u řádku s jednou skladovou položkou.', 422);
+            }
+            $reservationStmt = $pdo->prepare(
+                'SELECT * FROM sales_order_reservations WHERE supplier_id = ? AND order_line_id = ? AND component_no = 0 FOR UPDATE'
+            );
+            $reservationStmt->execute([$supplierId, $line['id']]);
+            $reservation = $reservationStmt->fetch(PDO::FETCH_ASSOC);
+            $remaining = $reservation === false ? '0' : bcsub(bcsub((string) $reservation['qty_reserved'], (string) $reservation['qty_consumed'], 3), (string) $reservation['qty_released'], 3);
+            if ($reservation === false || bccomp($quantity, $remaining, 3) > 0) {
+                throw new SalesOrderException('release_quantity_exceeded', 'Uvolnit lze nejvýše ' . $remaining . ' ks (rezervované a dosud nevydané množství).', 422);
+            }
+            $this->levels->lockLevels($supplierId, [['warehouse_id' => (int) $reservation['warehouse_id'], 'stock_item_id' => (int) $reservation['stock_item_id']]]);
+            $released = bcadd((string) $reservation['qty_released'], $quantity, 3);
+            $left = bcsub(bcsub((string) $reservation['qty_reserved'], (string) $reservation['qty_consumed'], 3), $released, 3);
+            $status = bccomp($left, '0', 3) > 0 ? 'active' : (bccomp((string) $reservation['qty_consumed'], '0', 3) > 0 ? 'consumed' : 'released');
+            $pdo->prepare('UPDATE sales_order_reservations SET qty_released = ?, status = ? WHERE supplier_id = ? AND id = ?')
+                ->execute([$released, $status, $supplierId, $reservation['id']]);
+
+            // 'unfulfilled' jen když zákazník odřekl celé požadované množství všech komponent: objednávka pak
+            // vypadne z fronty nedostatků a confirm() ji nebude znovu rezervovat. Zbývá-li někde nedostatek
+            // (požadováno − uvolněno > 0), stav zůstává, aby šel zbytek dorezervovat.
+            $fulfillment = $this->allComponentsReleased($supplierId, $id) ? 'unfulfilled' : (string) $order['fulfillment_status'];
+            $update = $pdo->prepare(
+                'UPDATE sales_orders SET fulfillment_status = ?, row_version = row_version + 1 WHERE supplier_id = ? AND id = ? AND row_version = ?'
+            );
+            $update->execute([$fulfillment, $supplierId, $id, $order['row_version']]);
+            if ($update->rowCount() !== 1) throw new SalesOrderException('version_conflict', 'Objednávku mezitím změnil jiný proces.', 409);
+            $this->rememberOperation($supplierId, $id, 'release', $idempotencyKey);
+            $releasedReservation = [[
+                'source_line_id' => $lineUuid . '#0',
+                'stock_item_id' => (int) $reservation['stock_item_id'],
+                'warehouse_id' => (int) $reservation['warehouse_id'],
+                'quantity' => $quantity,
+            ]];
+            $this->catalogReservationsChanged($supplierId, $releasedReservation);
+            $this->publishOrderEvent(
+                $supplierId,
+                (string) $order['order_uuid'],
+                $id,
+                (int) $order['row_version'] + 1,
+                'sales_order.reservation_released',
+                ['fulfillment_status' => $fulfillment, 'released_reservations' => $releasedReservation],
+                self::integrationOperationKey((string) $order['order_uuid'], 'release', $idempotencyKey),
+            );
+            $pdo->commit();
+            return $this->detail($supplierId, $id) ?? throw new \LogicException('Objednávka zmizela.');
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+    }
+
+    /** Řádek s jednou skladovou komponentou o stejném množství jako řádek (ne sada). */
+    public static function isPlainLine(array $line): bool
+    {
+        $components = $line['component_snapshot'] ?? [];
+        return is_array($components) && count($components) === 1
+            && bccomp((string) ($components[0]['quantity'] ?? '0'), (string) $line['quantity'], 3) === 0;
+    }
+
+    /** Uvolněné množství pokrývá požadované množství každé komponenty každého řádku objednávky. */
+    private function allComponentsReleased(int $supplierId, int $orderId): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT order_line_id, component_no, qty_released FROM sales_order_reservations WHERE supplier_id = ? AND order_id = ?'
+        );
+        $stmt->execute([$supplierId, $orderId]);
+        $releasedT = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $releasedT[(int) $row['order_line_id'] . ':' . (int) $row['component_no']] = StockValuation::qtyToT((string) $row['qty_released']);
+        }
+        foreach ($this->rawLines($supplierId, $orderId) as $line) {
+            foreach ($line['component_snapshot'] as $componentNo => $component) {
+                $requiredT = StockValuation::qtyToT((string) ($component['quantity'] ?? '0'));
+                if ($requiredT - ($releasedT[$line['id'] . ':' . $componentNo] ?? 0) > 0) return false;
+            }
+        }
+        return true;
     }
 
     public function expire(int $supplierId, int $id): array
@@ -593,6 +740,51 @@ final class SalesOrderService
         return $data;
     }
 
+    /**
+     * Objednávka pro tisk: řádky bez uvolněného množství, stejně jako je fakturuje
+     * {@see SalesOrderInvoiceService}. Úplně uvolněný řádek vypadne, u částečně
+     * uvolněného je `quantity` zbytek a `qty_ordered` původní množství. Součty se
+     * přepočtou přes {@see self::lineTotals()} jako v normalizeDraft. Bez uvolnění
+     * zůstává objednávka beze změny, stejně tak zrušená (zrušení uvolní celou
+     * rezervaci, tisk by jinak ztratil všechny řádky).
+     */
+    public static function withoutReleased(array $order): array
+    {
+        if (($order['commercial_status'] ?? null) === 'cancelled') return $order;
+        $hasRelease = false;
+        foreach ($order['lines'] as $line) {
+            if ($line['qty_released'] !== null && bccomp((string) $line['qty_released'], '0', 3) > 0) $hasRelease = true;
+        }
+        if (!$hasRelease) return $order;
+        $lines = [];
+        $totalNet = $totalVat = $totalGross = 0.0;
+        foreach ($order['lines'] as $line) {
+            if ($line['qty_released'] !== null) {
+                $remaining = bcsub((string) $line['quantity'], (string) $line['qty_released'], 3);
+                if (bccomp($remaining, '0', 3) <= 0) continue;
+                if (bccomp((string) $line['qty_released'], '0', 3) > 0) {
+                    $line['qty_ordered'] = $line['quantity'];
+                    $line['quantity'] = $remaining;
+                    [$net, $tax, $gross] = self::lineTotals($remaining, (string) $line['unit_price'], (string) $line['discount_percent'],
+                        (string) $line['vat_rate_snapshot'], (bool) $order['prices_include_vat']);
+                    $line['total_without_vat'] = number_format($net, 2, '.', '');
+                    $line['total_vat'] = number_format($tax, 2, '.', '');
+                    $line['total_with_vat'] = number_format($gross, 2, '.', '');
+                }
+            }
+            $totalNet += (float) $line['total_without_vat'];
+            $totalVat += (float) $line['total_vat'];
+            $totalGross += (float) $line['total_with_vat'];
+            $lines[] = $line;
+        }
+        $order['lines'] = $lines;
+        $order['has_released'] = true;
+        $order['total_without_vat'] = number_format($totalNet, 2, '.', '');
+        $order['total_vat'] = number_format($totalVat, 2, '.', '');
+        $order['total_with_vat'] = number_format($totalGross, 2, '.', '');
+        return $order;
+    }
+
     /** @return array{0:float,1:float,2:float} [bez DPH, DPH, s DPH] */
     private static function lineTotals(string $qty, string $unitPrice, string $discount, string $vatRate, bool $pricesIncludeVat): array
     {
@@ -690,13 +882,10 @@ final class SalesOrderService
             ];
             if ($lines[array_key_last($lines)]['description'] === '') throw new SalesOrderException('description_required', 'Popis řádku je povinný.');
         }
-        // Slevové řádky smí objednávku snížit, ne srazit na nulu nebo pod ni: taková
-        // objednávka není prodej a faktura z ní by byla nekladný doklad, který vystavení
-        // odmítne. Objednávka za nulu BEZ záporných řádků (vzorek zdarma) projde jako dřív.
-        if ($hasNegativeLine && round($totalGross, 2) <= 0.0) {
+        if ($hasNegativeLine && round($totalGross, 2) < 0.0) {
             throw new SalesOrderException(
                 'total_not_positive',
-                'Celková částka objednávky po slevách musí být kladná. Slevy a kupóny ji srazily na nulu nebo pod ni.',
+                'Celková částka objednávky po slevách nesmí být záporná.',
             );
         }
         $expires = trim((string) ($data['reservation_expires_at'] ?? ''));
@@ -755,6 +944,9 @@ final class SalesOrderService
         $task = $taskStmt->fetch(PDO::FETCH_ASSOC);
         if ($task === false || $task['status'] === 'cancelled') return;
 
+        $missingEans = array_filter($allocations, static fn (array $allocation): bool => !array_key_exists('ean', (array) $allocation['snapshot']));
+        $eans = $this->items->eansForIds($supplierId, array_values(array_unique(array_column($missingEans, 'stock_item_id'))));
+
         $reservationStmt = $pdo->prepare(
             'SELECT qty_reserved, qty_released FROM sales_order_reservations
               WHERE supplier_id = ? AND order_id = ? AND order_line_id = ? AND component_no = ?'
@@ -786,6 +978,10 @@ final class SalesOrderService
                 'description' => (string) $allocation['line']['description'],
                 'sku' => (string) ($allocation['line']['sku_snapshot'] ?? ''),
             ];
+            if (!array_key_exists('ean', $componentSnapshot)) {
+                $componentSnapshot['ean'] = $eans[$allocation['stock_item_id']] ?? null;
+                $componentSnapshot['ean_from_stock_item'] = true;
+            }
             $upsert->execute([
                 $task['id'],
                 $supplierId,

@@ -227,4 +227,21 @@ final class DppoXmlBuilderVetaATest extends TestCase
         self::assertStringContainsString('zvl_pr="1"', $xml);
         self::assertStringContainsString('sam_pr="2"', $xml);
     }
+
+    public function testWarnsWhenEpoStructureDoesNotAcceptPeriod(): void
+    {
+        $supported = (new DppoXmlBuilder())->build($this->sampleSupplier(), 2025, $this->calc(), ['zdobd_od' => '01.01.2025', 'zdobd_do' => '31.12.2025']);
+        self::assertSame([], array_values(array_filter($supported['warnings'], static fn (string $w): bool => str_contains($w, 'struktura EPO'))));
+
+        $future = (new DppoXmlBuilder())->build($this->sampleSupplier(), 2026, $this->calc(), ['zdobd_od' => '01.01.2026', 'zdobd_do' => '31.12.2026']);
+        self::assertStringContainsString('<DPPD10', $future['xml']);
+        self::assertStringContainsString('dokument="D10"', $future['xml']);
+        self::assertSame([], array_values(array_filter($future['warnings'], static fn (string $w): bool => str_contains($w, 'struktura EPO'))));
+
+        $past = (new DppoXmlBuilder())->build($this->sampleSupplier(), 2020, $this->calc(), ['zdobd_od' => '01.01.2020', 'zdobd_do' => '31.12.2020']);
+        $pastWarnings = array_values(array_filter($past['warnings'], static fn (string $w): bool => str_contains($w, 'struktura EPO pro DPPO')));
+        self::assertCount(1, $pastWarnings);
+        self::assertStringContainsString('starším vzoru', $pastWarnings[0]);
+        self::assertStringNotContainsString('zatím', $pastWarnings[0]);
+    }
 }

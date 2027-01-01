@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\AccountingFrameworkRepository;
+use MyInvoice\Service\Accounting\AccountingFrameworkService;
 use MyInvoice\Service\Payroll\PayrollAccountingDefaults;
 use PDO;
 
@@ -17,9 +19,18 @@ final class PayrollEmployerSettingsRepository
         'partner_gross_credit' => 'partner_gross_credit_account',
         'statutory_gross_debit' => 'statutory_gross_debit_account',
         'statutory_gross_credit' => 'statutory_gross_credit_account',
+        'statutory_nonpartner_gross_credit' => 'statutory_nonpartner_gross_credit_account',
         'employer_insurance_debit' => 'employer_insurance_debit_account',
         'social_insurance_credit' => 'social_insurance_credit_account',
         'health_insurance_credit' => 'health_insurance_credit_account',
+        'employee_social_insurance_credit' => 'employee_social_insurance_credit_account',
+        'employee_health_insurance_credit' => 'employee_health_insurance_credit_account',
+        'partner_social_insurance_credit' => 'partner_social_insurance_credit_account',
+        'partner_health_insurance_credit' => 'partner_health_insurance_credit_account',
+        'employer_social_insurance_credit' => 'employer_social_insurance_credit_account',
+        'employer_health_insurance_credit' => 'employer_health_insurance_credit_account',
+        'employer_social_insurance_debit' => 'employer_social_insurance_debit_account',
+        'employer_health_insurance_debit' => 'employer_health_insurance_debit_account',
         'income_tax_credit' => 'income_tax_credit_account',
         'withholding_tax_credit' => 'withholding_tax_credit_account',
         'other_deductions_credit' => 'other_deductions_credit_account',
@@ -72,12 +83,20 @@ final class PayrollEmployerSettingsRepository
      *
      * @return array<string,string>
      */
-    private function defaultAccounts(int $supplierId): array
+    private function defaultAccounts(int $supplierId, string $framework): array
     {
-        $codes = PayrollAccountingDefaults::codes();
+        // Nově zakládaná firma dostane nabídnuté i předkontace, které se jinak
+        // zapínají jen výslovně (odměna jednatele bez podílu 523/331); stávající
+        // firma je má uložené prázdné a nemění se jí nic.
+        $codes = PayrollAccountingDefaults::codes($framework);
+        foreach (PayrollAccountingDefaults::EXPLICIT_ONLY_ACCOUNTS as $key) {
+            $codes[$key] = PayrollAccountingDefaults::isInsuranceDetail($key)
+                ? ''
+                : (string) PayrollAccountingDefaults::defaultCode($key);
+        }
         $analytics = [];
         foreach ($codes as $key => $code) {
-            if (str_contains($code, '.') || PayrollAccountingDefaults::isNullable($key)) {
+            if ($code !== '' && (str_contains($code, '.') || PayrollAccountingDefaults::isNullable($key))) {
                 $analytics[$code] = true;
             }
         }
@@ -113,7 +132,7 @@ final class PayrollEmployerSettingsRepository
     }
 
     /** @return array<string,mixed> */
-    public function get(int $supplierId): array
+    public function get(int $supplierId, ?string $date = null): array
     {
         $columns = implode(', ', array_values(self::ACCOUNT_COLUMNS));
         $stmt = $this->db->pdo()->prepare(
@@ -125,19 +144,22 @@ final class PayrollEmployerSettingsRepository
                     settings.payroll_contact_name,
                     settings.payroll_contact_email,
                     settings.payroll_contact_phone,
-                    settings.wage_rounding,
+                    settings.wage_rounding, settings.meal_minimum_work_minutes,
+                    settings.posting_granularity,
                     {$columns},
-                    settings.row_version, settings.created_at, settings.updated_at
-               FROM payroll_employer_settings settings
-               JOIN payroll_offices office
+                    settings.row_version, settings.created_at, settings.updated_at,
+                    (" . AccountingFrameworkRepository::forDateSql() . ") AS accounting_framework
+               FROM supplier firm
+               LEFT JOIN payroll_employer_settings settings ON settings.supplier_id = firm.id
+               LEFT JOIN payroll_offices office
                  ON office.supplier_id = settings.supplier_id
                 AND office.id = settings.default_office_id
-              WHERE settings.supplier_id = ?"
+              WHERE firm.id = ?"
         );
-        $stmt->execute([$supplierId]);
+        $stmt->execute([$supplierId, $date ?? date('Y-m-d'), $supplierId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        if (!is_array($row)) {
+        if (!is_array($row) || $row['supplier_id'] === null) {
             return [
                 'supplier_id' => $supplierId,
                 'default_office_code' => null,
@@ -148,7 +170,9 @@ final class PayrollEmployerSettingsRepository
                 'payroll_contact_email' => null,
                 'payroll_contact_phone' => null,
                 'wage_rounding' => 'ceil',
-                'accounts' => $this->defaultAccounts($supplierId),
+                'meal_minimum_work_minutes' => null,
+                'posting_granularity' => 'summary',
+                'accounts' => $this->defaultAccounts($supplierId, $row['accounting_framework'] ?? AccountingFrameworkService::CZ_500),
                 'offices' => [],
                 'row_version' => 0,
                 'created_at' => null,
@@ -164,6 +188,8 @@ final class PayrollEmployerSettingsRepository
             $result[$column] = $row[$column] === null ? null : (string) $row[$column];
         }
         $result['wage_rounding'] = (string) $row['wage_rounding'];
+        $result['meal_minimum_work_minutes'] = $row['meal_minimum_work_minutes'] === null ? null : (int) $row['meal_minimum_work_minutes'];
+        $result['posting_granularity'] = (string) $row['posting_granularity'];
         $result['accounts'] = [];
         foreach (self::ACCOUNT_COLUMNS as $key => $column) {
             $result['accounts'][$key] = (string) $row[$column];
@@ -186,7 +212,8 @@ final class PayrollEmployerSettingsRepository
      *   payroll_contact_email:?string,
      *   payroll_contact_phone:?string,
      *   wage_rounding?:?string,
-     *   accounts:array<string,string>,
+     *   posting_granularity?:?string,
+     *   accounts:?array<string,string>,
      *   offices:list<array{
      *     code:string,
      *     name:string,
@@ -449,16 +476,28 @@ final class PayrollEmployerSettingsRepository
     private function insertSettings(int $supplierId, int $defaultOfficeId, array $data): void
     {
         $columns = array_merge(
-            ['supplier_id', 'default_office_id', 'wage_rounding'],
+            ['supplier_id', 'default_office_id', 'wage_rounding', 'posting_granularity', 'meal_minimum_work_minutes'],
             self::STRING_COLUMNS,
             array_values(self::ACCOUNT_COLUMNS),
         );
-        $values = [$supplierId, $defaultOfficeId, $data['wage_rounding'] ?? 'ceil'];
+        $values = [
+            $supplierId,
+            $defaultOfficeId,
+            $data['wage_rounding'] ?? 'ceil',
+            $data['posting_granularity'] ?? 'summary',
+            $data['meal_minimum_work_minutes'] ?? null,
+        ];
         foreach (self::STRING_COLUMNS as $column) {
             $values[] = $data[$column];
         }
+        $accounts = $data['accounts'] ?? $this->defaultAccounts(
+            $supplierId,
+            (new AccountingFrameworkService($this->db, new AccountingFrameworkRepository($this->db)))
+                ->forDate($supplierId, date('Y-m-d')),
+        );
+        $accounts += array_fill_keys(PayrollAccountingDefaults::INSURANCE_DETAIL_ACCOUNTS, '');
         foreach (self::ACCOUNT_COLUMNS as $key => $_column) {
-            $values[] = $data['accounts'][$key];
+            $values[] = $accounts[$key];
         }
 
         $this->db->pdo()->prepare(
@@ -480,13 +519,26 @@ final class PayrollEmployerSettingsRepository
             $assignments[] = 'wage_rounding = ?';
             $values[] = $data['wage_rounding'];
         }
+        if (($data['posting_granularity'] ?? null) !== null) {
+            $assignments[] = 'posting_granularity = ?';
+            $values[] = $data['posting_granularity'];
+        }
+        if (array_key_exists('meal_minimum_work_minutes', $data)) {
+            $assignments[] = 'meal_minimum_work_minutes = ?';
+            $values[] = $data['meal_minimum_work_minutes'];
+        }
         foreach (self::STRING_COLUMNS as $column) {
             $assignments[] = "{$column} = ?";
             $values[] = $data[$column];
         }
-        foreach (self::ACCOUNT_COLUMNS as $key => $column) {
-            $assignments[] = "{$column} = ?";
-            $values[] = $data['accounts'][$key];
+        if ($data['accounts'] !== null) {
+            foreach (self::ACCOUNT_COLUMNS as $key => $column) {
+                if (!isset($data['accounts'][$key]) && PayrollAccountingDefaults::isInsuranceDetail($key)) {
+                    continue;
+                }
+                $assignments[] = "{$column} = ?";
+                $values[] = $data['accounts'][$key];
+            }
         }
         $assignments[] = 'row_version = row_version + 1';
         $values[] = $supplierId;

@@ -13,6 +13,7 @@ use MyInvoice\Repository\StatementDefinitionRepository;
 use MyInvoice\Service\Accounting\Dimension\DimensionService;
 use MyInvoice\Service\Accounting\Reports\FinancialStatementService;
 use MyInvoice\Service\Accounting\Reports\ReportException;
+use MyInvoice\Service\Accounting\Reports\YearEndTaxEstimateService;
 use MyInvoice\Service\Accounting\Reports\StatementMapResolver;
 use MyInvoice\Service\Accounting\Reports\ReportXlsxExporter;
 use MyInvoice\Service\ActivityLogger;
@@ -33,7 +34,7 @@ use Psr\Log\LoggerInterface;
  *   GET /api/accounting/reports/income-statement          — výsledovka
  *   GET /api/accounting/reports/income-statement/export   — PDF / XLSX
  *   GET /api/accounting/reports/statement-accounts        — rozvaha a výsledovka po účtech
- *   GET /api/accounting/reports/statement-accounts/export — PDF / XLSX (?part=balance|profit_loss)
+ *   GET /api/accounting/reports/statement-accounts/export — PDF / XLSX (?part=balance|profit_loss&layout=side|stack)
  */
 final class FinancialStatementAction
 {
@@ -55,6 +56,7 @@ final class FinancialStatementAction
         private readonly StatementMapResolver $maps,
         private readonly DimensionService $dimensions,
         private readonly AccountViewPdfRenderer $accountViewPdf,
+        private readonly YearEndTaxEstimateService $estimates,
     ) {}
 
     public function balanceSheet(Request $request, Response $response): Response
@@ -233,8 +235,10 @@ final class FinancialStatementAction
         $params = $this->validateParams($request, $response, $supplierId, $err);
         if ($params === null) return $err;
 
+        $columns = (string) ($request->getQueryParams()['columns'] ?? '') === '1' ? $this->columnOptions($request) : null;
+
         try {
-            $data = $this->statements->accountView($supplierId, $params['period_id'], $params['as_of'], $params['dimension'] ?? null);
+            $data = $this->statements->accountView($supplierId, $params['period_id'], $params['as_of'], $params['dimension'] ?? null, $columns, $params['accrual_spread'] ?? false, $params['inventory_valuation'] ?? false);
         } catch (ReportException $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
@@ -272,12 +276,20 @@ final class FinancialStatementAction
         if (!in_array($unit, ['czk', 'thousands'], true)) {
             return Json::error($response, 'validation_failed', "unit musí být 'czk' nebo 'thousands'.", 422);
         }
+        // Rozložení PDF: side = strany vedle sebe na šířku, stack = pod sebou na výšku. XLSX ho nemá.
+        $layout = strtolower(trim((string) ($q['layout'] ?? '')));
+        if ($layout === '') {
+            $layout = AccountViewPdfRenderer::LAYOUT_SIDE;
+        }
+        if (!in_array($layout, [AccountViewPdfRenderer::LAYOUT_SIDE, AccountViewPdfRenderer::LAYOUT_STACK], true)) {
+            return Json::error($response, 'validation_failed', "layout musí být 'side' nebo 'stack'.", 422);
+        }
 
         try {
-            $data = $this->statements->accountView($supplierId, $params['period_id'], $params['as_of'], $params['dimension'] ?? null);
+            $data = $this->statements->accountView($supplierId, $params['period_id'], $params['as_of'], $params['dimension'] ?? null, $this->columnOptions($request), $params['accrual_spread'] ?? false, $params['inventory_valuation'] ?? false);
             $out = $format === 'pdf'
                 ? [
-                    'bytes'    => $this->accountViewPdf->render($data + ['part' => $part, 'unit' => $unit]),
+                    'bytes'    => $this->accountViewPdf->render($data + ['part' => $part, 'unit' => $unit, 'layout' => $layout, 'estimate' => isset($data['columns']) && \MyInvoice\Security\RequestAuthorization::canReadYearEndTaxEstimate($request) ? $this->pdfEstimate($supplierId, $params['period_id'], $data) : null]),
                     'filename' => sprintf('%s-po-uctech-%s.pdf', $part === 'balance' ? 'rozvaha' : 'vysledovka', (string) $data['as_of']),
                     'mime'     => 'application/pdf',
                 ]
@@ -290,7 +302,7 @@ final class FinancialStatementAction
         }
 
         $this->logger->log('report.accounting_export', $this->userId($request), 'report', null,
-            ['report' => 'account_view_' . $part, 'format' => $format],
+            ['report' => 'account_view_' . $part, 'format' => $format] + self::adjustmentFlags($params),
             $this->ipMatcher->clientIpFromRequest($request->getServerParams()),
             $request->getHeaderLine('User-Agent'), $supplierId);
 
@@ -300,6 +312,47 @@ final class FinancialStatementAction
             ->withHeader('Content-Disposition', 'attachment; filename="' . $out['filename'] . '"')
             ->withHeader('Content-Length', (string) strlen($out['bytes']))
             ->withHeader('Cache-Control', 'private, no-store');
+    }
+
+    /**
+     * Odhad do konce roku pro PDF po účtech a VZZ v účelovém členění: stejný blok jako na
+     * obrazovce, jen u otevřeného období rámce 500 bez filtru dimenze a jen když odhad jde
+     * sestavit (uzavřené období, fyzická osoba a zaúčtovaná daň vrací `applicable = false`).
+     * Selhání odhadu export neshodí, PDF pak blok nemá.
+     *
+     * @param array<string,mixed> $data
+     * @return array<string,mixed>|null
+     */
+    private function pdfEstimate(int $supplierId, int $periodId, array $data): ?array
+    {
+        if (!empty($data['closed']) || !empty($data['dimension'])) {
+            return null;
+        }
+        try {
+            $estimate = $this->estimates->estimate($supplierId, $periodId, (string) $data['as_of'], ($data['accrual_spread']['applied'] ?? false) === true,
+                ($data['inventory_valuation']['applied'] ?? false) === true);
+        } catch (\Throwable $e) {
+            if (\MyInvoice\Infrastructure\Database\TransactionFailure::aborted($e)) {
+                throw $e;
+            }
+            $this->log->warning('Odhad do konce roku pro PDF po účtech se nepodařilo sestavit: ' . $e->getMessage(), ['exception' => $e]);
+            return null;
+        }
+        return ($estimate['applicable'] ?? false) === true ? $estimate : null;
+    }
+
+    /**
+     * Přepínače sloupcového pohledu, stejné pro obrazovku, XLSX i PDF.
+     *
+     * @return array{hide_zero:bool, analytics:bool}
+     */
+    private function columnOptions(Request $request): array
+    {
+        $q = $request->getQueryParams();
+        return [
+            'hide_zero' => (string) ($q['hide_zero'] ?? '1') !== '0',
+            'analytics' => (string) ($q['analytics'] ?? '1') !== '0',
+        ];
     }
 
     /** @param 'balance_sheet'|'income_statement'|'income_statement_purpose' $type */
@@ -313,7 +366,8 @@ final class FinancialStatementAction
         try {
             $data = $this->buildStatement($supplierId, $type, $params);
         } catch (ReportException $e) {
-            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus,
+                empty($params['dimension']) ? $e->turnoverDetails() : []);
         } catch (\Throwable $e) {
             $this->log->error('Účetní sestavu se nepodařilo sestavit: ' . $e->getMessage(), ['exception' => $e]);
             return Json::error($response, 'build_failed', 'Sestavu se nepodařilo vytvořit.', 500);
@@ -354,6 +408,9 @@ final class FinancialStatementAction
                     FinancialStatementService::TYPE_PURPOSE => 'vysledovka-ucelova',
                     default => 'vysledovka',
                 };
+                if ($type === FinancialStatementService::TYPE_PURPOSE && \MyInvoice\Security\RequestAuthorization::canReadYearEndTaxEstimate($request)) {
+                    $data['estimate'] = $this->pdfEstimate($supplierId, $params['period_id'], $data);
+                }
                 $out = [
                     'bytes'    => $renderer->render($data),
                     'filename' => sprintf('%s-%s.pdf', $basename, (string) ($data['as_of'] ?? '')),
@@ -370,7 +427,7 @@ final class FinancialStatementAction
         }
 
         $this->logger->log('report.accounting_export', $this->userId($request), 'report', null,
-            ['report' => $type, 'format' => $format] + (($params['accrual_spread'] ?? false) ? ['accrual_spread' => true] : []),
+            ['report' => $type, 'format' => $format] + self::adjustmentFlags($params),
             $this->ipMatcher->clientIpFromRequest($request->getServerParams()),
             $request->getHeaderLine('User-Agent'), $supplierId);
 
@@ -384,17 +441,30 @@ final class FinancialStatementAction
 
     /**
      * @param 'balance_sheet'|'income_statement'|'income_statement_purpose' $type
-     * @param array{period_id:int, as_of:?string, scope:string, dimension:?\MyInvoice\Service\Accounting\Dimension\DimensionFilter, accrual_spread?:bool} $params
+     * @param array{period_id:int, as_of:?string, scope:string, dimension:?\MyInvoice\Service\Accounting\Dimension\DimensionFilter, accrual_spread?:bool, inventory_valuation?:bool} $params
      */
     private function buildStatement(int $supplierId, string $type, array $params): array
     {
         $spread = $params['accrual_spread'] ?? false;
+        $inventory = $params['inventory_valuation'] ?? false;
         return match ($type) {
-            'balance_sheet' => $this->statements->balanceSheet($supplierId, $params['period_id'], $params['as_of'], $params['scope'], $params['dimension'] ?? null, $spread),
+            'balance_sheet' => $this->statements->balanceSheet($supplierId, $params['period_id'], $params['as_of'], $params['scope'], $params['dimension'] ?? null, $spread, $inventory),
             FinancialStatementService::TYPE_PURPOSE => $this->statements
-                ->incomeStatementByFunction($supplierId, $params['period_id'], $params['as_of'], $params['scope'], $params['dimension'] ?? null, $spread),
-            default => $this->statements->incomeStatement($supplierId, $params['period_id'], $params['as_of'], $params['scope'], $params['dimension'] ?? null, $spread),
+                ->incomeStatementByFunction($supplierId, $params['period_id'], $params['as_of'], $params['scope'], $params['dimension'] ?? null, $spread, $inventory),
+            default => $this->statements->incomeStatement($supplierId, $params['period_id'], $params['as_of'], $params['scope'], $params['dimension'] ?? null, $spread, $inventory),
         };
+    }
+
+    /**
+     * Úpravy výkazu mimo deník do záznamu exportu v žurnálu aktivit.
+     *
+     * @param array<string,mixed> $params
+     * @return array<string,bool>
+     */
+    private static function adjustmentFlags(array $params): array
+    {
+        return (($params['accrual_spread'] ?? false) ? ['accrual_spread' => true] : [])
+            + (($params['inventory_valuation'] ?? false) ? ['inventory_valuation' => true] : []);
     }
 
     /**
@@ -442,10 +512,16 @@ final class FinancialStatementAction
         $dimension = $this->dimensionFilterParam($this->dimensions, $request, $response, $supplierId, $err);
         if ($dimension === false) return null;
 
-        // Průběžné časové rozlišení mimo deník: jen pohled výkazu, výchozí vypnutý.
+        // Průběžné časové rozlišení a odpisy mimo deník: výkazy i pohled po účtech, výchozí vypnuté.
         $spread = trim((string) ($q['accrual_spread'] ?? '0'));
         if (!in_array($spread, ['', '0', '1'], true)) {
             $err = Json::error($response, 'validation_failed', "accrual_spread musí být 0 nebo 1.", 422);
+            return null;
+        }
+        // Průběžné ocenění zásob mimo deník (jen sklad způsobem B), nezávislé na předchozí volbě.
+        $inventory = trim((string) ($q['inventory_valuation'] ?? '0'));
+        if (!in_array($inventory, ['', '0', '1'], true)) {
+            $err = Json::error($response, 'validation_failed', "inventory_valuation musí být 0 nebo 1.", 422);
             return null;
         }
 
@@ -456,6 +532,7 @@ final class FinancialStatementAction
             'scope'     => $scope,
             'dimension' => $dimension,
             'accrual_spread' => $spread === '1',
+            'inventory_valuation' => $inventory === '1',
         ];
     }
 

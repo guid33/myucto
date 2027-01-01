@@ -13,9 +13,12 @@ use MyInvoice\Repository\Payroll\PayrollInputFilter;
 use MyInvoice\Repository\Payroll\PayrollInputRepository;
 use MyInvoice\Repository\PohodaImportRepository;
 use MyInvoice\Service\Migration\MoneyS3\ImportProtocol;
+use MyInvoice\Service\Migration\Pohoda\PayrollBuiltin\PohodaMzdyAdapter;
+use MyInvoice\Service\Migration\Pohoda\PayrollBuiltin\PohodaMzdyReconciliation;
 use MyInvoice\Service\Migration\Pohoda\PohodaException;
 use MyInvoice\Service\Migration\Pohoda\PohodaExport;
 use MyInvoice\Service\Migration\Pohoda\PohodaXml;
+use MyInvoice\Service\Migration\Shared\PayrollMigrationNotice;
 use MyInvoice\Service\Payroll\Absence\ImportAbsenceCompensationRates;
 use MyInvoice\Service\Payroll\Absence\PayrollImportAbsenceCompensationMaterializer;
 use MyInvoice\Service\Payroll\Calculation\PayrollWageRounding;
@@ -52,6 +55,10 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzComponentSourceRule;
  * měsíce z dřívější dávky a zruší její vstupy, které nová dávka nenese
  * ({@see PayrollTakeoverRepeatedMonth}), pokud měsíc nemá běh se zamčenými vstupy.
  * **Zkouška nanečisto** běží celá v jedné transakci, která se na konci vrátí.
+ *
+ * **Mzdy vedené přímo v POHODĚ** (agenda Mzdy bez PAMICA) mají jinou stavbu exportu:
+ * převod je nejdřív převede do tvaru PAMICA ({@see PohodaMzdyAdapter}) a dál jde touž
+ * cestou; na konci je zkontroluje proti mzdám POHODY ({@see PohodaMzdyReconciliation}).
  */
 final class PohodaPayrollImporter
 {
@@ -76,6 +83,11 @@ final class PohodaPayrollImporter
     public const START_WILL_SET = 'payroll_start_will_set';
     /** Kód kontroly: převod je omezený na rozsah měsíců (kontext `period_from`, `period_to`). */
     public const PERIOD_RANGE = 'payroll_period_range';
+    /** Kód kontroly: mzdy vede POHODA ve vlastní agendě Mzdy, ne PAMICA (kontext `source`). */
+    public const SOURCE_POHODA = 'payroll_source_pohoda';
+    private const SOURCE_POHODA_MESSAGE = 'Mzdy vede POHODA ve vlastní agendě Mzdy, ne program PAMICA. Převod je přizpůsobí: '
+        . 'jeden pracovní poměr na zaměstnance podle jeho karty, mzdové složky a nepřítomnosti ze sloupců mzdy, doby '
+        . 'nepřítomnosti z karty zaměstnance. Na konci převzaté mzdy zkontroluje proti úhrnům mezd POHODY.';
     private const PERSON_CHUNK = 100;
     private const MESSAGE_LIMIT = 20;
 
@@ -103,6 +115,7 @@ final class PohodaPayrollImporter
         private readonly PayrollTakeoverAccidentInsuranceRate $accidentRate,
         private readonly PayrollDeferredIncomeRepository $deferredIncomes,
         private readonly PayrollComponentRepository $components,
+        private readonly PohodaMzdyReconciliation $builtinReconciliation,
     ) {}
 
     /**
@@ -279,6 +292,11 @@ final class PohodaPayrollImporter
             self::STEP_DEDUCTIONS, self::STEP_SICKNESS, self::STEP_POSTING_MAP, self::STEP_INVARIANTS];
     }
 
+    public function isAvailable(): bool
+    {
+        return $this->moduleSetup->isAvailable();
+    }
+
     /**
      * Kontrola před převodem mezd - nic nezapisuje.
      *
@@ -298,6 +316,10 @@ final class PohodaPayrollImporter
      */
     public function preflight(int $supplierId, string $file, int $year, ?array $summary = null, ?string $jobLastPeriod = null, ?PohodaPayrollPeriodRange $range = null): array
     {
+        if (!$this->isAvailable()) {
+            return [['level' => 'error', 'code' => 'payroll_instance_disabled',
+                'message' => PayrollMigrationModuleSetup::DISABLED_MESSAGE, 'context' => []]];
+        }
         $range ??= PohodaPayrollPeriodRange::all();
         $out = [];
         $add = static function (string $level, string $code, string $message, array $context = []) use (&$out): void {
@@ -324,8 +346,11 @@ final class PohodaPayrollImporter
         if ((int) $stmt->fetchColumn() !== 1) {
             if ($willSetUp) {
                 $add('info', 'payroll_module_will_enable', 'Firma nemá zapnutý modul Mzdy. Převod ho zapne.');
+            } elseif (($plan['outcome'] ?? null) === PayrollMigrationModuleSetup::OUTCOME_UNLICENSED) {
+                $add('error', 'payroll_disabled', 'Firma nemá zapnutý modul Mzdy a licence nezahrnuje mzdový doplněk, modul proto nejde zapnout. '
+                    . 'Rozšiřte licenci o mzdový doplněk (Aktivace → Zakoupení), jinak mzdy nejde převést.', ['reason' => 'unlicensed', 'buy_url' => PayrollMigrationNotice::BUY_URL]);
             } else {
-                $add('error', 'payroll_disabled', 'Firma nemá zapnutý modul Mzdy. Zapněte ho v Nastavení → Moduly, jinak mzdy nejde převést.');
+                $add('error', 'payroll_disabled', 'Firma nemá zapnutý modul Mzdy. Zapněte ho v Nastavení firmy (Daně a účetnictví → Vést mzdy), jinak mzdy nejde převést.');
             }
         }
         // Náhled průvodce zná jen svůj rok; při víc vybraných rocích ukáže začátek podle
@@ -371,6 +396,9 @@ final class PohodaPayrollImporter
             $add('info', 'payroll_summary', sprintf('Mzdy za %d měsíců (%s až %s), zaměstnanců v exportu %d.',
                 $months, (string) $summary['first'], (string) $summary['last'], (int) $summary['employees']), ['months' => $months]);
         }
+        if (($summary['source'] ?? null) === PohodaMzdyAdapter::VARIANT_POHODA) {
+            $add('info', self::SOURCE_POHODA, self::SOURCE_POHODA_MESSAGE, ['source' => PohodaMzdyAdapter::VARIANT_POHODA]);
+        }
         if ($range->limited()) {
             $add('info', self::PERIOD_RANGE, self::periodRangeMessage($range), $range->toParams());
         }
@@ -384,7 +412,9 @@ final class PohodaPayrollImporter
     /**
      * @param (callable(string,int,int):void)|null $progress
      * @param (callable():bool)|null $shouldCancel
-     * @param bool $confirmIdentifiers uživatel potvrdil, že OIČ a ID PPV v PAMICA pocházejí z protokolů ČSSZ
+     * @param bool $confirmIdentifiers uživatel potvrdil, že OIČ a ID PPV v PAMICA pocházejí z protokolů ČSSZ;
+     *        čísla, která nesou hlášení přijatá ČSSZ, se převezmou i bez potvrzení
+     *        ({@see PohodaPayrollJmhzReports::acceptedIdentifiers()})
      * @param bool $approveTakenOver převzatá docházka a mzdové vstupy se rovnou schválí (viz {@see approveTakenOverInputs()})
      * @param ?string $startDecision rozhodnutí k začátku vedení mezd, který leží před měsíci zpracovanými
      *        PAMICA ({@see self::START_ADVANCE} / {@see self::START_KEEP}); ostrý převod bez něj skončí chybou
@@ -425,6 +455,18 @@ final class PohodaPayrollImporter
         }
         $protocol->finish(self::STEP_PREFLIGHT);
 
+        // Mzdy z agendy Mzdy v POHODĚ: převod čte soubor převedený do tvaru PAMICA,
+        // protokol a převzaté úhrny dál nesou jméno původního exportu.
+        $sourceFile = $file;
+        $builtin = PohodaMzdyAdapter::prepare($file);
+        $program = 'PAMICA';
+        if ($builtin !== null) {
+            $file = $builtin['file'];
+            $program = 'POHODA';
+            $protocol->set('payroll_source', PohodaMzdyAdapter::VARIANT_POHODA);
+            self::reportBuiltin($protocol, $builtin);
+        }
+
         $converter = PohodaPayrollConverter::read($file, $year);
         $protocol->set('agenda', ['ico' => $converter->ico, 'year' => $year, 'program' => 'POHODA Mzdy', 'exported_at' => null, 'dir' => basename(dirname($file))]);
         $userOrNull = $userId > 0 ? $userId : null;
@@ -441,7 +483,7 @@ final class PohodaPayrollImporter
             $last = $range->capLast(self::lastPeriod($converter));
             if ($last !== null) {
                 PayrollMigrationModuleSetup::report($protocol, self::STEP_PREFLIGHT,
-                    $this->moduleSetup->ensure($supplierId, $userOrNull, (string) self::setupLastPeriod($last, $jobLastPeriod)), 'PAMICA');
+                    $this->moduleSetup->ensure($supplierId, $userOrNull, (string) self::setupLastPeriod($last, $jobLastPeriod)), $program);
                 // PAMICA zaokrouhluje krácenou mzdu a náhrady matematicky; navazující měsíce
                 // v MyÚčtu tak sedí s převzatými, dokud firma nepočítá vlastní běhy.
                 if ($this->moduleSetup->adoptWageRounding($supplierId, PayrollWageRounding::HalfUp)) {
@@ -569,7 +611,7 @@ final class PohodaPayrollImporter
                 if (in_array($component['code'], PohodaPayrollCatalog::EXEMPT_BENEFITS, true)) {
                     $default = array_replace($default, array_intersect_key(PohodaPayrollCatalog::EXEMPT_BENEFIT_TREATMENT, $default));
                 }
-                if (JmhzComponentSourceRule::issueCode($default['jmhz_treatment'], null, $default['tax_treatment'], $default['component_kind']) === null) {
+                if (JmhzComponentSourceRule::issueCode($default['jmhz_treatment'], null, $default['tax_treatment'], $default['component_kind'], $component['code']) === null) {
                     continue;
                 }
                 $kindTarget = PayrollComponentJmhzMappingDefaults::targetFor($component['code'], $default['component_kind'], $default['frequency_kind'], $default['tax_treatment']);
@@ -589,7 +631,7 @@ final class PohodaPayrollImporter
             // dorovnání a školení jsou mzda za práci záměrně, ty hlášení nepřeřadí.
             $reported = $needsTarget === [] && $kindTargets === [] ? [] : PohodaPayrollJmhzTargets::infer(
                 $converter->itemAmounts(),
-                PohodaPayrollJmhzTargets::reports($file, $year),
+                PohodaPayrollJmhzTargets::reports($jmhz['effective']),
                 array_map('strval', [...array_keys($needsTarget), ...array_keys($kindTargets)]),
             );
             /** @var array<string,string> $replaceKindTargets kód => zařazení podle druhu, které hlášení PAMICA vyvrátila */
@@ -705,6 +747,17 @@ final class PohodaPayrollImporter
                 ))));
                 $protocol->warn(self::STEP_MONTHS, 'items_not_converted', $unconverted);
             }
+            if ($builtin !== null) {
+                $builtinMonths = array_values(array_filter($builtin['unconverted'],
+                    static fn (array $month): bool => in_array($month['period'], $periods, true)));
+                $message = PohodaPayrollConverter::unconvertedItemsMessage($builtinMonths, self::MESSAGE_LIMIT, 'POHODY');
+                if ($message !== null) {
+                    $protocol->count(self::STEP_MONTHS, 'items_not_converted', count(array_unique(array_merge(
+                        ...array_map(static fn (array $month): array => array_keys($month['unconverted_items']), $builtinMonths),
+                    ))));
+                    $protocol->warn(self::STEP_MONTHS, 'items_not_converted', $message);
+                }
+            }
             foreach ($periods as $index => $period) {
                 if ($shouldCancel !== null && $shouldCancel()) {
                     $protocol->fail('cancelled');
@@ -779,7 +832,7 @@ final class PohodaPayrollImporter
                         ), ['period' => $period, 'run_id' => $locking['id']]);
                         continue;
                     }
-                    $this->repeatedMonth->reopenWorkMonths($supplierId, $period, $previousBatches, $userOrNull, 'PAMICA', $protocol, self::STEP_MONTHS);
+                    $this->repeatedMonth->reopenWorkMonths($supplierId, $period, $previousBatches, $userOrNull, $program, $protocol, self::STEP_MONTHS);
                 }
                 foreach ($afterEnd as $number) {
                     $protocol->count(self::STEP_MONTHS, 'payslips_outside_employment');
@@ -847,7 +900,7 @@ final class PohodaPayrollImporter
                     $this->map->put($supplierId, PohodaImportRepository::KIND_PAYROLL_MONTH, $key, (int) ($applied['batch']['id'] ?? $applied['import_id'] ?? 0), $runId);
                     if ($repeated) {
                         $this->repeatedMonth->supersedeInputs($supplierId, $period, $previousBatches,
-                            (int) ($applied['batch']['id'] ?? $applied['import_id'] ?? 0), 'PAMICA', $protocol, self::STEP_MONTHS);
+                            (int) ($applied['batch']['id'] ?? $applied['import_id'] ?? 0), $program, $protocol, self::STEP_MONTHS);
                     }
                     if (self::countedByModule($period, $moduleStart)) {
                         $compensationBatches[$period] = (int) ($applied['batch']['id'] ?? $applied['import_id'] ?? 0);
@@ -895,6 +948,7 @@ final class PohodaPayrollImporter
                 }
                 // Slevu pracujícího důchodce nese podané hlášení, ne karta.
                 $records = PohodaPayrollPeople::withSubmittedDiscounts($records, $jmhz['effective'], $year);
+                $records = PohodaPayrollPeople::withSubmittedSignatures($records, $jmhz['effective'], $year);
                 // Dny pracovní neschopnosti, karantény a ošetřování v měsících, které počítá MyÚčto,
                 // naopak snižují minimum s doloženým důvodem: data má PAMICA, jen je měsíční sešit
                 // nese jako hodiny, ze kterých výpočet dny snížení neodvodí.
@@ -909,8 +963,9 @@ final class PohodaPayrollImporter
                     ));
                 }
                 $this->people->write($supplierId, $userOrNull, $records, $year, $confirmIdentifiers, $protocol, self::STEP_PEOPLE,
-                    PohodaPayrollPeople::institutions($file), PohodaPayrollPeople::cards($file, $year, $exportedOn));
-                [$sourceTotals, $sourceSkipped] = $this->storeReferenceTotals($supplierId, $file, $year, $protocol, $exportedOn, $range);
+                    PohodaPayrollPeople::institutions($file), PohodaPayrollPeople::cards($file, $year, $exportedOn),
+                    PohodaPayrollJmhzReports::acceptedIdentifiers($jmhz['reports']));
+                [$sourceTotals, $sourceSkipped] = $this->storeReferenceTotals($supplierId, $file, $year, $protocol, $exportedOn, $range, basename($sourceFile));
                 $this->accidentInsuranceRate($supplierId, $file, $year, $userOrNull, $protocol);
                 // Náhrady mzdy z hodin docházky až po osobách: stojí na průměrném výdělku,
                 // který zapisuje teprve tenhle krok.
@@ -1010,23 +1065,31 @@ final class PohodaPayrollImporter
 
             // Návrh kontací mezd z převzatého zaúčtování. Účetní zápisy se NEPŘENÁŠEJÍ:
             // mzdy zaúčtuje MyÚčto vlastní cestou a převzaté zápisy by proti převedeným
-            // dokladům vyrobily duplicitu. Ukládá se jen návrh nastavení; do nastavení
-            // zaměstnavatele sáhne teprve potvrzení účetní.
+            // dokladům vyrobily duplicitu. Do nastavení zaměstnavatele převod promítne
+            // jen jednoznačné kontace nad výchozím účtem, zbytek potvrzuje účetní.
             if (!$protocol->failed()) {
                 $protocol->begin(self::STEP_POSTING_MAP);
                 if ($progress !== null) {
                     $progress(self::STEP_POSTING_MAP, 0, 1);
                 }
-                $stored = $this->postingMap->refresh(
+                $result = $this->postingMap->refreshAndApplyUnambiguous(
                     $supplierId,
                     PohodaPayrollPostingMap::read($file, $year),
+                    $userOrNull,
                     $year,
-                    basename($file),
+                    basename($sourceFile),
                 );
-                if ($stored !== null) {
+                if ($result !== null) {
+                    $stored = $result['proposal'];
                     $protocol->set('posting_map', $stored['proposal']);
                     $protocol->count(self::STEP_POSTING_MAP, 'posting_map_conflicts',
                         (int) ($stored['proposal']['summary']['conflict'] ?? 0));
+                    if ($result['applied'] !== []) {
+                        $protocol->count(self::STEP_POSTING_MAP, 'posting_map_applied', count($result['applied']));
+                    }
+                    $protocol->info(self::STEP_POSTING_MAP, 'posting_map',
+                        'Z převzatého zaúčtování mezd vznikl návrh kontací mezd (Mzdy → Importy → Kontace mezd). '
+                        . PayrollPostingMapProposalService::outcomeText($result));
                 }
                 $protocol->finish(self::STEP_POSTING_MAP);
             }
@@ -1034,8 +1097,21 @@ final class PohodaPayrollImporter
             // Brána G2: převzaté mzdy proti zdroji a vlastní data proti dvojím osobám
             // a překryvům verzí. Porušení je rozdíl k přijetí, ne tiché upozornění.
             if (!$protocol->failed()) {
-                PayrollTakeoverInvariants::report($protocol, self::STEP_INVARIANTS,
-                    $this->invariants->verify($supplierId, self::SOURCE, $sourceTotals ?? [], $sourceSkipped ?? 0, !$dryRun));
+                $violations = $this->invariants->verify($supplierId, self::SOURCE, $sourceTotals ?? [], $sourceSkipped ?? 0, !$dryRun);
+                // Mzdy z POHODY: převzaté úhrny měsíců proti úhrnům mezd POHODY a mzdy samy se sebou.
+                $reconciliation = [];
+                if ($builtin !== null) {
+                    $reconciliation = $this->builtinReconciliation->takeover($supplierId, array_intersect_key($builtin['months'], array_flip($periods)));
+                    array_push($violations, ...PohodaMzdyReconciliation::violations(
+                        array_intersect_key($builtin['failures'], array_flip($periods)), $reconciliation));
+                }
+                PayrollTakeoverInvariants::report($protocol, self::STEP_INVARIANTS, $violations);
+                if ($reconciliation !== []) {
+                    $protocol->set('pohoda_payroll_reconciliation', $reconciliation);
+                    foreach ($reconciliation as $month) {
+                        $protocol->info(self::STEP_INVARIANTS, 'pohoda_payroll_reconciliation', PohodaMzdyReconciliation::line($month), ['period' => $month['period']]);
+                    }
+                }
             }
         } finally {
             if ($savepoint) {
@@ -1052,10 +1128,22 @@ final class PohodaPayrollImporter
     {
         $source = PohodaPayrollJmhzReports::employerIdentifiers($registrations);
         $result = $this->moduleSetup->fillEmployerIdentifiers($supplierId, $userId, $source['symbol'], $source['office'],
-            'Převod mezd z PAMICA: VS z přijatých registrací ČSSZ, účinnost od začátku vedení mezd v MyÚčtu');
+            in_array(10221, $source['unverified'], true)
+                ? 'Převod mezd z PAMICA: VS z registrací ČSSZ bez záznamu o odeslání (ověřit), účinnost od začátku vedení mezd v MyÚčtu'
+                : 'Převod mezd z PAMICA: VS z přijatých registrací ČSSZ, účinnost od začátku vedení mezd v MyÚčtu');
         $labels = ['symbol' => 'VS ČSSZ mzdové účtárny', 'registration' => 'registrační číslo zaměstnavatele', 'office' => 'kód OSSZ'];
+        // Registrační číslo nese týž VS jako účtárna (10221).
+        $unverified = array_flip(array_map(static fn (int $id): string => $id === 10004 ? 'office' : 'symbol', $source['unverified']));
         foreach ($result['filled'] as $key => $value) {
             $protocol->count(self::STEP_JMHZ, 'employer_' . $key . '_filled', 1);
+            if (isset($unverified[$key === 'registration' ? 'symbol' : $key])) {
+                $protocol->info(self::STEP_JMHZ, 'employer_identifier_filled_unverified', sprintf(
+                    'Doplněno z registrací PAMICA, jejichž odeslání PAMICA nedokládá (mají datum podání, ale ne záznam o odeslání '
+                    . 'ani přijetí; nejspíš podané mimo PAMICA): %s %s. Ověřte hodnotu v Mzdy → Nastavení.',
+                    $labels[$key], $value,
+                ), ['field' => $key]);
+                continue;
+            }
             $protocol->info(self::STEP_JMHZ, 'employer_identifier_filled', sprintf('Z přijatých registrací PAMICA doplněno: %s %s.', $labels[$key], $value));
         }
         foreach ($result['conflicts'] as $key => $conflict) {
@@ -1067,6 +1155,10 @@ final class PohodaPayrollImporter
         if ($source['ambiguous'] !== []) {
             $protocol->warn(self::STEP_JMHZ, 'employer_identifier_ambiguous',
                 'Přijaté registrace PAMICA uvádějí víc různých hodnot VS nebo kódu OSSZ; nic se nedoplnilo, vyplňte je v Mzdy → Nastavení.');
+        }
+        if ($source['ambiguous_unverified'] !== []) {
+            $protocol->warn(self::STEP_JMHZ, 'employer_identifier_ambiguous',
+                'Registrace PAMICA bez záznamu o odeslání uvádějí víc různých hodnot VS nebo kódu OSSZ; nic se z nich nedoplnilo, vyplňte je v Mzdy → Nastavení.');
         }
     }
 
@@ -1692,7 +1784,42 @@ final class PohodaPayrollImporter
         }
     }
 
-    private function storeReferenceTotals(int $supplierId, string $file, int $year, ImportProtocol $protocol, ?string $exportedOn, PohodaPayrollPeriodRange $range): array
+    /**
+     * Zdroj mezd POHODA do protokolu: co převod přizpůsobil a co z exportu nepřevádí.
+     *
+     * @param array{notes:array<string,int>} $builtin {@see PohodaMzdyAdapter::prepare()}
+     */
+    private static function reportBuiltin(ImportProtocol $protocol, array $builtin): void
+    {
+        $protocol->info(self::STEP_PREFLIGHT, self::SOURCE_POHODA, self::SOURCE_POHODA_MESSAGE, ['source' => PohodaMzdyAdapter::VARIANT_POHODA]);
+        $notes = $builtin['notes'];
+        if ($notes['standing_deductions'] > 0) {
+            $protocol->count(self::STEP_PREFLIGHT, 'standing_deductions_not_converted', $notes['standing_deductions']);
+            $protocol->warn(self::STEP_PREFLIGHT, 'pohoda_standing_deductions', sprintf(
+                'Trvalé srážky a exekuce z karet zaměstnanců POHODY (%d) převod nepřevádí: export nenese jejich rozpis po mzdách. '
+                . 'Zadejte je v Mzdy → Exekuce a insolvence, dobrovolné srážky v Mzdy → Vstupy.', $notes['standing_deductions'],
+            ));
+        }
+        if ($notes['posting_rows'] > 0) {
+            $protocol->info(self::STEP_PREFLIGHT, 'pohoda_payroll_posting', 'Zaúčtování mezd vede POHODA interními doklady účetnictví (převádí je převod účetnictví); '
+                . 'export mezd účty nenese, návrh kontací mezd proto nevznikne. Kontace nastavte v Mzdy → Nastavení.');
+        }
+        if ($notes['duplicate_payslips'] > 0) {
+            $protocol->warn(self::STEP_PREFLIGHT, 'pohoda_duplicate_payslips', sprintf(
+                'Export nese %d mezd zaměstnance za měsíc, za který už jednu mzdu má. Převod je převezme jako mzdy téhož pracovního poměru.',
+                $notes['duplicate_payslips'],
+            ));
+        }
+        if ($notes['periods_outside_payslips'] > 0) {
+            $protocol->info(self::STEP_PREFLIGHT, 'pohoda_periods_outside_payslips', sprintf(
+                'Doby nepřítomnosti z karet zaměstnanců mimo měsíce mezd exportu (%d) se nepřevádějí; patří k mzdám jiného roku.',
+                $notes['periods_outside_payslips'],
+            ));
+        }
+    }
+
+    /** @param string $reference jméno exportu, ze kterého úhrny pocházejí (převzaté úhrny ho nesou k dohledání) */
+    private function storeReferenceTotals(int $supplierId, string $file, int $year, ImportProtocol $protocol, ?string $exportedOn, PohodaPayrollPeriodRange $range, string $reference): array
     {
         $matched = $this->people->matchedRelations();
         $totals = [];
@@ -1732,7 +1859,7 @@ final class PohodaPayrollImporter
             }
         }
         if ($totals !== []) {
-            $protocol->count(self::STEP_PEOPLE, 'reference_totals', $this->referenceTotals->store($supplierId, self::SOURCE, $totals, basename($file)));
+            $protocol->count(self::STEP_PEOPLE, 'reference_totals', $this->referenceTotals->store($supplierId, self::SOURCE, $totals, $reference));
         }
 
         return [$totals, $skipped];

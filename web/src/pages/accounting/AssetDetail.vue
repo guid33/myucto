@@ -23,6 +23,7 @@ import DateInput from '@/components/ui/DateInput.vue'
 import DocumentDimensionsPanel from '@/components/dimensions/DocumentDimensionsPanel.vue'
 import AssetPlanRevisionModal from '@/components/accounting/AssetPlanRevisionModal.vue'
 import ImportedAssetPlanAudit from '@/components/accounting/ImportedAssetPlanAudit.vue'
+import { fiscalPeriodLabel, compareFiscalPeriods } from '@/utils/accountingPeriod'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -111,6 +112,11 @@ const summary = computed(() => {
   }
 })
 
+const disposalTaxResidual = computed<number | null>(() => {
+  const value = plan.value?.asset_summary.disposal_tax_residual
+  return value == null ? null : num(value)
+})
+
 // ── Plán odpisů ────────────────────────────────────────────────────────────
 const planTab = ref<'tax' | 'accounting'>('tax')
 const planRows = computed<DepreciationPlanRow[]>(() =>
@@ -119,7 +125,7 @@ const latestMaterializedYear = computed<number | null>(() => {
   const years = [...(plan.value?.tax ?? []), ...(plan.value?.accounting ?? [])]
     .filter(row => row.source === 'confirmed')
     .map(row => row.fiscal_year)
-  return years.length > 0 ? Math.max(...years) : null
+  return years.sort((a, b) => compareFiscalPeriods(b, a))[0] ?? null
 })
 const showClaimedCol = computed(() => planRows.value.some(r => num(r.amount) !== num(r.full_amount)))
 const expandedYear = ref<number | null>(null)
@@ -143,11 +149,11 @@ function rowStatusClass(row: DepreciationPlanRow): string {
 
 async function runDeleteDepreciation(row: DepreciationPlanRow) {
   if (!row.journal_entry_id) return
-  if (!confirm(t('accounting.assets.plan.delete_confirm', { year: row.fiscal_year }))) return
+  if (!confirm(t('accounting.assets.plan.delete_confirm', { year: fiscalPeriodLabel(row.fiscal_year) }))) return
   acting.value = true
   try {
     await accountingApi.deleteEntry(row.journal_entry_id)
-    toast.success(t('accounting.assets.plan.deleted', { year: row.fiscal_year }))
+    toast.success(t('accounting.assets.plan.deleted', { year: fiscalPeriodLabel(row.fiscal_year) }))
     await load()
   } catch (e: any) { apiError(e) } finally { acting.value = false }
 }
@@ -158,12 +164,27 @@ const putIntoUseDate = ref(appIsoDate())
 const putIntoUseBook = ref(true)
 const acting = ref(false)
 
+// Karta s počátečními oprávkami (převod, historický majetek) má cenu na 02x už v počátečních
+// stavech: zápis o zařazení by ji zaúčtoval podruhé, server ho odmítne.
+const hasOpeningState = computed(() => {
+  const a = asset.value
+  return !!a && (num(a.opening_tax_years) > 0 || num(a.opening_tax_amount) > 0 || num(a.opening_acc_months) > 0 || num(a.opening_acc_amount) > 0)
+})
+
 function openPutIntoUse() {
-  if (importedPlan.value) {
-    putIntoUseDate.value = asset.value?.put_into_use_date ?? ''
-    putIntoUseBook.value = false
-  }
+  putIntoUseDate.value = asset.value?.put_into_use_date || appIsoDate()
+  putIntoUseBook.value = !importedPlan.value && !hasOpeningState.value
   showPutIntoUse.value = true
+}
+
+async function runRevertPutIntoUse() {
+  if (!confirm(t('accounting.assets.lifecycle.revert_put_into_use_confirm'))) return
+  acting.value = true
+  try {
+    await assetsApi.revertPutIntoUse(assetId.value)
+    toast.success(t('accounting.assets.lifecycle.revert_put_into_use_done'))
+    await load()
+  } catch (e: any) { apiError(e) } finally { acting.value = false }
 }
 
 async function runPutIntoUse() {
@@ -273,17 +294,17 @@ async function runOverride() {
       reason: overrideForm.value.reason.trim(),
     })
     overrideRow.value = null
-    toast.success(t('accounting.assets.override.saved', { year: row.fiscal_year }))
+    toast.success(t('accounting.assets.override.saved', { year: fiscalPeriodLabel(row.fiscal_year) }))
     await load()
   } catch (e: any) { apiError(e) } finally { acting.value = false }
 }
 
 async function runClearOverride(row: DepreciationPlanRow) {
-  if (!confirm(t('accounting.assets.override.clear_confirm', { year: row.fiscal_year }))) return
+  if (!confirm(t('accounting.assets.override.clear_confirm', { year: fiscalPeriodLabel(row.fiscal_year) }))) return
   acting.value = true
   try {
     await assetsApi.clearTaxOverride(assetId.value, row.fiscal_year)
-    toast.success(t('accounting.assets.override.cleared', { year: row.fiscal_year }))
+    toast.success(t('accounting.assets.override.cleared', { year: fiscalPeriodLabel(row.fiscal_year) }))
     await load()
   } catch (e: any) { apiError(e) } finally { acting.value = false }
 }
@@ -408,6 +429,15 @@ const assetActions = computed<ActionItem[]>(() => {
       run: () => { showPause.value = true },
     },
     {
+      key: 'revert_put_into_use',
+      label: t('accounting.assets.lifecycle.revert_put_into_use'),
+      icon: 'uturn',
+      tier: 'overflow',
+      show: canWrite && inUse,
+      disabled: acting.value,
+      run: () => { void runRevertPutIntoUse() },
+    },
+    {
       key: 'dispose',
       label: t('accounting.assets.lifecycle.dispose'),
       icon: 'archive',
@@ -502,7 +532,7 @@ const yearOptions = computed(() => {
           <p class="text-sm text-neutral-500 mt-0.5">
             <span class="font-mono">{{ asset.inventory_number }}</span>
             · {{ t(`accounting.assets.kind.${asset.kind}`) }}
-            · {{ t(`accounting.assets.method.${asset.tax_method}`) }}<template v-if="asset.tax_group"> ({{ t(`accounting.assets.group.${asset.tax_group}`) }})</template>
+            · {{ t(`accounting.assets.method.${asset.tax_method}`) }}<template v-if="asset.tax_group"> ({{ t(`accounting.assets.group.${asset.tax_group}`) }})</template><template v-if="asset.is_solar_30b"> · {{ t('accounting.assets.fields.is_solar_30b_short') }}</template>
           </p>
           <p v-if="isTaxEvidence" class="text-xs text-neutral-400 mt-0.5">
             {{ t(`accounting.assets.de_kind.${asset.asset_account_code.slice(0, 3)}`) }}
@@ -570,6 +600,9 @@ const yearOptions = computed(() => {
           <div class="text-sm font-mono font-semibold mt-1">
             <template v-if="asset.tax_method === 'none'">—</template>
             <template v-else>{{ formatMoney(num(summary.tax_residual)) }}</template>
+          </div>
+          <div v-if="disposalTaxResidual !== null" class="text-xs text-neutral-500 mt-1">
+            {{ t('accounting.assets.disposal_tax_residual', { amount: formatMoney(disposalTaxResidual) }) }}
           </div>
         </div>
         <div v-if="!isTaxEvidence" class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
@@ -694,7 +727,7 @@ const yearOptions = computed(() => {
                       :class="{ 'rotate-90': expandedYear === row.fiscal_year }">▸</span>
                   </td>
                   <td class="px-3 py-2 font-medium">
-                    {{ row.fiscal_year }}
+                    {{ fiscalPeriodLabel(row.fiscal_year) }}
                     <span v-if="row.is_half" :title="t('accounting.assets.plan.badge_half')"
                       class="ml-1 text-xs px-1.5 py-0.5 rounded bg-warning-50 text-warning-600 font-semibold">½</span>
                     <span v-if="row.is_paused" :title="t('accounting.assets.plan.badge_paused')"
@@ -786,10 +819,11 @@ const yearOptions = computed(() => {
         <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.assets.lifecycle.put_into_use_date') }}</label>
         <DateInput v-model="putIntoUseDate" :disabled="!!importedPlan" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm mb-3" />
         <label v-if="!isTaxEvidence" class="inline-flex items-center gap-2 text-sm mb-4">
-          <input v-model="putIntoUseBook" :disabled="!!importedPlan" type="checkbox" class="rounded border-neutral-300" />
+          <input v-model="putIntoUseBook" :disabled="!!importedPlan || hasOpeningState" type="checkbox" class="rounded border-neutral-300" />
           {{ t('accounting.assets.lifecycle.put_into_use_book') }}
         </label>
-        <p v-if="!putIntoUseBook && !isTaxEvidence" class="text-xs text-warning-600 mb-3">{{ t('accounting.assets.lifecycle.put_into_use_no_book_hint') }}</p>
+        <p v-if="hasOpeningState && !isTaxEvidence" class="text-xs text-neutral-500 mb-3" data-test="put-into-use-opening-hint">{{ t('accounting.assets.lifecycle.put_into_use_opening_hint') }}</p>
+        <p v-else-if="!putIntoUseBook && !isTaxEvidence" class="text-xs text-warning-600 mb-3">{{ t('accounting.assets.lifecycle.put_into_use_no_book_hint') }}</p>
         <div class="flex justify-end gap-2">
           <button @click="showPutIntoUse = false" :class="btnOutline('neutral')">{{ t('common.cancel') }}</button>
           <button :disabled="acting || !putIntoUseDate" @click="runPutIntoUse" :class="btnFilled('success')">
@@ -843,7 +877,7 @@ const yearOptions = computed(() => {
       </Modal>
 
       <!-- Modal: ruční přepis daňového odpisu roku -->
-      <Modal v-if="overrideRow" :title="t('accounting.assets.override.title', { year: overrideRow.fiscal_year })" widthClass="max-w-md" @close="overrideRow = null">
+      <Modal v-if="overrideRow" :title="t('accounting.assets.override.title', { year: fiscalPeriodLabel(overrideRow.fiscal_year) })" widthClass="max-w-md" @close="overrideRow = null">
         <p class="text-xs text-neutral-500 mb-3">{{ t('accounting.assets.override.hint') }}</p>
         <div class="space-y-3 mb-4">
           <div>

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Supplier;
 
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -13,6 +14,7 @@ use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Import\AiCredentialsBulkApplier;
 use MyInvoice\Service\Signing\CertificateVaultSupplierSharing;
+use MyInvoice\Service\Tenant\CrossSupplierCopyPolicy;
 use MyInvoice\Service\Tenant\SupplierAccessResolver;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use Psr\Log\LoggerInterface;
@@ -20,16 +22,18 @@ use Psr\Log\LoggerInterface;
 /**
  * Převzetí AI klíče a certifikátu ze stávajících firem do právě zakládané firmy.
  *
- * Nabízí se jen to, co je ve všech firmách uživatele STEJNÉ: AI nastavení, které
- * mají všechny firmy s nastavenou AI shodné (dešifrovaný klíč, model nebo endpoint,
- * region, EU rezidence, effort), a certifikát z osobního trezoru, který je povolený
- * ve všech firmách, kde uživatel smí spravovat podpisy. Jakmile se firmy liší,
- * převzetí se nenabízí: z různých hodnot by server musel vybírat za uživatele.
+ * Nabízí se jen to, co je STEJNÉ ve firmách, kde uživatel danou věc spravuje: AI
+ * nastavení, které mají shodné všechny firmy s nastavenou AI a právem zápisu
+ * `settings.ai_provider` (dešifrovaný klíč, model nebo endpoint, region, EU rezidence,
+ * effort), a certifikát z osobního trezoru, který je povolený ve všech firmách, kde
+ * uživatel smí spravovat podpisy. Jakmile se firmy liší, převzetí se nenabízí:
+ * z různých hodnot by server musel vybírat za uživatele.
  *
  * Firmy uživatele počítá server stejně jako přepínač: superadmin všechny, ostatní
  * jen přiřazené, a každá ještě projde resolucí přístupu (zamčená doména, vázaný
- * token). Náhled vrací jen poskytovatele, názvy firem a veřejná metadata
- * certifikátu, nikdy klíč.
+ * token). Firma bez práva na AI nastavení se do porovnání AI nepočítá a její klíč
+ * se nedešifruje; AI asistence a potvrzení DPA se berou jen z povoleného zdroje.
+ * Náhled vrací jen poskytovatele, názvy firem a veřejná metadata certifikátu, nikdy klíč.
  *
  * Při převzetí se shoda ověřuje znovu: mezi náhledem a uložením se nastavení
  * mohlo změnit. Cílem je nová firma výslovně, ne výběr z přepínače, protože
@@ -57,6 +61,7 @@ final class SupplierCarryOver
         private readonly EpoSigningCredentialRepository $credentials,
         private readonly ActivityLogger $logger,
         private readonly LoggerInterface $log,
+        private readonly Config $config,
     ) {}
 
     /**
@@ -109,10 +114,16 @@ final class SupplierCarryOver
      */
     public function preview(Request $request): array
     {
+        if (!CrossSupplierCopyPolicy::allows($this->config)) {
+            return ['ai' => [
+                'available' => false, 'reason' => self::ERROR_NOT_AVAILABLE, 'provider' => null,
+                'companies_count' => 0, 'companies' => [],
+            ], 'certificates' => []];
+        }
         $userId = $this->userId($request);
         $reachable = $this->reachableSuppliers($request, $userId, 0);
 
-        $uniform = $this->ai->uniformConfiguration(array_keys($reachable));
+        $uniform = $this->ai->uniformConfiguration($request, array_keys($reachable));
         $ai = [
             'available'       => $uniform['status'] === 'same',
             'reason'          => match ($uniform['status']) {
@@ -157,6 +168,16 @@ final class SupplierCarryOver
      */
     public function apply(Request $request, int $newSupplierId, array $carryOver, ?string $ip, string $userAgent): array
     {
+        if (!CrossSupplierCopyPolicy::allows($this->config)) {
+            $result = ['certificates' => array_map(
+                static fn (int $id): array => ['id' => $id, 'ok' => false, 'error' => self::ERROR_FORBIDDEN],
+                $carryOver['certificate_ids'],
+            )];
+            if ($carryOver['ai']) {
+                $result['ai'] = ['ok' => false, 'error' => self::ERROR_FORBIDDEN];
+            }
+            return $result;
+        }
         $userId = $this->userId($request);
         $result = ['certificates' => []];
         $reachable = null;
@@ -202,7 +223,7 @@ final class SupplierCarryOver
      */
     private function applyAi(Request $request, int $newSupplierId, array $supplierIds, ?string $ip, string $userAgent): array
     {
-        $uniform = $this->ai->uniformConfiguration($supplierIds);
+        $uniform = $this->ai->uniformConfiguration($request, $supplierIds);
         if ($uniform['status'] !== 'same') {
             return [
                 'ok'    => false,
@@ -277,6 +298,7 @@ final class SupplierCarryOver
         $ids = RequestAuthorization::isSuperadmin($request)
             ? array_map('intval', $this->db->pdo()->query('SELECT id FROM supplier ORDER BY id')->fetchAll(\PDO::FETCH_COLUMN))
             : $this->memberships->allowedSupplierIds($userId);
+        $this->supplierAccess->preloadSupplierIds($ids);
         $ids = array_values(array_filter($ids, fn (int $id): bool => $id !== $excludeId && $this->reachable($request, $id)));
         if ($ids === []) {
             return [];

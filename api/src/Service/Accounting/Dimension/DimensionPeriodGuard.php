@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Accounting\Dimension;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\Accounting\AccountingPeriodStatus;
+use MyInvoice\Service\Accounting\DocumentPostingGroup;
 use PDO;
 
 final class DimensionPeriodGuard
@@ -38,19 +39,29 @@ final class DimensionPeriodGuard
         }
     }
 
-    /** @param list<array{0:string,1:int}> $sources @return array<int,array<string,mixed>> */
+    /**
+     * Zamkne zápisy zdrojů, u faktur i zápisy vlastněné skupinou zaúčtování
+     * ({@see DocumentPostingGroup::sourceEntries()}). Vlastněný zápis zdroj nenese, proto řádek vrací
+     * i `posting_source` („typ:id" zdroje, ke kterému patří) a `taken_over` (převzaté zaúčtování).
+     *
+     * @param list<array{0:string,1:int}> $sources
+     * @return array<int,array<string,mixed>>
+     */
     public function lockSources(int $supplierId, array $sources): array
     {
         $this->lockPeriods($supplierId);
-        $find = $this->db->pdo()->prepare(
-            'SELECT id FROM journal_entries WHERE supplier_id = ? AND source_type = ? AND source_id = ? FOR UPDATE'
-        );
-        $entryIds = [];
+        $groups = new DocumentPostingGroup($this->db);
+        $owners = [];
         foreach ($sources as [$sourceType, $sourceId]) {
-            $find->execute([$supplierId, $sourceType, $sourceId]);
-            array_push($entryIds, ...array_map('intval', $find->fetchAll(PDO::FETCH_COLUMN)));
+            foreach ($groups->sourceEntries($supplierId, $sourceType, $sourceId, true) as $entryId => $flags) {
+                $owners[$entryId] = ['posting_source' => $sourceType . ':' . $sourceId, 'taken_over' => $flags['taken_over']];
+            }
         }
-        return $this->lockEntries($supplierId, $entryIds);
+        $entries = $this->lockEntries($supplierId, array_keys($owners));
+        foreach ($entries as $entryId => $entry) {
+            $entries[$entryId] = $entry + $owners[$entryId];
+        }
+        return $entries;
     }
 
     /** @return array<int,string> */
@@ -106,8 +117,11 @@ final class DimensionPeriodGuard
         $frozen = [];
         if ($withDimensionFreeze) {
             $closing = $pdo->prepare(
-                "SELECT id FROM journal_entries FORCE INDEX (idx_je_supplier_period_source) WHERE supplier_id = ? AND period_id = ?
-                    AND source_type = 'closing' AND posted_at IS NOT NULL AND reversed_by IS NULL LIMIT 1 FOR UPDATE"
+                // Dimenze zmrazí až uzavření knih; skladové sloty (`closing` s vlastním source_id)
+                // období neuzavírají (#398).
+                "SELECT je.id FROM journal_entries je FORCE INDEX (idx_je_supplier_period_source) WHERE je.supplier_id = ? AND je.period_id = ?
+                    AND " . \MyInvoice\Service\Accounting\Closing\ClosingSourceId::closeBooksSql('je') . "
+                    AND je.posted_at IS NOT NULL AND je.reversed_by IS NULL LIMIT 1 FOR UPDATE"
             );
             $entryPeriods = array_flip(array_map('intval', array_column($entryRows, 'period_id')));
             foreach ($statuses as $periodId => $_) {
@@ -132,12 +146,18 @@ final class DimensionPeriodGuard
     }
 
     /** @param array<string,mixed> $entry */
-    public function assertMutable(array $entry): void
+    public function isMutable(array $entry): bool
     {
         if (!array_key_exists('dimensions_frozen', $entry)) {
             throw new \LogicException('Zápis byl zamčen bez zjištění zmrazení dimenzí.');
         }
-        if (AccountingPeriodStatus::isClosed((string) $entry['period_status']) || !empty($entry['dimensions_frozen'])) {
+        return !AccountingPeriodStatus::isClosed((string) $entry['period_status']) && empty($entry['dimensions_frozen']);
+    }
+
+    /** @param array<string,mixed> $entry */
+    public function assertMutable(array $entry): void
+    {
+        if (!$this->isMutable($entry)) {
             throw new DimensionException('period_not_open', 'Dimenze uzavřeného účetního období nelze měnit. Nejprve znovu otevřete účetní knihy.', 409);
         }
     }

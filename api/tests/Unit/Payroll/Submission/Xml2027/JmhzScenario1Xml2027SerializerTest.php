@@ -19,14 +19,13 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSchemaCatalog;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1NormalizedDocument;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1Resolution;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1XmlValidator;
-use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecPackageCatalog;
-use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionEnvelope;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzZeroAmendmentXmlSerializer;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Xml2027\Jmhz2027DocumentContract;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Xml2027\Jmhz2027Schema;
 use MyInvoice\Service\Payroll\Submission\Jmhz\Xml2027\JmhzScenario1Xml2027Serializer;
+use MyInvoice\Tests\Fixtures\Payroll\JmhzScenario1Payload2027;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -34,10 +33,6 @@ use PHPUnit\Framework\TestCase;
  * Datová věta měsíčního hlášení 2027 (XSD 1.5.0.3) nad syntetickým
  * normalizovaným dokumentem, který už nese klíče kontraktu 2027
  * ({@see Jmhz2027DocumentContract}). Všechny hodnoty jsou smyšlené.
- *
- * Pojistka {@see JmhzSpecPackageCatalog::requireBuildable()} zůstává
- * v provozu zapnutá (verze 2027 není mezi sestavitelnými); testy ji
- * v validátoru nahrazují prázdnou bránou.
  */
 final class JmhzScenario1Xml2027SerializerTest extends TestCase
 {
@@ -46,7 +41,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
 
     public function testFullRegularFormIsSchemaValidAndByteStable(): void
     {
-        $result = $this->validator()->dryRun(self::resolution(self::fullPayload()), self::envelope());
+        $result = $this->validator()->dryRun(self::resolution(JmhzScenario1Payload2027::full()), self::envelope());
         $xml = $result['xml'];
 
         self::assertSame(JmhzSchemaCatalog::PACKAGE_KEY_2027, $result['schema']['package_key']);
@@ -112,6 +107,58 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
         self::assertStringContainsString('<form:' . $element . '>', $xml);
     }
 
+    /**
+     * Kontrola 351 (katalog 1.5.0.4): typy 1, 4 a 5 nesmějí uvádět měsíc
+     * a rok odloženého příjmu (10537, 10538), typy 2, 3 a 6 je uvádějí.
+     */
+    public function testDeferredIncomePeriodIsReportedOnlyForInvalidTerminationTypes(): void
+    {
+        foreach (['1' => false, '4' => false, '5' => false, '2' => true] as $type => $withPeriod) {
+            $payload = self::payloadFor('scenario_8');
+            $payload['people'][0]['employments'][0]['eldp']['deferred_income'] = [
+                'type' => (string) $type,
+                'periods' => [['month' => 12, 'year' => 2026]],
+            ];
+            $xpath = self::xpath($this->validator()->dryRun(self::resolution($payload), self::envelope())['xml']);
+
+            self::assertSame(1, $xpath->query('//f:odlozenyPrijem/f:pojisteni/f:eldpObdobi/f:obdobi/f:eldpSeznam')?->length);
+            self::assertSame($withPeriod ? '12' : null, self::value($xpath, '//f:eldpObdobi/f:obdobi/f:mesic'), "typ {$type}");
+            self::assertSame($withPeriod ? '2026' : null, self::value($xpath, '//f:eldpObdobi/f:obdobi/f:rok'), "typ {$type}");
+        }
+    }
+
+    public function testDeferredIncomeWithoutDatedPeriodsKeepsItsOwnEldp(): void
+    {
+        $payload = self::payloadFor('scenario_8');
+        $payload['people'][0]['employments'][0]['eldp']['deferred_income'] = ['type' => '1'];
+
+        $xpath = self::xpath($this->validator()->dryRun(self::resolution($payload), self::envelope())['xml']);
+
+        self::assertSame(1, $xpath->query('//f:eldpObdobi/f:obdobi/f:eldpSeznam')->length);
+        self::assertSame(0, $xpath->query('//f:eldpObdobi/f:obdobi/f:mesic | //f:eldpObdobi/f:obdobi/f:rok')->length);
+    }
+
+    public function testDeferredIncomeWritesEachDatedPeriodWithItsOwnEldp(): void
+    {
+        $payload = self::payloadFor('scenario_8');
+        $eldp = &$payload['people'][0]['employments'][0]['eldp'];
+        $eldp['deferred_income'] = [
+            'type' => '2',
+            'periods' => [
+                ['month' => 11, 'year' => 2026, 'eldp_sections' => [['insurance_days' => 0, 'assessment_base_czk' => 500]]],
+                ['month' => 12, 'year' => 2026, 'eldp_sections' => [['insurance_days' => 0, 'assessment_base_czk' => 1_000]]],
+            ],
+        ];
+
+        $xpath = self::xpath($this->validator()->dryRun(self::resolution($payload), self::envelope())['xml']);
+        $path = '//f:odlozenyPrijem/f:pojisteni/f:eldpObdobi/f:obdobi';
+        self::assertSame(2, $xpath->query($path)->length);
+        self::assertSame('11', self::value($xpath, $path . '[1]/f:mesic'));
+        self::assertSame('12', self::value($xpath, $path . '[2]/f:mesic'));
+        self::assertSame('500', self::value($xpath, $path . '[1]/f:eldpSeznam/f:eldp/f:vymerovaciZaklad'));
+        self::assertSame('1000', self::value($xpath, $path . '[2]/f:eldpSeznam/f:eldp/f:vymerovaciZaklad'));
+    }
+
     public function testStateProsecutorCarriesWorkCourseAndWage(): void
     {
         $payload = self::payloadFor('scenario_3');
@@ -124,13 +171,30 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
     }
 
     /**
+     * MPSV, Dotazy JMHZ, odpověď 32: 10308 nese od 2027 všechny příjmy
+     * nerezidenta za výkon funkce člena orgánu včetně osvobozených, takže
+     * smí přesáhnout zdanitelnou část 10286 - 10289.
+     */
+    public function testNonresidentBoardIncomeIncludesExemptIncomeIn2027(): void
+    {
+        $payload = JmhzScenario1Payload2027::full();
+        $summary = $payload['people'][0]['summary'];
+        $payload['people'][0]['summary'][Jmhz2027DocumentContract::SUMMARY_NONRESIDENT_BOARD_FEE] = $summary['income_total_czk'];
+        $xpath = self::xpath($this->validator()->dryRun(self::resolution($payload), self::envelope())['xml']);
+
+        self::assertGreaterThan(0, $summary['exempt_income_czk']);
+        self::assertSame((string) $summary['income_total_czk'], self::value($xpath, '//f:prijmy/f:odmenaNerezident'));
+        self::assertSame((string) $summary['exempt_income_czk'], self::value($xpath, '//f:prijmy/f:osvobozenoCelkem'));
+    }
+
+    /**
      * Formulář bez účasti na pojištění (DPP v souběhu, pojistné osoby nese
      * jiný vztah) vykazuje 10370 i 10481 nulou stejně jako verze 2026:
      * scénáře 1.5.0.3 je vedou jako „P" (rozhodnutí Q5).
      */
     public function testFormWithoutParticipationReportsZeroSocialContributions(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $employment = &$payload['people'][0]['employments'][0];
         $employment['reports_social_contributions'] = false;
         $employment['social_contributions'] = null;
@@ -149,7 +213,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
      */
     public function testCompensatoryTimeOffGivesSignedOvertime(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $values = &$payload['people'][0]['employments'][0]['work_month']['jmhz_work_summary']['values'];
         $values['worked_millihours'] = 150_500;
         $values['overtime_millihours'] = 4_000;
@@ -163,9 +227,54 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
         self::assertSame('143', self::value($xpath, '//f:riziko/f:hodinyOdpracovanePocet'));
     }
 
+    public function testDecemberSpecificationAllowsNegativeHoursAndWage(): void
+    {
+        $payload = JmhzScenario1Payload2027::full();
+        $employment = &$payload['people'][0]['employments'][0];
+        $employment['risk_work'] = ['categorization_codes' => []];
+        $employment['earnings_by_attribute_czk']['10328'] = -100;
+        $employment['earnings_by_attribute_czk']['10329'] = -100;
+        $values = &$employment['work_month']['jmhz_work_summary']['values'];
+        $values['worked_millihours'] = 4_000;
+        $values['overtime_millihours'] = 0;
+        $values['compensatory_time_off_millihours'] = 8_000;
+        $xpath = self::xpath($this->validator()->dryRun(self::resolution($payload), self::envelope())['xml']);
+
+        self::assertSame('-4.000', self::value($xpath, '//f:odpracovaneHodiny/f:pocet'));
+        self::assertSame('-100', self::value($xpath, '//f:mzda/f:mzdaZuctovana'));
+        self::assertSame('0', self::value($xpath, '//f:mzdaRozpad/f:priplatky/f:celkem'));
+        self::assertSame(0, $xpath->query('//f:mistoVykonuPrace/f:kodStatu')->length);
+    }
+
+    public function testRiskHoursWithoutOvertimeAndOptionalShifts(): void
+    {
+        $payload = JmhzScenario1Payload2027::full();
+        $employment = &$payload['people'][0]['employments'][0];
+        $employment['risk_work']['categories'][0]['shift_count'] = null;
+        $employment['work_month']['jmhz_work_summary']['values']['overtime_millihours'] = null;
+        $xpath = self::xpath($this->validator()->dryRun(self::resolution($payload), self::envelope())['xml']);
+
+        self::assertSame('184', self::value($xpath, '//f:riziko/f:hodinyOdpracovanePocet'));
+        self::assertSame(0, $xpath->query('//f:odpracovaneHodiny/f:rozpad/f:prescas')->length);
+        self::assertSame(0, $xpath->query('//f:riziko/f:smenyOdpracovanePocet')->length);
+    }
+
+    public function testWorkplaceWithoutAssignedNumberSerializes9999(): void
+    {
+        $payload = JmhzScenario1Payload2027::full();
+        $term = &$payload['people'][0]['employments'][0]['term'];
+        $term[Jmhz2027DocumentContract::TERM_HOUSE_NUMBER] = '9999';
+        $term[Jmhz2027DocumentContract::TERM_ADDRESS_POINT] = null;
+        $term[Jmhz2027DocumentContract::TERM_ORIENTATION_NUMBER] = null;
+        unset($term);
+
+        $result = $this->validator()->dryRun(self::resolution($payload), self::envelope());
+        self::assertSame('9999', self::value(self::xpath($result['xml']), '//f:mistoVykonuPrace/f:cisloPopisne'));
+    }
+
     public function testWorkplaceAbroadOmitsCzechAddress(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $term = &$payload['people'][0]['employments'][0]['term'];
         $term['jmhz_workplace_municipality_code'] = '111111';
         $term['work_place'] = 'Wien';
@@ -182,13 +291,25 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
 
         self::assertSame('111111', self::value($xpath, '//f:mistoVykonuPrace/f:kodObce'));
         self::assertSame(0, $xpath->query('//f:mistoVykonuPrace/f:psc')?->length);
+        // Slovník 1.5.0.3: číselník obcí = CISOB + 111111 „Mimo ČR"; obec se
+        // odvozuje z kódu, zahraniční město ze smlouvy do 10229 nejde.
+        self::assertSame('Mimo ČR', self::value($xpath, '//f:mistoVykonuPrace/f:obec'));
+        self::assertSame('AT', self::value($xpath, '//f:mistoVykonuPrace/f:kodStatu'));
+
+        $payload['people'][0]['employments'][0]['term']['jmhz_workplace_country_code'] = 'CZ';
+        try {
+            $this->validator()->dryRun(self::resolution($payload), self::envelope());
+            self::fail('Místo výkonu mimo ČR se státem CZ nesmí projít.');
+        } catch (\MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException $exception) {
+            self::assertSame('jmhz_xml_workplace_address_invalid', $exception->validationCode);
+        }
     }
 
     public function testContentCorrectionAndPackagesAreSchemaValid(): void
     {
         $validator = $this->validator();
         $correction = $validator->dryRunCorrection(
-            self::resolution(self::fullPayload()),
+            self::resolution(JmhzScenario1Payload2027::full()),
             JmhzSubmissionEnvelope::createForExistingSubmission(
                 self::SUBMISSION_GUID,
                 [101 => self::FORM_GUID],
@@ -203,7 +324,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
         self::assertStringContainsString('<typPodani>O</typPodani>', $correction['xml']);
         self::assertStringContainsString('<form:typFormulare>O</form:typFormulare>', $correction['xml']);
 
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $second = $payload['people'][0];
         $second['employee_id'] = 12;
         $second['employments'][0]['employment_id'] = 102;
@@ -226,6 +347,8 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
         self::assertStringNotContainsString('<so:souhrn>', $packages[1]);
         self::assertStringContainsString('<formularePocetCelkem>4</formularePocetCelkem>', $packages[1]);
         foreach ($packages as $xml) {
+            // Diskuse JMHZ #627: všechny dílčí balíky jednoho hlášení nesou totéž datum a čas vyplnění.
+            self::assertStringContainsString('<datumVyplneni>2027-02-05T09:30:00Z</datumVyplneni>', $xml);
             $validator->validateFrozen($xml);
         }
     }
@@ -251,6 +374,29 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
         self::assertStringNotContainsString('bezPriznaku', $components);
     }
 
+    public function testZeroAmendmentDistinguishesDeclaredCreditsFromIncomeAndPaidBonus(): void
+    {
+        $validator = $this->validator();
+        $payload = self::zeroPayload();
+        $payload['people'][0]['summary']['tax_credits_czk']['basic'] = 2570;
+        $payload['people'][0]['summary']['student_credit'] = ['amount_czk' => 335, 'doctoral' => false];
+        $original = $validator->dryRun(self::resolution($payload), self::envelope())['xml'];
+        $serializer = new JmhzZeroAmendmentXmlSerializer();
+        self::assertStringContainsString('<form:zakladniSleva>2570</form:zakladniSleva>', $original);
+        self::assertSame([self::FORM_GUID => null], $serializer->assess($original));
+        $effective = $serializer->effectiveSet($original, [self::FORM_GUID]);
+        $validator->validateFrozen($effective);
+        self::assertStringNotContainsString('<form:zakladniSleva>', $effective);
+        self::assertStringContainsString('<form:datumPodpisu>2026-12-15</form:datumPodpisu>', $effective);
+        foreach ([
+            str_replace('<form:prohlaseniPoplatnika>', '<form:danBonus>1</form:danBonus><form:prohlaseniPoplatnika>', $original),
+            str_replace('>0</form:zuctovanoCelkem>', '>1</form:zuctovanoCelkem>', $original),
+        ] as $paid) {
+            $validator->validateFrozen($paid);
+            self::assertSame('jmhz_zero_amendment_original_not_zero', $serializer->assess($paid)[self::FORM_GUID]?->validationCode);
+        }
+    }
+
     public function testZeroAmendmentOf2027FormIsSchemaValid(): void
     {
         $validator = $this->validator();
@@ -267,9 +413,23 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
         self::assertSame([self::FORM_GUID => null], $serializer->assess($original));
         $amendment = $serializer->serialize($original, [self::FORM_GUID], $envelope);
         $validator->validateFrozen($amendment);
+        $xpath = self::xpath($amendment);
+        self::assertSame('0', self::value($xpath, '//f:mzdaRozpad/f:priplatky/f:celkem'));
+        self::assertSame('0', self::value($xpath, '//f:mzdaRozpad/f:tarif'));
         $validator->validateFrozen($serializer->effectiveSet($original, [self::FORM_GUID]));
         self::assertStringContainsString('<form:prijemPar6>0</form:prijemPar6>', $amendment);
         self::assertStringContainsString('<form:datumPodpisu>2026-12-15</form:datumPodpisu>', $amendment);
+
+        $numeric = str_replace('>true</form:prohlaseniPoplatnika>', '>1</form:prohlaseniPoplatnika>', $original);
+        self::assertNotSame($original, $numeric);
+        $validator->validateFrozen($numeric);
+        foreach ([
+            $serializer->serialize($numeric, [self::FORM_GUID], $envelope),
+            $serializer->effectiveSet($numeric, [self::FORM_GUID]),
+        ] as $xml) {
+            $validator->validateFrozen($xml);
+            self::assertSame('2026-12-15', self::value(self::xpath($xml), '//f:prohlaseniPoplatnikaDane/f:datumPodpisu'));
+        }
     }
 
     /** @return iterable<string,array{\Closure(array<string,mixed>):array<string,mixed>,list<string>}> */
@@ -329,13 +489,13 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
             },
             ['10552', '10554'],
         ];
-        yield '10273 a 10580 riziková práce' => [
+        yield '10273 riziková práce' => [
             static function (array $p): array {
                 unset($p['people'][0]['employments'][0]['risk_work']['categories']);
 
                 return $p;
             },
-            ['10273', '10580'],
+            ['10273'],
         ];
         yield '10565 sleva na studenta' => [
             static function (array $p): array {
@@ -363,7 +523,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
     public function testMissingMandatory2027AttributeFailsClosed(\Closure $mutate, array $attributes): void
     {
         try {
-            $this->validator()->dryRun(self::resolution($mutate(self::fullPayload())), self::envelope());
+            $this->validator()->dryRun(self::resolution($mutate(JmhzScenario1Payload2027::full())), self::envelope());
         } catch (JmhzXmlException $exception) {
             self::assertSame(Jmhz2027DocumentContract::MISSING_CODE, $exception->validationCode);
             self::assertStringContainsString('atributy ' . implode(', ', $attributes) . '.', $exception->getMessage());
@@ -373,9 +533,31 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
         self::fail('Chybějící povinný atribut 2027 musí sestavení zastavit.');
     }
 
+    /**
+     * MPSV, Dotazy JMHZ, odpověď 39: adresa místa výkonu práce je povinná
+     * pro všechny zaměstnance kromě OZP v teoretické a praktické přípravě
+     * (druh činnosti M, scénář 2, formulář bez místa výkonu práce). Povinná
+     * je proto ve všech formulářích s vykonávanou pozicí, i u českého
+     * zaměstnance, a neplatí jen pro práci mimo ČR (111111).
+     */
+    public function testWorkplaceAddressIsRequiredForEveryPositionFormExceptAbroad(): void
+    {
+        $employment = static fn (string $scenario, string $municipality = '582786'): array => [
+            'selector' => ['scenario_key' => $scenario],
+            'term' => ['jmhz_workplace_municipality_code' => $municipality],
+        ];
+        foreach (['scenario_1', 'scenario_3', 'scenario_4', 'scenario_6'] as $scenario) {
+            self::assertSame(['10552', '10554'], Jmhz2027DocumentContract::missingWorkplaceAddress($employment($scenario)), $scenario);
+            self::assertSame([], Jmhz2027DocumentContract::missingWorkplaceAddress($employment($scenario, '111111')), $scenario);
+        }
+        foreach (['scenario_2', 'scenario_5', 'scenario_8'] as $scenario) {
+            self::assertFalse(Jmhz2027DocumentContract::workplaceAddressRequired($employment($scenario)), $scenario);
+        }
+    }
+
     public function testMissingAttributesAreListedTogetherAndPerEmploymentInProbe(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         unset(
             $payload['employer']['collective_agreement_types'],
             $payload['people'][0]['summary']['advance_tax_multi_month'],
@@ -398,7 +580,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
 
     public function testNegativeAnnualBonusDifferenceIsRefusedIn2027(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $payload['people'][0]['summary']['annual']['result']['bonus_difference_czk'] = -500;
         $payload['people'][0]['summary']['annual']['result']['settlement_difference_czk'] = 500;
         try {
@@ -414,7 +596,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
 
     public function testBothTaxIncomesPositiveAreRefused(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $payload['people'][0]['employments'][0]['paragraph6_income_czk'] = 500;
         try {
             $this->validator()->dryRun(self::resolution($payload), self::envelope());
@@ -429,7 +611,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
 
     public function testAnnualResultThatIsNotTheSumIsRefused(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $payload['people'][0]['summary']['annual']['result']['settlement_difference_czk'] = 1_499;
         try {
             $this->validator()->dryRun(self::resolution($payload), self::envelope());
@@ -453,7 +635,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
     #[DataProvider('invalidAddressProvider')]
     public function testInvalidWorkplaceAddressIsRefused(string $key, string $value): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $payload['people'][0]['employments'][0]['term'][$key] = $value;
         try {
             $this->validator()->dryRun(self::resolution($payload), self::envelope());
@@ -473,7 +655,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
      */
     public function testEmployerWithoutCollectiveAgreementReportsZeroEveryMonth(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $payload['employer']['collective_agreement_types'] = ['0'];
         $payload['employer']['annual']['collective_agreement_types'] = ['0'];
         $xpath = self::xpath($this->validator()->dryRun(self::resolution($payload), self::envelope())['xml']);
@@ -484,13 +666,13 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
     }
 
     /**
-     * Kontrola 386 (katalog 1.5.0.4): počet směn 10580 jen u kategorie rizika 1
+     * Pokyny MH 1.5.0.1, IN42: počet směn 10580 jen u kategorie rizika 1
      * s hodinami, „v ostatních případech nesmí být vyplněn". Dokument, který by
      * směny nesl u jiné kategorie, serializér odmítne, místo aby je zapsal.
      */
     public function testShiftCountOutsideRiskCategoryOneIsRefused(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $payload['people'][0]['employments'][0]['risk_work']['categorization_codes'] = ['6'];
         $payload['people'][0]['employments'][0]['risk_work']['categories'][0]['code'] = '6';
         try {
@@ -505,7 +687,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
 
     public function testDocumentOf2026PeriodIsNotSerializedAs2027(): void
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $payload['header']['year'] = 2026;
         $payload['header']['month'] = 12;
         try {
@@ -518,21 +700,19 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
         self::fail('Období 12/2026 se podává verzí 2026.');
     }
 
-    /**
-     * Pojistka sestavitelnosti zůstává: bez injektované brány validátor
-     * hlášení za 01/2027 nesestaví, dokud integrátor nepřidá 2027 mezi
-     * sestavitelné verze.
-     */
-    public function testDefaultValidatorKeepsTheSerializableVersionGuard(): void
+    public function testMonthIsFrozenOnlyWithPinnedCodeBooks(): void
     {
-        try {
-            (new JmhzScenario1XmlValidator())->dryRun(self::resolution(self::fullPayload()), self::envelope());
-        } catch (JmhzXmlException $exception) {
-            self::assertSame(JmhzSpecPackageCatalog::UNAVAILABLE_CODE, $exception->validationCode);
-
-            return;
-        }
-        self::fail('Bez injektované brány se verze 2027 sestavit nesmí.');
+        $validator = new JmhzScenario1XmlValidator();
+        $xml = $validator->dryRun(self::resolution(JmhzScenario1Payload2027::full()), self::envelope())['xml'];
+        self::assertSame('1.5.0', $validator->validateFrozen($xml)['data_version']);
+        $february = str_replace('<mesic>1</mesic>', '<mesic>2</mesic>', $xml);
+        self::assertNotSame($xml, $february);
+        self::assertSame('1.5.0', $validator->validateFrozen($february)['data_version']);
+        $september = str_replace('<mesic>1</mesic>', '<mesic>9</mesic>', $xml);
+        self::assertSame('1.5.0', $validator->validateImportedReport($september)['data_version']);
+        $this->expectException(JmhzXmlException::class);
+        $this->expectExceptionMessage('09/2027');
+        $validator->validateFrozen($september);
     }
 
     /**
@@ -592,7 +772,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
 
     private function validator(): JmhzScenario1XmlValidator
     {
-        return new JmhzScenario1XmlValidator(buildableGate: static function (JmhzSpecVersion $version): void {});
+        return new JmhzScenario1XmlValidator();
     }
 
     private static function resolution(array $payload): JmhzScenario1Resolution
@@ -649,7 +829,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
     /** @return array<string,mixed> */
     private static function payloadFor(string $scenario): array
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $person = &$payload['people'][0];
         $employment = &$person['employments'][0];
         $employment['selector']['scenario_key'] = $scenario;
@@ -679,7 +859,7 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
      */
     private static function zeroPayload(): array
     {
-        $payload = self::fullPayload();
+        $payload = JmhzScenario1Payload2027::full();
         $payload['employer']['summary_totals'] = ['advance_tax_after_credits' => 0, 'tax_bonus' => 0];
         $person = &$payload['people'][0];
         $person['summary'] = array_replace($person['summary'], [
@@ -722,199 +902,5 @@ final class JmhzScenario1Xml2027SerializerTest extends TestCase
         unset($employment, $person);
 
         return $payload;
-    }
-
-    /**
-     * Formulář bez příznaku za leden 2027 se všemi bloky, které verze 2027
-     * mění: prohlášení s datem podpisu a slevou na studenta, samostatný
-     * základ § 6 odst. 4, roční úhrny s úhrnem bonusů, výdělek OZP s daty
-     * odvodů, adresa místa výkonu práce, riziková práce se směnami a § 18
-     * v ELDP sekci (serializér ho přesune do `nemocenskePojisteni`).
-     *
-     * @return array<string,mixed>
-     */
-    private static function fullPayload(): array
-    {
-        return [
-            'schema_reference' => JmhzScenario1NormalizedDocument::SCHEMA_REFERENCE,
-            'scope' => [
-                'period_start' => '2027-01-01',
-                'period_end' => '2027-01-31',
-                'scenario_set' => ['scenario_1'],
-                'scenario_key' => 'scenario_1',
-                'submission_kind' => 'regular',
-                'office_id' => null,
-            ],
-            'header' => [
-                'type' => 'R',
-                'variable_symbol' => '1234567890',
-                'year' => 2027,
-                'month' => 1,
-            ],
-            'employer' => [
-                'pvpoj' => ['values' => [
-                    'pojistne' => [
-                        'zakladZamestnavateleA' => 1_000,
-                        'pojistneZamestnavateleA' => 248,
-                        'pojistneZamestnavateleCelkem' => 248,
-                        'pojistneZamestnance' => 71,
-                        'pojistneCelkem' => 319,
-                    ],
-                    'pojistneUhrada' => 319,
-                ]],
-                'summary_totals' => ['advance_tax_after_credits' => 150, 'tax_bonus' => 0],
-                'annual' => [
-                    'ownership_form' => '1',
-                    'ozp' => [],
-                    'collective_agreement_types' => ['1'],
-                ],
-                'collective_agreement_types' => ['1'],
-            ],
-            'people' => [[
-                'employee_id' => 11,
-                'summary' => [
-                    'income_total_czk' => 1_400,
-                    'employer_contributions_czk' => ['10417' => 1_000, '10292' => 1_000],
-                    'exempt_income_czk' => 1_000,
-                    'net_income_czk' => 734,
-                    'employee_health_czk' => 45,
-                    'employer_health_czk' => 90,
-                    'employee_social_czk' => 71,
-                    'employer_social_czk' => 248,
-                    'deductions_recorded' => false,
-                    'taxpayer_declaration_signed' => true,
-                    'taxpayer_declaration_signed_on' => '2026-12-15',
-                    'tax_residence' => null,
-                    'advance_tax_multi_month' => false,
-                    'advance_tax_czk' => [
-                        'base' => 1_000,
-                        'computed' => 150,
-                        'after_credits' => 0,
-                        'bonus' => 0,
-                        'taxable_income' => 1_000,
-                    ],
-                    'withholding_tax_czk' => ['base' => 400, 'tax' => 60],
-                    'paragraph6_tax_czk' => ['base' => 400, 'withheld' => 60],
-                    'tax_credits_czk' => [
-                        'basic' => 150,
-                        'disability_basic' => null,
-                        'disability_extended' => null,
-                        'ztp_p' => null,
-                    ],
-                    'student_credit' => ['amount_czk' => 335, 'doctoral' => false],
-                    'child_credit' => null,
-                    'annual' => [
-                        'withholding' => ['paid_income_czk' => 400, 'withholding_tax_czk' => 60],
-                        'monthly_bonus_total_czk' => 0,
-                        'requested' => true,
-                        'performed' => true,
-                        'result' => [
-                            'settlement_difference_czk' => 1_500,
-                            'tax_difference_czk' => 1_000,
-                            'bonus_difference_czk' => 500,
-                            'spouse_credit_claimed' => false,
-                            'child_credit_claimed' => false,
-                        ],
-                    ],
-                    'ozp_wage' => [
-                        'payment_date' => '2027-02-10',
-                        'social_insurance_paid_on' => '2027-02-16',
-                        'health_insurance_paid_on' => '2027-02-17',
-                        'cash_paid' => false,
-                        'employer_deductions_made' => true,
-                        'employer_deductions_czk' => ['10352' => 500],
-                    ],
-                ],
-                'employments' => [[
-                    'employment_id' => 101,
-                    'social_base' => [
-                        'assessment_base_czk' => 1_000,
-                        'reported_income_czk' => 1_000,
-                        'paragraph5_letter' => 'a',
-                    ],
-                    'social_contributions' => null,
-                    'part_time_discount' => null,
-                    'primary' => true,
-                    'taxable_income_czk' => 1_000,
-                    'paragraph6_income_czk' => 0,
-                    'reports_social_contributions' => true,
-                    'employee_social_discount' => null,
-                    'identity' => [
-                        'person_external_identifier' => '1000000001',
-                        'employment_external_identifier' => '2000000000000000000001',
-                    ],
-                    'selector' => [
-                        'scenario_key' => 'scenario_1',
-                        'activity_code' => '1',
-                        'relationship_detail_code' => '1',
-                    ],
-                    'term' => [
-                        'work_place' => 'Brno',
-                        'jmhz_workplace_municipality_code' => '582786',
-                        'jmhz_workplace_country_code' => 'CZ',
-                        'jmhz_workplace_address_point_code' => '21000001',
-                        'jmhz_workplace_street' => 'Náměstí Svobody',
-                        'jmhz_workplace_house_number' => '120',
-                        'jmhz_workplace_orientation_number' => '7a',
-                        'jmhz_workplace_postal_code' => '60200',
-                        'jmhz_apz_contribution_status' => 'no',
-                        'jmhz_functional_benefits_status' => 'no',
-                        'jmhz_temporary_assignment_status' => 'no',
-                    ],
-                    'risk_work' => [
-                        'categorization_codes' => ['1'],
-                        'categories' => [['code' => '1', 'worked_millihours' => 184_000, 'shift_count' => 23]],
-                    ],
-                    'jmhz_default_interpretations' => null,
-                    'work_month' => ['jmhz_work_summary' => ['values' => [
-                        'standard_fund_millihours' => 184_000,
-                        'agreed_fund_millihours' => 184_000,
-                        'weekly_work_centihours' => 4_000,
-                        'evidence_days' => 31,
-                        'worked_millihours' => 184_000,
-                        'overtime_millihours' => 8_000,
-                        'unworked_total_millihours' => null,
-                        'employee_obstacle_paid_millihours' => null,
-                        'employer_obstacle_millihours' => null,
-                    ]]],
-                    'eldp' => [
-                        'insurance_interval' => [
-                            'insurance_from' => '2027-01-01',
-                            'insurance_to' => '2027-01-31',
-                        ],
-                        'eldp_sections' => [[
-                            'ordinal' => 1,
-                            'code' => '1++',
-                            'valid_from' => '2027-01-01',
-                            'valid_to' => '2027-01-31',
-                            'insurance_days' => 31,
-                            'assessment_base_czk' => 1_000,
-                            'excluded_days_total' => 0,
-                            'excluded_days' => [
-                                'docasNeschopnost' => 0,
-                                'penezitaPomocMaterstvi' => 0,
-                                'osetrovaniClenaRodiny' => 0,
-                                'otcovska' => 0,
-                                'vyloucenePar16' => 0,
-                            ],
-                            'section18_days_total' => 3,
-                            'section18_days' => [
-                                'omluvenaNepritomnost' => 3,
-                                'pracovniNeschopnost' => 0,
-                                'vyplaceniDavek' => 0,
-                            ],
-                            'deducted_days' => null,
-                        ]],
-                    ],
-                    'average_hourly' => ['minor_units' => 27_550, 'scale' => 2],
-                    'earnings_by_attribute_czk' => [
-                        '10328' => 1_000,
-                        '10329' => 1_000,
-                        '10330' => 0,
-                        '10331' => 0,
-                    ],
-                ]],
-            ]],
-        ];
     }
 }

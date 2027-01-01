@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import AiAssistantContextButton from '@/components/ai/AiAssistantContextButton.vue'
+import { assistantOrigin } from '@/utils/aiAssistantContext'
+import type { AiAssistantContext } from '@/api/aiAssistant'
 import { ref, onMounted, reactive, computed, watch, defineAsyncComponent } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute } from 'vue-router'
@@ -23,6 +26,7 @@ import { useAuthStore } from '@/stores/auth'
 import { ADVANCE_ACCOUNTS, SUGGEST_ACCOUNTS, isAdvanceAccount, isOffsetable, isSettleable, type SaldoSettleTarget } from '@/components/accounting/saldoSettle'
 import { balancedOffsetDocs, offsetRoute } from '@/components/accounting/offsetLink'
 import SaldoAdvanceIssues from '@/components/accounting/SaldoAdvanceIssues.vue'
+import { fiscalPeriodLabel } from '@/utils/accountingPeriod'
 
 const SaldoSettleDialog = defineAsyncComponent(() => import('@/components/accounting/SaldoSettleDialog.vue'))
 const SaldoAdvanceSettleDialog = defineAsyncComponent(() => import('@/components/accounting/SaldoAdvanceSettleDialog.vue'))
@@ -38,7 +42,8 @@ const periods = ref<AccountingPeriod[]>([])
 const report = ref<SaldoReport | null>(null)
 const loading = ref(false)
 
-const ACCOUNT_OPTIONS = ['all', '311', '321', '314', '324', '315', '325']
+const DEFAULT_ACCOUNTS = ['311', '321', '314', '324', '315', '325']
+const ACCOUNT_OPTIONS = ['all', ...DEFAULT_ACCOUNTS, '461']
 
 const filters = reactive({
   period_id: '' as number | '',
@@ -176,6 +181,19 @@ const sections = computed(() => {
     .filter(s => s.blocks.length > 0)
 })
 
+function saldoAssistantContext(block: SaldoAccountBlock, source: SaldoReport): AiAssistantContext {
+  return { kind: 'saldo', account: block.account.code, account_match: 'prefix', as_of: source.as_of,
+    period_id: source.period.id, intent: 'explain_difference' }
+}
+
+function saldoAssistantOrigin(block: SaldoAccountBlock, source: SaldoReport): string {
+  return assistantOrigin('/accounting/saldo', {
+    ...route.query, period_id: source.period.id, as_of: source.as_of, account: block.account.code,
+    view: viewMode.value, partner_id: flatFilters.partner_id || undefined,
+    min_overdue_days: flatFilters.min_overdue_days || undefined,
+  })
+}
+
 function showMore(side: string, hidden: number) {
   shown[side] = (shown[side] ?? ROW_CHUNK) + Math.min(hidden, ROW_CHUNK)
 }
@@ -212,7 +230,7 @@ async function fetchReport(): Promise<SaldoReport> {
   const params = queryParams()
   if (params.account !== 'all') return accountingApi.getSaldo(params)
   const parts = await Promise.all(
-    ACCOUNT_OPTIONS.filter(a => a !== 'all').map(account => accountingApi.getSaldo({ ...params, account })),
+    DEFAULT_ACCOUNTS.map(account => accountingApi.getSaldo({ ...params, account })),
   )
   return {
     ...parts[0],
@@ -351,8 +369,19 @@ function onSettleDone() {
   load()
 }
 
-/** Záloha na 314/324 se vyrovnává čerpáním konečnou fakturou, ne rozpadem zápisu. */
-const settleAdvance = computed(() => !!settleTargets.value?.length && isAdvanceAccount(settleTargets.value[0].account_code))
+/** Sestava nevyúčtovaných záloh ke stejnému datu: 324 = vydané proformy, 314 = přijaté zálohy. */
+function unsettledAdvancesLink(code: string) {
+  const side = ADVANCE_ACCOUNTS[code] === 'invoice' ? 'issued' : 'received'
+  return { name: 'accounting-unsettled-advances', query: { side, ...(report.value?.as_of ? { as_of: report.value.as_of } : {}) } }
+}
+
+/**
+ * Záloha na 314/324 se vyrovnává čerpáním konečnou fakturou. Zálohu, kterou v hlavní knize
+ * vyrovnal ruční zápis (vrácení zálohy, přeúčtování), přepne dialog čerpání na rozpad zápisu.
+ */
+const settleViaJournal = ref(false)
+watch(settleTargets, () => { settleViaJournal.value = false })
+const settleAdvance = computed(() => !settleViaJournal.value && !!settleTargets.value?.length && isAdvanceAccount(settleTargets.value[0].account_code))
 
 const suggestAccount = computed(() => SUGGEST_ACCOUNTS.includes(filters.account) ? filters.account : 'all')
 const showSuggest = computed(() => canSettle.value && (filters.account === 'all' || SUGGEST_ACCOUNTS.includes(filters.account)))
@@ -456,7 +485,7 @@ onMounted(async () => {
   const { periodId } = applyQuery()
   const open = periods.value.filter(p => p.status === 'open')
   const def = open.length
-    ? open.reduce((a, b) => (b.fiscal_year > a.fiscal_year ? b : a))
+    ? open.reduce((a, b) => (b.starts_on > a.starts_on ? b : a))
     : periods.value[0]
   // Období z adresy jen tehdy, když opravdu existuje — jinak by překlep v odkazu
   // shodil načtení na 404 místo toho, aby stránka ukázala výchozí rok.
@@ -512,7 +541,7 @@ onMounted(async () => {
           <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.saldo.filter_period') }}</label>
           <select v-model="filters.period_id" @change="load"
             class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface">
-            <option v-for="p in periods" :key="p.id" :value="p.id">{{ p.fiscal_year }}</option>
+            <option v-for="p in periods" :key="p.id" :value="p.id">{{ fiscalPeriodLabel(p.fiscal_year) }}</option>
           </select>
         </div>
         <div>
@@ -565,12 +594,12 @@ onMounted(async () => {
       </div>
       <div v-if="asOfPeriodNote" class="mt-3 flex flex-wrap items-center gap-2 text-xs px-3 py-2 rounded-md bg-warning-50 text-warning-700 border border-warning-500/30">
         <span v-if="asOfPeriodNote.kind === 'different'">
-          {{ t('accounting.saldo.period_mismatch_hint', { fiscal_year: asOfPeriodNote.period.fiscal_year }) }}
+          {{ t('accounting.saldo.period_mismatch_hint', { fiscal_year: fiscalPeriodLabel(asOfPeriodNote.period.fiscal_year) }) }}
         </span>
         <span v-else>{{ t('accounting.saldo.period_missing_hint') }}</span>
         <button v-if="asOfPeriodNote.kind === 'different'" type="button" @click="switchToAsOfPeriod"
           :class="[btnOutline('warning'), 'h-7 px-2 text-xs']">
-          {{ t('accounting.saldo.period_mismatch_switch', { fiscal_year: asOfPeriodNote.period.fiscal_year }) }}
+          {{ t('accounting.saldo.period_mismatch_switch', { fiscal_year: fiscalPeriodLabel(asOfPeriodNote.period.fiscal_year) }) }}
         </button>
       </div>
     </div>
@@ -612,6 +641,8 @@ onMounted(async () => {
                   <span>{{ b.matches ? '✓' : '✗' }}</span>
                   <span>{{ formatMoney(b.difference) }}</span>
                 </div>
+                <AiAssistantContextButton v-if="report" class="mt-1" :context="saldoAssistantContext(b, report)"
+                  :origin="saldoAssistantOrigin(b, report)" :action-label="t('accounting.ai_assistant.context.action.explain_difference')" />
               </div>
             </div>
             <div v-if="!b.matches" class="px-4 py-2 text-xs text-danger-600 bg-danger-50 border-t border-danger-500/20 flex flex-wrap items-center gap-2">
@@ -624,6 +655,11 @@ onMounted(async () => {
             </div>
             <SaldoAdvanceIssues v-if="b.advance_deduction_issues?.length && ADVANCE_ACCOUNTS[b.account.code]"
               :issues="b.advance_deduction_issues" :doc-type="ADVANCE_ACCOUNTS[b.account.code]" />
+            <div v-if="ADVANCE_ACCOUNTS[b.account.code]" class="px-4 py-2 text-xs border-t border-neutral-100">
+              <RouterLink :to="unsettledAdvancesLink(b.account.code)" class="font-medium text-primary-600 hover:underline" data-testid="saldo-unsettled-advances">
+                {{ t('accounting.saldo.unsettled_advances_link') }} →
+              </RouterLink>
+            </div>
           </div>
         </div>
 
@@ -671,6 +707,7 @@ onMounted(async () => {
                     <RouterLink :to="docLink(it)" class="text-primary-600 hover:text-primary-700 hover:underline font-mono">
                       {{ it.doc_no }}
                     </RouterLink>
+                    <span v-if="it.other_doc_no" class="ml-1 font-mono text-xs text-neutral-500 whitespace-nowrap" data-testid="saldo-other-doc-no">· {{ it.other_doc_no }}</span>
                     <SaldoAdvanceInfo v-if="it.kind === 'advance_pending'" :item="it" :side="it.side" />
                   </td>
                   <td class="px-3 py-2 whitespace-nowrap">{{ formatDate(it.issue_date) }}</td>
@@ -681,7 +718,7 @@ onMounted(async () => {
                   <td class="px-3 py-2 text-right font-mono">
                     {{ formatMoney(amountOf(it)) }}
                     <span v-if="it.currency_code !== 'CZK' && it.kind !== 'advance_pending'" class="block text-xs text-neutral-400">
-                      {{ formatMoney(it.amount_foreign) }} {{ it.currency_code }}
+                      {{ it.doc_type === 'other_item' && it.currency_code === 'EUR' ? formatMoney(it.amount_foreign, 'EUR') : `${formatMoney(it.amount_foreign)} ${it.currency_code}` }}
                     </span>
                   </td>
                   <td class="px-3 py-2 text-right font-mono" :title="paidTitle(it)">
@@ -690,7 +727,11 @@ onMounted(async () => {
                       {{ t('accounting.saldo.advance_vat_hint') }}
                     </span>
                   </td>
-                  <td class="px-3 py-2 text-right font-mono">{{ formatMoney(it.remaining_czk) }}</td>
+                  <td class="px-3 py-2 text-right font-mono">
+                    {{ formatMoney(it.remaining_czk) }}
+                    <span v-if="it.doc_type === 'other_item' && it.currency_code === 'EUR' && it.remaining_foreign != null"
+                      class="block text-xs text-neutral-500" data-test="saldo-eur-remaining">{{ formatMoney(it.remaining_foreign, 'EUR') }}</span>
+                  </td>
                   <td v-if="canSettle" class="px-3 py-2 text-right">
                     <button v-if="canSettleItem(it, it.account_code)" type="button" :class="[btnOutlineSm('success'), 'whitespace-nowrap']"
                       :aria-label="t('accounting.saldo_settle.settle_aria', { doc: it.doc_no })" @click="openSettle([it])">
@@ -753,6 +794,8 @@ onMounted(async () => {
               <span>{{ b.matches ? '✓' : '✗' }}</span>
               <span>{{ formatMoney(b.difference) }}</span>
             </div>
+            <AiAssistantContextButton v-if="report" class="mt-1" :context="saldoAssistantContext(b, report)"
+              :origin="saldoAssistantOrigin(b, report)" :action-label="t('accounting.ai_assistant.context.action.explain_difference')" />
           </div>
         </div>
 
@@ -766,6 +809,11 @@ onMounted(async () => {
         </div>
         <SaldoAdvanceIssues v-if="b.advance_deduction_issues?.length && ADVANCE_ACCOUNTS[b.account.code]"
           :issues="b.advance_deduction_issues" :doc-type="ADVANCE_ACCOUNTS[b.account.code]" />
+        <div v-if="ADVANCE_ACCOUNTS[b.account.code]" class="px-4 py-2 text-xs border-b border-neutral-100">
+          <RouterLink :to="unsettledAdvancesLink(b.account.code)" class="font-medium text-primary-600 hover:underline" data-testid="saldo-unsettled-advances">
+            {{ t('accounting.saldo.unsettled_advances_link') }} →
+          </RouterLink>
+        </div>
 
         <EmptyState v-if="b.partners.length === 0" dense accent="success" icon="checkCircle" :title="t('accounting.saldo.no_open_items')" />
 
@@ -804,6 +852,7 @@ onMounted(async () => {
                       <RouterLink :to="docLink(it)" class="text-primary-600 hover:text-primary-700 hover:underline font-mono">
                         {{ it.doc_no }}
                       </RouterLink>
+                      <span v-if="it.other_doc_no" class="ml-1 font-mono text-xs text-neutral-500 whitespace-nowrap" data-testid="saldo-other-doc-no">· {{ it.other_doc_no }}</span>
                       <SaldoAdvanceInfo v-if="it.kind === 'advance_pending'" :item="it" :side="sideOfAccount(b.account.normal_side)" />
                     </td>
                     <td class="px-3 py-2 whitespace-nowrap">{{ formatDate(it.issue_date) }}</td>
@@ -814,7 +863,7 @@ onMounted(async () => {
                     <td class="px-3 py-2 text-right font-mono">
                       {{ formatMoney(amountOf(it)) }}
                       <span v-if="it.currency_code !== 'CZK' && it.kind !== 'advance_pending'" class="block text-xs text-neutral-400">
-                        {{ formatMoney(it.amount_foreign) }} {{ it.currency_code }}
+                        {{ it.doc_type === 'other_item' && it.currency_code === 'EUR' ? formatMoney(it.amount_foreign, 'EUR') : `${formatMoney(it.amount_foreign)} ${it.currency_code}` }}
                       </span>
                     </td>
                     <td class="px-3 py-2 text-right font-mono" :title="paidTitle(it)">
@@ -823,7 +872,11 @@ onMounted(async () => {
                         {{ t('accounting.saldo.advance_vat_hint') }}
                       </span>
                     </td>
-                    <td class="px-3 py-2 text-right font-mono">{{ formatMoney(it.remaining_czk) }}</td>
+                    <td class="px-3 py-2 text-right font-mono">
+                      {{ formatMoney(it.remaining_czk) }}
+                      <span v-if="it.doc_type === 'other_item' && it.currency_code === 'EUR' && it.remaining_foreign != null"
+                        class="block text-xs text-neutral-500" data-test="saldo-eur-remaining">{{ formatMoney(it.remaining_foreign, 'EUR') }}</span>
+                    </td>
                     <td v-if="canSettle" class="px-3 py-2 text-right">
                       <button v-if="canSettleItem(it, b.account.code)" type="button" :class="[btnOutlineSm('success'), 'whitespace-nowrap']"
                         :aria-label="t('accounting.saldo_settle.settle_aria', { doc: it.doc_no })" @click="openSettlePartner(it, b, p.partner_id, p.partner_name)">
@@ -842,7 +895,7 @@ onMounted(async () => {
     </div>
 
     <SaldoAdvanceSettleDialog v-if="settleTargets && report && settleAdvance" :items="settleTargets" :as-of="report.as_of"
-      @close="settleTargets = null" @done="onSettleDone" />
+      @close="settleTargets = null" @done="onSettleDone" @journal="settleViaJournal = true" />
     <SaldoSettleDialog v-else-if="settleTargets && report" :items="settleTargets" :as-of="report.as_of"
       @close="settleTargets = null" @done="onSettleDone" />
     <SaldoResidualDialog v-if="residualFor && report" :account-code="residualFor.code" :account-name="residualFor.name" :as-of="report.as_of"

@@ -13,6 +13,8 @@ use MyInvoice\Service\Accounting\DocumentAutoPoster;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\UnbalancedEntryException;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Bank\FxPaymentSettlement;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Invoice\RefundDocument;
 use MyInvoice\Support\PaymentMethods;
 use PDO;
@@ -106,13 +108,15 @@ final class CashSettlementService
         ?int $userId = null,
         ?string $ip = null,
         ?string $userAgent = null,
+        ?int $eetDeviceId = null,
+        ?string $refundDate = null,
     ): array {
         $pdo = $this->db->pdo();
         $foreign = $pdo->inTransaction();
         try {
             // Storno starého a založení nového dokladu je jedna jednotka. Odvolanou
             // transakci (1020/1213) zopakuje vlastník; jinak by vyrovnání tiše chybělo.
-            $result = TransactionFailure::retrying($pdo, fn (): array => $this->syncAtomically($supplierId, $kind, $documentId, $userId));
+            $result = TransactionFailure::retrying($pdo, fn (): array => $this->syncAtomically($supplierId, $kind, $documentId, $userId, $eetDeviceId, $refundDate));
         } catch (CashException $e) {
             $this->logFailure($supplierId, $kind, $documentId, $userId, $e->errorCode, $e->getMessage(), $ip, $userAgent);
 
@@ -150,7 +154,7 @@ final class CashSettlementService
     }
 
     /** @return array{status:string, cash_document_id:?int, doc_number:?string, reason:?string} */
-    private function syncAtomically(int $supplierId, string $kind, int $documentId, ?int $userId): array
+    private function syncAtomically(int $supplierId, string $kind, int $documentId, ?int $userId, ?int $eetDeviceId, ?string $refundDate): array
     {
         $pdo = $this->db->pdo();
         $own = !$pdo->inTransaction();
@@ -159,7 +163,7 @@ final class CashSettlementService
         }
         try {
             $result = $kind === 'invoice'
-                ? $this->syncInvoice($supplierId, $documentId, $userId)
+                ? $this->syncInvoice($supplierId, $documentId, $userId, $eetDeviceId, refundDate: $refundDate)
                 : $this->syncPurchase($supplierId, $documentId, $userId);
             if ($own) {
                 $pdo->commit();
@@ -235,11 +239,13 @@ final class CashSettlementService
         // H-1: vyrovnává se ZBYTEK (brutto − uhrazená záloha − už zaúčtované úhrady),
         // ne brutto. Vlastní doklad vyrovnání se z výpočtu vynechá, jinak by si po
         // prvním zaúčtování odečetl sám sebe a chtěl se zrušit.
-        $total = $this->documents->purchaseRemaining(
-            $supplierId,
-            $purchaseInvoiceId,
-            $existing !== null ? (int) $existing['id'] : null,
-        );
+        $excludeId = $existing !== null ? (int) $existing['id'] : null;
+        $rounded = CashDocumentService::usesPurchaseCashRounding($pf);
+        $total = $this->documents->purchaseRemaining($supplierId, $purchaseInvoiceId, $excludeId, includingRounding: $rounded);
+        // Cizoměnový doklad: pokladna platí korunami. Vyrovnání z editoru proběhne ke dni
+        // dokladu, takže koruny jsou zbytek přepočtený kurzem dokladu (bez kurzového
+        // rozdílu); pokladní doklad ho uhradí celý ({@see CashDocumentService}).
+        $total = self::localAmount($total, (string) ($pf['currency'] ?? 'CZK'), (float) ($pf['exchange_rate'] ?? 0));
         $issueDate = (string) $pf['issue_date'];
 
         if (self::cents($total) <= 0) {
@@ -252,7 +258,10 @@ final class CashSettlementService
         }
 
         if ($existing !== null) {
-            if (self::matches($existing, $registerId, $total, $issueDate)) {
+            $legacyNominal = $rounded && $existing['settled_document_amount'] === null
+                && self::matches($existing, $registerId,
+                    $this->documents->purchaseRemaining($supplierId, $purchaseInvoiceId, $excludeId), $issueDate);
+            if ($legacyNominal || self::matches($existing, $registerId, $total, $issueDate)) {
                 return self::result(self::UNCHANGED, (int) $existing['id'], $existing['doc_number']);
             }
             $this->remove($supplierId, (int) $existing["id"], $existing);
@@ -287,9 +296,18 @@ final class CashSettlementService
      * @param ?int $eetDeviceId pokladní zařízení EET pro tržbu z dokladu (rychlá účtenka
      *                          ho zná); bez něj rozhodne mapování pokladny / výchozí zařízení
      */
-    public function syncInvoice(int $supplierId, int $invoiceId, ?int $userId, ?int $eetDeviceId = null): array
+    public function syncInvoice(
+        int $supplierId,
+        int $invoiceId,
+        ?int $userId,
+        ?int $eetDeviceId = null,
+        ?string $receivedAt = null,
+        ?int $existingEventId = null,
+        ?string $receiptContactContext = null,
+        ?string $refundDate = null,
+    ): array
     {
-        $invoice = $this->invoices->find($invoiceId);
+        $invoice = $this->invoices->find($invoiceId, includeImportedCzk: true);
         if ($invoice === null || (int) $invoice['supplier_id'] !== $supplierId) {
             return self::result(self::NOOP);
         }
@@ -323,18 +341,23 @@ final class CashSettlementService
         $refund = RefundDocument::isRefundDocument($invoice)
             && RefundDocument::enabledForSupplier($this->db->pdo(), $supplierId);
         if ($refund) {
+            $issueDate = $refundDate ?? $issueDate;
             $docType = 'out';
             $remaining = RefundDocument::refundAmount($invoice);
         } else {
             $docType = 'in';
             // Doklad už jednou vyrovnaný drží svou vlastní úhradu v `paid_total`, takže
             // „zbývá" by u něj vyšlo 0 a přepočet částky by ho chtěl zrušit. Zbytek se proto
-            // počítá BEZ vlastní úhrady vyrovnání.
-            $ownPaid = $existing !== null ? round((float) $existing['total_amount'], 2) : 0.0;
-            $remaining = round(
-                (float) $invoice['amount_to_pay'] - (float) $invoice['paid_total'] + $ownPaid,
-                2,
-            );
+            // počítá BEZ vlastní úhrady vyrovnání (v měně faktury, tedy u cizoměnové
+            // faktury částka uhrazená v její měně, ne koruny pokladního dokladu).
+            $ownPaid = $existing !== null
+                ? round((float) ($existing['settled_document_amount'] ?? $existing['total_amount']), 2)
+                : 0.0;
+            $previous = round((float) $invoice['paid_total'] - $ownPaid, 2);
+            $foreign = round((float) $invoice['amount_to_pay'] - $previous, 2);
+            $remaining = ($invoice['import_amount_to_pay_czk'] ?? null) === null
+                ? self::localAmount($foreign, (string) ($invoice['currency'] ?? 'CZK'), (float) ($invoice['exchange_rate'] ?? 0))
+                : IssuedCzkAmounts::allocated($invoice, $foreign, (float) $invoice['exchange_rate'], $previous);
         }
 
         if (self::cents($remaining) <= 0) {
@@ -368,7 +391,7 @@ final class CashSettlementService
             'total_amount' => $remaining,
             'invoice_id'   => $invoiceId,
             'post'         => true,
-        ] + ($eetDeviceId !== null ? ['eet_device_id' => $eetDeviceId] : []), $userId);
+        ] + ($eetDeviceId !== null ? ['eet_device_id' => $eetDeviceId] : []), $userId, $receivedAt, $existingEventId, $receiptContactContext);
         $this->markAuto($supplierId, (int) $created['id']);
 
         return self::result(self::CREATED, (int) $created['id'], $created['doc_number'] ?? null);
@@ -396,7 +419,7 @@ final class CashSettlementService
     private function existingSettlement(int $supplierId, string $column, int $documentId): ?array
     {
         $stmt = $this->db->pdo()->prepare(
-            "SELECT id, register_id, doc_type, total_amount, issue_date, doc_number, status
+            "SELECT id, register_id, doc_type, total_amount, settled_document_amount, issue_date, doc_number, status
                FROM cash_documents
               WHERE supplier_id = ? AND {$column} = ? AND auto_settlement = 1 AND status <> 'reversed'
               ORDER BY id DESC LIMIT 1"
@@ -457,7 +480,13 @@ final class CashSettlementService
             // Koncept ještě není závazek; volba se uloží a vyrovná se při přijetí dokladu.
             return 'document_not_payable';
         }
-        if ((string) ($pf['currency'] ?? 'CZK') !== 'CZK') {
+        // Cizoměnovou fakturu a účtenku pokladna uhradí korunami s kurzovým rozdílem;
+        // zálohu a daňový doklad k platbě v cizí měně ne (nemají předpis na závazku,
+        // {@see CashDocumentService} je odmítne stejně jako banka).
+        if ((string) ($pf['currency'] ?? 'CZK') !== 'CZK'
+            && (!in_array((string) ($pf['document_kind'] ?? ''), ['invoice', 'receipt'], true)
+                || (float) ($pf['exchange_rate'] ?? 0) <= 0.0)
+        ) {
             return 'foreign_currency';
         }
         // DDKP navázaný na zálohovou fakturu není platební cíl (§ 28) — peníze odešly
@@ -497,11 +526,15 @@ final class CashSettlementService
         if ($status === 'draft') {
             return 'document_not_payable';
         }
-        if ((string) ($invoice['currency'] ?? 'CZK') !== 'CZK') {
-            return 'foreign_currency';
-        }
         if (in_array((string) ($invoice['invoice_type'] ?? 'invoice'), self::NON_SETTLEABLE_INVOICE_TYPES, true)) {
             return 'document_type_not_settleable';
+        }
+        // Cizoměnovou fakturu pokladna uhradí korunami s kurzovým rozdílem; bez kurzu
+        // dokladu nejde koruny určit. Doklad k vyplacení v cizí měně pokladna nevyplácí.
+        if ((string) ($invoice['currency'] ?? 'CZK') !== 'CZK'
+            && ((float) ($invoice['exchange_rate'] ?? 0) <= 0.0 || RefundDocument::isRefundDocument($invoice))
+        ) {
+            return 'foreign_currency';
         }
         // Doklad označený za uhrazený mimo pokladnu (bankou, ručně) — hotovostní
         // vyrovnání by tu vyrobilo druhou úhradu. Vlastní vyrovnání je z toho vyňaté.
@@ -573,6 +606,18 @@ final class CashSettlementService
             && self::cents($existing['total_amount']) === self::cents($total)
             && substr((string) $existing['issue_date'], 0, 10) === substr($issueDate, 0, 10)
             && (string) $existing['status'] === 'posted';
+    }
+
+    /**
+     * Koruny pokladního dokladu pro zbytek v měně dokladu: u cizoměnového dokladu
+     * přepočet kurzem dokladu ({@see FxPaymentSettlement::expectedLocalAmount()}).
+     */
+    private static function localAmount(float $remaining, string $currency, float $rate): float
+    {
+        if (strtoupper($currency) === FxPaymentSettlement::LOCAL_CURRENCY || $rate <= 0.0) {
+            return round($remaining, 2);
+        }
+        return FxPaymentSettlement::expectedLocalAmount($remaining, $rate);
     }
 
     private static function description(string $prefix, string $number): string

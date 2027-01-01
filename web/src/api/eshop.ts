@@ -82,6 +82,12 @@ export interface FeeType {
   code: string
   name: string
   vat_rate_id: number | null
+  /** Recyklační příspěvek (§ 73 z. 542/2020 Sb.): propisuje se na fakturu samostatným řádkem. */
+  is_recycling_fee: boolean
+  /** Sazba na kartě je za kus, nebo za kg hmotnosti karty. */
+  rate_basis: 'piece' | 'kg'
+  /** Skupina podle kolektivního systému (podklad k hlášení). */
+  collective_category: string | null
   archived: boolean
 }
 
@@ -89,6 +95,9 @@ export interface FeeTypePayload {
   code: string
   name: string
   vat_rate_id?: number | null
+  is_recycling_fee?: boolean
+  rate_basis?: 'piece' | 'kg'
+  collective_category?: string | null
   archived: boolean
 }
 
@@ -122,6 +131,9 @@ export interface PriceLevel {
   /** Počet odběratelů s touto hladinou. */
   client_count: number
   rule_count: number
+  pos_campaign_name?: string | null
+  pos_campaign_from?: string | null
+  pos_campaign_to?: string | null
 }
 
 export interface PriceLevelPayload {
@@ -130,6 +142,9 @@ export interface PriceLevelPayload {
   default_discount_pct: string
   is_active?: boolean
   display_order?: number
+  pos_campaign_name?: string | null
+  pos_campaign_from?: string | null
+  pos_campaign_to?: string | null
 }
 
 export type PriceLevelMatchType = 'product' | 'category' | 'manufacturer'
@@ -302,6 +317,8 @@ export interface Product {
   ean: string | null
   vat_rate_id: number | null
   sale_price_without_vat: string | null
+  /** Prodejní cena zadaná s DPH (zdroj pravdy pro doklady s cenami včetně DPH); null = zadaná bez DPH. */
+  sale_price_with_vat?: string | null
   min_qty: string | null
   intrastat_cn8_code?: string | null
   intrastat_country_of_origin?: string | null

@@ -17,6 +17,8 @@ use MyInvoice\Service\Accounting\Closing\ClosingService;
 use MyInvoice\Service\Accounting\PostingService;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
+use Symfony\Component\Clock\MockClock;
 
 /**
  * Měsíční kontrola (audit 2026-07, D8): ClosingService::buildChecks nad
@@ -55,6 +57,7 @@ final class MonthlyCheckTest extends TestCase
         }
         try {
             $container = Bootstrap::buildContainer();
+            $container->set(ClockInterface::class, new MockClock(self::YEAR . '-06-15 12:00:00'));
             $this->db      = $container->get(Connection::class);
             $this->posting = $container->get(PostingService::class);
             $this->closing = $container->get(ClosingService::class);
@@ -126,6 +129,59 @@ final class MonthlyCheckTest extends TestCase
         // Read-only: stav období se nezměnil, žádný krok 'precheck' se nezapsal.
         $period = $this->periods->findById($this->supplierId, $this->periodId);
         self::assertSame('open', $period['status']);
+    }
+
+    public function testMonthlyCheckReportsOpenPeriodsWithoutEntriesBeforeAccountingStart(): void
+    {
+        $this->db->pdo()->prepare('UPDATE supplier SET accounting_starts_on = ? WHERE id = ?')
+            ->execute([self::STARTS_ON, $this->supplierId]);
+        $emptyYear = self::YEAR - 3;
+        $emptyId = $this->periods->create($this->supplierId, $emptyYear, $emptyYear . '-01-01', $emptyYear . '-12-31');
+        $importedYear = self::YEAR - 2;
+        $this->periods->create($this->supplierId, $importedYear, $importedYear . '-01-01', $importedYear . '-12-31', 'import');
+        $usedYear = self::YEAR - 1;
+        $this->periods->create($this->supplierId, $usedYear, $usedYear . '-01-01', $usedYear . '-12-31', 'posting');
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '211', 'side' => 'debit', 'amount' => 100],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 100],
+        ], ['entry_date' => $usedYear . '-06-15', 'user_id' => $this->userId]);
+
+        $result = $this->closing->monthlyCheck($this->supplierId, $this->periodId, self::YEAR . '-06-01', self::YEAR . '-06-30');
+        $checks = array_column($result['checks'], null, 'key');
+        self::assertArrayHasKey('empty_period_before_accounting_start', $checks);
+        $check = $checks['empty_period_before_accounting_start'];
+        self::assertFalse($check['ok']);
+        self::assertSame('warning', $check['severity']);
+        self::assertSame(1, $check['value']['count']);
+        self::assertSame($emptyId, $check['value']['findings'][0]['doc_id']);
+        self::assertSame((string) $emptyYear, $check['value']['findings'][0]['doc_no']);
+        self::assertSame('open', $this->periods->findById($this->supplierId, $emptyId)['status']);
+    }
+
+    public function testMonthlyCheckReportsFuturePostingPeriodsWithJournalEntryCounts(): void
+    {
+        $year = self::YEAR + 2;
+        $future = $this->periods->create($this->supplierId, $year, $year . '-01-01', $year . '-12-31', 'posting');
+        $next = self::YEAR + 1;
+        $this->periods->create($this->supplierId, $next, $next . '-01-01', $next . '-12-31', 'posting');
+        $manual = self::YEAR + 3;
+        $this->periods->create($this->supplierId, $manual, $manual . '-01-01', $manual . '-12-31');
+        $this->posting->postDocument($this->supplierId, 'manual', null, [
+            ['account_code' => '211', 'side' => 'debit', 'amount' => 100],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 100],
+        ], ['entry_date' => $year . '-06-15', 'user_id' => $this->userId]);
+
+        $key = 'posting_period_after_horizon';
+        $from = self::YEAR . '-06-01';
+        $to = self::YEAR . '-06-30';
+        $checks = array_column($this->closing->monthlyCheck($this->supplierId, $this->periodId, $from, $to)['checks'], null, 'key');
+        self::assertArrayHasKey($key, $checks);
+        self::assertFalse($checks[$key]['ok']);
+        self::assertSame('warning', $checks[$key]['severity']);
+        self::assertSame(1, $checks[$key]['value']['count']);
+        self::assertSame($future, $checks[$key]['value']['findings'][0]['doc_id']);
+        self::assertSame(1, $checks[$key]['value']['findings'][0]['detail'][$key]['entry_count']);
+        self::assertSame($checks[$key], $this->closing->checkFindings($this->supplierId, $this->periodId, $key, $from, $to));
     }
 
     public function testFlagsUnusualSideAndProcurementOpenBalances(): void
@@ -899,9 +955,9 @@ final class MonthlyCheckTest extends TestCase
 
     /**
      * Ok-větev: obrat 501.200 8 000 Kč přesně pokrytý kartou 8 000 Kč →
-     * small_asset_cards_incomplete musí být ok. Karta pořízená I vyřazená ve STEJNÉM
-     * období (nákup-a-vratka 3 000 Kč) se do součtu karet NEZAPOČÍTÁ — jinak by
-     * cards_total vyskočil na 11 000 a kontrola by falešně selhala.
+     * small_asset_cards_incomplete musí být ok. Karta pořízená a vrácená dobropisem ve
+     * STEJNÉM období (nákup-a-vratka 3 000 Kč, v 501 se vyruší) se do součtu karet
+     * NEZAPOČÍTÁ, jinak by cards_total vyskočil na 11 000 a kontrola by falešně selhala.
      */
     public function testSmallAssetCardsMatchingTurnoverIsOk(): void
     {
@@ -918,9 +974,16 @@ final class MonthlyCheckTest extends TestCase
             'status' => 'in_use',
         ], $this->userId);
 
-        // Nákup-a-vratka v témže období — musí se z přírůstku vyloučit.
+        // Nákup-a-vratka v témže období (faktura a dobropis k ní): musí se z přírůstku vyloučit.
+        $returnedId = $this->createPaidPurchase($vendorId, 'DM-OK-002', self::YEAR . '-10-06');
+        $this->addPurchaseItem($returnedId, 'small_asset', 3000.0, 'Vrácená věc');
+        $creditNoteId = $this->createPaidPurchase($vendorId, 'DM-OK-002-D', self::YEAR . '-10-20');
+        $this->db->pdo()->prepare("UPDATE purchase_invoices SET document_kind = 'credit_note', parent_purchase_invoice_id = ? WHERE id = ?")
+            ->execute([$returnedId, $creditNoteId]);
+        $this->addPurchaseItem($creditNoteId, 'small_asset', -3000.0, 'Vrácená věc');
         $this->smallAssets->insert($this->supplierId, [
             'name' => 'Vrácená karta',
+            'purchase_invoice_id' => $returnedId,
             'acquisition_date' => self::YEAR . '-10-06',
             'price' => 3000.0,
             'status' => 'disposed',

@@ -6,12 +6,11 @@ import {
   payrollApi,
   type PayrollJmhzPost20Guide,
   type PayrollJmhzPost20Situation,
-  type PayrollJmhzTransportEnvironment,
 } from '@/api/payroll'
 import { apiErrorMessage } from '@/api/errors'
 import { btnFilled, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
-import { formatPeriod } from '@/composables/useFormat'
-import { useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
+import { formatPeriod, formatDate } from '@/composables/useFormat'
+import { useRememberedSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
 import { jmhzBlockerLabel } from './jmhzBlockerRemediation'
 
 /**
@@ -28,8 +27,7 @@ const props = defineProps<{
 const { t, te } = useI18n()
 const SITUATIONS: PayrollJmhzPost20Situation[] = ['late_termination', 'date_change', 'invalid_employment']
 
-const environment = ref<PayrollJmhzTransportEnvironment>('production')
-const { testAllowed } = useSubmissionEnvironment(environment)
+const { environment, testAllowed } = useRememberedSubmissionEnvironment()
 const situation = ref<PayrollJmhzPost20Situation | ''>('')
 const guide = ref<PayrollJmhzPost20Guide | null>(null)
 const loading = ref(false)
@@ -168,7 +166,7 @@ function codeLabel(code: string): string {
           <li v-for="event in guide.registration.events" :key="event.id">
             {{ t('payroll.people.post20.registration_event', {
               action: event.action_code,
-              date: event.effective_on,
+              date: formatDate(event.effective_on),
               state: t(event.submitted ? 'payroll.people.post20.registration_submitted' : 'payroll.people.post20.registration_prepared'),
             }) }}
           </li>

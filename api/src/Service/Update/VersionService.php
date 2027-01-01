@@ -38,6 +38,13 @@ final class VersionService
         'last_check_error',
     ];
 
+    // Tag poslední verze se čte z přesměrování stránky releasu a poznámky z raw souboru
+    // v repozitáři. Ani jedno nepodléhá limitu 60 anonymních dotazů za hodinu na IP,
+    // který GitHub uplatňuje na API: hostované instance sdílejí jednu veřejnou IP
+    // a kontrolu verze spouštějí ve stejnou minutu. API zůstává jen jako záloha.
+    private const RELEASES_LATEST_PAGE = 'https://github.com/radekhulan/myucto/releases/latest';
+    private const RELEASE_TAG_PAGE = 'https://github.com/radekhulan/myucto/releases/tag/v';
+    private const RELEASE_NOTES_RAW = 'https://raw.githubusercontent.com/radekhulan/myucto/v%1$s/.github/release-notes/v%1$s.md';
     private const RELEASES_API = 'https://api.github.com/repos/radekhulan/myucto/releases/latest';
     private const HTTP_TIMEOUT = 10;
 
@@ -120,6 +127,9 @@ final class VersionService
         }
 
         $hasUpdate = $latest && $this->isNewer($latest, $current);
+        $environment = $this->detectEnvironment();
+        $inProgress = $this->isUpgradeInProgress();
+        $watcher = $environment === 'docker' ? $this->dockerWatcher()->read() : null;
 
         return [
             'current'              => $current,
@@ -131,10 +141,14 @@ final class VersionService
             'last_check_at'        => $lastCheckAt,
             'last_check_error'     => $cache['last_check_error'] ?? null,
             'cache_stale'          => $cacheStale,
-            'environment'          => $this->detectEnvironment(),
-            'upgrade_in_progress'  => $this->isUpgradeInProgress(),
+            'environment'          => $environment,
+            'upgrade_in_progress'  => $inProgress,
             'upgrade_progress'     => $this->loadUpgradeProgress(),
             'last_upgrade_result'  => $this->loadUpgradeResult(),
+            // Heartbeat host-side watcheru (jen Docker). Starší watcher heartbeat
+            // nepíše, proto `seen = false` neblokuje spuštění, jen upozorní.
+            'docker_watcher'          => $watcher,
+            'upgrade_watcher_stalled' => $environment === 'docker' && $this->dockerWatcher()->isStalled(),
         ];
     }
 
@@ -201,7 +215,23 @@ final class VersionService
     public function refreshLatestVersion(): array
     {
         try {
-            $data = $this->fetchLatestRelease();
+            $tag = $this->fetchLatestTag();
+            if ($tag !== null) {
+                $cache = $this->loadCache();
+                $sameRelease = ($cache['latest_version'] ?? null) === $tag;
+                $notes = $sameRelease ? (string) ($cache['latest_release_notes'] ?? '') : '';
+                if ($notes === '') {
+                    $notes = $this->fetchReleaseNotes($tag) ?? '';
+                }
+                $data = [
+                    'tag_name'     => 'v' . $tag,
+                    'body'         => $notes,
+                    'html_url'     => self::RELEASE_TAG_PAGE . $tag,
+                    'published_at' => $sameRelease ? (string) ($cache['latest_published_at'] ?? '') : '',
+                ];
+            } else {
+                $data = $this->fetchLatestRelease();
+            }
             $tag = ltrim((string) ($data['tag_name'] ?? ''), 'v');
             if ($tag === '') {
                 throw new \RuntimeException('GitHub release neobsahuje tag_name.');
@@ -266,12 +296,22 @@ final class VersionService
             }
             // Smaž starý result, ať UI ukáže "in progress"
             @unlink($this->upgradeResultPath());
+            $watcher = $this->dockerWatcher()->read();
+            $message = 'Požadavek na upgrade na v' . $target . ' byl zařazen. '
+                . 'Aplikuje host-side watcher (cmd/docker-update-watcher.{sh,ps1}).';
+            if (!$watcher['alive']) {
+                $message .= ' ' . ($watcher['seen']
+                    ? 'Watcher se ale od ' . $watcher['heartbeat_at'] . ' neohlásil, zřejmě neběží.'
+                    : 'Watcher se ale zatím neohlásil: neběží, nebo jde o starší verzi bez heartbeatu.')
+                    . ' Pokud se upgrade do pár minut nerozběhne, spusťte na hostu ve složce instalace '
+                    . self::DOCKER_MANUAL_UPDATE_HINT;
+            }
             return [
                 'status'         => 'queued',
-                'message'        => 'Požadavek na upgrade na v' . $target . ' byl zařazen. '
-                    . 'Aplikuje host-side watcher (cmd/docker-update-watcher.{sh,ps1}).',
+                'message'        => $message,
                 'environment'    => 'docker',
                 'target_version' => $target,
+                'watcher_alive'  => $watcher['alive'],
             ];
         }
 
@@ -391,6 +431,11 @@ final class VersionService
     /** Po kolika sekundách považujeme nezpracovaný upgrade flag za prošlý (watcher neběží/spadl). */
     private const UPGRADE_FLAG_TTL = 900; // 15 min
 
+    /** Ruční aktualizace Dockeru, když watcher neběží (klon repa / instalace bez klonu / Windows). */
+    private const DOCKER_MANUAL_UPDATE_HINT = '`bash cmd/docker-update.sh` (v instalaci bez klonu `bash docker-update.sh`, '
+        . 'na Windows `cmd\\docker-update.ps1`). Watcher jako službu zaregistruje '
+        . '`sudo bash cmd/docker-install-watcher.sh`.';
+
     /**
      * Probíhá upgrade? Self-healing: samotná existence flag souboru nestačí —
      * flag se zruší (a vrátí false), pokud:
@@ -403,7 +448,10 @@ final class VersionService
     {
         $flag = $this->upgradeFlagPath();
         if (!is_file($flag)) {
-            return false;
+            // Docker watcher příznak převzal (upgrade-inflight.json) a běží
+            // docker-update. Do zápisu výsledku je upgrade pořád rozpracovaný;
+            // bez toho by UI přestalo sledovat stav hned po převzetí.
+            return $this->dockerWatcher()->isInflight();
         }
 
         $payload = json_decode((string) @file_get_contents($flag), true);
@@ -441,9 +489,10 @@ final class VersionService
                         ? 'Aktualizace se přestala hlásit — worker (api/bin/native-update.php) zřejmě spadl. '
                             . 'Projdi log storage/upgrade-*.log; nasazené soubory jde vrátit ze zálohy '
                             . 'storage/updates/<verze>/backup/.'
-                        : 'Požadavek na upgrade vypršel — dokončení se nepodařilo potvrdit. '
-                            . 'Pokud aktualizuješ ručně přes terminál, je to v pořádku; jinak zkontroluj, '
-                            . 'že na hostu běží watcher (cmd/docker-update-watcher.{sh,ps1}).',
+                        : 'Požadavek na upgrade vypršel, dokončení se nepodařilo potvrdit. '
+                            . 'Pokud aktualizuješ ručně přes terminál, je to v pořádku. Jinak na hostu '
+                            . 'neběží watcher (cmd/docker-update-watcher.{sh,ps1}); aktualizaci spusťte '
+                            . 've složce instalace ručně: ' . self::DOCKER_MANUAL_UPDATE_HINT,
                 ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
             }
             return false;
@@ -461,9 +510,17 @@ final class VersionService
     public function cancelUpgrade(): array
     {
         $flag = $this->upgradeFlagPath();
-        $existed = is_file($flag);
+        $inflight = $this->dockerWatcher()->inflightPath();
+        $existed = is_file($flag) || is_file($inflight);
         @unlink($flag);
+        @unlink($inflight);
         return ['status' => 'ok', 'cleared' => $existed];
+    }
+
+    /** Stav host-side watcheru Docker aktualizací (heartbeat v storage/). */
+    public function dockerWatcher(): DockerWatcherStatus
+    {
+        return new DockerWatcherStatus($this->stateBaseDir() . '/storage');
     }
 
     public function upgradeFlagPath(): string
@@ -514,6 +571,58 @@ final class VersionService
         }
     }
 
+    /**
+     * Tag poslední verze z přesměrování `releases/latest` na `releases/tag/vX.Y.Z`.
+     * Vrací null, když přesměrování nepřijde nebo z něj nejde tag vyčíst.
+     */
+    private function fetchLatestTag(): ?string
+    {
+        $ctx = stream_context_create([
+            'http' => [
+                'method'          => 'HEAD',
+                'header'          => "User-Agent: MyUcto.cz/version-check\r\n",
+                'timeout'         => self::HTTP_TIMEOUT,
+                'follow_location' => 0,
+                'ignore_errors'   => true,
+            ],
+        ]);
+        @file_get_contents(self::RELEASES_LATEST_PAGE, false, $ctx);
+        foreach (http_get_last_response_headers() ?? [] as $header) {
+            if (stripos($header, 'Location:') === 0) {
+                return self::tagFromReleaseLocation(trim(substr($header, 9)));
+            }
+        }
+        return null;
+    }
+
+    /** Tag `X.Y.Z` z adresy `…/releases/tag/vX.Y.Z`, jinak null. */
+    public static function tagFromReleaseLocation(string $location): ?string
+    {
+        if (preg_match('#/releases/tag/v?(\d+\.\d+\.\d+)/?$#', $location, $m) !== 1) {
+            return null;
+        }
+        return $m[1];
+    }
+
+    /** Poznámky k vydání z `.github/release-notes/vX.Y.Z.md` v tagu; CI z nich skládá text releasu. */
+    private function fetchReleaseNotes(string $tag): ?string
+    {
+        $ctx = stream_context_create([
+            'http' => [
+                'method'        => 'GET',
+                'header'        => "User-Agent: MyUcto.cz/version-check\r\n",
+                'timeout'       => self::HTTP_TIMEOUT,
+                'ignore_errors' => true,
+            ],
+        ]);
+        $raw = @file_get_contents(sprintf(self::RELEASE_NOTES_RAW, $tag), false, $ctx);
+        $statusLine = (http_get_last_response_headers() ?? [])[0] ?? '';
+        if ($raw === false || !preg_match('#^HTTP/\S+\s+200\b#', $statusLine)) {
+            return null;
+        }
+        return trim($raw);
+    }
+
     /** @return array<string,mixed> */
     private function fetchLatestRelease(): array
     {
@@ -529,8 +638,7 @@ final class VersionService
         if ($raw === false) {
             throw new \RuntimeException('GitHub Releases API neodpovídá (timeout nebo network error).');
         }
-        // $http_response_header (magic global)
-        $statusLine = $http_response_header[0] ?? '';
+        $statusLine = (http_get_last_response_headers() ?? [])[0] ?? '';
         if (!preg_match('#^HTTP/\S+\s+(\d+)#', $statusLine, $m) || (int) $m[1] >= 400) {
             throw new \RuntimeException('GitHub Releases API vrátil ' . $statusLine);
         }

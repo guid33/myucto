@@ -12,7 +12,7 @@ use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentit
  * Vykonávací implementace kontrol katalogu ČSSZ nad prvním profilem měsíčního
  * hlášení (`scenario_1`, `form:bezPriznaku`, řádné podání).
  *
- * Katalog 1.4.2.11 popisuje 203 kontrol textem, ne strojově. Tahle třída je
+ * Katalog 1.4.2.12 popisuje 206 kontrol textem, ne strojově. Tahle třída je
  * jediné místo, kde se text překládá do kódu, a drží tři pravidla:
  *
  * 1. **Sazby se nezadrátovávají.** Každý koeficient se bere z parametrických
@@ -54,6 +54,15 @@ final class JmhzScenario1ControlEvaluator
      * v pokrytí — rozhodne o nich až protokol o zpracování.
      */
     private const NOT_EVALUABLE = [
+        // Storno součástí posílá opravné podání jen s hlavičkami stornovaných
+        // formulářů, takže z jednoho XML nikdy nevyplývá, kolik součástí
+        // v hlášení zůstane. Lokální vyhodnocení nad samotným podáním proto
+        // odmítalo každé storno součásti. Pravidlo vynucuje
+        // JmhzCorrectiveSubmissionService proti dosud platným součástem
+        // původního hlášení (jmhz_cancellation_would_leave_no_valid_form).
+        211 => 'Zda po stornu součástí zůstane v měsíčním hlášení platná součást,'
+            . ' rozhoduje evidence původního hlášení a jeho přijatých oprav, ne'
+            . ' obsah jednoho opravného podání.',
         // Nová DIS kontrola katalogu 1.4.2.10. Zda už idPodani ČSSZ zná s jiným
         // variabilním symbolem nebo obdobím, případně zda shodné R nebo S už
         // přijala, ví jen evidence ČSSZ. Lokálně za ni drží pořádek
@@ -85,7 +94,7 @@ final class JmhzScenario1ControlEvaluator
             . ' takže by se musel uhodnout; shodu s registrem zaměstnavatelů'
             . ' ČSSZ navíc lokálně ověřit nelze.',
         164 => 'Lhůta splatnosti se odvozuje od data přijetí podání (10006),'
-            . ' které přiděluje až ČSSZ; podle katalogu 1.4.2.11 kontrola platí'
+            . ' které přiděluje až ČSSZ; podle katalogu 1.4.2.12 kontrola platí'
             . ' jen od období 04/2026 (pojistné je splatné do 20. dne'
             . ' následujícího měsíce, o víkendu a svátku nejbližší pracovní den)'
             . ' a první přijatou pojistnou část zná evidence ČSSZ.',
@@ -96,7 +105,7 @@ final class JmhzScenario1ControlEvaluator
             . ' součástí na straně ČSSZ.',
         226 => 'Porovnání počtu součástí s registrem ČSSZ je možné až na straně'
             . ' ČSSZ (formuláře odloženého příjmu se do počtu nezapočítávají);'
-            . ' nesoulad vede k částečnému přijetí a formální výzvě.',
+            . ' chybějící součásti je třeba doplnit opravným hlášením.',
         225 => 'Chybějící první dílčí podání se pozná až porovnáním došlých'
             . ' balíků na straně ČSSZ.',
         228 => 'Počet skutečně došlých dílčích podání zná jen ČSSZ.',
@@ -124,8 +133,8 @@ final class JmhzScenario1ControlEvaluator
             . ' kterou ČSSZ porovná slevu sníženou po lhůtě, zná jen její evidence.',
         323 => 'Detekce duplicitního přijetí se opírá o identifikátor zprávy'
             . ' a čas přijetí, které přiděluje až ČSSZ.',
-        348 => 'Nekritická kontrola integrity se opírá o dotazy do registru'
-            . ' subjektů a pracovněprávních vztahů ČSSZ.',
+        348 => 'Nekritickou kontrolu integrity vyhodnocuje ČSSZ při zpracování'
+            . ' a ukládání dat jednotlivých formulářů.',
         305 => 'Jedinečnost GUID podání vůči období a variabilnímu symbolu se'
             . ' rozhoduje nad evidencí podání, ne nad jedním XML.',
         311 => 'Jedinost ročního zúčtování v rámci roku se pozná až porovnáním'
@@ -139,11 +148,13 @@ final class JmhzScenario1ControlEvaluator
             . ' který první profil nevykazuje; podmínka se vynucuje před serializací.',
         326 => 'Jedinečnost řádného podání za období se rozhoduje nad evidencí'
             . ' podání, ne nad obsahem jednoho XML.',
+        333 => 'O uplatnění slevy za leden až březen 2026 rozhoduje datum přijetí'
+            . ' (10006) první přijaté pojistné části u ČSSZ.',
         334 => 'Ztotožnění osoby provádí kmenová evidence ČSSZ.',
-        // Nová informativní kontrola katalogu 1.4.2.11 (cJMHZ, propustná,
-        // kategorie I1). Chybějící údaje cizinců (10414, 10105 až 10110)
-        // hledá ČSSZ v registru zaměstnanců, ne v měsíčním hlášení, a hláška
-        // podání neznehodnocuje: vyzývá k doplnění přes REGZEC A3.
+        372 => 'Přebývající formuláře určí ČSSZ porovnáním identifikátorů,'
+            . ' variabilního symbolu a trvání zaměstnání s registrem zaměstnanců.',
+        375 => 'Zamítnutí souhrnné části a výsledek její opravy zná až ČSSZ.',
+        376 => 'Zamítnutí pojistné části a výsledek její opravy zná až ČSSZ.',
         371 => 'Úplnost údajů o zaměstnávání cizinců (10414, 10105 až 10110)'
             . ' ověřuje cJMHZ nad registrem zaměstnanců, ne nad obsahem hlášení;'
             . ' jde o informativní výzvu k aktualizaci registrace (REGZEC A3).',
@@ -183,16 +194,6 @@ final class JmhzScenario1ControlEvaluator
             'absent' => [],
             'not_type' => ['O'],
         ],
-        278 => [
-            'reason' => 'Roční atributy slevy na manžela se nevykazují.',
-            'absent' => ['10541', '10542'],
-            'not_type' => [],
-        ],
-        292 => [
-            'reason' => 'Roční atributy slevy na manžela se nevykazují.',
-            'absent' => ['10426', '10541', '10542'],
-            'not_type' => [],
-        ],
         293 => [
             'reason' => 'Průběh studia se v podání nevykazuje.',
             'absent' => ['10263', '10264'],
@@ -202,6 +203,26 @@ final class JmhzScenario1ControlEvaluator
             'reason' => 'Omezení částí se týká jen podání typu S.',
             'absent' => [],
             'not_type' => ['S'],
+        ],
+        123 => [
+            'reason' => 'Specifická právní skutečnost (10408) se nevykazuje.',
+            'absent' => ['10408', '10409'],
+            'not_type' => [],
+        ],
+        130 => [
+            'reason' => 'Průběh studia se v podání nevykazuje.',
+            'absent' => ['10263', '10264'],
+            'not_type' => [],
+        ],
+        148 => [
+            'reason' => 'Specifická právní skutečnost (10408) se nevykazuje.',
+            'absent' => ['10408'],
+            'not_type' => [],
+        ],
+        259 => [
+            'reason' => 'Směny v hlubinném hornictví se v podání nevykazují.',
+            'absent' => ['10270', '10271', '10272'],
+            'not_type' => [],
         ],
         336 => [
             'reason' => 'Podání neobsahuje formulář odloženého příjmu.',
@@ -228,24 +249,20 @@ final class JmhzScenario1ControlEvaluator
     /** Kód obce „Mimo ČR" v číselníku obcí od verze 2027 (ZP 070, kontrola 385). */
     private const MUNICIPALITY_ABROAD_2027 = '111111';
 
-    /** Kontroly, které katalog 1.5.0.4 proti 1.4.2.11 zrušil. */
-    private const REMOVED_IN_2027 = [109];
+    /** Kontroly, které katalog 1.5.0.5 proti 1.4.2.12 zrušil. */
+    private const REMOVED_IN_2027 = [57, 109, 267, 282];
 
     /**
-     * Nové kontroly katalogu 1.5.0.4 s vykonávací implementací. Ostatní nové
+     * Nové kontroly katalogu 1.5.0.5 s vykonávací implementací. Ostatní nové
      * kontroly jsou v {@see self::NOT_EVALUABLE_2027}.
      */
-    private const IMPLEMENTED_2027 = [347, 350, 351, 362, 363, 366, 370, 378, 379, 383, 384, 385, 386, 387, 388];
+    private const IMPLEMENTED_2027 = [347, 350, 351, 362, 363, 366, 370, 378, 379, 383, 384, 385, 387, 388, 389, 390];
 
     /**
      * Lokálně neověřitelné kontroly ve verzi 2027. Doplňují a přepisují
      * {@see self::NOT_EVALUABLE}; ve verzi 2026 se nepoužijí.
      */
     private const NOT_EVALUABLE_2027 = [
-        // Katalog 1.5.0.4 vrátil kontrole 333 původní význam: časové omezení
-        // slevy za 01 až 03/2026 podle data přijetí (10006), které přiděluje ČSSZ.
-        333 => 'Časové omezení slevy za 01 až 03/2026 se odvozuje od data přijetí'
-            . ' podání (10006), které přiděluje až ČSSZ.',
         245 => 'Kontrola platí jen pro zaměstnavatele s jedinou mzdovou účtárnou'
             . ' (10221) a sčítá příjmy všech vztahů osoby; ani jedno z jednoho'
             . ' podání zjistit nelze.',
@@ -254,12 +271,8 @@ final class JmhzScenario1ControlEvaluator
             . ' podání zjistit nelze.',
         365 => 'Že byl pracovněprávní vztah ukončen nejpozději posledním dnem'
             . ' rozhodného období, ověří cJMHZ proti registru.',
-        380 => 'Kontrola platí jen pro zaměstnavatele s jedinou mzdovou účtárnou'
-            . ' (10221) a sčítá příjmy všech dohod o provedení práce osoby;'
-            . ' ani jedno z jednoho podání zjistit nelze.',
-        381 => 'Kontrola platí jen pro zaměstnavatele s jedinou mzdovou účtárnou'
-            . ' (10221) a sčítá příjmy všech vztahů osoby mimo DPP; ani jedno'
-            . ' z jednoho podání zjistit nelze.',
+        380 => 'Počet mzdových účtáren a úhrny příjmů ze všech dohod o provedení'
+            . ' práce a ostatních vztahů ověří ČSSZ nad všemi formuláři osoby.',
         382 => 'Kontrola platí jen pro zaměstnavatele s jedinou mzdovou účtárnou'
             . ' (10221) a sčítá příjmy všech vztahů osoby; ani jedno z jednoho'
             . ' podání zjistit nelze.',
@@ -301,15 +314,26 @@ final class JmhzScenario1ControlEvaluator
         return [
             1, 3, 4, 7, 8, 9, 10, 11, 12, 13, 20, 23, 29, 31, 36, 37, 43, 44, 45, 50, 56, 57, 58,
             59, 60, 61, 62, 72, 74, 78, 79, 81, 82, 84, 87, 88, 90, 93, 94, 95, 96, 97, 98, 99, 100,
-            103, 109, 110, 112, 113, 114, 118, 121, 124, 126, 127, 128, 129, 131, 132, 134, 135, 137, 138, 142, 144, 145, 152,
+            103, 109, 110, 111, 112, 113, 114, 115, 118, 121, 124, 126, 127, 128, 129, 131, 132, 134, 135, 137, 138, 142, 144, 145, 152,
             150, 151, 153, 154, 155, 156, 157, 158, 159, 162, 165, 167, 168, 170, 188, 194,
-            204, 207, 208, 209, 213, 214, 215,
-            191, 192, 193, 211, 216, 227, 229, 230, 232, 233, 235,
+            190, 204, 207, 208, 209, 213, 214, 215,
+            191, 192, 193, 216, 227, 229, 230, 232, 233, 235,
             236, 237, 240, 244, 248, 251, 258,
-            253, 255, 260, 265, 267, 269, 270, 271, 272, 273, 275, 282, 283, 284, 286, 290,
-            296, 297, 298, 299, 300, 301, 302, 303, 304, 306, 307, 309, 310, 312, 315, 328, 329, 330, 331, 332,
-            333, 335, 336, 337, 338, 339, 341, 342, 343, 354, 355, 368, 369,
+            253, 255, 260, 265, 267, 269, 270, 271, 272, 273, 275, 276, 277, 278, 280, 282, 283, 284, 286, 290,
+            292, 296, 297, 298, 299, 300, 301, 302, 303, 304, 306, 307, 308, 309, 310, 312, 315, 328, 329, 330, 331, 332,
+            335, 336, 337, 338, 339, 341, 342, 343, 354, 355, 368, 369,
         ];
+    }
+
+    /**
+     * Kontroly mimo vykazovaný profil: důvod, atributy, jejichž přítomnost
+     * kontrolu vrací do hry, a typy podání, na které dopadá.
+     *
+     * @return array<int, array{reason:string,absent:list<string>,not_type:list<string>}>
+     */
+    public function outOfProfileControls(): array
+    {
+        return self::OUT_OF_PROFILE;
     }
 
     /** @return array<int, string> */
@@ -322,47 +346,22 @@ final class JmhzScenario1ControlEvaluator
         return array_replace(self::NOT_EVALUABLE, self::NOT_EVALUABLE_2027);
     }
 
-    /**
-     * Místa, kde se doslovné znění katalogu vědomě neuplatňuje, protože by
-     * neprošlo ani bezvadné podání. Patří do výstupu, ne jen do komentáře:
-     * účetní má vidět, kde se od textu odchylujeme.
-     *
-     * Ověřeno proti skutečnému protokolu ČSSZ. Referenční hlášení za 07/2026
-     * (VS 4442070407, podáno 4. 8. 2026) má základ 4 500 Kč a pojistné
-     * zaměstnance 320 Kč, tedy 7,111 % — doslovnou dolní mez 7,171 %
-     * (= 322,69 Kč) by neprošlo. Počet dnů 31 proti intervalu 1.–31. 7. by
-     * neprošel ani doslovné znění kontroly 134 (31 <= 30). ČSSZ přesto vrátila
-     * „Hlášení je zpracováno a je úplné" (stav 1). Doslovný text katalogu tedy
-     * skutečně odmítá platná podání a vynucovat ho by bylo chybné.
-     *
-     * @return array<int, string>
-     */
+    /** @return array<int, string> */
     public function documentedDeviations(): array
     {
-        $deviations = [
-            168 => 'Vedle tolerance žádá katalog i dolní mez 7,171 % z úhrnu'
-                . ' vyměřovacích základů. Na minimálním případě (základ 1 000 Kč,'
-                . ' pojistné 71 Kč) by ji neprošlo ani zcela správné podání,'
-                . ' protože pojistné se zaokrouhluje u každého zaměstnance zvlášť.'
-                . ' Vynucuje se jen tolerance; o skutečné mezi rozhodne protokol.',
-            170 => 'Vedle tolerance žádá katalog i dolní mez 6,565 % z úhrnu'
-                . ' vyměřovacích základů. Je to táž konstrukce jako u kontroly 168'
-                . ' a se stejným důsledkem: sleva se zaokrouhluje u každého'
-                . ' zaměstnance zvlášť, takže by mez neprošlo ani správné podání.'
-                . ' Vynucuje se jen tolerance; o mezi rozhodne protokol.',
-            270 => 'Táž konstrukce jako u kontroly 168 a 170 — vedle tolerance'
-                . ' žádá katalog dolní mez 7,171 %, která by odmítla i správné'
-                . ' podání. Vynucuje se jen tolerance.',
-        ];
-        if ($this->version !== JmhzSpecVersion::V2027) {
-            return $deviations;
-        }
-
-        return $deviations + [
-            370 => 'Katalog omezuje příspěvek na spoření (10417) částkou za'
-                . ' kalendářní rok. Z jednoho hlášení je vidět jen měsíc, proto'
-                . ' se vynucuje jen to, že mez nepřekročí měsíční hodnota; součet'
-                . ' za rok porovná ČSSZ.',
+        return [
+            168 => 'Katalog uvádí vedle tolerance mez 7,171 %. Oficiální vzor ČSSZ'
+                . ' k Pokynům 1.4.14 vykazuje pojistné 11 173 Kč při základu 157 353 Kč.'
+                . ' Aplikace používá zákonnou dolní mez 7,1 % a toleranci směrem nahoru.',
+            170 => 'Katalog uvádí vedle tolerance mez 6,565 %. Ze základu 1 000 Kč'
+                . ' činí sleva 65 Kč (§ 7e zákona č. 589/1992 Sb.). Aplikace používá'
+                . ' zákonnou dolní mez 6,5 % a toleranci směrem nahoru.',
+            270 => $this->version === JmhzSpecVersion::V2027
+                ? 'Katalog 2027 uvádí mez 7,171 %. Správná sleva ze základu 1 000 Kč'
+                    . ' činí 71 Kč (§ 7g zákona č. 589/1992 Sb.). Aplikace používá'
+                    . ' zákonnou dolní mez 7,1 % a toleranci směrem nahoru.'
+                : 'Katalog 2026 uvádí mez 7,1 % a v popisu tolerance příklad s 7,171 %.'
+                    . ' Aplikace používá dolní mez 7,1 % a toleranci směrem nahoru.',
         ];
     }
 
@@ -427,8 +426,8 @@ final class JmhzScenario1ControlEvaluator
     public function unenforcedParameterKeys(): array
     {
         return [
-            // Dolní meze nad tolerancí. Na doložených případech by jimi
-            // neprošlo ani zcela správné podání, viz `documentedDeviations()`.
+            // Hodnoty zvýšené o 1 % nejsou samostatné dolní meze.
+            // Znění podle ročníku a příklady viz `documentedDeviations()`.
             168 => ['source_row_8'],
             170 => ['source_row_10'],
             270 => ['source_row_8'],
@@ -453,7 +452,10 @@ final class JmhzScenario1ControlEvaluator
             return [$outOfProfile];
         }
         if ($this->version === JmhzSpecVersion::V2027) {
-            $verdicts = $this->evaluate2027($controlId, $projection);
+            if (in_array($controlId, self::REMOVED_IN_2027, true)) {
+                throw new \OutOfBoundsException("Kontrola JMHZ {$controlId} ve verzi 2027 neexistuje.");
+            }
+            $verdicts = $this->evaluate2027($controlId, $projection, $context);
             if ($verdicts !== null) {
                 return $verdicts;
             }
@@ -505,6 +507,12 @@ final class JmhzScenario1ControlEvaluator
             124 => $this->annualSpouseDetailsRequired($projection),
             126 => $this->annualOtherCaregiverComplete($projection),
             214 => $this->annualChildUnderTwentySix($projection),
+            111 => $this->annualSpouseZtpMonths($projection),
+            115 => $this->annualSpouseIdentity($projection),
+            276 => $this->annualSpouseMonthsRange($projection),
+            277 => $this->annualSpouseChildIdentity($projection),
+            278 => $this->annualSpouseChildUnderFive($projection),
+            292 => $this->annualSpouseMonthsByChildAge($projection),
             230 => $this->annualChildOrdersDoNotCollide($projection),
             312 => $this->annualChildOrdersAreContinuous($projection),
             310 => $this->annualResultForbiddenWhenNotPerformed($projection),
@@ -564,6 +572,7 @@ final class JmhzScenario1ControlEvaluator
             ),
             208 => $this->onlyWithFlag($projection, '10491', '10490'),
             209 => $this->employeeDiscountMatchesForms($projection),
+            280 => $this->employeeDiscountMatchesForms($projection, '10545', '10547'),
             213 => $this->employeeDiscountBaseMatchesForms($projection),
             215 => $this->monthlyChildUnderTwentySix($projection),
             216 => $this->assessmentBaseSum($projection),
@@ -604,17 +613,21 @@ final class JmhzScenario1ControlEvaluator
             ),
             135 => $this->insuranceDaysAgainstEldpCode($projection),
             157 => $this->eldpCodeFromCodebook($projection),
+            190 => $this->cancellationWindow($projection, $context),
             204 => $this->componentCancellationWindow($projection, $context),
-            211 => $this->cancelledFormsLeaveAtLeastOne($projection),
             232 => $this->regularStructureComplete($projection),
             233 => $this->amendmentStructureNonEmpty($projection),
+            308 => $this->cancellationWithoutParts($projection),
             235 => $this->declaredFormCountMatchesReality($projection),
             227 => $this->totalFormCountMatchesReality($projection),
             229 => $this->monthlyChildOrdersDoNotCollide($projection),
             236 => $this->regularSubmissionHasOnlyRegularForms($projection),
             237 => $this->cancelledFormsHaveHeaderOnly($projection),
             240 => $this->packageMetadataPresent($projection),
-            341, 342 => $this->schemaValidated($context),
+            // Povinnost položek podle matice datových scénářů a interakcí; katalog
+            // ji vede jen pro ePortál, proto nález 341 podání neblokuje.
+            341 => JmhzMatrixRequirementCheck::forVersion($this->version)->evaluate($projection),
+            342 => $this->schemaValidated($context),
             343 => $this->formTypeMatchesActivity($projection),
             244 => $this->noCreditsWithoutDeclaration($projection),
             248 => $this->summaryDataOnlyOnPrimary($projection),
@@ -629,11 +642,7 @@ final class JmhzScenario1ControlEvaluator
             307 => $this->eldpDetailEmptyWithoutCode($projection),
             309 => $this->insuranceDaysAgainstDeductedTime($projection),
             330 => $this->eldpCodeRequiredWithDays($projection),
-            // Katalog 1.4.2.11 opravil u kontroly 333 atributy na 10495 a 10016
-            // a pravidlo (L) je doslova totéž jako u kontroly 332. Název a hláška
-            // řádku dál mluví o časovém omezení slevy za 01 až 03/2026, které
-            // pravidlo neobsahuje; vyhodnocuje se pravidlo, ne název.
-            332, 333 => $this->primaryFlagRequired($projection),
+            332 => $this->primaryFlagRequired($projection),
             368 => $this->eldpDaysWithinCodeValidity($projection),
             369 => $this->eldpCodeValidityRequired($projection),
             31, 131 => $this->periodNotBeforeStart($projection),
@@ -1452,30 +1461,24 @@ final class JmhzScenario1ControlEvaluator
                     . ' nebo alespoň jeden kladný.',
             )];
         }
+        // Bez kladného základu ČSSZ žádá všechny tři atributy vyplněné nulou.
+        // Jediný uvedený nulový základ ePortál odmítne (DIS 20162), přestože
+        // chybějící základ jinde čte jako nulu.
+        if ($positive === [] && count($bases) !== 3) {
+            $missing = implode(', ', array_diff(['10023', '10025', '10483'], array_keys($bases)));
+
+            return [JmhzControlVerdict::failed(
+                JmhzAttributeProjection::PART_PVPOJ,
+                null,
+                'Bez kladného vyměřovacího základu zaměstnavatele musí být všechny'
+                    . " tři základy vyplněné nulou; chybí {$missing}.",
+            )];
+        }
 
         return [JmhzControlVerdict::passed(JmhzAttributeProjection::PART_PVPOJ)];
     }
 
-    /**
-     * Kontrola 168 — pojistné za zaměstnance proti úhrnu vyměřovacích základů.
-     *
-     * Katalog dává dvě nezávislé tolerance a přijímá hodnotu, když projde
-     * aspoň jedna: relativní odchylku do 1 % a absolutní do 100 Kč. Důvod je
-     * v zaokrouhlování — pojistné se počítá a zaokrouhluje nahoru u každého
-     * zaměstnance zvlášť, takže úhrn nikdy nesedí na procento z celkového
-     * základu přesně.
-     *
-     * Text kontroly navíc žádá dolní mez 7,171 % z úhrnu základů. Ta se tady
-     * NEVYNUCUJE: na doloženém minimálním případě (základ 1 000 Kč, pojistné
-     * 71 Kč) by ji neprošlo ani zcela správné podání, protože 7,171 % z 1 000
-     * je 71,71 Kč. Uplatnit ji by znamenalo lokálně blokovat platná podání.
-     *
-     * Potvrzeno protokolem ČSSZ: reálně přijaté hlášení za 07/2026 má poměr
-     * 320 / 4 500 = 7,111 %, tedy pod doslovnou mezí, a přesto je „zpracováno
-     * a úplné". Mez se proto nevynucuje ani do budoucna.
-     *
-     * @return list<JmhzControlVerdict>
-     */
+    /** @return list<JmhzControlVerdict> */
     private function employeeInsuranceTolerance(JmhzAttributeProjection $projection): array
     {
         $pvpoj = $projection->pvpoj();
@@ -1500,26 +1503,16 @@ final class JmhzScenario1ControlEvaluator
             'source_row_7',
             $this->periodStart($projection),
         );
-        // |expected - employee| <= 100 Kč, počítáno bez dělení, ať se nekrátí
-        // zbytek: |numerator - employee * denominator| <= 100 * denominator.
-        $absoluteDeviation = abs($numerator - $employee * $denominator);
-        if ($absoluteDeviation <= 100 * $denominator) {
+        if ($this->withinEmployeeRoundingTolerance($employee, $numerator, $denominator)) {
             return [JmhzControlVerdict::passed(JmhzAttributeProjection::PART_PVPOJ)];
         }
-        // |1 - expected / employee| <= 0,01, opět bez dělení:
-        // |employee * denominator - numerator| <= employee * denominator / 100.
-        if ($employee !== 0
-            && $absoluteDeviation * 100 <= abs($employee * $denominator)
-        ) {
-            return [JmhzControlVerdict::passed(JmhzAttributeProjection::PART_PVPOJ)];
-        }
-        $expected = intdiv($numerator, $denominator);
+        $minimum = intdiv($numerator + $denominator - 1, $denominator);
 
         return [JmhzControlVerdict::failed(
             JmhzAttributeProjection::PART_PVPOJ,
             null,
             "Pojistné za zaměstnance {$employee} Kč je mimo toleranci vůči úhrnu"
-                . " vyměřovacích základů {$base} Kč; orientačně {$expected} Kč.",
+                . " vyměřovacích základů {$base} Kč. Zákonná dolní mez je {$minimum} Kč.",
         )];
     }
 
@@ -1583,8 +1576,8 @@ final class JmhzScenario1ControlEvaluator
         }
         [$year, $month] = $period;
         $reported = sprintf('%04d-%02d', $year, $month);
-        $current = substr($context->evaluatedOn, 0, 7);
-        if (strcmp($reported, $current) >= 0) {
+        // Totéž pravidlo jako závora přípravy hlášení, aby se nerozešly.
+        if (!JmhzPreparationGate::periodFinished($reported, $context->evaluatedOn)) {
             return [JmhzControlVerdict::failed(
                 JmhzAttributeProjection::PART_SUBMISSION,
                 null,
@@ -1666,7 +1659,7 @@ final class JmhzScenario1ControlEvaluator
                 . " zaměstnavatele {$discount} Kč. ČSSZ ji porovná se slevou"
                 . ' v posledním hlášení s akceptovanou pojistnou částí; vyšší'
                 . ' slevu po splatnosti pojistného uplatnit nelze. Ověřte, že'
-                . ' sleva poslední akceptovanou nepřevyšuje, a zmrazení potvrďte.',
+                . ' sleva poslední akceptovanou nepřevyšuje, a uzamčení potvrďte.',
         )];
     }
 
@@ -1796,7 +1789,7 @@ final class JmhzScenario1ControlEvaluator
      * (10408).
      *
      * Katalog 1.4.2.11: je-li uvedena jakákoli skutečnost 10408, musí mít
-     * výplatní termín každá součást podání. Katalog 1.5.0.4 (od 1/2027): jen
+     * výplatní termín každá součást podání. Katalog 1.5.0.5 (od 1/2027): jen
      * při 10408 = 8 (úpadek), jinak 10410 nesmí nabývat hodnot. Aplikace
      * specifickou právní skutečnost (IN13) dnes nevykazuje, takže kontrola
      * vychází „nepoužitelná"; je to pojistka pro budoucí implementaci IN13.
@@ -2137,7 +2130,7 @@ final class JmhzScenario1ControlEvaluator
         if ($catalog === null) {
             return [JmhzControlVerdict::unverifiable(
                 JmhzAttributeProjection::PART_FORM,
-                'Číselník obcí CISOB je externí reference; bez připnutého overlay'
+                'Číselník obcí CISOB je externí reference; bez předepsaného overlay'
                     . ' jej ověřit nelze.',
             )];
         }
@@ -2165,7 +2158,7 @@ final class JmhzScenario1ControlEvaluator
                     }
                 }
 
-                return "Kód obce {$code} není v připnutém číselníku CISOB platný.";
+                return "Kód obce {$code} není v předepsaném číselníku CISOB platný.";
             },
         );
     }
@@ -2193,7 +2186,7 @@ final class JmhzScenario1ControlEvaluator
         if ($catalog === null) {
             return [JmhzControlVerdict::unverifiable(
                 JmhzAttributeProjection::PART_FORM,
-                'Číselník států CZEMALFA je externí reference; bez připnutého'
+                'Číselník států CZEMALFA je externí reference; bez předepsaného'
                     . ' overlay jej ověřit nelze.',
             )];
         }
@@ -2443,7 +2436,7 @@ final class JmhzScenario1ControlEvaluator
         if (!$context->schemaValidated) {
             return [JmhzControlVerdict::unverifiable(
                 JmhzAttributeProjection::PART_SUBMISSION,
-                'Volající neprovedl validaci proti připnutému XSD, takže ji'
+                'Volající neprovedl validaci podle předepsaného schématu, takže ji'
                     . ' nelze vykázat jako splněnou.',
             )];
         }
@@ -2694,6 +2687,68 @@ final class JmhzScenario1ControlEvaluator
         return [JmhzControlVerdict::passed(JmhzAttributeProjection::PART_FORM)];
     }
 
+    /**
+     * Kontrola 190: storno celého řádného podání jen od 1. dne měsíce po
+     * rozhodném období do konce lhůty pro řádné podání (20. den, posunutý
+     * na pracovní den). Den přijetí (10006) zná až ČSSZ, lokálně se bere
+     * den vyhodnocení.
+     *
+     * @return list<JmhzControlVerdict>
+     */
+    private function cancellationWindow(JmhzAttributeProjection $projection, JmhzControlContext $context): array
+    {
+        if ($projection->submission()->value('10007') !== 'S') {
+            return [JmhzControlVerdict::notApplicable(JmhzAttributeProjection::PART_SUBMISSION)];
+        }
+        $periodStart = $this->periodStart($projection);
+        if (!$this->deadlines->cancellationAllowed($periodStart)) {
+            return [JmhzControlVerdict::failed(
+                JmhzAttributeProjection::PART_SUBMISSION,
+                null,
+                'ČSSZ nepovoluje storno podání za leden až březen 2026.',
+            )];
+        }
+        $window = $this->deadlines->forPeriod($periodStart);
+        if (strcmp($context->evaluatedOn, $window->earliestSubmissionOn) < 0
+            || strcmp($context->evaluatedOn, $window->dueOn) > 0
+        ) {
+            return [JmhzControlVerdict::failed(
+                JmhzAttributeProjection::PART_SUBMISSION,
+                null,
+                "Storno celého podání lze podat jen od {$window->earliestSubmissionOn} do {$window->dueOn}.",
+            )];
+        }
+
+        return [JmhzControlVerdict::passed(JmhzAttributeProjection::PART_SUBMISSION)];
+    }
+
+    /**
+     * Kontrola 308: podání typu storno nese jen hlavičku, žádnou pojistnou,
+     * souhrnnou ani individualizovanou část.
+     *
+     * @return list<JmhzControlVerdict>
+     */
+    private function cancellationWithoutParts(JmhzAttributeProjection $projection): array
+    {
+        if ($projection->submission()->value('10007') !== 'S') {
+            return [JmhzControlVerdict::notApplicable(JmhzAttributeProjection::PART_SUBMISSION)];
+        }
+        $parts = array_keys(array_filter([
+            'pvpoj' => $projection->pvpoj()->attributeIds() !== [],
+            'souhrn' => $projection->summary()->attributeIds() !== [],
+            'individualizovaná' => $projection->forms() !== [],
+        ]));
+        if ($parts !== []) {
+            return [JmhzControlVerdict::failed(
+                JmhzAttributeProjection::PART_SUBMISSION,
+                null,
+                'Podání typu storno nesmí obsahovat části: ' . implode(', ', $parts) . '.',
+            )];
+        }
+
+        return [JmhzControlVerdict::passed(JmhzAttributeProjection::PART_SUBMISSION)];
+    }
+
     /** @return list<JmhzControlVerdict> */
     private function amendmentStructureNonEmpty(JmhzAttributeProjection $projection): array
     {
@@ -2762,31 +2817,6 @@ final class JmhzScenario1ControlEvaluator
 
             return "Řádné hlášení nesmí obsahovat formulář typu {$type}.";
         });
-    }
-
-    /** @return list<JmhzControlVerdict> */
-    private function cancelledFormsLeaveAtLeastOne(JmhzAttributeProjection $projection): array
-    {
-        $types = [];
-        foreach ($projection->forms() as $form) {
-            $type = $form->value('10016');
-            if ($type !== null) {
-                $types[] = $type;
-            }
-        }
-        if ($types === [] || !in_array('S', $types, true)) {
-            return [JmhzControlVerdict::notApplicable(JmhzAttributeProjection::PART_FORM)];
-        }
-        $remaining = array_filter($types, static fn (string $type): bool => $type !== 'S');
-        if ($remaining === []) {
-            return [JmhzControlVerdict::failed(
-                JmhzAttributeProjection::PART_FORM,
-                null,
-                'Po stornu součástí nezbyla v hlášení žádná platná součást.',
-            )];
-        }
-
-        return [JmhzControlVerdict::passed(JmhzAttributeProjection::PART_FORM)];
     }
 
     /** @return list<JmhzControlVerdict> */
@@ -3184,9 +3214,10 @@ final class JmhzScenario1ControlEvaluator
     }
 
     /** @return list<JmhzControlVerdict> */
-    /** @return list<JmhzControlVerdict> */
-    private function collectiveAgreementTypes(JmhzAttributeProjection $projection): array
-    {
+    private function collectiveAgreementTypes(
+        JmhzAttributeProjection $projection,
+        bool $checkCombination = false,
+    ): array {
         $occurrences = $projection->summary()->all('10214');
         if ($occurrences === []) {
             return [JmhzControlVerdict::notApplicable(JmhzAttributeProjection::PART_SUMMARY)];
@@ -3204,7 +3235,16 @@ final class JmhzScenario1ControlEvaluator
                 )];
             }
         }
-        if (in_array('0', $values, true) && $values !== ['0']) {
+        if ($checkCombination && count($values) !== count(array_unique($values))) {
+            return [JmhzControlVerdict::failed(
+                JmhzAttributeProjection::PART_SUMMARY,
+                null,
+                'Typy kolektivních smluv a dohod (10214) se nesmí opakovat.',
+            )];
+        }
+        if (($checkCombination || $this->version === JmhzSpecVersion::V2026)
+            && in_array('0', $values, true) && $values !== ['0']
+        ) {
             return [JmhzControlVerdict::failed(
                 JmhzAttributeProjection::PART_SUMMARY,
                 null,
@@ -3419,13 +3459,19 @@ final class JmhzScenario1ControlEvaluator
                 if ($form->boolean('10420') !== true) {
                     return null;
                 }
-                foreach (['10421', '10422', '10425', '10426'] as $attributeId) {
-                    if (!$form->has($attributeId)) {
-                        return "Pro roční slevu na partnera chybí atribut {$attributeId}.";
-                    }
+                $spouses = self::annualSpouses($form);
+                if ($spouses === []) {
+                    return 'Pro roční slevu na partnera chybí údaje partnera (10421 až 10426).';
                 }
-                if (!$form->has('10423') && !$form->has('10424')) {
-                    return 'Pro roční slevu na partnera chybí datum narození nebo rodné číslo.';
+                foreach ($spouses as $spouse) {
+                    foreach (['10421', '10422', '10425', '10426'] as $attributeId) {
+                        if (!$spouse->has($attributeId)) {
+                            return "Pro roční slevu na partnera chybí atribut {$attributeId}.";
+                        }
+                    }
+                    if (!$spouse->has('10423') && !$spouse->has('10424')) {
+                        return 'Pro roční slevu na partnera chybí datum narození nebo rodné číslo.';
+                    }
                 }
 
                 return null;
@@ -3647,6 +3693,217 @@ final class JmhzScenario1ControlEvaluator
                 return null;
             },
         );
+    }
+
+    /**
+     * Kontrola 111: je-li manžel(ka) držitelem ZTP/P (10425 = ANO), počet
+     * měsíců slevy ve dvojnásobné výši (10430) je 1 až 12.
+     *
+     * @return list<JmhzControlVerdict>
+     */
+    private function annualSpouseZtpMonths(JmhzAttributeProjection $projection): array
+    {
+        return $this->perSpouse($projection, static function (JmhzAttributeScope $spouse): ?string {
+            $months = $spouse->integer('10430');
+            if ($spouse->boolean('10425') !== true) {
+                return $months === null ? null : 'Atribut 10430 se uvádí jen při uplatnění slevy ZTP/P (10425).';
+            }
+            if ($months === null || $months < 1 || $months > 12) {
+                return 'Počet měsíců slevy na manžela ve dvojnásobné výši (10430) musí být 1 až 12.';
+            }
+            $claimed = $spouse->integer('10426');
+            if ($claimed !== null && $months > $claimed) {
+                return 'Počet měsíců slevy na manžela ve dvojnásobné výši (10430) nesmí přesáhnout počet měsíců slevy (10426).';
+            }
+
+            return null;
+        });
+    }
+
+    /**
+     * Kontrola 115: u slevy na manžela musí být rodné číslo (10423) nebo
+     * datum narození (10424). Údaje manžela se v podání objeví jen se slevou,
+     * proto kontrola dopadá na každou součást, která je nese.
+     *
+     * @return list<JmhzControlVerdict>
+     */
+    private function annualSpouseIdentity(JmhzAttributeProjection $projection): array
+    {
+        return $this->perSpouse(
+            $projection,
+            static fn (JmhzAttributeScope $spouse): ?string => $spouse->has('10423') || $spouse->has('10424')
+                ? null
+                : 'Chybí rodné číslo nebo datum narození manžela/manželky (10423, 10424).',
+        );
+    }
+
+    /**
+     * Kontrola 276: počet měsíců slevy na manžela (10426) je 1 až 12.
+     *
+     * @return list<JmhzControlVerdict>
+     */
+    private function annualSpouseMonthsRange(JmhzAttributeProjection $projection): array
+    {
+        return $this->perSpouse($projection, static function (JmhzAttributeScope $spouse): ?string {
+            $months = $spouse->integer('10426');
+
+            return $months !== null && ($months < 1 || $months > 12)
+                ? 'Počet měsíců slevy na manžela (10426) musí být 1 až 12.'
+                : null;
+        });
+    }
+
+    /**
+     * Kontrola 277: každé dítě uvedené u slevy na manžela podle § 35bb ZDP
+     * má rodné číslo (10542) nebo datum narození (10541). Dítě se pozná podle
+     * jména a příjmení (10539, 10540) ve stejném elementu.
+     *
+     * @return list<JmhzControlVerdict>
+     */
+    private function annualSpouseChildIdentity(JmhzAttributeProjection $projection): array
+    {
+        return $this->perForm($projection, static function (JmhzAttributeScope $form): ?string {
+            foreach (self::spouseChildren($form) as $child) {
+                if (!isset($child['10541']) && !isset($child['10542'])) {
+                    return 'Dítě u slevy na manžela nemá rodné číslo ani datum narození'
+                        . ' (10541, 10542).';
+                }
+            }
+
+            return null;
+        });
+    }
+
+    /**
+     * Kontrola 278: u slevy na manžela nelze uvést dítě narozené v roce
+     * (10011) - 5 nebo dříve.
+     *
+     * @return list<JmhzControlVerdict>
+     */
+    private function annualSpouseChildUnderFive(JmhzAttributeProjection $projection): array
+    {
+        $period = $this->period($projection);
+        if ($period === null) {
+            return [JmhzControlVerdict::notApplicable(JmhzAttributeProjection::PART_SUBMISSION)];
+        }
+        $limitYear = $period[0] - 5;
+
+        return $this->perForm($projection, static function (JmhzAttributeScope $form) use ($limitYear): ?string {
+            foreach (self::spouseChildren($form) as $child) {
+                $birth = self::spouseChildBirthDay($child);
+                if (is_string($birth)) {
+                    return $birth;
+                }
+                if ($birth !== null && (int) $birth->format('Y') <= $limitYear) {
+                    return 'U slevy na manžela nelze uvést dítě po dovršení tří let věku'
+                        . " (narozené {$birth->format('Y-m-d')}).";
+                }
+            }
+
+            return null;
+        });
+    }
+
+    /**
+     * Kontrola 292: počet měsíců slevy na manžela (10426) nesmí převýšit počet
+     * měsíců roku zúčtování ((10011) - 1), k jejichž 1. dni žilo dítě mladší
+     * tří let. Měsíc se počítá, když je dítě k 1. dni narozené (narození
+     * právě 1. dne se počítá) a ještě nedosáhlo tří let (dosažení tří let
+     * právě 1. dne se nepočítá). Dítě narozené v roce (10011) - 2 nebo - 3
+     * tím pokryje všech 12 měsíců, takže zbývá jen rozsah 1 až 12.
+     *
+     * @return list<JmhzControlVerdict>
+     */
+    private function annualSpouseMonthsByChildAge(JmhzAttributeProjection $projection): array
+    {
+        $period = $this->period($projection);
+        if ($period === null) {
+            return [JmhzControlVerdict::notApplicable(JmhzAttributeProjection::PART_SUBMISSION)];
+        }
+        $taxYear = $period[0] - 1;
+
+        return $this->perSpouse($projection, static function (JmhzAttributeScope $spouse) use ($taxYear): ?string {
+            $claimed = $spouse->integer('10426');
+            if ($claimed === null) {
+                return null;
+            }
+            $months = [];
+            foreach (self::spouseChildren($spouse) as $child) {
+                $birth = self::spouseChildBirthDay($child);
+                if (is_string($birth)) {
+                    return $birth;
+                }
+                if ($birth === null) {
+                    continue;
+                }
+                $thirdBirthday = $birth->modify('+3 years');
+                for ($month = 1; $month <= 12; ++$month) {
+                    $monthStart = self::calendarDay(sprintf('%04d-%02d-01', $taxYear, $month));
+                    if ($monthStart !== null && $birth <= $monthStart && $monthStart < $thirdBirthday) {
+                        $months[$month] = true;
+                    }
+                }
+            }
+            $maximum = count($months);
+            if ($claimed < 1 || $claimed > $maximum) {
+                return "Počet měsíců slevy na manžela (10426) = {$claimed} neodpovídá"
+                    . " nejvýše {$maximum} měsícům podle data narození dětí v roce {$taxYear}.";
+            }
+
+            return null;
+        });
+    }
+
+    /**
+     * @param callable(JmhzAttributeScope):?string $check
+     * @return list<JmhzControlVerdict>
+     */
+    private function perSpouse(JmhzAttributeProjection $projection, callable $check): array
+    {
+        return $this->perForm($projection, static function (JmhzAttributeScope $form) use ($check): ?string {
+            foreach (self::annualSpouses($form) as $spouse) {
+                $message = $check($spouse);
+                if ($message !== null) {
+                    return $message;
+                }
+            }
+
+            return null;
+        });
+    }
+
+    /** @return list<JmhzAttributeScope> */
+    private static function annualSpouses(JmhzAttributeScope $form): array
+    {
+        return $form->scopesByAncestor('partner', [
+            '10421', '10422', '10423', '10424', '10425', '10426', '10430',
+            '10539', '10540', '10541', '10542',
+        ]);
+    }
+
+    /**
+     * Děti uvedené u slevy na manžela (10539 až 10542), po elementech `dite`.
+     *
+     * @return list<array<string,string>>
+     */
+    private static function spouseChildren(JmhzAttributeScope $form): array
+    {
+        return $form->groupedBy(['10539', '10540', '10541', '10542']);
+    }
+
+    /**
+     * Datum narození dítěte u slevy na manžela, nebo text nálezu u neplatného
+     * rodného čísla.
+     *
+     * @param array<string,string> $child
+     */
+    private static function spouseChildBirthDay(array $child): \DateTimeImmutable|string|null
+    {
+        try {
+            return self::childBirthDay($child['10541'] ?? null, $child['10542'] ?? null);
+        } catch (\InvalidArgumentException) {
+            return 'Z rodného čísla dítěte u slevy na manžela nelze určit datum narození.';
+        }
     }
 
     /**
@@ -4110,15 +4367,21 @@ final class JmhzScenario1ControlEvaluator
      * Neuvedený blok `slevyZamestnancu` je doloženě nula: pojistná část ho
      * nese jen tehdy, když se sleva uplatňuje (viz `insurancePayable()`).
      *
+     * Kontrola 280 je totéž pro slevu v ovocnářství a pěstování zeleniny:
+     * 10545 = Σ 10547.
+     *
      * @return list<JmhzControlVerdict>
      */
-    private function employeeDiscountMatchesForms(JmhzAttributeProjection $projection): array
-    {
-        $total = $projection->pvpoj()->integer('10487');
+    private function employeeDiscountMatchesForms(
+        JmhzAttributeProjection $projection,
+        string $totalId = '10487',
+        string $partId = '10491',
+    ): array {
+        $total = $projection->pvpoj()->integer($totalId);
         $sum = 0;
         $seen = 0;
         foreach ($projection->forms() as $form) {
-            $amount = $form->integer('10491');
+            $amount = $form->integer($partId);
             if ($amount === null) {
                 continue;
             }
@@ -4326,13 +4589,7 @@ final class JmhzScenario1ControlEvaluator
         return [JmhzControlVerdict::passed(JmhzAttributeProjection::PART_PVPOJ)];
     }
 
-    /**
-     * Tolerance úhrnu slev proti procentu z vyměřovacích základů. Stejná úvaha
-     * jako u kontroly 168: sleva se počítá a zaokrouhluje u každého zaměstnance
-     * zvlášť, takže úhrn nikdy nesedí na procento z celku přesně.
-     *
-     * @return list<JmhzControlVerdict>
-     */
+    /** @return list<JmhzControlVerdict> */
     private function employeeDiscountTolerance(
         JmhzAttributeProjection $projection,
         string $discountId,
@@ -4366,19 +4623,28 @@ final class JmhzScenario1ControlEvaluator
             $rateKey,
             $this->periodStart($projection),
         );
-        $deviation = abs($numerator - $discount * $denominator);
-        if ($deviation <= 100 * $denominator
-            || $deviation * 100 <= abs($discount * $denominator)
-        ) {
+        if ($this->withinEmployeeRoundingTolerance($discount, $numerator, $denominator)) {
             return [JmhzControlVerdict::passed(JmhzAttributeProjection::PART_PVPOJ)];
         }
+        $minimum = intdiv($numerator + $denominator - 1, $denominator);
 
         return [JmhzControlVerdict::failed(
             JmhzAttributeProjection::PART_PVPOJ,
             null,
             "Úhrn slev {$discountId} = {$discount} Kč je mimo toleranci vůči úhrnu"
-                . " vyměřovacích základů {$base} Kč.",
+                . " vyměřovacích základů {$base} Kč. Zákonná dolní mez je {$minimum} Kč.",
         )];
+    }
+
+    private function withinEmployeeRoundingTolerance(int $amount, int $numerator, int $denominator): bool
+    {
+        // Součet částek zaokrouhlených nahoru nemůže být pod procentem z úhrnu.
+        // Odchylku nahoru pokryje 100 Kč nebo 1 % z vykázané částky.
+        $scaledAmount = $amount * $denominator;
+        $deviation = $scaledAmount - $numerator;
+
+        return $deviation >= 0
+            && ($deviation <= 100 * $denominator || $deviation * 100 <= $scaledAmount);
     }
 
     /** @return list<JmhzControlVerdict> */
@@ -5307,20 +5573,23 @@ final class JmhzScenario1ControlEvaluator
             : $verdicts;
     }
 
-    // --- verze 2027 (katalog 1.5.0.4) ------------------------------------
+    // --- verze 2027 (katalog 1.5.0.5) ------------------------------------
 
     /**
-     * Kontroly, které katalog 1.5.0.4 přidal nebo věcně změnil. `null` znamená,
+     * Kontroly, které katalog 1.5.0.5 přidal nebo věcně změnil. `null` znamená,
      * že kontrola ve verzi 2027 platí beze změny a vyhodnotí ji společná větev.
-     * Věcné změny proti 1.4.2.11 jsou u každé metody; změny jen v textu,
+     * Věcné změny proti 1.4.2.12 jsou u každé metody; změny jen v textu,
      * názvu nebo legendě atributů se tu neopakují.
      *
      * @return list<JmhzControlVerdict>|null
      */
-    private function evaluate2027(int $controlId, JmhzAttributeProjection $projection): ?array
+    private function evaluate2027(
+        int $controlId,
+        JmhzAttributeProjection $projection,
+        JmhzControlContext $context,
+    ): ?array
     {
         return match ($controlId) {
-            57 => $this->riskyHoursSumWithinWorkedHours2027($projection),
             78 => $this->annualSettlementSum2027($projection),
             79 => $this->annualSettlementResultRequired2027($projection),
             193 => $this->onlyInMonth2027(
@@ -5329,14 +5598,9 @@ final class JmhzScenario1ControlEvaluator
                 ['10313', '10317', '10316', '10318', '10311', '10312', '10577'],
                 'lednovém',
             ),
-            194 => $this->onlyInMonth2027($projection, 12, ['10452', '10038', '10039', '10220'], 'prosincovém'),
+            194 => $this->employerYearData2027($projection),
             244 => $this->noCreditsWithoutDeclaration2027($projection),
             248 => $this->summaryDataOnlyOnPrimary2027($projection),
-            282 => $this->emptyWhenZero(
-                $projection,
-                '10268',
-                ['10269', '10270', '10271', '10272', '10273', '10274', '10580'],
-            ),
             283 => $this->emptyWhenZero($projection, '10286', ['10289', '10417', '10308', '10309']),
             304 => $this->taxIncomeSplit2027($projection),
             369 => $this->eldpCodeDetailsRequired2027($projection),
@@ -5345,16 +5609,23 @@ final class JmhzScenario1ControlEvaluator
             351 => $this->deferredIncomePeriodsByType2027($projection),
             362 => $this->deferredIncomeSingleEldpPeriod2027($projection),
             363 => $this->deferredIncomeAfterTerminationHasNoDays2027($projection),
-            366 => $this->studentCreditEligibility2027($projection),
-            370 => $this->savingsContributionWithinLimit2027($projection),
+            366 => $this->studentCreditEligibility2027($projection, $context),
+            370 => $this->savingsContributionWithinLimit2027($projection, $context),
             378 => $this->bonusTopUpWithoutChildCredit2027($projection),
             379 => $this->monthlyCreditLimits2027($projection),
             383 => $this->annualSettlementTopUpMinimum2027($projection),
             384 => $this->withheldTaxTotal2027($projection),
             385 => $this->workplaceAddress2027($projection),
-            386 => $this->riskyShiftsRequired2027($projection),
             387 => $this->riskCategoriesUnique2027($projection),
             388 => $this->stateAttorneyDetails2027($projection),
+            389 => $this->collectiveAgreementTypes($projection, checkCombination: true),
+            390 => $this->perForm($projection, static function (JmhzAttributeScope $form): ?string {
+                if ($form->boolean('10419') === true && !$form->has('10575')) {
+                    return 'U podepsaného prohlášení poplatníka chybí datum podpisu (10575).';
+                }
+
+                return null;
+            }),
             default => null,
         };
     }
@@ -5367,37 +5638,6 @@ final class JmhzScenario1ControlEvaluator
 
     /** Typy „příjem po skončení" a „příjem po skončení + roční zúčtování" (kontrola 363). */
     private const DEFERRED_AFTER_TERMINATION_2027 = ['1', '5'];
-
-    /**
-     * Kontrola 57 ve verzi 2027: rizikových prací může být v součásti víc
-     * (blok `riziko` se opakuje podle kategorie), proto se s odpracovanými
-     * hodinami porovnává jejich součet ∑(10273).
-     *
-     * @return list<JmhzControlVerdict>
-     */
-    private function riskyHoursSumWithinWorkedHours2027(JmhzAttributeProjection $projection): array
-    {
-        return $this->perForm($projection, static function (JmhzAttributeScope $form): ?string {
-            $occurrences = $form->all('10273');
-            $worked = $form->scaled('10268');
-            if ($occurrences === [] || $worked === null) {
-                return null;
-            }
-            $sum = [0, 3];
-            foreach ($occurrences as $occurrence) {
-                $value = self::scaledText($occurrence->value);
-                if ($value === null) {
-                    return "Hodiny v rizikové práci {$occurrence->value} nejsou číslo.";
-                }
-                $sum = self::addScaled($sum, $value);
-            }
-            if (self::compareScaled($sum, JmhzWholeHours::ceilScaled($worked)) > 0) {
-                return 'Součet hodin v rizikové práci překračuje počet odpracovaných hodin.';
-            }
-
-            return null;
-        });
-    }
 
     /**
      * Kontrola 78 ve verzi 2027: výjimka pro mezinárodní pronájem pracovní
@@ -5427,7 +5667,7 @@ final class JmhzScenario1ControlEvaluator
     /**
      * Kontrola 79 ve verzi 2027: provedené roční zúčtování vyžaduje 10321,
      * 10322, 10323, 10420 a 10454 u každého formuláře; zvláštní pravidlo pro
-     * scénář 12 katalog 1.5.0.4 vypustil.
+     * scénář 12 katalog 1.5.0.5 vypustil.
      *
      * @return list<JmhzControlVerdict>
      */
@@ -5445,6 +5685,29 @@ final class JmhzScenario1ControlEvaluator
 
             return null;
         });
+    }
+
+    private function employerYearData2027(JmhzAttributeProjection $projection): array
+    {
+        $summary = $projection->summary();
+        $ozp = ['10452', '10038', '10039'];
+        if ($projection->submission()->integer('10010') === 12 && $summary->attributeIds() !== []) {
+            $required = ['10220'];
+            if (array_filter($ozp, $summary->has(...)) !== []) {
+                $required = [...$required, ...$ozp];
+            }
+            foreach ($required as $id) {
+                if (!$summary->has($id)) {
+                    return [JmhzControlVerdict::failed(
+                        JmhzAttributeProjection::PART_SUMMARY,
+                        null,
+                        "V prosincovém hlášení chybí roční údaj zaměstnavatele ({$id}).",
+                    )];
+                }
+            }
+        }
+
+        return $this->onlyInMonth2027($projection, 12, [...$ozp, '10220'], 'prosincovém');
     }
 
     /**
@@ -5491,7 +5754,7 @@ final class JmhzScenario1ControlEvaluator
         $forbidden = [
             '10299', '10300', '10301', '10302', '10303', '10453', '10431',
             '10432', '10433', '10434', '10435', '10436', '10437', '10438',
-            '10439', '10440', '10304', '10306', '10575',
+            '10439', '10440', '10304', '10306', '10575', '10565', '10566',
         ];
 
         return $this->perForm(
@@ -5514,7 +5777,7 @@ final class JmhzScenario1ControlEvaluator
 
     /**
      * Kontrola 248 ve verzi 2027: souhrnná data zaměstnance podle katalogu
-     * 1.5.0.4. Zrušené atributy (10292 až 10296, 10310, 10347, 10416, 10418)
+     * 1.5.0.5. Zrušené atributy (10292 až 10296, 10310, 10347, 10416, 10418)
      * vypadly, přibyly 10565, 10566, 10570, 10571, 10575, 10577, 10579 a 10589.
      *
      * @return list<JmhzControlVerdict>
@@ -5613,11 +5876,12 @@ final class JmhzScenario1ControlEvaluator
      *
      * @return list<array{month:?string,year:?string}>
      */
-    private static function deferredIncomePeriods(JmhzAttributeScope $form): array
+    private static function deferredIncomePeriods(JmhzAttributeScope $form, bool $includeUndated = false): array
     {
         $periods = [];
-        foreach ($form->groupedBy(['10537', '10538']) as $group) {
-            $periods[] = ['month' => $group['10537'] ?? null, 'year' => $group['10538'] ?? null];
+        $attributes = $includeUndated ? ['10537', '10538', '10356'] : ['10537', '10538'];
+        foreach ($form->scopesByAncestor('obdobi', $attributes) as $scope) {
+            $periods[] = ['month' => $scope->value('10537'), 'year' => $scope->value('10538')];
         }
 
         return $periods;
@@ -5671,15 +5935,15 @@ final class JmhzScenario1ControlEvaluator
             if ($type === null) {
                 return null;
             }
-            $periods = self::deferredIncomePeriods($form);
             if (in_array($type, self::DEFERRED_WITHOUT_PERIOD_2027, true)) {
-                return $periods === []
-                    ? null
-                    : "Odložený příjem typu {$type} nesmí uvádět měsíc a rok odloženého příjmu (10537, 10538).";
+                return $form->has('10537') || $form->has('10538')
+                    ? "Odložený příjem typu {$type} nesmí uvádět měsíc a rok odloženého příjmu (10537, 10538)."
+                    : null;
             }
             if (!in_array($type, self::DEFERRED_WITH_PERIOD_2027, true)) {
                 return null;
             }
+            $periods = self::deferredIncomePeriods($form, includeUndated: true);
             if ($periods === []) {
                 return "Odložený příjem typu {$type} musí uvádět měsíc a rok odloženého příjmu (10537, 10538).";
             }
@@ -5760,11 +6024,13 @@ final class JmhzScenario1ControlEvaluator
      *
      * @return list<JmhzControlVerdict>
      */
-    private function studentCreditEligibility2027(JmhzAttributeProjection $projection): array
-    {
+    private function studentCreditEligibility2027(
+        JmhzAttributeProjection $projection,
+        JmhzControlContext $context,
+    ): array {
         $monthStart = self::calendarDay($this->periodStart($projection));
 
-        return $this->perForm($projection, static function (JmhzAttributeScope $form) use ($monthStart): ?string {
+        return $this->perForm($projection, static function (JmhzAttributeScope $form) use ($monthStart, $context): ?string {
             $credit = $form->integer('10565');
             if ($credit === null || $credit <= 0) {
                 return null;
@@ -5772,7 +6038,7 @@ final class JmhzScenario1ControlEvaluator
             if ($form->boolean('10419') !== true) {
                 return 'Slevu na studenta lze uplatnit jen s podepsaným prohlášením poplatníka (10419).';
             }
-            $birthDate = self::calendarDay($form->value('10056'));
+            $birthDate = self::calendarDay($form->value('10056') ?? $context->studentBirthDate($form));
             if ($birthDate === null || $monthStart === null) {
                 return 'Pro kontrolu věku studenta chybí platné datum narození (10056).';
             }
@@ -5786,18 +6052,55 @@ final class JmhzScenario1ControlEvaluator
     }
 
     /** @return list<JmhzControlVerdict> */
-    private function savingsContributionWithinLimit2027(JmhzAttributeProjection $projection): array
-    {
-        $limit = $this->parameters->integerValue('source_row_25', $this->periodStart($projection));
-
-        return $this->perForm($projection, static function (JmhzAttributeScope $form) use ($limit): ?string {
+    private function savingsContributionWithinLimit2027(
+        JmhzAttributeProjection $projection,
+        JmhzControlContext $context,
+    ): array {
+        $period = $this->periodStart($projection);
+        $limit = $this->parameters->integerValue('source_row_25', $period);
+        $january = substr($period, 5, 2) === '01';
+        $monthly = [];
+        $part = JmhzAttributeProjection::PART_FORM;
+        foreach ($projection->forms() as $form) {
             $amount = $form->integer('10417');
-            if ($amount === null || $amount <= $limit) {
-                return null;
+            if ($amount === null) {
+                continue;
             }
+            $person = $form->value('10051');
+            $key = $person ?? 'form-' . $form->ordinal;
+            $monthly[$key] = [
+                'amount_czk' => ($monthly[$key]['amount_czk'] ?? 0) + $amount,
+                'form_ordinal' => $form->ordinal,
+            ];
+        }
 
-            return "Příspěvek zaměstnavatele na produkty spoření {$amount} Kč překračuje roční mez {$limit} Kč.";
-        });
+        if ($monthly === []) {
+            return [JmhzControlVerdict::notApplicable($part, 'Žádná součást nevykazuje příspěvek na spoření.')];
+        }
+
+        $verdicts = [];
+        foreach ($monthly as $key => ['amount_czk' => $amount, 'form_ordinal' => $ordinal]) {
+            $prior = $january ? 0 : ($context->priorSavingsMinor[$key] ?? null);
+            $exceeded = is_int($prior)
+                ? $amount !== 0 && $prior + $amount * 100 > $limit * 100
+                : $amount > $limit;
+            if ($exceeded) {
+                $verdicts[] = JmhzControlVerdict::failed(
+                    $part,
+                    $ordinal,
+                    "Součet osvobozených příspěvků zaměstnavatele na spoření od ledna překračuje roční mez {$limit} Kč.",
+                );
+            } elseif (!is_int($prior)) {
+                $verdicts[] = new JmhzControlVerdict(
+                    JmhzControlOutcome::Unverifiable,
+                    $part,
+                    $ordinal,
+                    'Pro kontrolu ročního limitu spoření chybí čerpání za předchozí měsíce. Ověřte OIČ a převzaté stavy zaměstnance.',
+                );
+            }
+        }
+
+        return $verdicts === [] ? [JmhzControlVerdict::passed($part)] : $verdicts;
     }
 
     /** @return list<JmhzControlVerdict> */
@@ -5900,8 +6203,8 @@ final class JmhzScenario1ControlEvaluator
                 return null;
             }
             if ($municipality === self::MUNICIPALITY_ABROAD_2027) {
-                if (!$form->has('10231')) {
-                    return 'U místa výkonu práce mimo ČR musí být uveden stát (10231).';
+                if (!$form->has('10231') || $form->value('10231') === 'CZ') {
+                    return 'U místa výkonu práce mimo ČR musí být uveden jiný stát než CZ (10231).';
                 }
                 foreach (['10550', '10551', '10552', '10553', '10554'] as $attributeId) {
                     if ($form->has($attributeId)) {
@@ -5911,30 +6214,12 @@ final class JmhzScenario1ControlEvaluator
 
                 return null;
             }
+            if ($form->has('10231')) {
+                return 'U místa výkonu práce v ČR nesmí být uveden stát (10231).';
+            }
             foreach (['10552', '10554'] as $attributeId) {
                 if (!$form->has($attributeId)) {
                     return "U místa výkonu práce v ČR chybí atribut {$attributeId}.";
-                }
-            }
-
-            return null;
-        });
-    }
-
-    /** @return list<JmhzControlVerdict> */
-    private function riskyShiftsRequired2027(JmhzAttributeProjection $projection): array
-    {
-        return $this->perForm($projection, static function (JmhzAttributeScope $form): ?string {
-            foreach ($form->groupedBy(['10273', '10274', '10580']) as $risk) {
-                $hours = self::scaledText($risk['10273'] ?? '');
-                $required = ($risk['10274'] ?? null) === '1' && $hours !== null && $hours[0] > 0;
-                $present = isset($risk['10580']);
-                if ($required && !$present) {
-                    return 'U rizikové práce kategorie 4 s odpracovanými hodinami chybí počet směn (10580).';
-                }
-                if (!$required && $present) {
-                    return 'Počet směn při rizikové práci (10580) smí být uveden jen u kategorie 4'
-                        . ' s odpracovanými hodinami.';
                 }
             }
 
@@ -5959,16 +6244,12 @@ final class JmhzScenario1ControlEvaluator
     }
 
     /**
-     * Kontrola 388 (katalog 1.5.0.4, pokrytí interakce IN43).
+     * Kontrola 388 (katalog 1.5.0.5, pokrytí interakce IN43).
      *
      * Státní zástupce (10587 = ANO) musí mít 10265, 10268, 10329 a 10345.
      * Věta „v ostatních případech nesmí být tyto atributy vyplněny" platí jen
-     * ve formuláři, který 10587 nese, tedy `cinnostKS` (XSD 1.5.0.3
-     * formCinnostKS.xsd, scénář K-S): tam se 10265, 10268, 10276, 10329
-     * a 10345 zpřístupňují výhradně přes IN43, takže při 10587 = NE být
-     * nesmí. 10276 je v atributech kontroly a v IN43 („N"), proto patří do
-     * zákazu, i když ho věta o povinnosti nejmenuje. Formulář bez 10587
-     * (běžný scénář, kde jsou atributy CORE DATA) kontrola neposuzuje.
+     * ve formuláři, který 10587 nese, tedy `cinnostKS` (XSD 1.5.0.4
+     * formCinnostKS.xsd, scénář K-S).
      *
      * @return list<JmhzControlVerdict>
      */
@@ -5987,7 +6268,7 @@ final class JmhzScenario1ControlEvaluator
 
                 return null;
             }
-            foreach (['10265', '10268', '10276', '10329', '10345'] as $attributeId) {
+            foreach (['10265', '10268', '10329', '10345'] as $attributeId) {
                 if ($form->has($attributeId)) {
                     return "U zaměstnance, který není státní zástupce, nesmí být vyplněn atribut {$attributeId}.";
                 }

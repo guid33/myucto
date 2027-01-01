@@ -16,7 +16,7 @@ use MyInvoice\Service\Tax\Nonprofit\NonprofitDppoJ6Receipt;
 use MyInvoice\Service\Tax\Nonprofit\NonprofitDppoStatementRows;
 use MyInvoice\Service\Tax\Nonprofit\NonprofitDppoStoredProof;
 use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxRules;
-use MyInvoice\Service\Tax\Return\DppoReturnCalculator;
+use MyInvoice\Service\Tax\Return\{DppoEpoForm,DppoReturnCalculator};
 use PDO;
 
 /**
@@ -113,12 +113,12 @@ final class NonprofitDppoArchiveCloneAdapter
                     || !hash_equals((string) $row['xml_sha256'], hash('sha256', (string) $row['xml_content']))) {
                     throw new \LogicException("Přepsaný archiv DPPO 504 (snapshot {$id}) nemá shodné otisky.");
                 }
-                $decoded = json_decode((string) $row['snapshot_json'], true, 512, JSON_THROW_ON_ERROR);
+                $decoded = \MyInvoice\Service\Tax\Return\TaxReturnSnapshotJson::decode((string) $row['snapshot_json']);
                 $proof = NonprofitDppoStoredProof::verify($decoded, json_decode((string) $row['source_manifest'], true, 512, JSON_THROW_ON_ERROR), (string) $row['xml_content']);
                 $return->execute([(int) $row['supplier_id'], (int) $row['tax_return_id']]);
                 $taxReturn = $return->fetch(PDO::FETCH_ASSOC);
                 if (is_array($taxReturn) && (int) $taxReturn['final_snapshot_id'] === $id
-                    && NonprofitTaxRules::canonicalJson(json_decode((string) $taxReturn['computed'], true, 512, JSON_THROW_ON_ERROR)) !== NonprofitTaxRules::canonicalJson($decoded)) {
+                    && NonprofitTaxRules::canonicalJson(\MyInvoice\Service\Tax\Return\TaxReturnSnapshotJson::decode((string) $taxReturn['computed'])) !== NonprofitTaxRules::canonicalJson($decoded)) {
                     throw new \LogicException("Finální přiznání archivu DPPO 504 (snapshot {$id}) nese jiný výpočet než přepsaný snapshot.");
                 }
                 $copies->execute([(int) $row['supplier_id'], (int) $proof['period']['fiscal_year'], (string) $row['xml_sha256']]);
@@ -147,7 +147,7 @@ final class NonprofitDppoArchiveCloneAdapter
                 throw new \LogicException('Chráněný archiv DPPO 504 v kopii chybí.');
             }
             $oldXml = (string) $row['xml_content'];
-            $snapshot = json_decode((string) $row['snapshot_json'], true, 512, JSON_THROW_ON_ERROR);
+            $snapshot = \MyInvoice\Service\Tax\Return\TaxReturnSnapshotJson::decode((string) $row['snapshot_json']);
             $manifest = json_decode((string) $row['source_manifest'], true, 512, JSON_THROW_ON_ERROR);
             $record = $snapshot['podklady']['nonprofit_calculation'];
             $data = $record['data'];
@@ -196,7 +196,7 @@ final class NonprofitDppoArchiveCloneAdapter
                 throw new \LogicException("Přepsané XML archivu DPPO 504 (snapshot {$snapshotId}) se liší i mimo identitu poplatníka.");
             }
 
-            $snapshotJson = self::encode($newSnapshot);
+            $snapshotJson = \MyInvoice\Service\Tax\Return\TaxReturnSnapshotJson::encode($newSnapshot);
             $manifestJson = self::encode($newManifest);
             $pdo->prepare('UPDATE income_tax_return_snapshots SET snapshot_json = ?, source_manifest = ?, source_sha256 = ?, xml_content = ?, xml_sha256 = ?, business_errors = ?
                             WHERE supplier_id = ? AND id = ?')
@@ -247,6 +247,9 @@ final class NonprofitDppoArchiveCloneAdapter
         }
 
         $inputs = $this->text($record['inputs']);
+        if (isset($inputs['statement_pdf'])) {
+            $inputs['statement_pdf'] = \MyInvoice\Service\Tax\Return\DppoStatementPdf::inspect(PlaceholderFiles::pdf());
+        }
         $rows = array_column($assessment['result']['rows'], null, 'id');
         $adjustments = [];
         foreach ($nonprofit['adjustments'] ?? [] as $adjustment) {
@@ -258,7 +261,8 @@ final class NonprofitDppoArchiveCloneAdapter
         if ($receipt !== null && array_key_exists('j6_receipt', $nonprofit)) {
             $context['j6_receipt'] = $receipt;
         }
-        $context['bridge'] = (new NonprofitDppoClassificationBridge())->build($assessment['result'], $inputs['nonprofit']['documented_lines'] ?? []);
+        $context['bridge'] = (new NonprofitDppoClassificationBridge())->build($assessment['result'], $inputs['nonprofit']['documented_lines'] ?? [],
+            NonprofitDppoClassificationBridge::negativeLines($nonprofit['bridge'] ?? []));
         $context['adjustments'] = $adjustments;
         if (array_key_exists('saving_due', $nonprofit)) {
             $context['saving_due'] = $this->text($nonprofit['saving_due']);
@@ -400,7 +404,10 @@ final class NonprofitDppoArchiveCloneAdapter
             return (string) $statement->fetchColumn();
         }
         $builder = $this->builder ?? throw new \LogicException('Sestavení XML archivu DPPO 504 není připravené.');
-        $xml = $builder->build($record, $computed, self::xmlMeta($oldXml))['xml'];
+        $attachment = isset($record['inputs']['statement_pdf'])
+            ? \MyInvoice\Service\Tax\Return\DppoStatementPdf::attachment((int) $record['data']['period']['fiscal_year'], PlaceholderFiles::pdf(), $record['inputs']['statement_pdf'])
+            : null;
+        $xml = $builder->build($record, $computed, self::xmlMeta($oldXml), $attachment)['xml'];
         $this->rebuiltXml[$key] = ['filing_proof_hash' => $record['filing_proof_hash'], 'snapshot_id' => $snapshotId];
 
         return $xml;
@@ -419,8 +426,14 @@ final class NonprofitDppoArchiveCloneAdapter
             return;
         }
         $inputs = $row['inputs'] === null ? null : json_decode((string) $row['inputs'], true, 512, JSON_THROW_ON_ERROR);
-        $pdo->prepare('UPDATE income_tax_returns SET computed = ?, inputs = ? WHERE supplier_id = ? AND id = ?')
-            ->execute([$snapshotJson, is_array($inputs) ? self::encode($this->text($inputs)) : $row['inputs'], $supplierId, $returnId]);
+        $inputs = is_array($inputs) ? $this->text($inputs) : null;
+        $pdf = null;
+        if (isset($inputs['statement_pdf'])) {
+            $pdf = PlaceholderFiles::pdf();
+            $inputs['statement_pdf'] = \MyInvoice\Service\Tax\Return\DppoStatementPdf::inspect($pdf);
+        }
+        $pdo->prepare('UPDATE income_tax_returns SET computed = ?, inputs = ?, statement_pdf = ? WHERE supplier_id = ? AND id = ?')
+            ->execute([$snapshotJson, $inputs === null ? $row['inputs'] : self::encode($inputs), $pdf, $supplierId, $returnId]);
     }
 
     private function rewriteSubmissions(int $supplierId, int $year, string $oldSha, string $oldXml, string $xml): void
@@ -476,8 +489,8 @@ final class NonprofitDppoArchiveCloneAdapter
         $xpath = new \DOMXPath($dom);
         $meta = [];
         $root = $xpath->query('/Pisemnost')?->item(0);
-        $form = $xpath->query('/Pisemnost/DPPDP9')?->item(0);
-        $header = $xpath->query('/Pisemnost/DPPDP9/VetaD')?->item(0);
+        $form = DppoEpoForm::element($dom);
+        $header = $form === null ? null : $xpath->query('./VetaD', $form)?->item(0);
         if (!$root instanceof \DOMElement || !$form instanceof \DOMElement || !$header instanceof \DOMElement) {
             throw new \LogicException('Archiv DPPO 504 nemá úplnou hlavičku XML.');
         }
@@ -487,6 +500,7 @@ final class NonprofitDppoArchiveCloneAdapter
         if ($form->hasAttribute('verzePis')) {
             $meta['verze_pis'] = $form->getAttribute('verzePis');
         }
+        $meta['epo_form_code'] = strtolower($form->tagName);
         foreach (['typ_dapdpp', 'dapdpp_forma', 'kc_dppiv1', 'kc_dppiv2', 'kc_dppiv3'] as $attribute) {
             if ($header->hasAttribute($attribute)) {
                 $meta[$attribute] = $header->getAttribute($attribute);
@@ -512,11 +526,11 @@ final class NonprofitDppoArchiveCloneAdapter
     private static function xmlProjection(string $xml): array
     {
         $dom = self::dom($xml);
-        $form = (new \DOMXPath($dom))->query('/Pisemnost/DPPDP9')?->item(0);
-        if (!$form instanceof \DOMElement) {
-            throw new \LogicException('Archiv DPPO 504 nemá větu DPPDP9.');
+        $form = DppoEpoForm::element($dom);
+        if ($form === null) {
+            throw new \LogicException('Archiv DPPO 504 neobsahuje větu přiznání.');
         }
-        $out = [];
+        $out = [['name' => $form->tagName, 'attributes' => []]];
         $walk = static function (\DOMElement $element) use (&$walk, &$out): void {
             foreach ($element->childNodes as $child) {
                 if (!$child instanceof \DOMElement) {
@@ -541,15 +555,8 @@ final class NonprofitDppoArchiveCloneAdapter
 
     private static function dom(string $xml): \DOMDocument
     {
-        $previous = libxml_use_internal_errors(true);
-        try {
-            $dom = new \DOMDocument();
-            $loaded = $dom->loadXML($xml, LIBXML_NONET);
-        } finally {
-            libxml_clear_errors();
-            libxml_use_internal_errors($previous);
-        }
-        if (!$loaded) {
+        $dom = \MyInvoice\Service\Xml\SafeXmlLoader::tryLoad($xml);
+        if ($dom === null) {
             throw new \LogicException('Archiv DPPO 504 nemá čitelné XML.');
         }
 

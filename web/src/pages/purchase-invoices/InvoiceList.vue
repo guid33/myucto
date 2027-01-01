@@ -1,6 +1,19 @@
 <script setup lang="ts">
+import AiAssistantContextButton from '@/components/ai/AiAssistantContextButton.vue'
+import DocumentCloneMenu from '@/components/documents/DocumentCloneMenu.vue'
+import { useDocumentListFilters, type FetchDocumentListInsights } from '@/composables/useDocumentListFilters'
+import DocumentListFilterPanel from '@/components/document-list/DocumentListFilterPanel.vue'
+import DocumentListFilterActions from '@/components/document-list/DocumentListFilterActions.vue'
+import DocumentListFilterFooter from '@/components/document-list/DocumentListFilterFooter.vue'
+import DocumentListColumnFilter from '@/components/document-list/DocumentListColumnFilter.vue'
+import DocumentListCellFilter from '@/components/document-list/DocumentListCellFilter.vue'
+import DocumentWorkView from '@/components/documents/DocumentWorkView.vue'
+import DocumentListViewMenu from '@/components/documents/DocumentListViewMenu.vue'
+import { documentWorkQuery, withoutDocumentWorkQuery } from '@/composables/documentAppearancePreferences'
+import type { DocumentWorkRow } from '@/components/documents/documentWorkRows'
+import { vatBreakdownText } from '@/utils/vatBreakdownText'
 import { useWindowRefresh } from '@/composables/useWindowRefresh'
-import { ref, computed, onMounted, watch } from 'vue'
+import { defineAsyncComponent, ref, computed, onMounted, watch, nextTick } from 'vue'
 import ListLoadingSpinner from '@/components/ui/ListLoadingSpinner.vue'
 import { useFillViewportHeight } from '@/composables/useFillViewportHeight'
 import { useAdaptiveTableRows } from '@/composables/useAdaptiveTableRows'
@@ -17,7 +30,8 @@ import {
   type PurchaseDocumentKind,
   type ImportBatch,
 } from '@/api/purchaseInvoices'
-import { formatMoney, formatMoneyWhole, formatDate, formatMonth, formatNumber, taxDateClass } from '@/composables/useFormat'
+import { formatMoney, formatMoneyWhole, formatUnitPrice, formatDate, formatMonth, formatNumber, taxDateClass } from '@/composables/useFormat'
+import PurchasePaymentRegistryBadge from '@/components/clients/PurchasePaymentRegistryBadge.vue'
 import { useRowLink } from '@/composables/useRowLink'
 import { useListNavigationSource } from '@/composables/useListNavigation'
 import { useToast } from '@/composables/useToast'
@@ -28,24 +42,35 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import FilterBar, { type FilterChip } from '@/components/ui/FilterBar.vue'
 import BulkActionBar from '@/components/ui/BulkActionBar.vue'
+import BulkSelectionTotals from '@/components/ui/BulkSelectionTotals.vue'
+import SearchInput from '@/components/ui/SearchInput.vue'
+import { selectionTotals, useSelectedRowSnapshots } from '@/utils/selectionTotals'
+import { useBookDownloadActions } from '@/composables/useBookDownloadActions'
+import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
+import BulkActionsDialog from '@/components/bulk/BulkActionsDialog.vue'
+import { useListBulkActions } from '@/components/bulk/useListBulkActions'
+import { purchaseListFilterParams } from '@/api/listQueries'
+import { canUseCashIntake } from '@/composables/useCashIntake'
 import ExtractionReviewModal from '@/components/purchase/ExtractionReviewModal.vue'
 import { markRowsTouched, consumeFlashedRows } from '@/composables/useRowFlash'
 import { useListKeyboard } from '@/composables/useListKeyboard'
+import { usePaneDom } from '@/composables/usePaneDom'
 import { clientsApi, type Client } from '@/api/clients'
 import { projectsApi, type Project } from '@/api/projects'
 import SavedFiltersMenu from '@/components/ui/SavedFiltersMenu.vue'
 import type { SavedFilter } from '@/api/preferences'
-import ColumnPicker from '@/components/ui/ColumnPicker.vue'
-import TableColorsMenu from '@/components/ui/TableColorsMenu.vue'
 import { useTableColors } from '@/composables/useTableColors'
 import { useColumnDrag } from '@/composables/useColumnDrag'
 import ColumnDragHandle from '@/components/ui/ColumnDragHandle.vue'
 import SortableTh from '@/components/ui/SortableTh.vue'
-import DensityToggle from '@/components/ui/DensityToggle.vue'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
+import { useDocumentWorkColumns } from '@/composables/useDocumentWorkColumns'
 import { useDimensions } from '@/composables/useDimensions'
+import DimensionReportFilters from '@/components/dimensions/DimensionReportFilters.vue'
+import { dimensionFilterChip, dimensionValueIdsParam, parseDimensionValueIds } from '@/utils/dimensionFilter'
 import { needsReview } from '@/utils/purchaseReview'
 import ApprovalStatusBadge from '@/components/purchase/ApprovalStatusBadge.vue'
+import { usePurchaseApprovalCount } from '@/composables/usePurchaseApprovalCount'
 import { approvalErrorMessage } from '@/api/purchaseApprovals'
 import { useScrollLoadMore } from '@/composables/useScrollLoadMore'
 import { ensurePrefsLoaded } from '@/composables/useUserPrefs'
@@ -58,10 +83,19 @@ import { useSupplierStore } from '@/stores/supplier'
 import { accountingApi, postingErrorI18nKey } from '@/api/accounting'
 import WorkspaceDragHandle from '@/components/workspace/WorkspaceDragHandle.vue'
 import { isInvoiceDateOverdue } from '@/utils/invoiceOverdue'
+import { mergeMonthGroups } from '@/utils/monthGroups'
 import DateInput from '@/components/ui/DateInput.vue'
 
 const { t, locale } = useI18n()
+const CashIntakeModal = defineAsyncComponent(() => import('@/components/purchase/CashIntakeModal.vue'))
 const auth = useAuthStore()
+const companyFilterOpen = ref(false)
+const documentFilters = useDocumentListFilters('purchase')
+const filterColumn: Record<string, string> = { vendor: 'partner', vendor_ic: 'partner_ic', vendor_dic: 'partner_dic', issue_date: 'issued', tax_date: 'tax',
+  received_at: 'received', due_date: 'due', payment_vs: 'variable_symbol', balance: 'payable', paid_amount: 'paid', remaining_amount: 'remaining', paid_at: 'paid_on',
+  booked_at: 'posted_on', payment_ordered_at: 'payment_ordered', debit_accounts: 'debit_account', credit_accounts: 'credit_account', dimensions: 'dimension' }
+const fetchDocumentInsights: FetchDocumentListInsights = options => purchaseInvoicesApi.listGrouped({ ...listParams(), page: 1, per_page: 5, ...options }).then(result => result.insights)
+const documentInsightContext = computed(() => JSON.stringify(listParams()))
 const supplierStore = useSupplierStore()
 const dimensions = useDimensions()
 // Hromadné účtování a filtr zaúčtování jsou dostupné jen v podvojném účetnictví.
@@ -105,10 +139,17 @@ const unmatchedOnly = ref(false)
 const paidShortfallOnly = ref(false)
 const needsReviewOnly = ref(false)
 // Schvalování manažerem střediska (F6): '' = vše.
-const approvalFilter = ref<'' | 'pending' | 'approved' | 'rejected'>('')
+const approvalCount = usePurchaseApprovalCount(true)
+const approvalFilter = ref<'' | 'pending' | 'approved' | 'rejected' | 'blocked' | 'returned'>('')
+const specificApprovalFilter = computed(() => {
+  if (!approvalCount.managedEnabled.value) return approvalFilter.value
+  return approvalFilter.value === 'pending' ? 'awaiting' : approvalFilter.value === 'rejected' ? 'declined' : approvalFilter.value
+})
 const paymentOrderedFilter = ref<'' | '1' | '0'>('')
 // Zaúčtováno/nezaúčtováno (0.9) — jen podvojné účetnictví. '' = vše, '1' = zaúčtováno, '0' = nezaúčtováno.
 const bookedFilter = ref<'' | '1' | '0'>('')
+const structuredSourceFilter = ref<'' | '1' | '0'>('')
+const visualDocumentFilter = ref<'' | '1' | '0'>('')
 const currencyFilter = ref('')
 const vendorFilter = ref<number | ''>('')
 const vendors = ref<Client[]>([])
@@ -119,6 +160,9 @@ const projects = ref<Project[]>([])
 // Filtr na dávku hromadného AI importu (#232) — proklik z obrazovky importu.
 const importBatchFilter = ref('')
 const importBatches = ref<ImportBatch[]>([])
+// Hodnoty dimenzí (stejný výběr jako v účetním deníku); jen u firmy se zapnutými dimenzemi.
+const dimensionValueIds = ref<number[]>([])
+const dimensionDescendants = ref(true)
 
 // Počet aktivních filtrů pro odznáček na mobilním tlačítku „Filtry" (rok i hledání se nepočítají)
 const activeFilterCount = computed(() => {
@@ -138,7 +182,10 @@ const activeFilterCount = computed(() => {
   if (approvalFilter.value) n++
   if (paymentOrderedFilter.value) n++
   if (bookedFilter.value) n++
+  if (structuredSourceFilter.value) n++
+  if (visualDocumentFilter.value) n++
   if (importBatchFilter.value) n++
+  if (dimensionValueIds.value.length) n++
   return n
 })
 
@@ -150,6 +197,8 @@ const activeFilterCount = computed(() => {
  */
 const filterChips = computed<FilterChip[]>(() => {
   const chips: FilterChip[] = []
+  // Hledaný text je štítek jako ostatní filtry, aby ho zrušil jeho křížek i „Zrušit vše“.
+  if (search.value.trim()) chips.push({ key: 'search', label: t('common.search_label'), value: search.value.trim() })
   if (statusFilter.value) chips.push({ key: 'status', value: t(`purchase_invoice.status.${statusFilter.value}`) })
   if (kindFilter.value) chips.push({ key: 'kind', value: t(`purchase_invoice.document_kind.${kindFilter.value}`) })
   if (vendorFilter.value !== '') {
@@ -177,19 +226,25 @@ const filterChips = computed<FilterChip[]>(() => {
   if (unmatchedOnly.value) chips.push({ key: 'unmatched', value: t('purchase_invoice.filters.unmatched') })
   if (paidShortfallOnly.value) chips.push({ key: 'paidShortfall', value: t('purchase_invoice.filters.paid_shortfall') })
   if (needsReviewOnly.value) chips.push({ key: 'needsReview', value: t('purchase_invoice.filters.needs_review') })
-  if (approvalFilter.value) chips.push({ key: 'approval', value: t(`purchase_approval.filter.${approvalFilter.value}`) })
+  if (approvalFilter.value) chips.push({ key: 'approval', value: t(approvalFilter.value === 'blocked' || approvalFilter.value === 'returned' ? 'purchase_approval.status.' + approvalFilter.value : 'purchase_approval.filter.' + approvalFilter.value) })
   if (paymentOrderedFilter.value) {
     chips.push({ key: 'paymentOrdered', value: t(paymentOrderedFilter.value === '1' ? 'purchase_invoice.filters.payment_ordered_yes' : 'purchase_invoice.filters.payment_ordered_no') })
   }
   if (bookedFilter.value) {
     chips.push({ key: 'booked', value: t(bookedFilter.value === '1' ? 'common.booked_badge' : 'common.unbooked_badge') })
   }
+  if (visualDocumentFilter.value) chips.push({ key: 'has_visual_document', value: `${t('purchase_invoice.filters.has_visual_document')}: ${t('purchase_invoice.filters.document_' + (visualDocumentFilter.value === '1' ? 'present' : 'missing'))}` })
+  if (structuredSourceFilter.value) chips.push({ key: 'has_structured_source', value: `${t('purchase_invoice.filters.has_structured_source')}: ${t('purchase_invoice.filters.document_' + (structuredSourceFilter.value === '1' ? 'present' : 'missing'))}` })
   if (importBatchFilter.value) chips.push({ key: 'importBatch', value: t('purchase_invoice.filters.import_batch') })
+  if (dimensionValueIds.value.length) {
+    chips.push({ key: 'dimension', ...dimensionFilterChip(dimensions, dimensionValueIds.value, dimensionDescendants.value, t) })
+  }
   return chips
 })
 
 function clearFilter(key: string) {
   switch (key) {
+    case 'search': search.value = ''; break
     case 'status': statusFilter.value = ''; break
     case 'kind': kindFilter.value = ''; break
     case 'vendor': vendorFilter.value = ''; break
@@ -206,7 +261,10 @@ function clearFilter(key: string) {
     case 'approval': approvalFilter.value = ''; break
     case 'paymentOrdered': paymentOrderedFilter.value = ''; break
     case 'booked': bookedFilter.value = ''; break
+    case 'has_structured_source': structuredSourceFilter.value = ''; break
+    case 'has_visual_document': visualDocumentFilter.value = ''; break
     case 'importBatch': importBatchFilter.value = ''; break
+    case 'dimension': dimensionValueIds.value = []; dimensionDescendants.value = true; break
   }
 }
 
@@ -214,9 +272,10 @@ function clearAllFilters() {
   for (const chip of filterChips.value) clearFilter(chip.key)
 }
 
-// Chipy hledání nenesou, takže se ruší zvlášť — jinak by tlačítko v prázdném
-// stavu po hledání zdánlivě nic neudělalo.
+// Prázdný stav ruší i podmínky dokumentového filtru, které chipy nenesou.
 function clearFiltersAndSearch() {
+  documentFilters.setFromQuery('')
+  documentFilters.setDimension([], true)
   clearAllFilters()
   search.value = ''
 }
@@ -241,6 +300,12 @@ function amountBarWidth(inv: PurchaseInvoiceListItem, g: PurchaseMonthGroup): st
 
 // Hromadné akce
 const selectedIds = ref<number[]>([])
+// Součet výběru v liště hromadných akcí: dobropis má zápornou částku už v datech jako v součtu měsíce, storno se nesčítá.
+const selectedRows = useSelectedRowSnapshots(selectedIds, () => groups.value.flatMap(group => group.invoices))
+const selectedTotals = computed(() => selectionTotals(selectedRows.value, (inv: PurchaseInvoiceListItem) => (
+  inv.status === 'cancelled' ? null
+    : { currency: inv.currency, without_vat: Number(inv.total_without_vat), with_vat: Number(inv.total_with_vat) }
+)))
 const bulkBusy = ref(false)
 
 /**
@@ -250,6 +315,13 @@ const bulkBusy = ref(false)
 const flatRows = computed(() => groups.value.flatMap(g => g.invoices))
 
 // Kontrola AI vytěžených dokladů faktura po faktuře — vybrané řádky, jinak vše načtené s hlášením.
+const cashBatch = ref<{ ids: number[]; source: 'settle' | 'import' }>()
+watch(() => supplierStore.currentSupplierId, () => { cashBatch.value = undefined })
+function finishCashBatch() {
+  cashBatch.value = undefined
+  selectedIds.value = []
+  load()
+}
 const reviewIds = ref<number[] | null>(null)
 const reviewableIds = computed(() => {
   const flagged = flatRows.value.filter(r => needsReview(r))
@@ -268,6 +340,7 @@ const rowIndexById = computed(() => {
 })
 
 const { activeIndex } = useListKeyboard({
+  enabled: () => workTable.value,
   count: () => flatRows.value.length,
   open: (i) => { const inv = flatRows.value[i]; if (inv) openInvoice(inv) },
   toggle: (i) => { const inv = flatRows.value[i]; if (inv) toggleSelected(inv.id) },
@@ -311,6 +384,7 @@ const COLUMNS: ColumnDef[] = [
   { key: 'number', labelKey: 'purchase_invoice.fields.varsymbol', required: true },
   { key: 'vendor', labelKey: 'purchase_invoice.fields.vendor', required: true },
   { key: 'vendor_ic', labelKey: 'common.ic' },
+  { key: 'vendor_dic', labelKey: 'common.dic', defaultHidden: true },
   { key: 'vendor_number', labelKey: 'purchase_invoice.col_vendor_number' },
   { key: 'kind', labelKey: 'purchase_invoice.fields.document_kind' },
   { key: 'issue_date', labelKey: 'purchase_invoice.fields.issue_date', defaultHidden: true },
@@ -348,6 +422,9 @@ const COLUMNS: ColumnDef[] = [
   { key: 'locked', labelKey: 'lock.column' },
 ]
 const tbl = useTablePrefs('purchase_invoices', COLUMNS)
+const workColumns = useDocumentWorkColumns('purchase-invoices', tbl, ['number', 'vendor', 'tax_date', 'amount'], 'vendor')
+/** Údaj potřebuje tabulka nebo seznam vedle formuláře. */
+const showsColumn = (key: string) => tbl.isVisible(key) || workColumns.isVisible(key)
 const colors = useTableColors('purchase_invoices')
 const columnDrag = useColumnDrag(tbl)
 const COLUMN_PRESETS = [
@@ -364,10 +441,11 @@ function onListScroll(event: Event) {
     && !loading.value && !loadingMore.value && page.value < pages.value) void load(false)
 }
 function extraFieldValue(inv: PurchaseInvoiceListItem, key: string): string {
-  return mobileExtraFields(inv).find(field => field.key === key)?.value ?? '—'
+  return extraValues(inv)[key] ?? '—'
 }
-function mobileExtraFields(inv: PurchaseInvoiceListItem): Array<{ key: string; label: string; value: string }> {
-  const values: Record<string, string> = {
+function extraValues(inv: PurchaseInvoiceListItem): Record<string, string> {
+  return {
+    vendor_dic: inv.vendor_dic || '—',
     country: inv.country || '—',
     vat_classification: inv.vat_classification_codes?.join(', ') || '—',
     vat_return_lines: inv.vat_return_lines?.join(', ') || '—',
@@ -393,10 +471,13 @@ function mobileExtraFields(inv: PurchaseInvoiceListItem): Array<{ key: string; l
     credit_accounts: inv.credit_accounts?.join(', ') || '—',
     dimensions: inv.dimension_labels?.join(' · ') || '—',
   }
+}
+function mobileExtraFields(inv: PurchaseInvoiceListItem): Array<{ key: string; label: string; value: string }> {
+  const values = extraValues(inv)
   return tbl.orderedColumns.value.filter(c => c.defaultHidden && c.key !== 'vat_breakdown' && tbl.isVisible(c.key))
     .map(c => ({ key: c.key, label: t(c.labelKey), value: values[c.key] ?? '—' }))
 }
-watch(() => [tbl.isVisible('kh'), tbl.isVisible('vat_classification'), tbl.isVisible('vat_return_lines'), tbl.isVisible('document_tags'), tbl.isVisible('journal_notes'), tbl.isVisible('vat_breakdown'), tbl.isVisible('debit_accounts'), tbl.isVisible('credit_accounts'), tbl.isVisible('dimensions')], () => { if (groups.value.length) load() })
+watch(() => [showsColumn('kh'), showsColumn('vat_classification'), showsColumn('vat_return_lines'), showsColumn('document_tags'), showsColumn('journal_notes'), showsColumn('vat_breakdown'), showsColumn('debit_accounts'), showsColumn('credit_accounts'), showsColumn('dimensions')], () => { if (groups.value.length) load() })
 const groupByMonth = computed(() => tbl.flag('group_by_month', true))
 const listBoxes = ref<HTMLElement[]>([])
 const adaptiveRowsEnabled = computed(() => COLUMNS.some(c => c.available?.() !== false
@@ -482,22 +563,27 @@ onMounted(async () => {
   }
   // Dávky hromadného AI importu pro „dohledat import" dropdown (#232).
   purchaseInvoicesApi.listImportBatches().then(b => { importBatches.value = b }).catch(() => {})
-  if (Object.keys(route.query).length === 0 && await saved.applyDefaultIfAny()) return
+  // Číselník dimenzí pro popisek chipu filtru; při vypnutých dimenzích nic nenačte.
+  dimensions.load().catch(() => { /* chip ukáže #id */ })
+  if (Object.keys(withoutDocumentWorkQuery(route.query)).length === 0 && await saved.applyDefaultIfAny()) return
   loadFiltersFromQuery(route.query)
   load()
 })
 
 function loadFiltersFromQuery(q: typeof route.query) {
+  documentFilters.setFromQuery(q.advanced_filter)
   overdueOnly.value = q.overdue === '1' || q.overdue === 'true'
   unpaidOnly.value  = q.unpaid === '1' || q.unpaid === 'true'
   unpaidAsOf.value  = typeof q.unpaid_as_of === 'string' ? q.unpaid_as_of : ''
   unmatchedOnly.value = q.unmatched === '1' || q.unmatched === 'true'
   paidShortfallOnly.value = q.paid_shortfall === '1' || q.paid_shortfall === 'true'
   needsReviewOnly.value = q.needs_review === '1' || q.needs_review === 'true'
-  approvalFilter.value = q.approval_status === 'pending' || q.approval_status === 'approved' || q.approval_status === 'rejected'
+  approvalFilter.value = q.approval_status === 'pending' || q.approval_status === 'approved' || q.approval_status === 'rejected' || q.approval_status === 'blocked' || q.approval_status === 'returned'
     ? q.approval_status : ''
   paymentOrderedFilter.value = q.payment_ordered === '1' ? '1' : (q.payment_ordered === '0' ? '0' : '')
   bookedFilter.value = q.booked === '1' ? '1' : (q.booked === '0' ? '0' : '')
+  structuredSourceFilter.value = q.has_structured_source === '1' ? '1' : (q.has_structured_source === '0' ? '0' : '')
+  visualDocumentFilter.value = q.has_visual_document === '1' ? '1' : (q.has_visual_document === '0' ? '0' : '')
   statusFilter.value = typeof q.status === 'string' ? (q.status as PurchaseInvoiceStatus) : ''
   kindFilter.value   = typeof q.kind === 'string' ? (q.kind as PurchaseDocumentKind) : ''
   yearFilter.value   = typeof q.year === 'string' && q.year !== ''
@@ -515,11 +601,16 @@ function loadFiltersFromQuery(q: typeof route.query) {
   // Proklik z importu obvykle přijde bez roku — přepnout na „všechny roky", ať se
   // dávka neschová kvůli defaultu na aktuální rok.
   if (importBatchFilter.value && typeof q.year !== 'string') yearFilter.value = ''
+  // Nové pole se stejnými hodnotami by zbytečně spustilo watch a druhé načtení seznamu.
+  const dimensionIds = parseDimensionValueIds(q.dimension_value_id)
+  if (dimensionIds.join(',') !== dimensionValueIds.value.join(',')) dimensionValueIds.value = dimensionIds
+  dimensionDescendants.value = q.dimension_descendants !== '0'
   search.value       = typeof q.q === 'string' ? q.q : ''
 }
 
 function buildQuery(): Record<string, string> {
   const q: Record<string, string> = {}
+  if (documentFilters.serialized.value) q.advanced_filter = documentFilters.serialized.value
   if (statusFilter.value) q.status = statusFilter.value
   if (kindFilter.value) q.kind = kindFilter.value
   // Výchozí jsou všechny roky a do URL nepatří; starý odkaz year=all se čte dál.
@@ -539,7 +630,13 @@ function buildQuery(): Record<string, string> {
   if (approvalFilter.value) q.approval_status = approvalFilter.value
   if (paymentOrderedFilter.value) q.payment_ordered = paymentOrderedFilter.value
   if (bookedFilter.value) q.booked = bookedFilter.value
+  if (structuredSourceFilter.value) q.has_structured_source = structuredSourceFilter.value
+  if (visualDocumentFilter.value) q.has_visual_document = visualDocumentFilter.value
   if (importBatchFilter.value) q.import_batch = importBatchFilter.value
+  if (dimensionValueIds.value.length) {
+    q.dimension_value_id = dimensionValueIdsParam(dimensionValueIds.value) as string
+    if (!dimensionDescendants.value) q.dimension_descendants = '0'
+  }
   if (search.value) q.q = search.value
   return q
 }
@@ -547,20 +644,20 @@ function buildQuery(): Record<string, string> {
 let suppressUrlSync = false
 function syncFiltersToUrl() {
   if (suppressUrlSync) return
-  router.replace({ query: buildQuery() })
+  router.replace({ query: { ...buildQuery(), ...documentWorkQuery(route.query) } })
 }
 
 function applyQueryToPage(q: Record<string, string>) {
   suppressUrlSync = true
   loadFiltersFromQuery(q)
-  router.replace({ query: q })
+  router.replace({ query: { ...q, ...documentWorkQuery(route.query) } })
   setTimeout(() => { suppressUrlSync = false }, 0)
   load()
 }
 
 watch([statusFilter, kindFilter, yearFilter, monthFilter, dateFrom, dateTo,
-       overdueOnly, unpaidOnly, unpaidAsOf, unmatchedOnly, paidShortfallOnly, needsReviewOnly, approvalFilter, paymentOrderedFilter, bookedFilter,
-       currencyFilter, vendorFilter, projectFilter, importBatchFilter], () => {
+       overdueOnly, unpaidOnly, unpaidAsOf, unmatchedOnly, paidShortfallOnly, needsReviewOnly, specificApprovalFilter, paymentOrderedFilter, bookedFilter, structuredSourceFilter, visualDocumentFilter,
+       currencyFilter, vendorFilter, projectFilter, importBatchFilter, dimensionValueIds, dimensionDescendants, documentFilters.requestKey], () => {
   syncFiltersToUrl()
   load()
 })
@@ -590,10 +687,15 @@ watch(() => route.query, (newQ) => {
     approvalFilter.value = ''
     paymentOrderedFilter.value = ''
     bookedFilter.value = ''
+    structuredSourceFilter.value = ''
+    visualDocumentFilter.value = ''
     currencyFilter.value = ''
     vendorFilter.value = ''
     projectFilter.value = ''
     importBatchFilter.value = ''
+    if (dimensionValueIds.value.length) dimensionValueIds.value = []
+    dimensionDescendants.value = true
+    documentFilters.setFromQuery('')
     search.value = ''
     // Uvolnit po flush (watch effects)
     setTimeout(() => { suppressUrlSync = false }, 0)
@@ -601,29 +703,7 @@ watch(() => route.query, (newQ) => {
 })
 
 function mergeGroups(existing: PurchaseMonthGroup[], incoming: PurchaseMonthGroup[]): PurchaseMonthGroup[] {
-  const byMonth = new Map<string, PurchaseMonthGroup>()
-  for (const g of existing) byMonth.set(g.month, { ...g, invoices: [...g.invoices], totals_per_currency: [...g.totals_per_currency] })
-  for (const g of incoming) {
-    const cur = byMonth.get(g.month)
-    if (!cur) {
-      byMonth.set(g.month, { ...g, invoices: [...g.invoices], totals_per_currency: [...g.totals_per_currency] })
-      continue
-    }
-    const seenIds = new Set(cur.invoices.map(i => i.id))
-    for (const inv of g.invoices) if (!seenIds.has(inv.id)) cur.invoices.push(inv)
-    cur.count = cur.invoices.length
-    for (const t of g.totals_per_currency) {
-      const found = cur.totals_per_currency.find(x => x.currency === t.currency)
-      if (found) {
-        found.without_vat = (found.without_vat ?? 0) + (t.without_vat ?? 0)
-        found.vat = (found.vat ?? 0) + (t.vat ?? 0)
-        found.with_vat = (found.with_vat ?? 0) + (t.with_vat ?? 0)
-      } else {
-        cur.totals_per_currency.push({ ...t })
-      }
-    }
-  }
-  return Array.from(byMonth.values())
+  return mergeMonthGroups(existing, incoming)
 }
 
 /**
@@ -683,6 +763,7 @@ async function fetchPage(reset: boolean) {
       loading.value = false
       loadingMore.value = false
       flashedIds.value = consumeFlashedRows('purchase_invoice')
+      if (!error.value) revealReturnRow()
     }
   }
 }
@@ -707,8 +788,17 @@ async function refreshLoadedPages() {
 // při listování za hranici načtených řádků (useListNavigation).
 type PurchaseListParams = NonNullable<Parameters<typeof purchaseInvoicesApi.listGrouped>[0]>
 let loadedParams: PurchaseListParams = {}
+const purchaseBookUrl = (format: 'pdf' | 'xlsx') => purchaseInvoicesApi.bookUrl(listParams(), format)
+const purchaseBook = useBookDownloadActions({
+  labelKey: 'invoice.book_received',
+  urlFor: purchaseBookUrl,
+  fallbackFilename: 'kniha-prijatych-faktur',
+  show: () => auth.canRead('purchase_invoices'),
+  keyPrefix: 'purchase-book',
+})
 function listParams(): PurchaseListParams {
   return {
+    ...documentFilters.queryParams(),
     status:        statusFilter.value || undefined,
     document_kind: kindFilter.value   || undefined,
     year:          yearFilter.value   || undefined,
@@ -724,32 +814,69 @@ function listParams(): PurchaseListParams {
     unmatched:     unmatchedOnly.value || undefined,
     paid_shortfall: paidShortfallOnly.value || undefined,
     needs_review:  needsReviewOnly.value || undefined,
-    approval_status: approvalFilter.value || undefined,
+    approval_status: specificApprovalFilter.value || undefined,
     payment_ordered: paymentOrderedFilter.value || undefined,
     booked:        bookedFilter.value  || undefined,
+    has_structured_source: structuredSourceFilter.value || undefined,
+    has_visual_document: visualDocumentFilter.value || undefined,
     import_batch_id: importBatchFilter.value || undefined,
+    dimension_value_id: dimensionValueIdsParam(dimensionValueIds.value),
+    dimension_descendants: dimensionValueIds.value.length ? dimensionDescendants.value : undefined,
     q:             search.value       || undefined,
     per_page: 50,
     sort_key: tbl.sort.value?.key,
     sort_dir: tbl.sort.value?.dir,
     group_by_month: groupByMonth.value,
-    include_kh: tbl.isVisible('kh'),
-    include_vat_classification: tbl.isVisible('vat_classification') || tbl.isVisible('vat_return_lines'),
-    include_journal_notes: auth.canRead('accounting') && tbl.isVisible('journal_notes'),
-    include_document_tags: auth.canRead('documents') && tbl.isVisible('document_tags'),
-    include_vat_breakdown: tbl.isVisible('vat_breakdown'),
-    include_posting_accounts: tbl.isVisible('debit_accounts') || tbl.isVisible('credit_accounts'),
-    include_dimensions: tbl.isVisible('dimensions'),
+    include_kh: showsColumn('kh'),
+    include_vat_classification: showsColumn('vat_classification') || showsColumn('vat_return_lines'),
+    include_journal_notes: auth.canRead('accounting') && showsColumn('journal_notes'),
+    include_document_tags: auth.canRead('documents') && showsColumn('document_tags'),
+    include_vat_breakdown: showsColumn('vat_breakdown'),
+    include_posting_accounts: showsColumn('debit_accounts') || showsColumn('credit_accounts'),
+    include_dimensions: showsColumn('dimensions'),
     // Koncept bez povinné dimenze patří do kontroly vytěžení stejně jako doklad s hlášením.
     include_review: dimensions.enabled.value,
   }
 }
+const bulk = useListBulkActions({
+  target: 'purchase_invoice',
+  selectedIds,
+  listQuery: () => purchaseListFilterParams(listParams()),
+  total,
+})
+const headerActions = computed<ActionItem[]>(() => [bulk.menuItem.value, ...purchaseBook.actions()])
 const listNav = useListNavigationSource('purchase-invoices', () => ({
   ids: flatRows.value.map(inv => inv.id),
   page: page.value,
   pages: pages.value,
   params: loadedParams as Record<string, unknown>,
-}), () => route.fullPath, () => supplierStore.currentSupplierId)
+}), () => route.fullPath, () => supplierStore.currentSupplierId,
+  { detailRoutes: ['purchase-invoice-detail', 'purchase-invoice-edit'] })
+
+// Návrat z detailu (Zpět na seznam): dočte stránky, které měl uživatel načtené, až
+// k dokladu, na kterém skončil, označí ho a posune do zorného pole. Doklad, který mezitím
+// z filtru vypadl (koncept po přijetí), nahradí řádek na stejné pozici.
+const RETURN_PAGE_LIMIT = 10
+const paneDom = usePaneDom()
+let returnTarget = listNav.takeReturnTarget()
+function revealReturnRow() {
+  const target = returnTarget
+  if (target === null) return
+  let index = rowIndexById.value.get(target.id)
+  if (index === undefined) {
+    const wanted = Math.min(Math.max(target.pages, Math.ceil((target.index + 1) / 50)), RETURN_PAGE_LIMIT)
+    if (page.value < pages.value && page.value < wanted) { void load(false); return }
+    if (!flatRows.value.length) { returnTarget = null; return }
+    index = Math.min(target.index, flatRows.value.length - 1)
+  } else if (page.value < pages.value && page.value < Math.min(target.pages, RETURN_PAGE_LIMIT)) {
+    // Doklad je načtený, ale uživatel měl dočtených víc stránek: vrátit je také.
+    void load(false)
+    return
+  }
+  returnTarget = null
+  activeIndex.value = index
+  void nextTick(() => paneDom.querySelector('[data-row-active="true"]')?.scrollIntoView({ block: 'center' }))
+}
 
 const navigateRow = useRowLink()
 function openInvoice(inv: PurchaseInvoiceListItem, e?: MouseEvent) {
@@ -1056,6 +1183,40 @@ async function bulkSetKind() {
 }
 useWindowRefresh(refreshLoadedPages,
   () => !loading.value && !loadingMore.value && !bulkBusy.value && selectedIds.value.length === 0)
+
+// Telefon: patička rozbalených filtrů. Stav rozbalení drží FilterBar, proto se zavírá
+// jeho vlastním přepínačem; „Zobrazit" pak posune stránku na začátek seznamu.
+function closeFilterPanel(event: MouseEvent, reveal = false) {
+  const bar = (event.currentTarget as HTMLElement | null)?.closest<HTMLElement>('[data-print-hide]')
+  bar?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')?.click()
+  if (reveal) bar?.scrollIntoView?.({ block: 'start' })
+}
+const workTable = ref(true)
+const workView = ref<InstanceType<typeof DocumentWorkView>>()
+function workCell(inv: PurchaseInvoiceListItem, key: string): string {
+  switch (key) {
+    case 'number': return inv.varsymbol || `#${inv.id}`
+    case 'vendor': return inv.vendor_company_name
+    case 'vendor_ic': return inv.vendor_ic || ''
+    case 'vendor_number': return inv.vendor_invoice_number || ''
+    case 'kind': return t(`purchase_invoice.document_kind.${inv.document_kind}`)
+    case 'issue_date': return formatDate(inv.issue_date)
+    case 'tax_date': return formatDate(inv.tax_date || inv.issue_date)
+    case 'due_date': return formatDate(inv.due_date)
+    case 'amount': return formatMoney(inv.total_with_vat, inv.currency)
+    case 'status': return t(`purchase_invoice.status.${inv.status}`)
+    case 'paid_amount': return showsPayment(inv) ? formatMoney(inv.paid_amount ?? 0, inv.currency) : ''
+    case 'remaining_amount': return showsPayment(inv) ? formatMoney(inv.remaining_amount ?? 0, inv.currency) : ''
+    case 'vat_breakdown': return vatBreakdownText(inv.vat_breakdown, inv.currency)
+    case 'locked': return inv.locked?.is_locked ? t('lock.badge') : ''
+    default: return extraFieldValue(inv, key)
+  }
+}
+const workRows = computed<DocumentWorkRow[]>(() => flatRows.value.map(inv => ({
+  id: inv.id,
+  cell: key => workCell(inv, key),
+  to: { name: auth.canWrite('purchase_invoices') && inv.status === 'draft' && !inv.locked?.is_locked ? 'purchase-invoice-edit' : 'purchase-invoice-detail', params: { id: inv.id } },
+})))
 </script>
 
 <template>
@@ -1065,15 +1226,15 @@ useWindowRefresh(refreshLoadedPages,
       <div>
         <h1 class="text-2xl font-semibold">{{ t('purchase_invoice.title') }}</h1>
         <p class="text-sm text-neutral-500 mt-0.5">
-          {{ t('purchase_invoice.subtitle') }}
+          <span class="max-md:hidden">{{ t('purchase_invoice.subtitle') }}</span>
           <template v-if="!loading && total > 0">
-            <span class="ml-2 whitespace-nowrap">· {{ t('purchase_invoice.summary_count', { count: total }) }}</span>
+            <span class="md:ml-2 whitespace-nowrap"><span class="max-md:hidden">· </span>{{ t('purchase_invoice.summary_count', { count: total }) }}</span>
             <span v-if="loadedCount < total" class="ml-2 whitespace-nowrap">· {{ t('common.loaded_count', { loaded: loadedCount, total }) }}</span>
           </template>
         </p>
       </div>
 
-      <div class="flex items-center gap-2 flex-wrap">
+      <div class="flex items-center gap-2 flex-wrap max-md:w-full">
         <template v-if="vendorFilter !== '' && !auth.isClientRole && auth.canRead('clients')">
           <RouterLink :to="{ name: 'client-detail', params: { id: vendorFilter } }" :class="btnOutline('neutral')" data-test="filter-vendor-detail">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye" /></svg>
@@ -1084,15 +1245,29 @@ useWindowRefresh(refreshLoadedPages,
             {{ t('purchase_invoice.filters.vendor_edit') }}
           </RouterLink>
         </template>
+        <button v-if="importBatchFilter && flatRows.length && canUseCashIntake(auth)" type="button"
+          :class="btnOutline('primary')" :disabled="bulkBusy" @click="cashBatch = { ids: flatRows.map(r => r.id), source: 'import' }">
+          {{ t('cash_intake.review_batch', { n: flatRows.length }) }}
+        </button>
         <button v-if="reviewableIds.length && auth.canWrite('purchase_invoices')" type="button"
           :class="btnOutline('warning')" class="whitespace-nowrap" @click="reviewIds = reviewableIds">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
           {{ t('purchase_invoice.extraction_review.open_count', { count: reviewableIds.length }) }}
         </button>
+        <ActionBar v-if="bulk.canUse.value || auth.canRead('purchase_invoices')" :actions="headerActions" data-test="purchase-more-actions" />
         <RouterLink
-          v-if="auth.canWrite('purchase_invoices.create') || auth.isDemo"
+          v-if="workTable && auth.canWrite('purchase_invoices.extract')"
+          to="/purchase-invoices/ai-import"
+          :class="[btnOutline('primary'), 'max-md:flex-1 max-md:justify-center max-md:h-10']"
+          data-test="purchase-ai-import"
+        >
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+          {{ t('nav.ai_import') }}
+        </RouterLink>
+        <RouterLink
+          v-if="workTable && (auth.canWrite('purchase_invoices.create') || auth.isDemo)"
           to="/purchase-invoices/new"
-          :class="btnFilled('primary')"
+          :class="[btnFilled('primary'), 'max-md:order-first max-md:flex-1 max-md:justify-center max-md:h-10']"
         >
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.plus" /></svg>
           {{ t('purchase_invoice.new') }}
@@ -1102,7 +1277,15 @@ useWindowRefresh(refreshLoadedPages,
 
     <!-- Hromadné akce v plovoucí liště u spodní hrany — u výběru řádků, ne
          v hlavičce mimo zorné pole (viz BulkActionBar). -->
-    <BulkActionBar :count="selectedIds.length" @clear="selectedIds = []">
+    <BulkActionBar v-if="workTable" :count="selectedIds.length" @clear="selectedIds = []">
+        <template #summary><BulkSelectionTotals :totals="selectedTotals" /></template>
+        <AiAssistantContextButton v-if="selectedIds.length" :context="{ kind: 'purchase_invoice', ids: [...selectedIds], intent: 'explain_document' }"
+          :action-label="t('accounting.ai_assistant.context.batch')" :selection-count="selectedIds.length" />
+        <button v-if="selectedIds.length && canUseCashIntake(auth)" type="button" :class="btnOutline('primary')" :disabled="bulkBusy"
+          data-test="bulk-cash" @click="cashBatch = { ids: [...selectedIds], source: 'settle' }">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.coin" /></svg>
+          {{ t('cash_intake.bulk', { n: selectedIds.length }) }}
+        </button>
         <button v-if="(selectedIds.length > 0) && auth.canWrite('purchase_invoices.payment_orders') && !auth.isClientRole"
           @click="goToPaymentOrder"
           :class="btnOutline('primary')">
@@ -1165,6 +1348,11 @@ useWindowRefresh(refreshLoadedPages,
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
           {{ bulkBusy ? '…' : t('purchase_invoice.bulk.delete', { n: draftsSelected.length }) }}
         </button>
+        <button v-if="bulk.canUse.value" type="button" :class="btnOutline('warning')" class="whitespace-nowrap"
+          data-test="purchase-bulk-open" @click="bulk.open">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.table" /></svg>
+          {{ t('bulk_actions.menu') }}
+        </button>
     </BulkActionBar>
 
     <!-- Řádek pohledů. Bez jediného uloženého pohledu se nevykresluje vůbec —
@@ -1206,25 +1394,16 @@ useWindowRefresh(refreshLoadedPages,
 
     <!-- ═══ Filtry v boxu ═══ -->
     <FilterBar
-      :active-count="activeFilterCount"
+      :active-count="activeFilterCount + documentFilters.conditionCount.value + Number(Boolean(documentFilters.dimension.value?.ids.length))"
       collapsible
+      inline-mobile-actions
+      class="relative"
       :chips="filterChips"
       @clear="clearFilter"
       @clear-all="clearAllFilters"
     >
       <template #primary>
-        <div class="relative flex-1 min-w-56">
-          <svg class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-neutral-400"
-            fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M17 11a6 6 0 1 1-12 0 6 6 0 0 1 12 0z" />
-          </svg>
-          <input
-            v-model="search"
-            type="search"
-            :placeholder="t('purchase_invoice.filters.search_placeholder')"
-            class="w-full h-9 pl-9 pr-3 border border-neutral-300 rounded-md text-sm focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"
-          />
-        </div>
+        <SearchInput v-model="search" class="flex-1 min-w-56 max-md:min-w-0 max-md:basis-full" :placeholder="t('purchase_invoice.filters.search_placeholder')" />
       </template>
         <select v-model="statusFilter" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm">
           <option value="">{{ t('purchase_invoice.filters.all_statuses') }}</option>
@@ -1304,11 +1483,13 @@ useWindowRefresh(refreshLoadedPages,
           <input v-model="needsReviewOnly" type="checkbox" class="rounded border-neutral-300 text-warning-600" />
           {{ t('purchase_invoice.filters.needs_review') }}
         </label>
-        <select v-if="dimensions.enabled.value || approvalFilter" v-model="approvalFilter" data-test="approval-filter"
+        <select v-if="dimensions.enabled.value || approvalCount.workflowEnabled.value || approvalCount.managedEnabled.value || approvalFilter" v-model="approvalFilter" data-test="approval-filter"
           class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm"
           :title="t('purchase_approval.filter.label')">
           <option value="">{{ t('purchase_approval.filter.all') }}</option>
           <option value="pending">{{ t('purchase_approval.filter.pending') }}</option>
+          <option v-if="approvalCount.managedEnabled.value" value="blocked">{{ t('purchase_approval.status.blocked') }}</option>
+          <option v-if="approvalCount.managedEnabled.value" value="returned">{{ t('purchase_approval.status.returned') }}</option>
           <option value="approved">{{ t('purchase_approval.filter.approved') }}</option>
           <option value="rejected">{{ t('purchase_approval.filter.rejected') }}</option>
         </select>
@@ -1317,6 +1498,20 @@ useWindowRefresh(refreshLoadedPages,
           <option value="">{{ t('purchase_invoice.filters.payment_ordered_all') }}</option>
           <option value="1">{{ t('purchase_invoice.filters.payment_ordered_yes') }}</option>
           <option value="0">{{ t('purchase_invoice.filters.payment_ordered_no') }}</option>
+        </select>
+        <select v-model="visualDocumentFilter" data-test="has_visual_document-filter"
+          class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm"
+          :title="t('purchase_invoice.filters.has_visual_document_hint')">
+          <option value="">{{ t('purchase_invoice.filters.has_visual_document_all') }}</option>
+          <option value="1">{{ t('purchase_invoice.filters.has_visual_document_present') }}</option>
+          <option value="0">{{ t('purchase_invoice.filters.has_visual_document_missing') }}</option>
+        </select>
+        <select v-model="structuredSourceFilter" data-test="has_structured_source-filter"
+          class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm"
+          :title="t('purchase_invoice.filters.has_structured_source_hint')">
+          <option value="">{{ t('purchase_invoice.filters.has_structured_source_all') }}</option>
+          <option value="1">{{ t('purchase_invoice.filters.has_structured_source_present') }}</option>
+          <option value="0">{{ t('purchase_invoice.filters.has_structured_source_missing') }}</option>
         </select>
         <select v-if="isDoubleEntry" v-model="bookedFilter"
           class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm"
@@ -1336,19 +1531,40 @@ useWindowRefresh(refreshLoadedPages,
             {{ formatDate(b.created_at) }} · {{ t('purchase_invoice.filters.import_batch_count', { n: b.count }) }}
           </option>
         </select>
+        <!-- Hodnota dimenze: stejný výběr jako v účetním deníku, jen u firmy se zapnutými dimenzemi. -->
+        <div v-if="dimensions.enabled.value" class="basis-full flex flex-col gap-1" data-test="purchase-dimension-filter">
+          <DimensionReportFilters :value-ids="dimensionValueIds" :descendants="dimensionDescendants"
+            @update:value-ids="dimensionValueIds = $event" @update:descendants="dimensionDescendants = $event" />
+          <p class="text-xs text-neutral-500">{{ t('dimensions.document_filter_hint') }}</p>
+        </div>
+        <!-- Telefon: rozbalené filtry zaberou celou obrazovku, zavřít je jde dole bez scrollu nahoru. -->
+        <div data-test="phone-filter-footer" class="hidden max-md:flex max-md:sticky max-md:bottom-[calc(var(--app-footer-height,0px)+0.5rem)] max-md:z-10 basis-full gap-2 rounded-lg border border-neutral-200 bg-surface p-2 shadow-lg">
+          <button type="button" data-test="phone-filter-close" :class="btnOutline('neutral')" class="h-11 justify-center" @click="closeFilterPanel($event)">
+            {{ t('common.close') }}
+          </button>
+          <button type="button" data-test="phone-filter-show" :class="btnFilled('primary')" class="h-11 flex-1 justify-center whitespace-nowrap" @click="closeFilterPanel($event, true)">
+            {{ t('purchase_invoice.filters.show_results', { count: total }) }}
+          </button>
+        </div>
+        <DocumentListFilterActions :controller="documentFilters" v-model:company-open="companyFilterOpen" />
       <template #actions>
-        <SavedFiltersMenu :ctrl="saved" />
-        <button type="button" :class="btnOutline('neutral')" @click="toggleGrouping">
-          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
-          {{ groupByMonth ? t('invoice.view_continuous') : t('invoice.view_monthly') }}
-        </button>
-        <ColumnPicker :ctrl="tbl" :presets="COLUMN_PRESETS" reorderable />
-        <TableColorsMenu :ctrl="tbl" :colors="colors" />
-        <DensityToggle class="hidden md:block" :ctrl="tbl" />
+        <SavedFiltersMenu :ctrl="saved" compact-mobile />
+        <DocumentListViewMenu page="purchase-invoices" :current-mode="workView?.mode" :table-mode="workTable" :ctrl="tbl" :colors="colors" :work-columns="workColumns"
+          :presets="COLUMN_PRESETS" :group-by-month="groupByMonth" @change="workView?.changeMode($event)" @toggle-grouping="toggleGrouping" />
+      </template>
+      <template #below>
+        <DocumentListFilterPanel :controller="documentFilters" :fetch-insights="fetchDocumentInsights"
+          :show-actions="false" v-model:company-open="companyFilterOpen" />
       </template>
     </FilterBar>
 
     <!-- ═══ Loading / Error / Empty / Data ═══ -->
+    <DocumentWorkView ref="workView" page="purchase-invoices" :columns="workColumns" :colors="colors" :loading="loading" :get-rows="() => workRows"
+      :route-names="['purchase-invoice-new', 'purchase-invoice-edit', 'purchase-invoice-detail']"
+      :new-to="auth.canWrite('purchase_invoices.create') || auth.isDemo ? { name: 'purchase-invoice-new' } : undefined"
+      :next-page="page < pages ? () => load(false) : undefined" @saved="refreshLoadedPages().catch(() => undefined)"
+      @table-mode="workTable = $event" />
+    <div v-show="workTable" class="contents">
     <div v-if="loading" class="bg-surface border border-neutral-200 rounded-lg shadow-sm overflow-hidden">
       <TableSkeleton :rows="6" :cols="7" />
     </div>
@@ -1358,7 +1574,7 @@ useWindowRefresh(refreshLoadedPages,
     </div>
 
     <div v-else-if="!groups.length" class="bg-surface border border-neutral-200 rounded-lg shadow-sm">
-      <EmptyState v-if="search || statusFilter || kindFilter" variant="filtered"
+      <EmptyState v-if="search || activeFilterCount || documentFilters.serialized.value || documentFilters.dimension.value?.ids.length" variant="filtered"
         :title="t('purchase_invoice.empty_filtered')"
         :cta="t('common.empty_state.clear_filters')" @action="clearFiltersAndSearch" />
       <EmptyState v-else icon="inbox"
@@ -1409,7 +1625,9 @@ useWindowRefresh(refreshLoadedPages,
                     <th v-if="['kh', 'dimensions', 'vat_classification', 'vat_return_lines', 'document_tags'].includes(c.key)" scope="col" class="py-2 px-3 text-xs uppercase tracking-wide font-medium text-neutral-500 text-left" v-bind="columnDrag.headerAttrs(c.key)"><ColumnDragHandle /> {{ t(c.labelKey) }}</th>
                     <SortableTh v-else v-bind="columnDrag.headerAttrs(c.key)" reorderable :label="t(c.labelKey)" :sort-key="c.key" :sort="tbl.sort.value"
                       :align="['amount', 'exchange_rate', 'base', 'vat', 'balance', 'paid_amount', 'remaining_amount'].includes(c.key) ? 'right' : 'left'"
-                      @toggle="onSortToggle" />
+                      @toggle="onSortToggle">
+                      <template #trailing><DocumentListColumnFilter :controller="documentFilters" :field="filterColumn[c.key] ?? c.key" /></template>
+                    </SortableTh>
                   </template>
                   <th class="px-1 py-2 w-8">
                     <button v-if="tbl.sort.value" type="button" class="inline-flex h-6 w-6 items-center justify-center rounded text-neutral-500 hover:bg-neutral-200 hover:text-neutral-800"
@@ -1450,9 +1668,15 @@ useWindowRefresh(refreshLoadedPages,
                     </RouterLink>
                   </td>
                   <td v-else-if="c.key === 'vendor'" :data-custom-color="!!colors.color('vendor')" :style="colors.cellStyle('vendor')" class="px-3 py-2.5">
-                    <div class="font-medium text-neutral-900 truncate max-w-[15rem]" :title="inv.vendor_company_name">{{ inv.vendor_company_name }}</div>
+                    <DocumentListCellFilter :controller="documentFilters" field="partner" :value="inv.vendor_company_name">
+                      <div class="flex min-w-0 items-center gap-1.5">
+                        <PurchasePaymentRegistryBadge :check="inv.payment_registry_check" />
+                        <span class="truncate font-medium text-neutral-900 max-w-[15rem]" :title="inv.vendor_company_name">{{ inv.vendor_company_name }}</span>
+                      </div>
+                    </DocumentListCellFilter>
                   </td>
                   <td v-else-if="c.key === 'vendor_ic'" :data-custom-color="!!colors.color('vendor_ic')" :style="colors.cellStyle('vendor_ic')" class="px-3 py-2.5 font-mono text-xs text-neutral-600 whitespace-nowrap">{{ inv.vendor_ic || '—' }}</td>
+                  <td v-else-if="c.key === 'vendor_dic'" :data-custom-color="!!colors.color('vendor_dic')" :style="colors.cellStyle('vendor_dic')" class="px-3 py-2.5 font-mono text-xs text-neutral-600 whitespace-nowrap">{{ inv.vendor_dic || '—' }}</td>
                   <td v-else-if="c.key === 'vendor_number'" :data-custom-color="!!colors.color('vendor_number')" :style="colors.cellStyle('vendor_number')" class="px-3 py-2.5 font-mono text-xs text-neutral-600">
                     <div class="flex items-center gap-1.5">
                       <span
@@ -1500,7 +1724,7 @@ useWindowRefresh(refreshLoadedPages,
                       {{ t(`purchase_invoice.status.${inv.status}`) }}
                     </span>
                     <div v-if="inv.approval_status && inv.approval_status !== 'none'" class="mt-1">
-                      <ApprovalStatusBadge :status="inv.approval_status" small />
+                      <ApprovalStatusBadge :status="approvalCount.managedEnabled.value ? inv.approval_workflow_status ?? inv.approval_status : inv.approval_status" small />
                     </div>
                     <div v-if="inv.payment_ordered_at" class="mt-1">
                       <span class="text-[10px] px-1.5 py-0.5 rounded bg-teal-50 text-teal-600 border border-teal-500/30 inline-flex items-center gap-0.5"
@@ -1574,6 +1798,7 @@ useWindowRefresh(refreshLoadedPages,
                   </td>
                 </template>
                   <td class="px-1 py-2.5 w-8 text-center" @click.stop>
+                    <DocumentCloneMenu kind="purchase" :id="inv.id" />
                     <button type="button"
                       class="cursor-pointer inline-flex h-6 w-6 items-center justify-center rounded text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700"
                       :aria-expanded="expandedId === inv.id"
@@ -1614,7 +1839,7 @@ useWindowRefresh(refreshLoadedPages,
                         <tr v-for="(item, ii) in expandedItems" :key="item.id ?? ii" class="border-t border-neutral-200/70">
                           <td class="py-1 pr-3 text-neutral-700">{{ item.description }}</td>
                           <td class="py-1 text-right font-mono tabular-nums whitespace-nowrap">{{ formatNumber(item.quantity) }} {{ item.unit }}</td>
-                          <td class="py-1 text-right font-mono tabular-nums whitespace-nowrap">{{ formatMoney(item.unit_price_without_vat, inv.currency) }}</td>
+                          <td class="py-1 text-right font-mono tabular-nums whitespace-nowrap">{{ formatUnitPrice(item.unit_price_without_vat, inv.currency) }}</td>
                           <td class="py-1 text-right font-mono tabular-nums whitespace-nowrap font-semibold text-neutral-900">{{ formatMoney(item.total_with_vat ?? item.total_without_vat ?? 0, inv.currency) }}</td>
                         </tr>
                       </tbody>
@@ -1640,17 +1865,20 @@ useWindowRefresh(refreshLoadedPages,
             :class="[rowClass(inv), flashedIds.has(inv.id) ? 'row-flash' : '']"
           >
             <div class="flex items-start gap-3">
-              <WorkspaceDragHandle />
-              <input
-                type="checkbox"
-                :checked="selectedIds.includes(inv.id)"
-                @change="toggleSelected(inv.id)"
-                @click.stop
-                class="w-5 h-5 mt-0.5 cursor-pointer rounded border-neutral-300 text-primary-600 focus:ring-2 focus:ring-primary-500/30"
-              />
+              <DocumentCloneMenu kind="purchase" :id="inv.id" />
+              <!-- Telefon: zaškrtávátko s plochou 44 px (label kolem, mimo telefon display:contents). -->
+              <label data-test="card-select-hit" class="contents max-md:flex max-md:shrink-0 max-md:items-start max-md:justify-center max-md:w-11 max-md:h-11 max-md:-m-3 max-md:p-3 max-md:cursor-pointer" @click.stop>
+                <input
+                  type="checkbox"
+                  :checked="selectedIds.includes(inv.id)"
+                  @change="toggleSelected(inv.id)"
+                  @click.stop
+                  class="w-5 h-5 mt-0.5 cursor-pointer rounded border-neutral-300 text-primary-600 focus:ring-2 focus:ring-primary-500/30"
+                />
+              </label>
               <div class="flex-1 min-w-0">
                 <div class="flex items-baseline justify-between gap-2">
-                  <div class="font-medium text-neutral-900 truncate flex items-center gap-1.5" :data-custom-color="!!colors.color('vendor')" :style="colors.cellStyle('vendor')">
+                  <div class="font-medium text-neutral-900 truncate flex items-center gap-1.5 max-md:items-start max-md:whitespace-normal" :data-custom-color="!!colors.color('vendor')" :style="colors.cellStyle('vendor')">
                     <span
                       v-if="inv.extraction_warning"
                       :title="t('purchase_invoice.extraction.needs_review_tooltip')"
@@ -1671,7 +1899,8 @@ useWindowRefresh(refreshLoadedPages,
                         <path stroke-linecap="round" stroke-linejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z"/>
                       </svg>
                     </span>
-                    <span class="truncate">{{ inv.vendor_company_name }}</span>
+                    <PurchasePaymentRegistryBadge :check="inv.payment_registry_check" />
+                    <span class="truncate max-md:whitespace-normal max-md:line-clamp-2 max-md:break-words" data-test="card-vendor-name">{{ inv.vendor_company_name }}</span>
                   </div>
                   <div class="font-mono text-sm whitespace-nowrap" :data-custom-color="!!colors.color('amount')" :style="colors.cellStyle('amount')">
                     {{ formatMoney(inv.total_with_vat, inv.currency) }}
@@ -1698,7 +1927,7 @@ useWindowRefresh(refreshLoadedPages,
                   </span>
                 </div>
                 <div v-if="inv.approval_status && inv.approval_status !== 'none'" class="mt-1">
-                  <ApprovalStatusBadge :status="inv.approval_status" small />
+                  <ApprovalStatusBadge :status="approvalCount.managedEnabled.value ? inv.approval_workflow_status ?? inv.approval_status : inv.approval_status" small />
                 </div>
                 <div v-if="inv.payment_ordered_at" class="mt-1">
                   <span class="text-[10px] px-1.5 py-0.5 rounded bg-teal-50 text-teal-600 border border-teal-500/30 inline-flex items-center gap-0.5">
@@ -1747,8 +1976,16 @@ useWindowRefresh(refreshLoadedPages,
       </div>
     </div>
     <ListLoadingSpinner :show="loading || loadingMore" />
+    <DocumentListFilterFooter :controller="documentFilters" :fetch-insights="fetchDocumentInsights"
+      :context-key="documentInsightContext" :selected-ids="selectedIds" />
+    </div>
     <JournalSourceDrawer v-if="previewInvoiceId" :purchase-invoice-id="previewInvoiceId" @close="previewInvoiceId = null"
       @focus-entry="id => router.push({ name: 'accounting-journal', query: { entry_id: String(id) } })" />
+    <CashIntakeModal v-if="cashBatch" :invoice-ids="cashBatch.ids" :source="cashBatch.source" @close="finishCashBatch" />
     <ExtractionReviewModal v-if="reviewIds" :invoice-ids="reviewIds" @close="onReviewClosed" />
+    <BulkActionsDialog v-if="bulk.dialog.value" target="purchase_invoice"
+      :selection="bulk.dialog.value.selection" :selection-count="bulk.dialog.value.selectionCount"
+      :filter-selection="bulk.dialog.value.filterSelection" :filter-count="bulk.dialog.value.filterCount"
+      @close="bulk.close" @changed="load()" />
   </div>
 </template>

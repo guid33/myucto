@@ -26,7 +26,7 @@ use Psr\Log\LoggerInterface;
  * Inkrement `azure_extractions_count` si klient vlastní sám (per-client counter model;
  * router NEinkrementuje — žádné dvojí počítání).
  */
-final class AzureOpenAiClient implements LlmGatewayInterface
+final class AzureOpenAiClient implements LlmGatewayInterface, PdfBundleBoundaryGateway
 {
     private const TIMEOUT = 120;
     private const MAX_PDF_BYTES = 20 * 1024 * 1024;
@@ -49,6 +49,11 @@ final class AzureOpenAiClient implements LlmGatewayInterface
      * Pravidlo pro Azure endpoint: https a host z Azure domén. Sdílené s uložením
      * nastavení a kontrolované znovu před každým voláním, takže neprojde ani
      * hodnota uložená dřív, než pravidlo existovalo.
+     *
+     * `*.azure-api.net` (Azure API Management) zůstává povolený kvůli nasazením za
+     * firemní APIM bránou. Bránu si ale může zřídit kdokoli, proto uložený klíč nikdy
+     * nesmí odejít na jinou adresu, než pro kterou byl zadán: změna endpointu vyžaduje
+     * nový klíč ve stejném požadavku ({@see self::sameEndpoint()}).
      */
     public static function endpointError(string $endpoint): ?string
     {
@@ -68,6 +73,28 @@ final class AzureOpenAiClient implements LlmGatewayInterface
             }
         }
         return 'azure endpoint musí směřovat na *.openai.azure.com / *.cognitiveservices.azure.com / *.azure-api.net.';
+    }
+
+    /**
+     * Míří obě adresy na tentýž endpoint? Host a schéma bez ohledu na velikost
+     * písmen, cesta bez koncového lomítka. Uložený klíč smí jít jen na adresu,
+     * pro kterou byl zadán; změna endpointu bez nového klíče se proto odmítne.
+     */
+    public static function sameEndpoint(string $a, string $b): bool
+    {
+        return self::endpointIdentity($a) === self::endpointIdentity($b);
+    }
+
+    private static function endpointIdentity(string $endpoint): string
+    {
+        $parts = parse_url(trim($endpoint));
+        if (!is_array($parts) || !isset($parts['host'])) {
+            return strtolower(trim($endpoint));
+        }
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        $port = isset($parts['port']) ? ':' . $parts['port'] : '';
+
+        return $scheme . '://' . strtolower($parts['host']) . $port . rtrim((string) ($parts['path'] ?? ''), '/');
     }
 
     /**
@@ -164,10 +191,12 @@ final class AzureOpenAiClient implements LlmGatewayInterface
 
     public function extractInvoice(int $supplierId, string $pdfBytes, ?string $modelOverride = null, string $tenantRole = self::TENANT_ROLE_BUYER): array
     {
+        $procurement = InvoiceExtractionPrompt::procurementEnabled($this->db, $supplierId, $tenantRole);
         $r = $this->chat($supplierId, $pdfBytes,
-            InvoiceExtractionPrompt::tenantContext($this->db, $supplierId, $tenantRole) . InvoiceExtractionPrompt::invoiceSystem(),
+            InvoiceExtractionPrompt::tenantContext($this->db, $supplierId, $tenantRole) . InvoiceExtractionPrompt::invoiceSystem()
+                . ($procurement ? "\n\n" . InvoiceExtractionPrompt::procurementFieldRules() : ''),
             'Vytáhni strukturovaná data z této faktury podle JSON schema. Odpověz JEN samotným JSON.',
-            16384, InvoiceExtractionPrompt::invoiceJsonSchema());
+            16384, InvoiceExtractionPrompt::invoiceJsonSchema($procurement));
         if (!$r['ok']) return $r;
         $data = InvoiceExtractionPrompt::decodeJsonText($r['text']);
         if ($data === null) {
@@ -188,6 +217,16 @@ final class AzureOpenAiClient implements LlmGatewayInterface
         }
         $this->incrementCounter($supplierId);
         return ['ok' => true, 'transactions' => array_values($data['transactions']), 'model' => $r['model'], 'usage' => $r['usage']];
+    }
+
+    public function detectPdfBundle(int $supplierId, string $pdfBytes, int $pageCount): array
+    {
+        $result = $this->chat($supplierId, $pdfBytes, AiPdfBundleBoundaryDetector::SYSTEM_PROMPT,
+            AiPdfBundleBoundaryDetector::userPrompt($pageCount), 350, null);
+        if ($result['ok']) {
+            $this->incrementCounter($supplierId);
+        }
+        return $result;
     }
 
     public function extractPdfTotal(int $supplierId, string $pdfBytes, ?string $modelOverride = null): array
@@ -264,7 +303,7 @@ final class AzureOpenAiClient implements LlmGatewayInterface
             ['code' => $code, 'body' => $body] = $this->post($creds, $payload);
         } catch (\Throwable $e) {
             $this->logger->error('Azure OpenAI extraction failed', ['supplier_id' => $supplierId, 'error' => $e->getMessage()]);
-            return ['ok' => false, 'error' => $e->getMessage()];
+            return ['ok' => false, 'error' => AiTransportError::message($e, 'Azure OpenAI', self::TIMEOUT)];
         }
         if ($code !== 200) {
             $msg = is_array($body) ? ($body['error']['message'] ?? 'HTTP ' . $code) : 'HTTP ' . $code;

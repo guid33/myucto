@@ -9,9 +9,11 @@ use MyInvoice\Repository\BankPostingSuggestionRepository;
 use MyInvoice\Repository\Payroll\PayrollPaymentPostingRepository;
 use MyInvoice\Service\Accounting\Bank\BankAnalyticAssigner;
 use MyInvoice\Service\Accounting\Bank\BankAnalyticResolver;
+use MyInvoice\Service\Accounting\Pair\JournalPairer;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Payroll\PayrollAccountingDefaults;
+use MyInvoice\Service\Payroll\Posting\PayrollPostingProportion;
 
 /**
  * Účetní protizápis spárované mzdové platby (Ú-16).
@@ -34,8 +36,8 @@ use MyInvoice\Service\Payroll\PayrollAccountingDefaults;
  * Mzdy proto NEJSOU druhým účtovacím kanálem. Doplňují jedinou skutečnou díru:
  * nespárovaný bankovní pohyb, na který nesedlo žádné pravidlo ani detektor —
  * ten dnes v deníku nekončí vůbec a zůstatek 331/336/342/379 kvůli němu tiše
- * zůstává otevřený, přestože se závazek reálně zaplatil. Kde už zápis je, mzdy
- * si ho jen POZNAMENAJÍ (`posting_status='posted_elsewhere'`) a nesahají na něj.
+ * zůstává otevřený, přestože se závazek reálně zaplatil. Existující zápis mzdy převezmou jako `posted_elsewhere`, pokud na něm
+ * odpovídají účty, směr i částka úhrady.
  *
  * ── Idempotence ─────────────────────────────────────────────────────────────
  * Nevymýšlí se znovu. Protizápis jde do deníku pod
@@ -92,13 +94,11 @@ final class PayrollPaymentPostingService
      * `net_wage` tu ZÁMĚRNĚ není: závazkový účet čisté mzdy plyne z typu
      * pracovního vztahu (331 zaměstnanec, 366 společník i člen orgánu) a jeden
      * člověk může mít vztahy obojího druhu najednou. Řeší ho
-     * {@see self::netWageAccount()}.
+     * {@see self::netWageAmounts()}.
      *
      * @var array<string,string>
      */
     private const LIABILITY_ACCOUNT_KEYS = [
-        'social_insurance' => 'social_insurance_credit',
-        'health_insurance' => 'health_insurance_credit',
         'advance_tax' => 'income_tax_credit',
         'withholding_tax' => 'withholding_tax_credit',
         'deduction' => 'other_deductions_credit',
@@ -112,12 +112,37 @@ final class PayrollPaymentPostingService
 
     public function __construct(
         private readonly PayrollPaymentPostingRepository $repository,
+        private readonly PayrollInsurancePaymentAccounts $insurancePayments,
         private readonly PostingService $posting,
         private readonly AccountingModeRepository $accountingModes,
         private readonly ?BankAnalyticResolver $bankAnalytics = null,
         private readonly ?BankPostingSuggestionRepository $bankSuggestions = null,
         private readonly ?PayrollAccidentInsurancePosting $accidentInsurance = null,
     ) {}
+
+    public function lockNetWageRun(int $supplierId, string $referenceKind, int $referenceId): void
+    {
+        $this->repository->lockNetWageRun($supplierId, $referenceKind, $referenceId);
+    }
+
+    /**
+     * Závazkové účty, které má výplata čisté mzdy vyrovnat, a částky na nich.
+     *
+     * Prázdné pole znamená, že účet před zaúčtováním mzdy nejde určit.
+     *
+     * @return array<string,int>
+     */
+    public function netWageSplit(int $supplierId, int $liabilityId, int $amountMinor): array
+    {
+        $liability = $this->repository->liability($supplierId, $liabilityId);
+        if ($liability === null || $liability['liability_kind'] !== 'net_wage') {
+            return [];
+        }
+
+        return array_filter(
+            $this->netWageAmounts($supplierId, $liability, ['id' => 0], $amountMinor) ?? [],
+        );
+    }
 
     /**
      * Zaúčtuje pohyb spárované platby a výsledek si poznamená na spárování.
@@ -130,7 +155,9 @@ final class PayrollPaymentPostingService
      *   id:int,
      *   liability_id:int,
      *   event_kind:string,
+     *   source_match_id:?int,
      *   amount_minor:int,
+     *   evidence_amount_minor:int,
      *   bank_statement_id:?int,
      *   bank_transaction_id:?int,
      *   cash_document_id:?int,
@@ -174,41 +201,28 @@ final class PayrollPaymentPostingService
             return self::outcome('not_applicable');
         }
 
-        // Pokladna účtuje pohyb vždycky sama — viz třídní docblock.
         $cashDocumentId = $match['cash_document_id'];
+        $evidence = null;
         if ($cashDocumentId !== null) {
-            $entryId = $this->repository->cashEntryId($supplierId, $cashDocumentId);
-
-            return $entryId === null
-                ? self::outcome('skipped', null, 'cash_document_not_posted')
-                : self::outcome('posted_elsewhere', $entryId);
-        }
-
-        $statementId = $match['bank_statement_id'];
-        $transactionId = $match['bank_transaction_id'];
-        if ($statementId === null || $transactionId === null) {
-            return self::outcome('skipped', null, 'evidence_incomplete');
-        }
-        $evidence = $this->repository->bankEvidence(
-            $supplierId,
-            $statementId,
-            $transactionId,
-        );
-        if ($evidence === null) {
-            return self::outcome('skipped', null, 'evidence_incomplete');
-        }
-        if ($evidence['bank_entry_id'] !== null) {
-            return self::outcome('posted_elsewhere', $evidence['bank_entry_id']);
-        }
-        // Avízo je provizorní duplikát: týž pohyb dorazí ještě jednou oficiálním
-        // výpisem a teprve ten se účtuje (shodně
-        // {@see \MyInvoice\Service\Accounting\Bank\BankPostingService} „Avízo se
-        // neúčtuje"). Platba se přesto spáruje — závazek JE zaplacený a přehled
-        // termínů to má vědět hned. Zápis dožene
-        // {@see \MyInvoice\Service\Bank\EmailNoticeReconciler}, až párování
-        // převezme GPC transakce.
-        if ($evidence['evidence_source'] !== 'statement') {
-            return self::outcome('skipped', null, 'email_notice_provisional');
+            $externalEntryId = $this->repository->cashEntryId($supplierId, $cashDocumentId);
+            if ($externalEntryId === null) {
+                return self::outcome('skipped', null, 'cash_document_not_posted');
+            }
+        } else {
+            $statementId = $match['bank_statement_id'];
+            $transactionId = $match['bank_transaction_id'];
+            if ($statementId === null || $transactionId === null) {
+                return self::outcome('skipped', null, 'evidence_incomplete');
+            }
+            $evidence = $this->repository->bankEvidence($supplierId, $statementId, $transactionId);
+            if ($evidence === null) {
+                return self::outcome('skipped', null, 'evidence_incomplete');
+            }
+            $externalEntryId = $evidence['bank_entry_id'];
+            // Avízo převezme a zaúčtuje až odpovídající položka oficiálního výpisu.
+            if ($externalEntryId === null && $evidence['evidence_source'] !== 'statement') {
+                return self::outcome('skipped', null, 'email_notice_provisional');
+            }
         }
 
         $liability = $this->repository->liability(
@@ -223,13 +237,40 @@ final class PayrollPaymentPostingService
             self::UNPOSTED_LIABILITY_KINDS,
             true,
         )) {
-            return self::outcome('skipped', null, 'liability_posted_elsewhere');
+            return $externalEntryId === null
+                ? self::outcome('skipped', null, 'liability_posted_elsewhere')
+                : self::outcome('posted_elsewhere', $externalEntryId);
         }
 
-        if ($liability['liability_kind'] === 'statutory_insurance') {
+        $accountAmounts = null;
+        $amountMinor = abs($match['amount_minor']);
+        if ($amountMinor === 0) {
+            return self::outcome('skipped', null, 'zero_amount');
+        }
+        if ($liability['liability_kind'] === 'net_wage') {
+            $accountAmounts = $this->netWageAmounts($supplierId, $liability, $match, $amountMinor);
+            if ($accountAmounts === null) {
+                if ($externalEntryId !== null) {
+                    throw new \InvalidArgumentException('Nelze ověřit účet čisté mzdy. Nejdříve zaúčtujte mzdový předpis a zkontrolujte účty pohybu v deníku.');
+                }
+                return self::outcome('skipped', null, 'ambiguous_net_wage_account');
+            }
+            $liabilityAccount = null;
+        } elseif (in_array($liability['liability_kind'], ['social_insurance', 'health_insurance'], true)) {
+            $accountAmounts = $this->insurancePayments->amounts($supplierId, $liability, $match);
+            if ($accountAmounts === null) {
+                if ($externalEntryId !== null) {
+                    throw new \InvalidArgumentException('Nelze ověřit účty pojistného. Nejdříve zaúčtujte mzdový předpis a zkontrolujte účty pohybu v deníku.');
+                }
+                return self::outcome('skipped', null, 'ambiguous_insurance_account');
+            }
+            $liabilityAccount = null;
+        } elseif ($liability['liability_kind'] === 'statutory_insurance') {
             $liabilityAccount = $this->accidentInsuranceAccount($supplierId, $liability);
             if ($liabilityAccount === null) {
-                return self::outcome('skipped', null, 'liability_posted_elsewhere');
+                return $externalEntryId === null
+                ? self::outcome('skipped', null, 'liability_posted_elsewhere')
+                : self::outcome('posted_elsewhere', $externalEntryId);
             }
         } else {
             $snapshot = $this->repository->revisionSnapshot(
@@ -244,42 +285,46 @@ final class PayrollPaymentPostingService
                 return self::outcome('skipped', null, 'revision_snapshot_missing');
             }
 
-            $liabilityAccount = $liability['liability_kind'] === 'net_wage'
-                ? self::netWageAccount($snapshot, $accounts, $liability['employee_id'])
-                : self::institutionAccount($accounts, $liability['liability_kind']);
+            $liabilityAccount = self::institutionAccount($accounts, $liability['liability_kind']);
         }
-        if ($liabilityAccount === null) {
-            return self::outcome(
-                'skipped',
-                null,
-                $liability['liability_kind'] === 'net_wage'
-                    ? 'ambiguous_net_wage_account'
-                    : 'unknown_liability_account',
-            );
+        if ($liabilityAccount === null && $accountAmounts === null) {
+            return self::outcome('skipped', null, 'unknown_liability_account');
         }
 
         // Znaménko peněz: odchozí závazek peníze UBÍRÁ, příchozí vratka je
         // přidává; storno nese zápornou částku, takže obojí obrací samo.
         $moneySigned = ($liability['direction'] === 'incoming' ? 1 : -1)
             * $match['amount_minor'];
-        if ($moneySigned === 0) {
-            return self::outcome('skipped', null, 'zero_amount');
-        }
-        $amount = number_format(abs($moneySigned) / 100, 2, '.', '');
+        $amount = bcdiv((string) $amountMinor, '100', 2);
         $moneySide = $moneySigned > 0 ? 'debit' : 'credit';
         $liabilitySide = $moneySigned > 0 ? 'credit' : 'debit';
 
-        $lines = [
-            [
-                'account_code' => $liabilityAccount,
-                'side' => $liabilitySide,
-                'amount' => $amount,
-            ],
-            [
-                'account_code' => BankAnalyticAssigner::BANK_SYNTHETIC,
-                'side' => $moneySide,
-                'amount' => $amount,
-            ],
+        $expected = array_filter($accountAmounts ?? [$liabilityAccount => $amountMinor]);
+        if ($externalEntryId !== null) {
+            if ($liability['liability_kind'] === 'net_wage') {
+                $expected = $this->netWageCoveredByEntry(
+                    $supplierId, $externalEntryId, $liability, $match, $amountMinor, $moneySigned > 0, $cashDocumentId !== null,
+                ) ?? $expected;
+            }
+            $this->assertExternalPosting(
+                $supplierId, $externalEntryId, $expected, $match['evidence_amount_minor'], $moneySigned > 0, $cashDocumentId !== null,
+            );
+            return self::outcome('posted_elsewhere', $externalEntryId);
+        }
+
+        $lines = [];
+        foreach ($expected as $account => $minor) {
+            $lines[] = [
+                'account_code' => (string) $account,
+                'side' => $minor > 0 ? $liabilitySide : $moneySide,
+                ...($minor < 0 ? ['pair_role' => JournalPairer::ROLE_ROUNDING] : []),
+                'amount' => bcdiv((string) abs($minor), '100', 2),
+            ];
+        }
+        $lines[] = [
+            'account_code' => BankAnalyticAssigner::BANK_SYNTHETIC,
+            'side' => $moneySide,
+            'amount' => $amount,
         ];
         // Analytika vlastního bankovního účtu (221.xxx) — týž překlad, jaký
         // dělá bankovní modul, ať úhrada nesedí na jiném účtu než zbytek pohybů
@@ -323,6 +368,86 @@ final class PayrollPaymentPostingService
         }
 
         return self::outcome('posted', $entryId);
+    }
+
+    /**
+     * Kontace dokladu, který z otevřené mzdy vyrovnává jen některé její účty.
+     *
+     * Pokladní doklad má jediný protiúčet, takže mzda rozdělená na 331 a 366 se
+     * vyplácí dvěma doklady. Každý platí, dokud na svém účtu nevyrovná víc,
+     * než kolik tam mzdě zbývá.
+     *
+     * @param array<string,mixed> $liability
+     * @param array<string,mixed> $match
+     * @return array<string,int>|null
+     */
+    private function netWageCoveredByEntry(
+        int $supplierId,
+        int $entryId,
+        array $liability,
+        array $match,
+        int $amount,
+        bool $incoming,
+        bool $cash,
+    ): ?array {
+        $open = $this->netWageOpen($supplierId, $liability, $match, $amount);
+        [$money, $counterpart] = $this->entrySides($supplierId, $entryId, $incoming, $cash);
+        if ($open === null || $money !== $amount || array_sum($counterpart) !== $amount) {
+            return null;
+        }
+        foreach ($counterpart as $account => $minor) {
+            if ($minor <= 0 || $minor > ($open[$account] ?? 0)) {
+                return null;
+            }
+        }
+
+        return $counterpart;
+    }
+
+    /** @return array{0:int,1:array<string,int>} peníze a protiúčty zápisu */
+    private function entrySides(int $supplierId, int $entryId, bool $incoming, bool $cash): array
+    {
+        $counterpart = [];
+        $money = 0;
+        $moneyAccount = $cash ? '211' : BankAnalyticAssigner::BANK_SYNTHETIC;
+        foreach ($this->repository->postedEntryBalances($supplierId, $entryId) as $account => $minor) {
+            $signed = $incoming ? $minor : -$minor;
+            if (substr((string) $account, 0, 3) === $moneyAccount) {
+                $money += $signed;
+            } else {
+                $counterpart[$account] = -$signed;
+            }
+        }
+
+        return [$money, $counterpart];
+    }
+
+    /** @param array<string,int> $expected */
+    private function assertExternalPosting(
+        int $supplierId,
+        int $entryId,
+        array $expected,
+        int $evidenceAmount,
+        bool $incoming,
+        bool $cash,
+    ): void {
+        [$money, $counterpart] = $this->entrySides($supplierId, $entryId, $incoming, $cash);
+        ksort($expected);
+        ksort($counterpart);
+        if ($money === array_sum($expected) && $counterpart === $expected) {
+            return;
+        }
+        if (count($expected) === 1 && count($counterpart) === 1
+            && array_key_first($expected) === array_key_first($counterpart)
+            && $money === $evidenceAmount && $money > array_sum($expected) && $money === array_sum($counterpart)
+        ) {
+            return;
+        }
+
+        throw new \InvalidArgumentException(sprintf(
+            'Účetní zápis pohybu č. %d nevyrovnává mzdový závazek na účtu %s v požadované částce a směru. Opravte účtování pohybu v bance nebo pokladně a spárování zopakujte.',
+            $entryId, implode(', ', array_keys($expected)),
+        ));
     }
 
     /**
@@ -412,30 +537,111 @@ final class PayrollPaymentPostingService
     }
 
     /**
-     * Závazkový účet ČISTÉ MZDY jedné osoby.
-     *
-     * Účet plyne z typu pracovního vztahu (331 zaměstnanec, 366 společník
-     * i člen orgánu). Osoba ale může mít vztahy obojího druhu najednou a její
-     * čistá mzda je pak rozdělená mezi DVA účty poměrem, který zná jen
-     * {@see \MyInvoice\Service\Payroll\Posting\PayrollPostingLineBuilder} se
-     * svými vypořádacími koši. Rozdělovat úhradu podle vlastního odhadu by
-     * znamenalo druhý zdroj pravdy a haléřový rozjezd obou sald.
-     *
-     * Vrací se proto účet jen tehdy, když je JEDINÝ. Jinak `null` a platba se
-     * poznamená jako nezaúčtovaná s vlastním důvodem — to je pravda, kterou
-     * účetní vidí a doúčtuje ručně, na rozdíl od tiše špatného rozdělení.
-     *
-     * @param array<string,mixed> $snapshot
-     * @param array<string,string> $accounts
+     * @param array<string,mixed> $liability
+     * @param array<string,mixed> $match
+     * @return array<string,int>|null
      */
-    private static function netWageAccount(
-        array $snapshot,
-        array $accounts,
-        ?int $employeeId,
-    ): ?string {
+    private function netWageAmounts(int $supplierId, array $liability, array $match, int $amount): ?array
+    {
+        $open = $this->netWageOpen($supplierId, $liability, $match, $amount);
+        if ($open === null || array_sum($open) < $amount) {
+            return null;
+        }
+
+        return PayrollPostingProportion::split($amount, $open);
+    }
+
+    /**
+     * Zůstatky čisté mzdy po účtech, které zbývá vyrovnat.
+     *
+     * @param array<string,mixed> $liability
+     * @param array<string,mixed> $match
+     * @return array<string,int>|null
+     */
+    private function netWageOpen(int $supplierId, array $liability, array $match, int $amount): ?array
+    {
+        $employeeId = $liability['employee_id'];
+        $runId = $liability['run_id'];
         if ($employeeId === null) {
             return null;
         }
+
+        $sourceMatchId = $match['source_match_id'] ?? null;
+        $batch = $this->repository->wagePostingBatch($supplierId, $runId);
+        $balances = $this->repository->wageMovementBalances(
+            $supplierId, $runId, $employeeId, $match['id'], $sourceMatchId,
+        );
+        if ($sourceMatchId !== null) {
+            if ($liability['direction'] === 'incoming') {
+                $balances = array_map(static fn (int $minor): int => -$minor, $balances);
+            }
+        } elseif ($batch !== null) {
+            $snapshot = $this->repository->revisionSnapshot($supplierId, $batch['revision_id']);
+            if ($snapshot === null) {
+                return null;
+            }
+            $employments = [];
+            $nonCashInputs = [];
+            foreach ($snapshot['people'] ?? [] as $person) {
+                if (($person['employee']['id'] ?? null) !== $employeeId) {
+                    continue;
+                }
+                foreach ($person['employments'] ?? [] as $employment) {
+                    $employmentId = $employment['employment']['id'];
+                    $employments[] = $employmentId;
+                    foreach ($employment['inputs'] ?? [] as $input) {
+                        if (($input['component']['value_kind'] ?? null) === 'non_monetary') {
+                            $nonCashInputs["gross:employment:{$employmentId}:input:{$input['id']}"] = true;
+                        }
+                    }
+                }
+                break;
+            }
+            $allocations = $this->repository->wagePostingAllocations($supplierId, $batch['id'], $employeeId, $employments);
+            foreach ($allocations as $allocation) {
+                $key = $allocation['allocation_key'];
+                if (str_starts_with($key, 'employee:')) {
+                    $isWage = str_contains($key, ':settlement:') || str_ends_with($key, ':employee-receivable:credit');
+                } else {
+                    $inputKey = preg_replace('/(?::non-deductible|:taxable)?:credit$/D', '', $key);
+                    $isWage = str_ends_with($key, ':credit') && !isset($nonCashInputs[$inputKey]);
+                }
+                if ($isWage) {
+                    $code = $allocation['account_code'];
+                    $balances[$code] = ($balances[$code] ?? 0) + (int) $allocation['signed_minor'];
+                }
+            }
+            if ($liability['direction'] === 'outgoing') {
+                $balances = array_map(static fn (int $minor): int => -$minor, $balances);
+            }
+        } else {
+            if ($liability['direction'] !== 'outgoing') {
+                return null;
+            }
+            $snapshot = $this->repository->revisionSnapshot($supplierId, $liability['revision_id']);
+            $accounts = $snapshot === null ? null : self::frozenAccounts($snapshot);
+            $account = $accounts === null ? null : self::netWageAccountBeforePosting(
+                $snapshot, $accounts, $employeeId,
+            );
+
+            return $account === null ? null : [$account => $amount];
+        }
+
+        $open = array_filter($balances, static fn (int $balance): bool => $balance > 0);
+        ksort($open, SORT_STRING);
+
+        return $open;
+    }
+
+    /**
+     * @param array<string,mixed> $snapshot
+     * @param array<string,string> $accounts
+     */
+    private static function netWageAccountBeforePosting(
+        array $snapshot,
+        array $accounts,
+        int $employeeId,
+    ): ?string {
         $people = $snapshot['people'] ?? null;
         if (!is_array($people)) {
             return null;
@@ -466,15 +672,30 @@ final class PayrollPaymentPostingService
                     return null;
                 }
                 try {
-                    $keys = PayrollAccountingDefaults::relationAccountKeys($relationType);
+                    // Tentýž závazkový účet, na který předpis vztah zaúčtoval
+                    // (jednatel bez podílu 331 jen se zmrazenou předkontací).
+                    $code = PayrollAccountingDefaults::relationGrossCredit(
+                        $relationType,
+                        $accounts,
+                        $accounts,
+                        $identity,
+                    );
                 } catch (\InvalidArgumentException) {
                     return null;
                 }
-                $code = $accounts[$keys['gross_credit']] ?? null;
                 if (!is_string($code) || $code === '') {
                     return null;
                 }
                 $codes[$code] = true;
+                foreach ($employment['inputs'] ?? [] as $input) {
+                    if (($input['component']['value_kind'] ?? null) === 'non_monetary') {
+                        continue;
+                    }
+                    $credit = $input['component']['accounting_credit_code'] ?? null;
+                    if (is_string($credit) && $credit !== '') {
+                        $codes[$credit] = true;
+                    }
+                }
             }
         }
 

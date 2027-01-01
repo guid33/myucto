@@ -9,8 +9,11 @@ use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Middleware\FirstRunLockMiddleware;
 use MyInvoice\Service\Auth\MfaPolicyService;
 use MyInvoice\Service\Auth\PasskeyService;
+use MyInvoice\Service\Demo\AppDemoAccess;
 use MyInvoice\Service\Invoice\OverduePolicy;
+use MyInvoice\Service\System\MaintenanceNoticeService;
 use MyInvoice\Service\System\ManagedModeGuard;
+use MyInvoice\Service\Payroll\PayrollInstanceAvailability;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -32,6 +35,10 @@ final class SetupStatusAction
         // v /api/health.
         private readonly ManagedModeGuard $managed,
         private readonly OverduePolicy $overduePolicy,
+        private readonly \MyInvoice\Service\Auth\Oidc\OidcProviderRegistry $oidcProviders,
+        private readonly MaintenanceNoticeService $maintenanceNotices,
+        private readonly \MyInvoice\Service\Auth\LoginPolicyService $loginPolicy,
+        private readonly AppDemoAccess $appDemo,
     ) {}
 
     public function __invoke(Request $request, Response $response): Response
@@ -50,11 +57,20 @@ final class SetupStatusAction
             'needs_setup' => $this->lockProbe->needsSetup(),
             'version'     => '0.1.0',
             'managed'     => $this->managed->isManaged(),
+            'payroll_module_available' => PayrollInstanceAvailability::allows($this->config),
             'overdue_includes_today' => $this->overduePolicy->includesToday(),
+            // Ohlášení plánované údržby. Je tady, protože ho musí vidět i
+            // přihlašovací stránka; běžící aplikace si payload obnovuje sama.
+            'maintenance_notices' => $this->maintenanceNotices->active(),
             'passwordless_login_enabled' =>
                 (bool) $this->config->get('auth.passwordless_login.enabled', false)
                 && $this->passkeys->isAvailable()
                 && $this->mfaPolicy->isMethodAllowed('passkey'),
+            // Tlačítka přihlášení u poskytovatelů identity; bez zapnutého OIDC prázdné.
+            'sso_providers' => $this->oidcProviders->isEnabled() ? $this->oidcProviders->publicList() : [],
+            // Poskytovatel povinný pro celou instalaci: aplikace pak heslo
+            // nenabízí nikde, ani technickému účtu správce instance.
+            'sso_required_provider' => $this->loginPolicy->requiredProvider(),
             'captcha'     => [
                 'provider'   => $this->config->get('captcha.provider', 'none'),
                 'site_key'   => $this->config->get('captcha.site_key', ''),
@@ -69,6 +85,7 @@ final class SetupStatusAction
                 'email'       => $demoEmail,
                 'password'    => $demoPassword,
             ],
+            'app_demo' => $this->appDemo->status($request->getUri()->getHost()),
         ]);
     }
 

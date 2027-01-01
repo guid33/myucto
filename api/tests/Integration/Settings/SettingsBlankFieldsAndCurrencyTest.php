@@ -74,6 +74,32 @@ final class SettingsBlankFieldsAndCurrencyTest extends TestCase
         }
     }
 
+    public static function gatewaySettings(): iterable
+    {
+        yield ['pohoda_card_online_code', 32];
+        yield ['payment_gateway_name', 80];
+    }
+
+    #[DataProvider('gatewaySettings')]
+    public function testGatewaySettingIsValidatedBeforeUpdatingSettings(string $key, int $length): void
+    {
+        $limit = str_repeat('ř', $length);
+        self::assertSame(200, $this->saveSupplier([$key => $limit])->getStatusCode());
+        self::assertSame($limit, $this->supplierRow()[$key]);
+        foreach ([$limit . 'x', ['code'], 123, "x\x01y", "x\0"] as $invalid) {
+            $response = $this->saveSupplier([$key => $invalid]);
+            self::assertSame(400, $response->getStatusCode());
+            self::assertSame('validation_failed', json_decode((string) $response->getBody(), true)['error']['code']);
+            self::assertSame($limit, $this->supplierRow()[$key]);
+        }
+        foreach ([' Brána & karta ' => 'Brána & karta', '   ' => null] as $input => $expected) {
+            self::assertSame(200, $this->saveSupplier([$key => $input])->getStatusCode());
+            self::assertSame($expected, $this->supplierRow()[$key]);
+        }
+        self::assertSame(200, $this->saveSupplier([$key => null])->getStatusCode());
+        self::assertNull($this->supplierRow()[$key]);
+    }
+
     public function testBlankNumericAndDateFieldsDoNotBreakSupplierSave(): void
     {
         $before = $this->supplierRow();
@@ -146,6 +172,112 @@ final class SettingsBlankFieldsAndCurrencyTest extends TestCase
         self::assertSame('validation_failed', $json['error']['code'] ?? null);
         self::assertArrayHasKey('label', $json['error']['fields'] ?? []);
         self::assertSame('__TEST EUR účet', $this->currencyLabel());
+    }
+
+    public static function foreignBankCodes(): iterable
+    {
+        yield 'sort code s pomlčkami' => ['60-84-64'];
+        yield 'sort code bez pomlček' => ['608464'];
+        yield 'routing number' => ['021000021'];
+    }
+
+    /**
+     * Issue #314: britský sort code v poli Kód banky končil chybou DB (CHAR(4)) a 500.
+     * Zahraniční národní kód se uloží tak, jak ho uživatel zadal, při úpravě i založení.
+     */
+    #[DataProvider('foreignBankCodes')]
+    public function testForeignBankCodeIsSavedOnUpdateAndCreate(string $bankCode): void
+    {
+        $update = $this->action->updateCurrency($this->request('PUT', '/api/settings/currencies/' . $this->currencyId, [
+            'label' => '__TEST GBP účet', 'account_number' => ' 12345678 ', 'bank_code' => $bankCode,
+            'iban' => 'GB33BUKB20201555555555', 'bic' => 'BUKBGB22',
+        ]), new Response(), ['id' => (string) $this->currencyId]);
+        self::assertSame(200, $update->getStatusCode(), (string) $update->getBody());
+        $saved = $this->json($update)['data'] ?? $this->json($update);
+        self::assertSame('12345678', $saved['account_number']);
+        self::assertSame($bankCode, $saved['bank_code']);
+
+        $create = $this->action->createCurrency($this->request('POST', '/api/settings/currencies', [
+            'code' => 'GBP', 'label' => '__TEST GBP nový', 'account_number' => '87654321', 'bank_code' => $bankCode,
+            'iban' => 'GB82WEST12345698765432', 'bic' => 'WESTGB2L',
+        ]), new Response());
+        self::assertSame(201, $create->getStatusCode(), (string) $create->getBody());
+    }
+
+    /** @return iterable<string,array{array<string,string>,string}> */
+    public static function invalidCurrencyFields(): iterable
+    {
+        yield 'kód banky s lomítky' => [['bank_code' => '60/84/64'], 'Kód banky'];
+        yield 'dlouhý kód banky' => [['bank_code' => '12345678901'], 'Kód banky'];
+        // ZENERGO: BIC s kódem pobočky navíc skončil chybou 1406 (VARCHAR(11)).
+        yield 'BIC o 12 znacích' => [['bic' => 'BUKBGB22XXXX'], 'BIC'];
+        yield 'BIC se špatným tvarem' => [['bic' => 'BUKB2222'], 'BIC'];
+        yield 'IBAN delší než 34 znaků' => [['iban' => 'GB33BUKB20201555555555' . str_repeat('1', 13)], 'IBAN'];
+        yield 'IBAN se špatnými kontrolními číslicemi' => [['iban' => 'GB34BUKB20201555555555'], 'IBAN'];
+        yield 'dlouhý název banky' => [['bank_name' => str_repeat('Banka ', 21)], 'Název banky'];
+        yield 'dlouhý název účtu' => [['label' => str_repeat('ú', 61)], 'Název účtu'];
+        yield 'dlouhý symbol' => [['symbol' => 'EUR EURO€'], 'Symbol'];
+    }
+
+    /** Neplatné nebo delší bankovní údaje a texty účtu jsou chyba zadání (422) s popisem pole, ne chyba DB. */
+    #[DataProvider('invalidCurrencyFields')]
+    public function testInvalidOrOverlongCurrencyFieldIsValidationErrorAndKeepsAccount(array $body, string $label): void
+    {
+        $update = $this->action->updateCurrency($this->request('PUT', '/api/settings/currencies/' . $this->currencyId,
+            $body + ['label' => '__TEST změna']), new Response(), ['id' => (string) $this->currencyId]);
+        self::assertSame(422, $update->getStatusCode(), (string) $update->getBody());
+        $error = $this->json($update)['error'] ?? [];
+        self::assertArrayHasKey(array_key_first($body), $error['fields'] ?? []);
+        self::assertStringContainsString($label, (string) ($error['message'] ?? ''));
+        self::assertSame('__TEST EUR účet', $this->currencyLabel(), 'Neplatný požadavek nesmí změnit účet.');
+
+        $create = $this->action->createCurrency($this->request('POST', '/api/settings/currencies',
+            $body + ['code' => 'GBP', 'label' => '__TEST GBP nový']), new Response());
+        self::assertSame(422, $create->getStatusCode(), (string) $create->getBody());
+    }
+
+    /** Bankovní účet zadaný při zakládání firmy se ověří stejně jako účet v měně, firma nevznikne. */
+    public function testCreateSupplierRejectsInvalidBankAccount(): void
+    {
+        $count = (int) $this->db->pdo()->query('SELECT COUNT(*) FROM supplier')->fetchColumn();
+        $response = $this->action->createSupplier($this->request('POST', '/api/suppliers', [
+            'company_name' => '__TEST nová firma', 'street' => 'Ulice 1', 'city' => 'Praha', 'zip' => '11000',
+            'email' => 'nova@example.invalid',
+            'bank_account' => ['account_number' => '1000000005', 'bank_code' => '0100', 'bic' => 'KOMBCZPPXXXX'],
+        ]), new Response());
+        self::assertSame(422, $response->getStatusCode(), (string) $response->getBody());
+        self::assertArrayHasKey('bank_account.bic', $this->json($response)['error']['fields'] ?? []);
+        self::assertSame($count, (int) $this->db->pdo()->query('SELECT COUNT(*) FROM supplier')->fetchColumn());
+    }
+
+    /** IBAN a BIC se zapsanými mezerami a malými písmeny projdou a uloží se v jednotném tvaru. */
+    public function testIbanAndBicAreSavedCompactAndUppercase(): void
+    {
+        $response = $this->action->updateCurrency($this->request('PUT', '/api/settings/currencies/' . $this->currencyId, [
+            'iban' => ' gb33 bukb 2020 1555 5555 55 ', 'bic' => 'bukb gb 22',
+        ]), new Response(), ['id' => (string) $this->currencyId]);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $saved = $this->json($response)['data'] ?? $this->json($response);
+        self::assertSame('GB33BUKB20201555555555', $saved['iban']);
+        self::assertSame('BUKBGB22', $saved['bic']);
+    }
+
+    /** IBAN a BIC uložené před zavedením kontroly nebrání uložení jiné změny účtu, když se posílají beze změny. */
+    public function testStoredInvalidIbanAndBicDoNotBlockOtherChanges(): void
+    {
+        $this->db->pdo()->prepare('UPDATE currencies SET iban = ?, bic = ? WHERE id = ?')
+            ->execute(['GB34 BUKB 2020 1555 5555 55', 'BUKBGB2', $this->currencyId]);
+
+        $update = $this->action->updateCurrency($this->request('PUT', '/api/settings/currencies/' . $this->currencyId, [
+            'label' => '__TEST přejmenovaný', 'iban' => 'GB34 BUKB 2020 1555 5555 55', 'bic' => 'bukbgb2',
+        ]), new Response(), ['id' => (string) $this->currencyId]);
+        self::assertSame(200, $update->getStatusCode(), (string) $update->getBody());
+        self::assertSame('__TEST přejmenovaný', $this->currencyLabel());
+
+        $changed = $this->action->updateCurrency($this->request('PUT', '/api/settings/currencies/' . $this->currencyId, [
+            'iban' => 'GB35BUKB20201555555555',
+        ]), new Response(), ['id' => (string) $this->currencyId]);
+        self::assertSame(422, $changed->getStatusCode(), 'Změněný IBAN se ověří vždy.');
     }
 
     public function testDeleteCurrencyUsedAsClientDefaultIsConflict(): void
@@ -230,7 +362,7 @@ final class SettingsBlankFieldsAndCurrencyTest extends TestCase
     {
         return (new ServerRequestFactory())->createServerRequest($method, $uri)
             ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
-            ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => 'admin'])
+            ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => 'admin', 'is_superadmin' => true])
             ->withParsedBody($body);
     }
 
@@ -253,7 +385,7 @@ final class SettingsBlankFieldsAndCurrencyTest extends TestCase
         $stmt = $this->db->pdo()->prepare(
             'SELECT display_name, default_hourly_rate, country_id, default_currency_id, default_vat_rate_id,
                     default_payment_due_days, reminder_days_after_due, fiscal_year_start_month,
-                    oss_valid_from, tax_entity_status_date
+                    oss_valid_from, tax_entity_status_date, pohoda_card_online_code, payment_gateway_name
                FROM supplier WHERE id = ?'
         );
         $stmt->execute([$this->supplierId]);

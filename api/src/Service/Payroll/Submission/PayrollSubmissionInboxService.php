@@ -6,6 +6,8 @@ namespace MyInvoice\Service\Payroll\Submission;
 
 use MyInvoice\Repository\Payroll\PayrollSubmissionConflictException;
 use MyInvoice\Repository\Payroll\PayrollSubmissionInboxRepository;
+use MyInvoice\Service\Payroll\PayrollHistoricalPeriodService;
+use MyInvoice\Service\Payroll\PayrollPredecessorObligationScope;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use Psr\Clock\ClockInterface;
 
@@ -50,6 +52,8 @@ final class PayrollSubmissionInboxService
         private readonly PayrollSubmissionInboxRepository $repository,
         private readonly PayrollDeadlineAssessmentService $deadlines,
         private readonly ClockInterface $clock,
+        // Začátek vedení mezd pro pravidlo „vyřízeno předchozím programem".
+        private readonly ?PayrollHistoricalPeriodService $historicalPeriods = null,
     ) {}
 
     /**
@@ -59,20 +63,21 @@ final class PayrollSubmissionInboxService
      */
     public function sync(int $supplierId, string $environment = 'production'): void
     {
-        $this->assertPositive($supplierId, 'Firma inboxu');
-        $this->assertAllowed($environment, self::ENVIRONMENTS, 'Prostředí inboxu');
+        $this->assertPositive($supplierId, 'Firma přehledu povinností');
+        $this->assertAllowed($environment, self::ENVIRONMENTS, 'Prostředí přehledu povinností');
 
         $this->repository->transaction(function () use ($supplierId, $environment): void {
             if (!$this->repository->lockSupplier($supplierId)) {
-                throw new \DomainException('Firma inboxu nebyla nalezena.');
+                throw new \DomainException('Firma přehledu povinností nebyla nalezena.');
             }
             $now = $this->now();
             $candidates = $this->repository->findSyncCandidates(
                 $supplierId,
                 $environment,
             );
+            $startPeriod = $this->historicalPeriods?->startPeriod($supplierId);
             foreach ($candidates as $candidate) {
-                $this->syncCandidate($supplierId, $environment, $candidate, $now);
+                $this->syncCandidate($supplierId, $environment, $candidate, $now, $startPeriod);
             }
         });
     }
@@ -81,8 +86,9 @@ final class PayrollSubmissionInboxService
      * @param array{
      *   obligation_id:int,obligation_status:string,agenda_code:string,
      *   subject_type:string,subject_reference:string,period_start:string,
-     *   period_end:string,earliest_submission_on:string,due_on:string,
-     *   submission_id:?int,submission_status:?string,
+     *   period_end:string,source_event_type:string,
+     *   earliest_submission_on:string,due_on:string,
+     *   submission_id:?int,submission_status:?string,rejection_settled:bool,
      *   inbox_id:?int,inbox_problem_kind:?string,
      *   inbox_escalation_level:?string,inbox_status:?string,
      *   inbox_row_version:?int,inbox_snoozed_until:?string
@@ -93,6 +99,7 @@ final class PayrollSubmissionInboxService
         string $environment,
         array $candidate,
         string $now,
+        ?string $startPeriod = null,
     ): void {
         $inboxId = $candidate['inbox_id'];
         $inboxStatus = $candidate['inbox_status'];
@@ -123,7 +130,26 @@ final class PayrollSubmissionInboxService
             $assessment->phase,
             $candidate['submission_status'],
         );
-        $resolving = in_array(
+        /*
+         * Událost vyřízená předchozím programem (přihláška či odhláška ČSSZ,
+         * oznámení pojišťovně před začátkem vedení mezd), ke které z MyÚčta nic
+         * neodešlo, není problém MyÚčta. Totéž pravidlo jako hlídač termínů
+         * a Měsíční přehled ({@see PayrollPredecessorObligationScope::storedObligationHandledByPredecessor()});
+         * bez něj tu zůstala otevřená položka „po termínu" za lhůtu z doby,
+         * kdy mzdy vedl někdo jiný. Položka se nezakládá a existující se vyřeší.
+         */
+        $handledByPredecessor = PayrollPredecessorObligationScope::storedObligationHandledByPredecessor(
+            $startPeriod,
+            $candidate['source_event_type'],
+            $candidate['period_start'],
+            $candidate['due_on'],
+            $candidate['submission_status'],
+        );
+        $settled = $handledByPredecessor || $candidate['rejection_settled'];
+        if ($settled) {
+            $newKind = null;
+        }
+        $resolving = $settled || in_array(
             $assessment->phase,
             self::RESOLVING_PHASES,
             true,
@@ -216,8 +242,8 @@ final class PayrollSubmissionInboxService
         int $expectedRowVersion,
         int $userId,
     ): array {
-        $this->assertPositive($supplierId, 'Firma inboxu');
-        $this->assertPositive($itemId, 'Položka inboxu');
+        $this->assertPositive($supplierId, 'Firma přehledu povinností');
+        $this->assertPositive($itemId, 'Položka přehledu povinností');
         $this->assertPositive($expectedRowVersion, 'Verze položky');
         $this->assertPositive($userId, 'Uživatel');
 
@@ -234,7 +260,7 @@ final class PayrollSubmissionInboxService
             );
             if ($item['status'] === 'resolved') {
                 throw new \DomainException(
-                    'Vyřešenou položku inboxu už nelze potvrdit.',
+                    'Vyřešenou položku přehledu povinností už nelze potvrdit.',
                 );
             }
             if ($item['status'] === 'acknowledged') {
@@ -271,8 +297,8 @@ final class PayrollSubmissionInboxService
         string $reason,
         int $userId,
     ): array {
-        $this->assertPositive($supplierId, 'Firma inboxu');
-        $this->assertPositive($itemId, 'Položka inboxu');
+        $this->assertPositive($supplierId, 'Firma přehledu povinností');
+        $this->assertPositive($itemId, 'Položka přehledu povinností');
         $this->assertPositive($expectedRowVersion, 'Verze položky');
         $this->assertPositive($userId, 'Uživatel');
         $reason = trim($reason);
@@ -298,7 +324,7 @@ final class PayrollSubmissionInboxService
             );
             if ($item['status'] === 'resolved') {
                 throw new \DomainException(
-                    'Vyřešenou položku inboxu už nelze odložit.',
+                    'Vyřešenou položku přehledu povinností už nelze odložit.',
                 );
             }
             $this->repository->snoozeItem(
@@ -334,12 +360,12 @@ final class PayrollSubmissionInboxService
         $item = $this->repository->lockItem($supplierId, $itemId);
         if ($item === null) {
             throw new \DomainException(
-                'Položka inboxu nebyla nalezena ve stejné firmě.',
+                'Položka přehledu povinností nebyla nalezena ve stejné firmě.',
             );
         }
         if ($item['row_version'] !== $expectedRowVersion) {
             throw new PayrollSubmissionConflictException(
-                'Položka inboxu se mezitím změnila.',
+                'Položka přehledu povinností se mezitím změnila.',
             );
         }
 

@@ -14,7 +14,7 @@ import {
 } from '@/api/eet'
 import { apiErrorMessage } from '@/api/errors'
 import { formatMoney } from '@/composables/useFormat'
-import { loadEetDevices, newIdempotencyKey, rememberEetDevice, rememberedEetDevice } from '@/composables/useEetCapabilities'
+import { loadEetPaymentDevices, newIdempotencyKey, rememberEetDevice, rememberedEetDevice, selectEetPaymentDeviceId } from '@/composables/useEetCapabilities'
 import { useSupplierStore } from '@/stores/supplier'
 import { useToast } from '@/composables/useToast'
 import EetPaymentStates from './EetPaymentStates.vue'
@@ -173,17 +173,8 @@ function regenerate() {
 onMounted(async () => {
   if (foreign.value) return
   loading.value = true
-  try {
-    devices.value = await loadEetDevices()
-  } catch {
-    devices.value = []
-  }
-  const ids = new Set(devices.value.map(d => d.id))
-  const remembered = rememberedEetDevice(supplierId.value)
-  const fallback = props.defaultDeviceId ?? null
-  form.deviceId = remembered && ids.has(remembered) ? remembered
-    : fallback && (ids.size === 0 || ids.has(fallback)) ? fallback
-      : devices.value[0]?.id ?? null
+  devices.value = await loadEetPaymentDevices()
+  form.deviceId = selectEetPaymentDeviceId(devices.value, props.defaultDeviceId, rememberedEetDevice(supplierId.value))
   ready = true
   if (remainingNumber.value > 0) {
     regenerate()
@@ -330,16 +321,20 @@ const eetUnconfirmed = computed(() => eetIsOpen(confirmed.value))
               </button>
             </div>
           </dl>
-          <button v-if="createError && !loading" type="button" :class="btnOutline('primary')" class="whitespace-nowrap" :disabled="!amountUsable" data-test="eet-qr-retry" @click="regenerate">
-            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.qr" /></svg>
-            {{ t('eet.qr.retry') }}
-          </button>
+          <div v-if="createError && !loading">
+            <button type="button" :class="btnOutline('primary')" class="whitespace-nowrap" :disabled="!amountUsable" data-test="eet-qr-retry" @click="regenerate">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.qr" /></svg>
+              {{ t('eet.qr.retry') }}
+            </button>
+          </div>
 
-          <button type="button" class="inline-flex items-center gap-1 text-xs text-primary-700 hover:underline cursor-pointer"
-            :aria-expanded="editOpen" data-test="eet-qr-edit-toggle" @click="editOpen = !editOpen">
-            <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.edit" /></svg>
-            {{ t('eet.qr.edit_toggle') }}
-          </button>
+          <div>
+            <button type="button" class="inline-flex items-center gap-1 text-xs text-primary-700 hover:underline cursor-pointer"
+              :aria-expanded="editOpen" data-test="eet-qr-edit-toggle" @click="editOpen = !editOpen">
+              <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.edit" /></svg>
+              {{ t('eet.qr.edit_toggle') }}
+            </button>
+          </div>
           <div v-if="editOpen" class="space-y-3 rounded-md border border-neutral-200 p-3" data-test="eet-qr-edit">
             <label :class="formLabel">
               <span>{{ t('eet.pay.amount') }} ({{ currency }})</span>

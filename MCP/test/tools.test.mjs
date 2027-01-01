@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { ToolArgumentsError, validateToolArguments } from '../src/tool-args.mjs';
 import { TOOLS, TOOLS_BY_NAME } from '../src/tools.mjs';
 
 class FakeClient {
@@ -73,6 +74,30 @@ test('katalog má unikátní názvy a nové domény', () => {
   ]) {
     assert.equal(TOOLS_BY_NAME.has(forbidden), false, forbidden);
   }
+});
+
+test('kontrola skladového účetnictví čte jen k zadanému datu', async () => {
+  const client = new FakeClient();
+  const report = tool('stock_accounting_report');
+  const args = { date: '2099-12-31' };
+  await report.run(client, validateToolArguments(report, args), report.name);
+  assert.equal(report.write, false);
+  assert.deepEqual(client.calls, [
+    { method: 'GET', path: '/stock/reports/accounting', query: args, tool: report.name },
+  ]);
+});
+
+test('ocenění skladu předává volitelný filtr kategorie', async () => {
+  const client = new FakeClient();
+  const valuation = tool('stock_valuation');
+  const args = { warehouse_id: 3, date: '2099-01-31' };
+  await valuation.run(client, validateToolArguments(valuation, { ...args, category_id: 7 }), valuation.name);
+  await valuation.run(client, validateToolArguments(valuation, args), valuation.name);
+  assert.deepEqual(client.calls, [
+    { method: 'GET', path: '/stock/reports/valuation', query: { ...args, category_id: 7 }, tool: valuation.name },
+    { method: 'GET', path: '/stock/reports/valuation', query: { ...args, category_id: undefined }, tool: valuation.name },
+  ]);
+  assert.throws(() => validateToolArguments(valuation, { category_id: 0 }), ToolArgumentsError);
 });
 
 test('změna mzdy od data posílá jen povolená pole do nové verze', async () => {
@@ -386,6 +411,13 @@ test('cenové hladiny, balení, individuální ceny a ceník jsou jen ke čtení
   assert.match(tool('purchase_orders_create').inputSchema.properties.currency_id.description, /list_currencies/);
 });
 
+test('úprava poznámky objednávky nepřepisuje řádky ani zbytek hlavičky', async () => {
+  const client = new FakeClient();
+  const update = tool('purchase_orders_update');
+  await update.run(client, validateToolArguments(update, { id: 8, note: 'Ráno' }), update.name);
+  assert.deepEqual(client.calls, [{ method: 'PUT', path: '/stock/purchase-orders/8', body: { note: 'Ráno' }, tool: update.name }]);
+});
+
 test('nacenění pro odběratele volá čtecí POST s výchozí měnou CZK', async () => {
   const client = new FakeClient();
   const quote = tool('quote_product_prices');
@@ -497,6 +529,8 @@ const draftInvoice = (overrides = {}) => ({
       vat_classification_code: '1', stock_item_id: null, warehouse_id: null,
       small_asset_id: null, asset_id: null, accrual_from: '2026-10-01', accrual_to: '2027-09-30',
       oss_applicable: false, oss_consumer_country: null, total_with_vat: 14520,
+      revenue_account_code: '604.100', counter_account_code: '315', posting_rule_key: 'licence.sw',
+      seller_item_code: 'LIC-1', manual_price: false,
     },
     {
       id: 102, description: 'Konzultace', quantity: 2, duration_minutes: 120, unit: 'h',
@@ -504,6 +538,7 @@ const draftInvoice = (overrides = {}) => ({
       vat_classification_code: '1', stock_item_id: null, warehouse_id: null,
       small_asset_id: null, asset_id: null, accrual_from: null, accrual_to: null,
       oss_applicable: false, oss_consumer_country: null,
+      linked_work_report_id: 77, work_report_billing_key: 'band:1',
     },
     {
       id: 103, description: 'E-kniha', quantity: 1, duration_minutes: null, unit: 'ks',
@@ -558,13 +593,19 @@ test('změna ceny jedné položky zachová ostatní řádky i jejich skrytá pol
   assert.equal(body.exchange_rate, undefined, 'Kurz se bez pokynu neposílá, jinak by se zamkl.');
   // Slevový řádek generuje server, zpět se neposílá.
   assert.equal(body.items.length, 3);
+  // BEZ OPRAVY PADÁ: účty, předkontace, kód zboží a vazba na výkaz se při úpravě konceptu ztrácely.
   assert.deepEqual(body.items[0], {
-    description: 'Licence', quantity: 1, duration_minutes: null, unit: 'ks',
+    id: 101, description: 'Licence', quantity: 1, duration_minutes: null, unit: 'ks',
     unit_price_without_vat: 1800, vat_rate_id: 1, order_index: 0, item_kind: 'standard', vat_classification_code: '1',
     stock_item_id: null, warehouse_id: null, small_asset_id: null, asset_id: null,
     accrual_from: '2026-10-01', accrual_to: '2027-09-30',
     oss_applicable: false, oss_consumer_country: null,
+    revenue_account_code: '604.100', counter_account_code: '315', posting_rule_key: 'licence.sw',
+    seller_item_code: 'LIC-1', manual_price: false,
   });
+  assert.equal(body.items[1].linked_work_report_id, 77);
+  assert.equal(body.items[1].work_report_billing_key, 'band:1');
+  assert.equal(body.items[1].id, 102);
   assert.equal(body.items[1].duration_minutes, 120);
   assert.equal(body.items[2].oss_consumer_country, 'DE');
   assert.equal(body.items[2].oss_rate_type, 'reduced');
@@ -727,13 +768,7 @@ test('úprava hlavičky změní jen zadaná pole a zachová položky', async () 
   }, 'update_invoice');
 
   const body = putOf(client);
-  assert.equal(body.due_date, '2026-10-28');
-  assert.equal(body.note_below_items, 'Splatnost prodloužena');
-  assert.equal(body.issue_date, '2026-09-30');
-  assert.equal(body.currency_id, 1);
-  assert.equal(body.items.length, 3);
-  assert.equal(body.items[0].vat_classification_code, '1');
-  assert.equal(body.items[2].oss_consumer_country, 'DE');
+  assert.deepEqual(body, { due_date: '2026-10-28', note_below_items: 'Splatnost prodloužena' });
   assert.deepEqual(result.changed, { due_date: '2026-10-28', note_below_items: 'Splatnost prodloužena' });
 });
 
@@ -748,13 +783,68 @@ test('změna DUZP nechá server znovu odvodit zařazení všech položek', async
   assert.equal(body.items[0].accrual_from, '2026-10-01');
 });
 
-test('změna měny se posílá kódem a zakázku jde odebrat nulou', async () => {
+/** BEZ OPRAVY PADÁ: MCP poslal kód měny bez `currency_id` a server doplnil uloženou měnu, změna se tiše neprovedla. */
+test('změna měny pošle kód s currency_id null a zakázku jde odebrat nulou', async () => {
   const client = draftClient();
   await tool('update_invoice').run(client, { invoice_id: 42, currency: 'eur', project_id: 0 }, 'update_invoice');
   const body = putOf(client);
   assert.equal(body.currency, 'EUR');
-  assert.equal('currency_id' in body, false);
+  assert.equal(body.currency_id, null);
   assert.equal(body.project_id, null);
+});
+
+test('stejná měna se jako změna neposílá', async () => {
+  const client = draftClient();
+  await tool('update_invoice').run(client, { invoice_id: 42, currency: 'czk', due_date: '2026-11-01' }, 'update_invoice');
+  const body = putOf(client);
+  assert.equal('currency_id' in body, false);
+  assert.equal('currency' in body, false);
+});
+
+/** BEZ OPRAVY PADÁ: hlavička nesla uložený kód DPH i po změně přenesené povinnosti a server ho nepřepočítal. */
+test('změna přenesené povinnosti nepošle starý kód DPH hlavičky ani položek', async () => {
+  const client = draftClient();
+  await tool('update_invoice').run(client, { invoice_id: 42, reverse_charge: true }, 'update_invoice');
+  const body = putOf(client);
+  assert.equal('vat_classification_code' in body, false);
+  assert.equal('vat_classification_code' in body.items[0], false);
+  assert.equal(body.items[0].revenue_account_code, '604.100', 'Účty položek odvozování nezahodí.');
+});
+
+test('změna kategorie tržby nepošle starý text kategorie', async () => {
+  const client = draftClient(draftInvoice({ revenue_category: 'Stará', revenue_category_id: 4 }));
+  await tool('update_invoice').run(client, { invoice_id: 42, revenue_category_id: 5 }, 'update_invoice');
+  const body = putOf(client);
+  assert.equal(body.revenue_category_id, 5);
+  assert.equal('revenue_category' in body, false);
+});
+
+test('účet, předkontaci a kód DPH položky jde nastavit i zrušit prázdným textem', async () => {
+  const client = draftClient();
+  await tool('update_invoice_item').run(client, {
+    invoice_id: 42, row: 1, revenue_account_code: '', posting_rule_key: 'licence.hw', vat_classification_code: '1m',
+  }, 'update_invoice_item');
+  const body = putOf(client);
+  assert.equal(body.items[0].revenue_account_code, null);
+  assert.equal(body.items[0].posting_rule_key, 'licence.hw');
+  assert.equal(body.items[0].vat_classification_code, '1m');
+  assert.equal(body.items[0].counter_account_code, '315');
+});
+
+test('pokladnu jde vybrat jen k platbě v hotovosti', async () => {
+  const client = draftClient();
+  await assert.rejects(
+    tool('update_invoice').run(client, { invoice_id: 42, cash_register_id: 3 }, 'update_invoice'),
+    /jen k platbě v hotovosti/,
+  );
+  await tool('update_invoice').run(client, {
+    invoice_id: 42, payment_method: 'cash', cash_register_id: 3, rounding_mode: 'whole_czk', number_series_id: 6,
+  }, 'update_invoice');
+  const body = putOf(client);
+  assert.equal(body.payment_method, 'cash');
+  assert.equal(body.cash_register_id, 3);
+  assert.equal(body.rounding_mode, 'whole_czk');
+  assert.equal(body.number_series_id, 6);
 });
 
 test('vystavenou fakturu úpravy odmítnou ještě před zápisem', async () => {
@@ -780,4 +870,158 @@ test('koncept podle odběratele: při více konceptech se nehádá', async () =>
     /Konceptů je víc: #42, #43/,
   );
   assert.equal(client.calls.some((call) => call.method === 'PUT'), false);
+});
+
+for (const changeKind of ['new_terms', 'correction']) {
+  test(`hodinový vztah odmítne měsíční změnu ${changeKind} před jakýmkoli zápisem`, async () => {
+    const client = new FakeClient({ 'GET /payroll/people/7': { person: { id: 7, employments: [{ id: 11, row_version: 4, terms: [{ remuneration_type: 'hourly', hourly_rate_minor: 18050 }] }] } } });
+    await assert.rejects(tool('change_payroll_salary').run(client, { employee_id: 7, employment_id: 11, change_kind: changeKind, effective_from: '2026-12-01', monthly_gross_minor: 5000000, reason: 'Syntetická změna' }, 'change_payroll_salary'), /hodinové odměňování.*pouze měsíční mzdu/s);
+    assert.deepEqual(client.calls.map(({ method }) => method), ['GET']);
+  });
+}
+for (const mode of [null, 'monthly']) {
+  test(`měsíční změna zachová dosavadní režim ${mode}`, async () => {
+    const client = new FakeClient({ 'GET /payroll/people/7': { person: { id: 7, employments: [{ id: 11, row_version: 4, terms: [{ remuneration_type: mode }] }] } } });
+    await tool('change_payroll_salary').run(client, { employee_id: 7, employment_id: 11, change_kind: 'correction', monthly_gross_minor: 5000000, reason: 'Syntetická oprava' }, 'change_payroll_salary');
+    assert.equal(client.calls[1].method, 'PATCH');
+    assert.equal(Object.hasOwn(client.calls[1].body, 'remuneration_type'), false);
+    assert.equal(client.calls[1].body.monthly_gross_minor, 5000000);
+  });
+}
+test('detail zaměstnance předá nullable režim, sazbu a druh podkladu bez odvození měsíční mzdy', async () => {
+  const detail = { person: { id: 7, employments: [{ id: 11, monthly_gross_minor: null, terms: [{ remuneration_type: 'hourly', hourly_rate_minor: 18050, remuneration_basis_kind: 'agreement', remuneration_basis: 'Syntetická dohoda' }] }, { id: 12, monthly_gross_minor: null, terms: [{ remuneration_type: null, hourly_rate_minor: null }] }] } };
+  const client = new FakeClient({ 'GET /payroll/people/7': detail });
+  assert.deepEqual(await tool('get_payroll_person').run(client, { employee_id: 7 }, 'get_payroll_person'), detail);
+});
+test('založení osoby nenutí měsíční režim a nepředstírá podporu hodinového založení', async () => {
+  const client = new FakeClient();
+  await tool('create_payroll_person').run(client, { full_name: 'Syntetická Osoba', birth_number: '9001010007', relation_type: 'dpp', planned_start_on: '2026-12-15' }, 'create_payroll_person');
+  assert.equal(Object.hasOwn(client.calls[0].body, 'remuneration_type'), false);
+  assert.equal(client.calls[0].body.monthly_gross, undefined);
+  assert.equal(tool('create_payroll_person').inputSchema.properties.hourly_rate_minor, undefined);
+  assert.match(tool('get_payroll_person').description, /NULL\/monthly\/hourly/);
+});
+
+test('mzdy předají filtr nálezu včetně období a data výplaty', async () => {
+  const client = new FakeClient();
+  const list = tool('list_payroll_people');
+  const args = { filter: 'run_finding', finding: 'missing_data', period: '2026-10', payment_date: '2026-11-15' };
+  await list.run(client, validateToolArguments(list, args), list.name);
+  assert.deepEqual(client.calls[0].query, { ...args, q: undefined, limit: undefined, offset: undefined });
+  assert.throws(() => validateToolArguments(list, { ...args, period: '2026-13' }), ToolArgumentsError);
+});
+
+test('založení osoby bez rodného čísla předá údaje a rozliší neurčenou a zkrácenou týdenní dobu', async () => {
+  const client = new FakeClient();
+  const create = tool('create_payroll_person');
+  const base = {
+    full_name: 'Syntetická Osoba', birth_surname: 'Testovací', relation_type: 'dpp',
+    planned_start_on: '2026-11-01', fixed_term_end_on: '2026-12-31',
+    work_place: 'Brno', regular_workplace: 'Brno',
+  };
+  for (const weekly_hours of [null, '37.50', 42]) {
+    const args = { ...base, weekly_hours };
+    await create.run(client, validateToolArguments(create, args), create.name);
+    assert.deepEqual(JSON.parse(JSON.stringify(client.calls.at(-1).body)), args);
+  }
+  for (const invalid of [{ weekly_hours: 0 }, { weekly_hours: 169 }, { weekly_hours: '0.123' },
+    { full_name: 'A'.repeat(192) }, { first_name: 'A'.repeat(97) }, { last_name: 'A'.repeat(97) },
+    { birth_surname: 'A'.repeat(97) }, { monthly_gross: 10000001 }]) {
+    assert.throws(() => validateToolArguments(create, { ...base, ...invalid }), ToolArgumentsError);
+  }
+});
+
+test('mzdový vstup zachová ruční původy při založení a dovolí částečnou opravu bez změny původu', async () => {
+  const client = new FakeClient();
+  const create = tool('create_payroll_input');
+  const update = tool('update_payroll_input');
+  const base = { employee_id: 7, employment_id: 11, component_id: 5, period: '2026-12', amount_minor: 13000 };
+  for (const source_kind of [undefined, 'manual', 'correction']) {
+    const args = source_kind ? { ...base, source_kind } : base;
+    await create.run(client, validateToolArguments(create, args), create.name);
+    assert.equal(client.calls.at(-1).body.source_kind, source_kind ?? 'manual');
+  }
+  for (const source_kind of ['travel', 'import', 'recurring', 'absence', 'time']) {
+    assert.throws(() => validateToolArguments(create, { ...base, source_kind }), ToolArgumentsError);
+  }
+  const patch = { row_version: 2, source_period: null, quantity_milliunits: null, external_id: null };
+  await update.run(client, validateToolArguments(update, { id: 8, ...patch }), update.name);
+  assert.equal(client.calls.at(-1).path, '/payroll/inputs/8');
+  assert.deepEqual(JSON.parse(JSON.stringify(client.calls.at(-1).body)), patch);
+  assert.throws(() => validateToolArguments(update, { id: 8, ...patch, source_kind: 'manual' }), ToolArgumentsError);
+  assert.throws(() => validateToolArguments(update, { id: 8, ...patch, external_id: 'a'.repeat(191) }), ToolArgumentsError);
+});
+
+test('absence předá údaje pro mateřskou, ošetřovné a placené překážky bez povinného průměru při zápisu', async () => {
+  const client = new FakeClient();
+  const create = tool('create_payroll_absence');
+  const base = { employment_id: 11, date_from: '2026-10-12', date_to: '2026-10-13' };
+  for (const details of [
+    { absence_type: 'ppm', expected_childbirth_date: '2026-11-23', childbirth_date: '2026-11-22' },
+    { absence_type: 'ocr', lone_carer: true },
+    { absence_type: 'employee_obstacle', obstacle_kind: 'medical_examination' },
+    { absence_type: 'employer_obstacle', obstacle_kind: 'partial_unemployment', compensation_rate_basis_points: 7500, compensation_rate_reason: 'Vnitřní předpis' },
+    { absence_type: 'employee_obstacle_unpaid' }, { absence_type: 'public_function' },
+    { absence_type: 'invalid_termination' }, { absence_type: 'holiday_compensatory_time_off' },
+  ]) {
+    const args = { ...base, ...details };
+    await create.run(client, validateToolArguments(create, args), create.name);
+    assert.equal(client.calls.at(-1).path, '/payroll/time/absences');
+    assert.deepEqual(JSON.parse(JSON.stringify(client.calls.at(-1).body)), {
+      ...args, timezone_name: 'Europe/Prague', partial_first_minutes: null, partial_last_minutes: null,
+      average_snapshot_id: null, note: null,
+    });
+  }
+  for (const invalid of [{ obstacle_kind: 'unknown' }, { compensation_rate_basis_points: 5999 },
+    { compensation_rate_basis_points: 10001 }, { compensation_rate_reason: 'a'.repeat(501) }]) {
+    assert.throws(() => validateToolArguments(create, { ...base, absence_type: 'employer_obstacle', ...invalid }), ToolArgumentsError);
+  }
+});
+
+const storedStockLine = {
+  id: 31, stock_item_id: 8, qty: '1.000', unit_cost: '120.00', sku: 'SYN-8',
+  invoice_item_id: null, purchase_invoice_item_id: 9, purchase_order_line_id: 10,
+  source_description: 'Syntetická položka', source_qty: '1.000', fill_intrastat: true,
+  tracking_allocations: [{
+    quantity: '1.000', stock_tracking_unit_id: null, serial_number: 'SYN-1',
+    lot_code: null, expires_on: null, location_id: 3, location_to_id: null,
+  }],
+};
+
+test('editace skladového řádku doplní vynechané zdrojové vazby a alokace z detailu', async () => {
+  const client = new FakeClient({ 'GET /stock/documents/7': { lines: [storedStockLine] } });
+  const update = tool('update_stock_document');
+  const lines = [{ id: 31, stock_item_id: 8, qty: '1.000', note: 'Nová poznámka' }, { stock_item_id: 11, qty: 2 }];
+  await update.run(client, validateToolArguments(update, { id: 7, lines }), update.name);
+  const { id, sku, ...writableLine } = storedStockLine;
+  assert.deepEqual(client.calls, [
+    { method: 'GET', path: '/stock/documents/7', query: null, tool: update.name },
+    { method: 'PUT', path: '/stock/documents/7', body: {
+      lines: [{ ...writableLine, note: 'Nová poznámka' }, lines[1]],
+    }, tool: update.name },
+  ]);
+});
+
+test('editace skladového dokladu odmítne neúplný seznam s chybějící vazbou nebo alokací', async () => {
+  const client = new FakeClient({ 'GET /stock/documents/7': { lines: [storedStockLine] } });
+  const update = tool('update_stock_document');
+  const args = { id: 7, lines: [{ stock_item_id: 8, qty: 1 }] };
+  await assert.rejects(update.run(client, validateToolArguments(update, args), update.name), /řádek #31.*vazbu nebo alokaci/);
+  assert.deepEqual(client.calls.map(({ method }) => method), ['GET']);
+});
+
+test('editace skladového dokladu respektuje výslovně zadané hodnoty a samostatná změna hlavičky nečte řádky', async () => {
+  const client = new FakeClient({ 'GET /stock/documents/7': { lines: [storedStockLine] } });
+  const update = tool('update_stock_document');
+  const args = { id: 7, lines: [{
+    id: 31, stock_item_id: 8, qty: 1, tracking_allocations: [], purchase_order_line_id: null,
+  }] };
+  await update.run(client, validateToolArguments(update, args), update.name);
+  assert.deepEqual(client.calls[1].body.lines[0].tracking_allocations, []);
+  assert.equal(client.calls[1].body.lines[0].purchase_order_line_id, null);
+  client.calls.length = 0;
+  await update.run(client, { id: 7, description: 'Nový popis' }, update.name);
+  assert.deepEqual(client.calls, [
+    { method: 'PUT', path: '/stock/documents/7', body: { description: 'Nový popis' }, tool: update.name },
+  ]);
 });

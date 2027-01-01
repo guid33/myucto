@@ -47,6 +47,9 @@ use MyInvoice\Service\Payroll\Submission\Vrep\CsszFormVrepTransportService;
  */
 final class PayrollSubmissionQueueService
 {
+    /** Odeslaná podání, na kterých teď pracuje úřad; lhůta pro podání už u nich neběží. */
+    private const AWAITING_RESPONSE_STATUSES = ['submitted', 'processing', 'waiting_for_identity'];
+
     public function __construct(
         private readonly PayrollSubmissionQueueRepository $repository,
         private readonly PayrollDeadlineAssessmentService $deadlines,
@@ -59,12 +62,13 @@ final class PayrollSubmissionQueueService
         private readonly HealthInsuranceIsdsSubmissionService $healthIsds,
         private readonly CsszFormVrepTransportService $csszForms,
         private readonly PayrollSigningProfileRepository $signingProfiles,
+        private readonly PayrollObligationSubjectResolver $subjects,
     ) {}
 
     /**
      * @return array{
      *   items:list<array<string,mixed>>,total:int,limit:int,offset:int,
-     *   summary:array{total:int,ready:int,blocked:int,overdue:int}
+     *   summary:array{total:int,ready:int,waiting:int,blocked:int,overdue:int}
      * }
      */
     public function queue(
@@ -74,6 +78,7 @@ final class PayrollSubmissionQueueService
         int $offset,
         ?string $agendaCode = null,
         string $sort = 'due',
+        ?int $submissionId = null,
     ): array {
         $page = $this->repository->listQueue(
             $supplierId,
@@ -82,6 +87,7 @@ final class PayrollSubmissionQueueService
             $offset,
             $agendaCode,
             $sort,
+            $submissionId,
         );
         $items = $page['items'];
 
@@ -94,20 +100,14 @@ final class PayrollSubmissionQueueService
             $environment,
             $submissionIds,
         );
-        $names = $this->repository->employmentNames(
-            $supplierId,
-            array_values(array_filter(array_map(
-                static fn (array $item): int => self::employmentIdIn(
-                    (string) $item['subject_reference'],
-                ) ?? 0,
-                $items,
-            ))),
-        );
+        // Stejný popis předmětu jako v přehledu, inboxu a detailu podání,
+        // včetně vztahu, který už v evidenci není.
+        $subjects = $this->subjects->resolve($supplierId, $items);
 
-        $summary = ['total' => $page['total'], 'ready' => 0, 'blocked' => 0, 'overdue' => 0];
+        $summary = ['total' => $page['total'], 'ready' => 0, 'waiting' => 0, 'blocked' => 0, 'overdue' => 0];
         $signingReady = $this->signingProfileReady($supplierId, $environment);
         $decorated = [];
-        foreach ($items as $item) {
+        foreach ($items as $index => $item) {
             $submissionId = (int) $item['submission_id'];
             $capability = $this->capabilities->forAgenda(
                 (string) $item['agenda_code'],
@@ -124,8 +124,15 @@ final class PayrollSubmissionQueueService
                 (string) $item['obligation_status'],
                 (string) $item['submission_status'],
             );
+            $awaitingResponse = in_array(
+                $item['submission_status'],
+                self::AWAITING_RESPONSE_STATUSES,
+                true,
+            );
             if ($blockedReason === null) {
                 ++$summary['ready'];
+            } elseif ($awaitingResponse) {
+                ++$summary['waiting'];
             } else {
                 ++$summary['blocked'];
             }
@@ -133,6 +140,7 @@ final class PayrollSubmissionQueueService
                 ++$summary['overdue'];
             }
 
+            $item['awaiting_response'] = $awaitingResponse;
             $item['deadline'] = $deadline->toArray();
             $channels = $this->gate->channels($capability, $environment, $signingReady);
             $item['dispatch'] = [
@@ -143,12 +151,18 @@ final class PayrollSubmissionQueueService
                 'dispatchable' => $blockedReason === null,
                 'blocked_reason' => $blockedReason,
             ];
-            $item['subject_label'] = $this->subjectLabel($item, $names);
-            $subjectEmploymentId = self::employmentIdIn((string) $item['subject_reference']);
-            $item['subject_employee_id'] = $subjectEmploymentId === null
-                ? null
-                : ($names[$subjectEmploymentId]['employee_id'] ?? null);
+            $item['subject_label'] = $subjects[$index]['subject_label'];
+            $item['subject_employee_id'] = $subjects[$index]['subject_employee_id'];
             $item['blocking_issue_count'] = $issueCounts[$submissionId] ?? 0;
+            $item['can_withdraw'] = $item['submission_status'] === 'ready'
+                && PayrollUnsentSubmissionWithdrawService::blockedReason(
+                    $item['agenda_code'],
+                    $item['submission_kind'],
+                    $item['submission_status'],
+                    $item['attempt'] !== null && PayrollDispatchGate::attemptBlocksWithdrawal($item['attempt']) ? 1 : 0,
+                    $item['outbox'] !== null && !in_array($item['outbox']['dispatch_state'], ['failed', 'cancelled'], true),
+                    $item['registration_action'] === 'A1',
+                ) === null;
             $decorated[] = $item;
         }
 
@@ -570,41 +584,6 @@ final class PayrollSubmissionQueueService
     }
 
     /**
-     * @param array<string,mixed> $row
-     * @param array<int,array{full_name:string,employee_id:int}> $employmentNames
-     */
-    private function subjectLabel(array $row, array $employmentNames): ?string
-    {
-        $reference = (string) $row['subject_reference'];
-        $employmentId = self::employmentIdIn($reference);
-        if ($employmentId !== null && isset($employmentNames[$employmentId])) {
-            return $employmentNames[$employmentId]['full_name'];
-        }
-
-        // Zbytek (účtárna, pojišťovna) umí sdílený formátovač; kde nezná
-        // odpověď, vrací `null` a fronta radši neukáže nic než syrové ID.
-        return PayrollObligationSubjectFormatter::humanSubject(
-            (string) $row['agenda_code'],
-            $reference,
-        );
-    }
-
-    private static function employmentIdIn(string $subjectReference): ?int
-    {
-        // Registrace, OZUSPOJ a dávky nemocenského vedou vztah jako
-        // `payroll_employment:{id}`, ELDP a ZP jako `employment:{id}`.
-        if (preg_match(
-            '/^(?:payroll_)?employment:([1-9][0-9]*)$/D',
-            $subjectReference,
-            $matches,
-        ) !== 1) {
-            return null;
-        }
-
-        return (int) $matches[1];
-    }
-
-    /**
      * @return array<string,mixed>
      */
     private function requireQueuedRow(
@@ -627,7 +606,7 @@ final class PayrollSubmissionQueueService
         // podání, které ve frontě není, znamená odeslat něco jiného, než co
         // uživatel viděl.
         throw new \DomainException(
-            'Tohle podání už ve frontě k odeslání není. Načtěte frontu znovu —'
+            'Tohle podání už ve frontě k odeslání není. Načtěte frontu znovu;'
             . ' mezitím se mohlo odeslat odjinud nebo změnit stav.',
         );
     }

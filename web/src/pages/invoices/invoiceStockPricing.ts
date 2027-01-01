@@ -1,4 +1,5 @@
 import type { StockQuotePriceLevel, StockQuotePriceSource } from '@/api/stock'
+import { UNIT_PRICE_DECIMALS } from '@/utils/unitPrice'
 
 /**
  * Balení a nacenění skladových řádků faktury (issue #17).
@@ -38,6 +39,15 @@ export interface StockQuoteState {
   autoPrice: number | null
   source: StockQuotePriceSource | null
   discountPct: string | null
+  /**
+   * Stav ceny v měně dokladu: `pending` čeká na nacenění, `missing` cenu nikdy nezjistil,
+   * `stale` aktualizace selhala a řádek si nechal dřívější platnou cenu. Ruční přepis má přednost.
+   */
+  fx?: 'pending' | 'missing' | 'stale'
+  /** Měna, ve které je automatická cena platná (jen u cen z nacenění). */
+  priceCurrency?: string
+  /** Uživatel cenu ručně přepsal, i kdyby na stejnou hodnotu (např. záměrnou nulu). */
+  manual?: boolean
   /** Hladina odběratele, která cenu určila (jen pro badge zdroje ceny). */
   priceLevel?: StockQuotePriceLevel | null
 }
@@ -128,8 +138,8 @@ export function unitPriceForUnit(
   units: PackagingUnitLike[] | null | undefined,
 ): number {
   const ratio = packagingRatio(unit, baseUnit, units)
-  if (!ratio) return round(basePrice, 2)
-  return round(basePrice * ratio.numerator / ratio.denominator, 2)
+  if (!ratio) return round(basePrice, UNIT_PRICE_DECIMALS)
+  return round(basePrice * ratio.numerator / ratio.denominator, UNIT_PRICE_DECIMALS)
 }
 
 /** Množství do nacenění: kladné (dobropis má zápornou položku), prázdné = 1. */
@@ -140,8 +150,33 @@ export function quoteQuantity(quantity: number | string | null | undefined): str
 
 /** Je cena řádku pořád ta, kterou doplnil editor? Ruční přepis se nepřeceňuje. */
 export function isPriceStillAuto(state: StockQuoteState | null | undefined, currentPrice: number | string | null | undefined): boolean {
-  if (!state || state.autoPrice === null) return false
-  return round(Number(currentPrice) || 0, 2) === round(state.autoPrice, 2)
+  if (!state || state.autoPrice === null || state.manual) return false
+  return round(Number(currentPrice) || 0, 6) === round(state.autoPrice, 6)
+}
+
+export function unresolvedStockPrice(state: StockQuoteState | undefined, current: number | string) {
+  return state?.fx && isPriceStillAuto(state, current) ? state.fx : null
+}
+
+/** Uložení blokuje jen cena, která v měně dokladu ještě není (čeká nebo chybí). */
+export function stockPriceBlocksSave(fx: StockQuoteState['fx'] | null): boolean {
+  return fx === 'pending' || fx === 'missing'
+}
+
+/**
+ * Měl řádek před naceněním platnou cenu v měně dokladu? Načtený nebo ručně oceněný řádek
+ * (bez stavu) ano, automatická cena jen tehdy, když vzešla z nacenění v téže měně.
+ * Při výběru karty se cena vždy počítá znovu.
+ */
+export function hadValidQuotedPrice(
+  state: StockQuoteState | null | undefined,
+  currentPrice: number | string | null | undefined,
+  currency: string,
+  mode: QuoteMode,
+): boolean {
+  if (mode === 'select' || !(Number(currentPrice) || 0)) return false
+  if (!state) return true
+  return state.fx !== 'pending' && state.fx !== 'missing' && state.priceCurrency === currency
 }
 
 export function canRepriceStockPrice(value: number | string | null | undefined): boolean {

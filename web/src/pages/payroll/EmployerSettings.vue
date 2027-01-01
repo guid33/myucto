@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import TabIcon from '@/components/ui/TabIcon.vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
@@ -13,6 +14,8 @@ import {
   type PayrollOfficeRegistration,
 } from '@/api/payroll'
 import { useAuthStore } from '@/stores/auth'
+import { formatDate } from '@/composables/useFormat'
+import { resetPayrollOffices } from '@/composables/usePayrollOffices'
 import { useToast } from '@/composables/useToast'
 import { apiErrorMessage } from '@/api/errors'
 import { btnFilled, btnIconSm, btnOutline, btnOutlineSm, disabledTitle, ICONS } from '@/components/ui/buttonStyles'
@@ -23,13 +26,16 @@ import { healthInsurerOptions, isHealthInsurerCode } from '@/utils/healthInsurer
 import HealthInsurerAccounts from './HealthInsurerAccounts.vue'
 import AccidentInsuranceRateSettings from './AccidentInsuranceRateSettings.vue'
 import EmployerPolicies from './EmployerPolicies.vue'
+import PayrollAgreementTemplateSettings from './PayrollAgreementTemplateSettings.vue'
 import PayrollDimensions from './PayrollDimensions.vue'
 import RegzelProfileSettings from './RegzelProfileSettings.vue'
 import JmhzEmployerAnnualEvidenceSettings from './JmhzEmployerAnnualEvidenceSettings.vue'
 import PayrollHiddenWarningsPanel from './PayrollHiddenWarningsPanel.vue'
 import { codeFromName, OFFICE_CODE_MAX_LENGTH } from '@/utils/slugifyCode'
 import {
+  INSURANCE_ACCOUNT_FALLBACKS,
   NULLABLE_PAYROLL_ACCOUNT_KEYS,
+  insuranceAccountPrefix,
   PAYROLL_ACCOUNT_TYPES,
   normalizedPayrollAccountCode,
   payrollAccount,
@@ -49,8 +55,20 @@ const loadFailed = ref(false)
 const conflict = ref(false)
 const settings = ref<PayrollEmployerSettings | null>(null)
 const chartAccounts = ref<PayrollAccountOption[]>([])
-type SettingsTab = 'employer' | 'institutions' | 'accounting' | 'policies' | 'dimensions' | 'submissions' | 'warnings'
-const tabs: SettingsTab[] = ['employer', 'institutions', 'accounting', 'policies', 'dimensions', 'submissions', 'warnings']
+type SettingsTab = 'employer' | 'institutions' | 'accounting' | 'policies' | 'agreement_templates' | 'dimensions' | 'submissions' | 'warnings'
+const tabIcons = {
+  employer: 'user',
+  institutions: 'warehouse',
+  accounting: 'book',
+  policies: 'settings',
+  dimensions: 'table',
+  submissions: 'paperPlane',
+  warnings: 'bell',
+  agreement_templates: 'copy',
+} as const
+const tabs: SettingsTab[] = ['employer', 'institutions', 'accounting', 'policies', 'dimensions', 'submissions', 'warnings', 'agreement_templates']
+const postingRequired = computed(() => settings.value?.posting_accounts_required !== false)
+const availableTabs = computed(() => tabs.filter(tab => tab !== 'accounting' || postingRequired.value))
 /* Skrývat a obnovovat varování smí ten, kdo schvaluje běhy — stejně jako server. */
 const canManageWarnings = computed(() => auth.canWrite('payroll.approve'))
 // `?tab=` musí platit pro KAŽDOU záložku, ne jen pro `submissions`. Dokud se
@@ -61,6 +79,9 @@ const initialTab = String(route.query.tab ?? '')
 const activeTab = ref<SettingsTab>(
   (tabs as string[]).includes(initialTab) ? initialTab as SettingsTab : 'employer',
 )
+watch(() => route.query.tab, value => {
+  if (typeof value === 'string' && availableTabs.value.some(tab => tab === value)) activeTab.value = value as SettingsTab
+})
 
 type AccountKey = PayrollAccountKey
 type FormOffice = PayrollEmployerSettings['offices'][number] & {
@@ -68,7 +89,7 @@ type FormOffice = PayrollEmployerSettings['offices'][number] & {
   /** true = uživatel do kódu sáhl ručně, přestaň ho odvozovat z názvu */
   code_manual?: boolean
 }
-type EmployerSettingsForm = Omit<PayrollEmployerSettingsPayload, 'offices'>
+type EmployerSettingsForm = Omit<PayrollEmployerSettingsPayload, 'offices' | 'accounts'> & { accounts: PayrollEmployerAccounts }
 
 const accountRows: Array<{
   key: string
@@ -78,6 +99,7 @@ const accountRows: Array<{
   { key: 'employment_gross', debit: 'employment_gross_debit', credit: 'employment_gross_credit' },
   { key: 'partner_gross', debit: 'partner_gross_debit', credit: 'partner_gross_credit' },
   { key: 'statutory_gross', debit: 'statutory_gross_debit', credit: 'statutory_gross_credit' },
+  { key: 'statutory_nonpartner_gross', debit: null, credit: 'statutory_nonpartner_gross_credit' },
   { key: 'employer_insurance', debit: 'employer_insurance_debit', credit: null },
   { key: 'social_insurance', debit: null, credit: 'social_insurance_credit' },
   { key: 'health_insurance', debit: null, credit: 'health_insurance_credit' },
@@ -94,6 +116,16 @@ const accountRows: Array<{
   { key: 'accident_insurance', debit: 'accident_insurance_debit', credit: 'accident_insurance_credit' },
 ]
 
+const insuranceRows = {
+  employee: { social: 'employee_social_insurance_credit', health: 'employee_health_insurance_credit' },
+  partner: { social: 'partner_social_insurance_credit', health: 'partner_health_insurance_credit' },
+  employer_credit: { social: 'employer_social_insurance_credit', health: 'employer_health_insurance_credit' },
+  employer_debit: { social: 'employer_social_insurance_debit', health: 'employer_health_insurance_debit' },
+} as const
+const hasInsuranceDetails = computed(() =>
+  Object.values(insuranceRows).some(row => Object.values(row).some(key => settings.value?.accounts[key])),
+)
+
 const defaultAccounts: PayrollEmployerAccounts = {
   employment_gross_debit: '521',
   employment_gross_credit: '331',
@@ -108,6 +140,14 @@ const defaultAccounts: PayrollEmployerAccounts = {
   // syntetikou, nebo s analytikou) tyhle hodnoty vždycky přepíše.
   social_insurance_credit: '336',
   health_insurance_credit: '336',
+  employee_social_insurance_credit: '',
+  employee_health_insurance_credit: '',
+  partner_social_insurance_credit: '',
+  partner_health_insurance_credit: '',
+  employer_social_insurance_credit: '',
+  employer_health_insurance_credit: '',
+  employer_social_insurance_debit: '',
+  employer_health_insurance_debit: '',
   // Totéž platí pro 342.100 / 342.200 z migrace 1648 — obě daně se před
   // načtením nastavení ukazují na syntetice, kterou má v osnově každá firma.
   income_tax_credit: '342',
@@ -120,6 +160,9 @@ const defaultAccounts: PayrollEmployerAccounts = {
   // Nepovinná — prázdná, dokud se nenačte nastavení firmy (výchozí 648 dá
   // server jen firmě, která ho v osnově má).
   enforcement_fee_revenue_credit: '',
+  // Nepovinná — prázdná = odměna jednatele proti 366 jako dřív; nově zakládané
+  // firmě server nabídne 331.
+  statutory_nonpartner_gross_credit: '',
   partner_settlement_credit: '365',
   risky_savings_debit: '527',
   risky_savings_credit: '379',
@@ -140,6 +183,8 @@ const form = reactive<EmployerSettingsForm>({
   payroll_contact_email: null,
   payroll_contact_phone: null,
   wage_rounding: 'ceil',
+  meal_minimum_work_minutes: null,
+  posting_granularity: 'summary',
   accounts: { ...defaultAccounts },
 })
 const formOffices = ref<FormOffice[]>([])
@@ -183,6 +228,7 @@ function clearTestVsServerError(office: FormOffice): void {
 }
 
 const canWrite = computed(() => auth.canWrite('payroll.settings'))
+const canWriteAgreementTemplates = computed(() => auth.canWrite('payroll.employment.write'))
 const canWriteSubmissions = computed(() => auth.canWrite('payroll.submissions'))
 const activeOffices = computed(() => formOffices.value.filter(office => office.is_active))
 const officeOptions = computed(() => activeOffices.value
@@ -222,7 +268,7 @@ const emailValid = computed(() => {
   return email === '' || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
 })
 const accountsValid = computed(() =>
-  (Object.keys(form.accounts) as AccountKey[])
+  !postingRequired.value || (Object.keys(form.accounts) as AccountKey[])
     .every(key => payrollAccountError(chartAccounts.value, key, form.accounts[key]) === null),
 )
 const officesValid = computed(() =>
@@ -232,12 +278,17 @@ const officesValid = computed(() =>
   && duplicateOfficeCodes.value.size === 0
   && defaultOfficeValid.value,
 )
+const companyMealMinutesValid = computed(() => {
+  const minimum = form.meal_minimum_work_minutes
+  return minimum == null || (Number.isInteger(minimum) && minimum >= 180 && minimum <= 1440)
+})
 const isValid = computed(() =>
   emailValid.value
   && healthInsurerValid.value
   && socialSecurityOfficeCodeValid.value
   && accountsValid.value
-  && officesValid.value)
+  && officesValid.value
+  && companyMealMinutesValid.value)
 const showValidation = ref(false)
 
 function nullable(value: string | null): string | null {
@@ -263,6 +314,8 @@ function fillForm(value: PayrollEmployerSettings) {
   form.payroll_contact_email = value.payroll_contact_email
   form.payroll_contact_phone = value.payroll_contact_phone
   form.wage_rounding = value.wage_rounding ?? 'ceil'
+  form.meal_minimum_work_minutes = value.meal_minimum_work_minutes ?? null
+  form.posting_granularity = value.posting_granularity ?? 'summary'
   // Sloučení, ne náhrada: server, který novou předkontaci ještě nezná (starší
   // API proti novějšímu klientovi, nedoběhlá migrace), by jinak nechal klíč
   // `undefined` a stránka by spadla na prvním našeptávači účtu.
@@ -275,13 +328,11 @@ async function load() {
   loading.value = true
   loadFailed.value = false
   try {
-    const [value, accounts] = await Promise.all([
-      payrollApi.employerSettings(),
-      payrollApi.accountOptions(),
-    ])
-    chartAccounts.value = accounts
+    const value = await payrollApi.employerSettings()
+    chartAccounts.value = value.posting_accounts_required === false ? [] : await payrollApi.accountOptions()
     settings.value = value
     fillForm(value)
+    if (!postingRequired.value && activeTab.value === 'accounting') activeTab.value = 'employer'
     conflict.value = false
   } catch {
     loadFailed.value = true
@@ -307,7 +358,8 @@ async function save() {
       payroll_contact_email: nullable(form.payroll_contact_email),
       payroll_contact_phone: nullable(form.payroll_contact_phone),
       wage_rounding: form.wage_rounding,
-      accounts: normalizedAccounts(),
+      meal_minimum_work_minutes: form.meal_minimum_work_minutes,
+      ...(postingRequired.value ? { posting_granularity: form.posting_granularity, accounts: normalizedAccounts() } : {}),
       offices: formOffices.value.map(office => ({
         code: office.code.trim().toUpperCase(),
         name: office.name.trim(),
@@ -323,6 +375,7 @@ async function save() {
     settings.value = value
     fillForm(value)
     testVsServerErrors.value = {}
+    resetPayrollOffices()
     toast.success(t('payroll.employer.saved'))
   } catch (error: unknown) {
     const vsError = csszVariableSymbolError(error)
@@ -425,7 +478,13 @@ async function saveRegistration() {
       source_reference: registrationForm.source_reference.trim(),
     })
     registrationHistory.value = [saved, ...registrationHistory.value]
-    toast.success(t('payroll.employer.registration_saved'))
+    toast.success(t('payroll.employer.registration_saved_detail', {
+      symbol: saved.social_security_variable_symbol,
+      date: formatDate(saved.effective_from),
+    }))
+    // Uloženo: dialog se zavře sám. Dřív zůstal otevřený s prázdným formulářem
+    // a nebylo poznat, jestli se registrace zapsala.
+    closeRegistration()
   } catch (error: unknown) {
     const vsError = csszVariableSymbolError(error)
     if (vsError !== null) {
@@ -465,7 +524,11 @@ function onOfficeNameInput(index: number) {
   const taken = formOffices.value
     .filter((_row, position) => position !== index)
     .map(row => row.code)
+  const wasDefault = office.code !== '' && form.default_office_code === office.code
   office.code = codeFromName(office.name, taken, OFFICE_CODE_MAX_LENGTH)
+  if (office.is_active && (wasDefault || !defaultOfficeValid.value)) {
+    form.default_office_code = office.code
+  }
 }
 
 /** Ruční zásah do kódu vypne odvozování; smazání kódu ho zase zapne. */
@@ -588,8 +651,13 @@ function accountHelp(key: AccountKey): string {
       type: t(`payroll.employer.account_type.${PAYROLL_ACCOUNT_TYPES[key]}`),
     })
   }
+  if (error === 'wrong_prefix') {
+    return t('payroll.employer.validation.account_wrong_prefix', { code: insuranceAccountPrefix(key) })
+  }
   if (error !== null) return t(`payroll.employer.validation.account_${error}`)
   if (NULLABLE_PAYROLL_ACCOUNT_KEYS.has(key) && normalizedPayrollAccountCode(form.accounts[key]) === '') {
+    const fallback = INSURANCE_ACCOUNT_FALLBACKS[key]
+    if (fallback) return t('payroll.employer.insurance_inherited', { code: form.accounts[fallback] })
     return t('payroll.employer.account_not_set')
   }
   return payrollAccount(chartAccounts.value, form.accounts[key])?.name ?? ''
@@ -648,17 +716,18 @@ onMounted(async () => {
       :aria-label="t('payroll.employer.tabs.label')"
     >
       <button
-        v-for="tab in tabs"
+        v-for="tab in availableTabs"
         :key="tab"
         type="button"
         role="tab"
         :aria-selected="activeTab === tab"
-        class="-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
+        class="-mb-px inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
         :class="activeTab === tab
           ? 'border-payroll-600 text-payroll-600'
           : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900'"
         @click="activeTab = tab"
       >
+        <TabIcon :name="tabIcons[tab]" />
         {{ t(`payroll.employer.tabs.${tab}`) }}
       </button>
     </nav>
@@ -826,6 +895,23 @@ onMounted(async () => {
         </label>
       </section>
 
+      <section v-if="activeTab === 'employer'" class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6">
+        <h2 class="mb-2 text-lg font-semibold text-neutral-900">{{ t('payroll.employer.meal_title') }}</h2>
+        <label class="block max-w-xl">
+          <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.employer.meal_minimum_label') }}</span>
+          <input
+            :value="form.meal_minimum_work_minutes ?? ''"
+            type="number" min="180" max="1440" step="1" :disabled="!canWrite"
+            data-testid="meal-minimum-work-minutes"
+            :aria-invalid="!companyMealMinutesValid"
+            class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20 disabled:bg-neutral-50 disabled:text-neutral-500"
+            @input="form.meal_minimum_work_minutes = ($event.target as HTMLInputElement).value === '' ? null : ($event.target as HTMLInputElement).valueAsNumber"
+          >
+          <span class="mt-1 block text-sm text-neutral-500">{{ t('payroll.employer.meal_minimum_hint') }}</span>
+          <span v-if="!companyMealMinutesValid" class="mt-1 block text-sm text-danger-700">{{ t('payroll.employer.meal_minimum_invalid') }}</span>
+        </label>
+      </section>
+
       <section
         v-if="activeTab === 'employer'"
         id="payroll-employer-offices"
@@ -956,7 +1042,7 @@ onMounted(async () => {
 
       <template v-if="activeTab === 'institutions'">
         <HealthInsurerAccounts :can-write="canWrite" />
-        <AccidentInsuranceRateSettings class="mt-6" :can-write="canWrite" />
+        <AccidentInsuranceRateSettings id="payroll-accident-insurance-rate" class="mt-6 scroll-mt-24" :can-write="canWrite" />
       </template>
 
       <section
@@ -1082,9 +1168,61 @@ onMounted(async () => {
             </div>
           </article>
         </div>
+
+        <details data-insurance-accounts :open="hasInsuranceDetails" class="mt-5 rounded-lg border border-neutral-200 p-4">
+          <summary class="cursor-pointer font-medium text-neutral-900">{{ t('payroll.employer.insurance_details.title') }}</summary>
+          <p class="mt-2 max-w-3xl text-sm text-neutral-500">{{ t('payroll.employer.insurance_details.hint') }}</p>
+          <div class="mt-3 divide-y divide-neutral-100">
+            <div v-for="(row, label) in insuranceRows" :key="label" class="grid gap-3 py-3 text-sm sm:grid-cols-2 lg:grid-cols-3">
+              <h3 class="font-medium text-neutral-900 sm:col-span-2 lg:col-span-1 lg:pt-7">{{ t(`payroll.employer.insurance_details.${label}`) }}</h3>
+              <div v-for="(key, kind) in row" :key="key" :data-account-key="key" class="min-w-0">
+                <span class="mb-1 block text-xs text-neutral-500">{{ t(`payroll.employer.insurance_details.${kind}`) }}</span>
+                <SearchableSelect
+                  :model-value="form.accounts[key] || null"
+                  :options="accountOptions(key)"
+                  :selected-option="selectedAccountOption(key)"
+                  :placeholder="t('payroll.employer.account_placeholder')"
+                  :no-results-label="t('payroll.employer.account_no_results')"
+                  :disabled="!canWrite"
+                  :invalid="!accountValid(key)"
+                  :aria-label="t('payroll.employer.account_aria_label', {
+                    item: t(`payroll.employer.insurance_details.${label}`),
+                    side: t(`payroll.employer.insurance_details.${kind}`),
+                  })"
+                  accent="payroll"
+                  input-class="font-mono uppercase"
+                  teleport
+                  @update:model-value="setAccount(key, $event)"
+                />
+                <p class="mt-1 truncate text-xs" :class="accountValid(key) ? 'text-neutral-500' : 'text-danger-600'">
+                  {{ accountHelp(key) }}
+                </p>
+              </div>
+            </div>
+          </div>
+        </details>
       </section>
 
-      <EmployerPolicies v-if="activeTab === 'policies'" :can-write="canWrite" />
+      <section
+        v-if="activeTab === 'accounting'"
+        class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6"
+      >
+        <div class="mb-5">
+          <h2 class="text-lg font-semibold text-neutral-900">{{ t('payroll.employer.posting_granularity_title') }}</h2>
+          <p class="mt-1 max-w-3xl text-sm text-neutral-500">{{ t('payroll.employer.posting_granularity_hint') }}</p>
+        </div>
+        <label class="block max-w-xl">
+          <span class="mb-1 block text-sm font-medium text-neutral-700">{{ t('payroll.employer.posting_granularity_label') }}</span>
+          <select v-model="form.posting_granularity" data-testid="posting-granularity" :disabled="!canWrite" class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20 disabled:bg-neutral-50 disabled:text-neutral-500">
+            <option value="summary">{{ t('payroll.employer.posting_granularity_summary') }}</option>
+            <option value="employee">{{ t('payroll.employer.posting_granularity_employee') }}</option>
+          </select>
+        </label>
+      </section>
+
+      <EmployerPolicies v-if="activeTab === 'policies'" :can-write="canWrite" :period="String(route.query.period ?? '')" />
+
+      <PayrollAgreementTemplateSettings v-if="activeTab === 'agreement_templates'" :can-write="canWriteAgreementTemplates" />
 
       <PayrollDimensions v-if="activeTab === 'dimensions'" :can-write="canWrite" />
 
@@ -1151,7 +1289,7 @@ onMounted(async () => {
         <ul v-else class="divide-y divide-neutral-200 rounded-md border border-neutral-200 text-sm">
           <li v-for="(version, index) in registrationHistory" :key="version.id" class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
             <span>
-              <span class="font-mono">{{ version.effective_from }} · {{ version.social_security_variable_symbol }}</span>
+              <span class="font-mono">{{ formatDate(version.effective_from) }} · {{ version.social_security_variable_symbol }}</span>
               <span class="ml-2 text-neutral-500">{{ version.source_reference }}</span>
             </span>
             <!--

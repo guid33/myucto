@@ -3,7 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { reactive, ref } from 'vue'
 
 const m = vi.hoisted(() => ({
-  listDocuments: vi.fn(), listWarehouses: vi.fn(), canWrite: vi.fn(), replace: vi.fn(),
+  listDocuments: vi.fn(), listWarehouses: vi.fn(), canWrite: vi.fn(), replace: vi.fn(), push: vi.fn(),
   route: undefined as any,
 }))
 vi.mock('@/api/stock', () => ({ stockApi: { listDocuments: m.listDocuments, listWarehouses: m.listWarehouses } }))
@@ -21,8 +21,12 @@ vi.mock('@/composables/useSavedFilters', () => ({
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('vue-router', () => ({
   useRoute: () => m.route,
-  useRouter: () => ({ replace: m.replace }),
+  useRouter: () => ({ replace: m.replace, push: m.push }),
   RouterLink: { props: ['to'], template: '<a :href="typeof to === \'string\' ? to : to.path"><slot /></a>' },
+}))
+
+vi.mock('@/components/stock/ReceiptImportModal.vue', () => ({
+  default: { name: 'ReceiptImportModal', emits: ['close', 'created'], template: '<div data-test="receipt-import-modal"><button data-test="modal-created" @click="$emit(\'created\', 42)" /></div>' },
 }))
 
 import DocumentList from '../DocumentList.vue'
@@ -88,6 +92,73 @@ describe('DocumentList import tab', () => {
     expect(wrapper.findAll('button').some(button => button.text() === 'stock.documents.tab_import')).toBe(false)
     expect(wrapper.find('a[href="/stock/opening-import"]').exists()).toBe(false)
     expect(wrapper.find('a[href="/stock/history-import"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="receipt-import-open"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('DocumentList receipt import', () => {
+  it('opens the receipt import from the header and the import tab, then opens the created draft', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.find('[data-test="receipt-import-modal"]').exists()).toBe(false)
+    await wrapper.get('[data-test="receipt-import-open"]').trigger('click')
+    expect(wrapper.find('[data-test="receipt-import-modal"]').exists()).toBe(true)
+    await wrapper.get('[data-test="modal-created"]').trigger('click')
+    await flushPromises()
+    expect(m.push).toHaveBeenCalledWith('/stock/documents/42')
+    expect(wrapper.find('[data-test="receipt-import-modal"]').exists()).toBe(false)
+
+    const tab = wrapper.findAll('button').find(button => button.text() === 'stock.documents.tab_import')!
+    await tab.trigger('click')
+    await wrapper.get('[data-test="receipt-import-tab"]').trigger('click')
+    expect(wrapper.find('[data-test="receipt-import-modal"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('opens the receipt import from the receipt_import query and removes the parameter', async () => {
+    m.route.query = { receipt_import: '1', type: 'receipt' }
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.find('[data-test="receipt-import-modal"]').exists()).toBe(true)
+    expect(m.replace).toHaveBeenCalledWith({ query: { type: 'receipt' } })
+    wrapper.unmount()
+  })
+})
+
+describe('DocumentList filtry', () => {
+  it('oddělí ruční a automatické doklady a výběr drží v adrese', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    const origin = wrapper.get('select[title="stock.documents.filter_origin"]')
+    expect(origin.findAll('option').map(option => option.attributes('value'))).toEqual(
+      ['', 'manual', 'auto', 'invoice', 'credit_note', 'purchase_invoice', 'purchase_order', 'inventory', 'serial_assignment'])
+    await origin.setValue('auto')
+    await flushPromises()
+    expect(m.listDocuments).toHaveBeenLastCalledWith(expect.objectContaining({ origin: 'auto' }))
+    expect(m.route.query).toEqual({ origin: 'auto' })
+    wrapper.unmount()
+  })
+
+  it('po zániku poslední stránky načte dostupnou stránku a obnoví odkaz z importu', async () => {
+    m.listDocuments.mockResolvedValueOnce({ items: [], total: 1, limit: 50 })
+    m.route.query = { doc_type: 'receipt', page: '2' }
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(m.listDocuments).toHaveBeenLastCalledWith(expect.objectContaining({ doc_type: 'receipt', offset: 0 }))
+    expect(m.route.query).toEqual({ type: 'receipt' })
+    expect(wrapper.text()).toContain('SYN-1')
+    wrapper.unmount()
+  })
+
+  it('po návratu z dokladu obnoví záložku, filtry i stránku', async () => {
+    m.listDocuments.mockResolvedValue({ items: [], total: 120, limit: 50 })
+    m.route.query = { type: 'issue', origin: 'manual', status: 'posted', warehouse_id: '3', q: 'SYN', page: '2' }
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(m.listDocuments).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      doc_type: 'issue', origin: 'manual', status: 'posted', warehouse_id: 3, q: 'SYN', offset: 50,
+    }))
     wrapper.unmount()
   })
 })

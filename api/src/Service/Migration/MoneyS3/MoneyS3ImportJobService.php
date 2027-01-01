@@ -73,9 +73,19 @@ final class MoneyS3ImportJobService extends AbstractImportJobService
     protected function describeUpload(mixed $extracted, int $supplierId, string $token): array
     {
         $agenda = AgendaInfo::fromBackup($extracted);
+        $journalPreview = $this->importer->journalPreview($extracted, $supplierId);
+        // Měny zálohy a příprava kurzů ČNB (síť jen tady, v jobu): náhled je pak čte z meta.json.
+        $currencies = MoneyS3Importer::backupCurrencies($extracted);
+        $fx = null;
+        try {
+            $fx = $this->importer->prepareFxRates($supplierId, $extracted, $agenda, $journalPreview, $currencies);
+        } catch (\Throwable $e) {
+            error_log(sprintf('Money S3: příprava kurzů ČNB zálohy %s firmy %d selhala: %s', $token, $supplierId, (string) $e));
+        }
         return [
             // Náhled průvodce z toho staví kontrolu před převodem bez čtení zálohy.
-            'meta' => ['agenda' => $agenda->toArray(), 'journal_preview' => $this->importer->journalPreview($extracted, $supplierId)],
+            'meta' => ['agenda' => $agenda->toArray(), 'journal_preview' => $journalPreview,
+                'fx_currencies' => $currencies] + ($fx !== null ? ['fx_rates' => $fx] : []),
             'activity' => ['agenda_ico' => $agenda->ico, 'version' => $agenda->version, 'years' => $agenda->fiscalYears()],
             'log' => 'Záloha agendy ' . $agenda->name . ' načtena.',
         ];
@@ -104,6 +114,9 @@ final class MoneyS3ImportJobService extends AbstractImportJobService
                 (int) ($params['from_year'] ?? 0) > 0 ? (int) $params['from_year'] : null,
                 (string) ($params['disposal_year_tax'] ?? ImportOptions::DISPOSAL_YEAR_TAX_HALF),
                 (bool) ($params['accept_differences'] ?? false),
+                // Job uložený před volbou „Převést do roku" ji nemá: výchozí rok podle firmy.
+                toYear: (int) ($params['to_year'] ?? 0) > 0 ? (int) $params['to_year'] : null,
+                openingOnlyNext: (bool) ($params['opening_only_next'] ?? false),
             );
             $agenda = (array) ($meta['agenda'] ?? []);
             $runId = $this->runs->startRun($supplierId, $jobId, $mode, [
@@ -113,7 +126,7 @@ final class MoneyS3ImportJobService extends AbstractImportJobService
                 'backup_sha256' => $meta['sha256'] ?? null,
             ], $userId > 0 ? $userId : null);
 
-            $steps = MoneyS3Importer::stepKeys();
+            $steps = MoneyS3Importer::stepKeys(AgendaInfo::isComplete($agenda) && AgendaInfo::fromArray($agenda)->taxRecordsOnly());
             $this->jobs->updateProgress($jobId, [
                 'total_items' => count($steps),
                 'processed' => 0,
@@ -127,7 +140,8 @@ final class MoneyS3ImportJobService extends AbstractImportJobService
             // Náhled agendy a deníku spočítal job nahrání - převod zálohu kvůli nim znovu nečte.
             $protocol = $this->importer->run($supplierId, $userId, $backup, $options, $runId, $progress, $cancel,
                 AgendaInfo::isComplete($agenda) ? AgendaInfo::fromArray($agenda) : null,
-                MoneyS3Importer::journalPreviewComplete($meta['journal_preview'] ?? null) ? $meta['journal_preview'] : null);
+                MoneyS3Importer::journalPreviewComplete($meta['journal_preview'] ?? null) ? $meta['journal_preview'] : null,
+                fxCurrencies: is_array($meta['fx_currencies'] ?? null) ? array_values(array_map('strval', $meta['fx_currencies'])) : null);
             $result = $protocol->toArray();
             $cancelled = $result['failure'] === 'cancelled';
             $status = $cancelled ? 'cancelled' : $protocol->status();

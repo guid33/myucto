@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\PurchaseInvoice;
 
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Service\Accounting\Card\CardPaymentAutomation;
 use MyInvoice\Service\Accounting\Cash\CashSettlementService;
@@ -14,7 +15,7 @@ use MyInvoice\Service\ActivityLogger;
 /**
  * Přijetí přijatého dokladu (stav `received`) — jediné místo, kde žijí kroky, které
  * přijetí spouští: automatické zaúčtování, kartové vypořádání, evidence drobného
- * majetku a hotovostní úhrada z pokladny.
+ * majetku, hotovostní úhrada z pokladny a dohledání dřívější bankovní platby.
  *
  * Volá ho ruční přechod ({@see \MyInvoice\Action\PurchaseInvoice\TransitionPurchaseInvoiceStatusAction})
  * i dokončené schvalování manažerem střediska
@@ -32,6 +33,8 @@ final class PurchaseInvoiceReceiver
         private readonly CardPaymentAutomation $cardAutomation,
         private readonly \MyInvoice\Service\Invoice\CreditNoteOffsetService $creditNoteOffsets,
         private readonly \MyInvoice\Service\TaxEvidence\TaxEvidenceExpenseRules $taxEvidenceRules,
+        private readonly \MyInvoice\Service\Bank\PurchaseBankRematch $bankRematch,
+        private readonly \MyInvoice\Service\Ai\AiSuggestionRepository $aiSuggestions,
     ) {}
 
     /**
@@ -42,6 +45,15 @@ final class PurchaseInvoiceReceiver
      * @throws \PDOException kolize interního čísla (unikátní index), volající ji ohlásí
      */
     public function receiveDraft(int $supplierId, int $id, ?int $userId, ?string $ip = null, ?string $userAgent = null, array $auditExtra = []): bool
+    {
+        if (!$this->markDraftReceived($supplierId, $id, $userId, $ip, $userAgent, $auditExtra)) {
+            return false;
+        }
+        $this->afterReceived($supplierId, $id, $userId, $ip, $userAgent);
+        return true;
+    }
+
+    public function markDraftReceived(int $supplierId, int $id, ?int $userId, ?string $ip = null, ?string $userAgent = null, array $auditExtra = []): bool
     {
         $existing = $this->repo->find($id, $supplierId);
         if ($existing === null || (string) $existing['status'] !== 'draft') {
@@ -56,7 +68,8 @@ final class PurchaseInvoiceReceiver
         if (!empty($existing['extraction_warning'])) {
             try {
                 $this->repo->setExtractionWarning($id, $supplierId, null);
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                if (TransactionFailure::aborted($e)) throw $e;
                 // Stejně jako v akci přechodu: vyčištění varování je jen doplněk.
             }
         }
@@ -64,7 +77,6 @@ final class PurchaseInvoiceReceiver
             'from' => 'draft',
             'to'   => 'received',
         ] + $auditExtra, $ip, $userAgent);
-        $this->afterReceived($supplierId, $id, $userId, $ip, $userAgent);
         return true;
     }
 
@@ -74,8 +86,16 @@ final class PurchaseInvoiceReceiver
      *
      * @return array<string,mixed>|null výsledek hotovostního vyrovnání
      */
-    public function afterReceived(int $supplierId, int $id, ?int $userId, ?string $ip = null, ?string $userAgent = null): ?array
+    public function afterReceived(int $supplierId, int $id, ?int $userId, ?string $ip = null, ?string $userAgent = null, bool $cashPaymentPending = false): ?array
     {
+        // Čekající AI návrh z konceptu už nikdo nepotvrdí (editor konceptu je zavřený),
+        // uzavře se jako nahrazený. Potvrzený návrh zůstává, podle něj se doklad zaúčtuje.
+        try {
+            $this->aiSuggestions->supersedePending($supplierId, 'purchase_invoice', $id);
+        } catch (\Throwable $e) {
+            if (TransactionFailure::aborted($e)) throw $e;
+        }
+
         // Auto-post hook (A2): přijetí přijaté faktury je analog vystavení FV — má-li firma
         // zapnutý auto_post_purchases a běží v podvojném účetnictví, zaúčtuj PF hned.
         // Idempotentní, takže opakované dosažení stavu received (un-cancel) zápis neduplikuje.
@@ -116,6 +136,12 @@ final class PurchaseInvoiceReceiver
         } catch (\Throwable $e) {
             $this->logger->log('purchase_invoice.credit_note_offset_failed', $userId,
                 'purchase_invoice', $id, ['error' => $e->getMessage()], $ip, $userAgent);
+        }
+
+        // Platba odešla dřív, než byl doklad přijatý: přepáruj nespárované odchozí pohyby
+        // se shodným symbolem nebo částkou. Doklad uhrazený hotově z pokladny už nehledá.
+        if (!$cashPaymentPending && !in_array($settlement['status'] ?? null, [CashSettlementService::CREATED, CashSettlementService::UNCHANGED], true)) {
+            $this->bankRematch->afterReceived($supplierId, $id, $userId);
         }
 
         return $settlement;

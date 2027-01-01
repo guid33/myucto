@@ -6,7 +6,7 @@ import type { CurrencyAccount } from '@/api/settings'
 import { bankConnectionsApi, type BankConnection, type BankConnectionProvider, type BankReconciliationCandidate, type BankSyncRequest, type BankSyncResult } from '@/api/bankConnections'
 import { bankConnectionErrorMessage, bankReconciliationCandidates, bankSyncFallback } from '@/utils/bankConnectionError'
 import { useDemoMode } from '@/composables/useDemoMode'
-import { formatDateTime } from '@/composables/useFormat'
+import { formatDate, formatDateTime } from '@/composables/useFormat'
 import { formatAccountNumber } from '@/utils/bankAccount'
 import { appIsoDate } from '@/utils/date'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
@@ -47,9 +47,28 @@ const syncing = ref(false)
 const syncSeconds = ref(0)
 let syncTimer: number | null = null
 const available = computed(() => props.providers.filter(p => p.implemented && p.capabilities.statement_import && p.bank_codes.includes(props.account.bank_code || '')))
+const providerLabel = computed(() => props.providers.find(p => p.code === provider.value)?.label ?? t('bank_connection.unavailable'))
+const lastSyncErrorKey = computed(() => {
+  const connection = props.connection
+  if (!connection?.last_sync_error_code) return null
+  if (connection.last_sync_error_code === 'statement_reconciliation_required') return 'bank_connection.last_failed_reconciliation'
+  if (connection.provider === 'csob' && connection.last_sync_error_code === 'invalid_response') return 'bank_connection.last_failed_csob_response'
+  return connection.provider === 'kb_plus' ? 'bank_connection.last_failed_kb_plus' : 'bank_connection.last_failed'
+})
+const syncNoticeText = computed(() => {
+  const notice = props.connection?.sync_notice
+  if (!notice) return ''
+  if (notice.code === 'csob_format_unsupported') return t('bank_connection.notice_csob_format_unsupported', { formats: notice.detail || '?' })
+  if (notice.code === 'csob_no_files_since_connect') {
+    return t('bank_connection.notice_csob_no_files_since_connect', { date: notice.detail ? formatDate(notice.detail) : '' })
+  }
+  return ''
+})
+// RB: bez vlastního Client ID volá aplikace MyÚčto, firma nahrává jen certifikát.
+const clientIdRequired = computed(() => provider.value !== 'raiffeisenbank')
 const newCertificate = computed(() => !!clientId.value || !!certificate.value || !!certificatePassword.value)
 const canSave = computed(() => props.canWrite && !busy.value && !!provider.value && (certificateProvider.value
-  ? (newCertificate.value ? !!clientId.value.trim() && !!certificate.value : !!props.connection?.has_token)
+  ? (newCertificate.value ? (!clientIdRequired.value || !!clientId.value.trim()) && !!certificate.value : !!props.connection?.has_token)
   : (!!props.connection?.has_token || !!token.value.trim())))
 const invalidPeriod = computed(() => {
   if (!from.value) return false
@@ -62,9 +81,19 @@ const invalidPeriod = computed(() => {
 })
 watch(() => props.connection, connection => {
   enabled.value = connection?.enabled ?? true
-  provider.value = connection?.provider ?? available.value[0]?.code ?? ''
+  provider.value = providerForAccount(connection?.provider)
 }, { immediate: true })
-watch(available, value => { if (!provider.value) provider.value = value[0]?.code ?? '' })
+watch(available, () => { provider.value = providerForAccount(provider.value || props.connection?.provider) })
+
+/*
+ * Banku určuje kód banky účtu, uživatel ji nevybírá. Uložené spojení s jiným
+ * poskytovatelem (účtu se změnil kód banky) by backend odmítl jako
+ * provider_account_mismatch, proto má přednost poskytovatel podle kódu banky.
+ */
+function providerForAccount(current?: string | null): string {
+  if (current && available.value.some(p => p.code === current)) return current
+  return available.value[0]?.code ?? current ?? ''
+}
 watch([from, to], clearReconciliation)
 watch(() => route.query.currency_id, currencyId => {
   if (String(currencyId) === String(props.account.id)) opened.value = true
@@ -216,7 +245,8 @@ async function confirmReconciliation() {
         <p v-if="!account.is_active" class="text-xs text-warning-700 mt-1">{{ t('bank_connection.account_inactive') }}</p>
         <p class="text-xs text-neutral-500 mt-1">{{ connection?.has_token ? (connection.enabled ? t('bank_connection.enabled') : t('bank_connection.paused')) : t('bank_connection.disconnected') }}</p>
         <p v-if="connection?.last_sync_at" class="text-xs text-neutral-500">{{ t('bank_connection.last_sync', { date: formatDateTime(connection.last_sync_at) }) }}</p>
-        <p v-if="connection?.last_sync_error_code" class="text-xs text-warning-700">{{ t(connection.provider === 'kb_plus' ? 'bank_connection.last_failed_kb_plus' : 'bank_connection.last_failed') }}</p>
+        <p v-if="lastSyncErrorKey" class="text-xs text-warning-700">{{ t(lastSyncErrorKey) }}</p>
+        <p v-if="syncNoticeText" class="text-xs text-warning-700 mt-1 max-w-prose" role="status" data-testid="sync-notice">{{ syncNoticeText }}</p>
       </div>
       <button v-if="available.length || connection" type="button" :class="btnOutline('neutral')" :aria-expanded="opened" @click="opened = !opened">
         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path :d="ICONS.link" /></svg>
@@ -238,17 +268,19 @@ async function confirmReconciliation() {
       </div>
       <form v-if="canWrite && provider !== 'creditas' && (!['kb_plus', 'csas'].includes(provider) || connection?.has_token)" class="space-y-3" @submit.prevent="save">
         <div v-if="!['kb_plus', 'csas'].includes(provider)" class="grid sm:grid-cols-2 gap-3">
-          <label class="text-sm">{{ t('bank_connection.provider') }}
-            <select v-model="provider" class="w-full h-9 px-3 mt-1 border border-neutral-300 rounded-md bg-surface" :disabled="busy">
-              <option v-for="p in providers" :key="p.code" :value="p.code" :disabled="!available.includes(p)">{{ p.label }}{{ !available.includes(p) ? ` (${t('bank_connection.unavailable')})` : '' }}</option>
-            </select>
-          </label>
+          <!-- Banku určuje kód banky účtu (každý kód má jediné napojení), nevybírá se. -->
+          <div class="text-sm">
+            <span>{{ t('bank_connection.provider') }}</span>
+            <p class="w-full h-9 px-3 mt-1 flex items-center border border-neutral-200 rounded-md bg-neutral-50 text-neutral-700" data-testid="connection-provider">
+              {{ providerLabel }}
+            </p>
+          </div>
           <label v-if="!certificateProvider" class="text-sm">{{ t('bank_connection.token') }}
             <input v-model="token" type="password" autocomplete="new-password" spellcheck="false" class="w-full h-9 px-3 mt-1 border border-neutral-300 rounded-md bg-surface" :disabled="busy" :placeholder="connection?.has_token ? t('bank_connection.token_unchanged') : t('bank_connection.token_required')" />
           </label>
           <template v-else>
-            <label class="text-sm">{{ t(provider === 'csob' ? 'bank_connection.contract_number' : 'bank_connection.client_id') }}
-              <input v-model="clientId" autocomplete="off" class="w-full h-9 px-3 mt-1 border border-neutral-300 rounded-md bg-surface" :disabled="busy" />
+            <label class="text-sm">{{ t(provider === 'csob' ? 'bank_connection.contract_number' : clientIdRequired ? 'bank_connection.client_id' : 'bank_connection.client_id_optional') }}
+              <input v-model="clientId" autocomplete="off" class="w-full h-9 px-3 mt-1 border border-neutral-300 rounded-md bg-surface" :disabled="busy" :placeholder="clientIdRequired ? undefined : t('bank_connection.client_id_default')" data-testid="client-id" />
             </label>
             <div class="text-sm min-w-0">
               <p>{{ t('bank_connection.certificate') }}</p>

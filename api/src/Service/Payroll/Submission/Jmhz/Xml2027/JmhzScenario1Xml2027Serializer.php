@@ -79,6 +79,9 @@ final class JmhzScenario1Xml2027Serializer
     /** Kategorizace rizika (10274) z číselníku ČSSZ. */
     private const RISK_CODES = ['1', '6', '7'];
 
+    /** Typy odloženého příjmu bez měsíce a roku odloženého příjmu (kontrola 351). */
+    private const DEFERRED_TYPES_WITHOUT_PERIOD = ['1', '4', '5'];
+
     public function __construct(
         private readonly JmhzPackageSplitter $packageSplitter = new JmhzPackageSplitter(),
     ) {}
@@ -290,7 +293,7 @@ final class JmhzScenario1Xml2027Serializer
         $month = $this->int($header['month'] ?? null, '10010');
         $year = $this->int($header['year'] ?? null, '10011');
         if ($month < 1 || $month > 12) {
-            $this->invalid('jmhz_xml_period_invalid', 'Hlášený měsíc je mimo rozsah připnutého schématu.');
+            $this->invalid('jmhz_xml_period_invalid', 'Hlášený měsíc je mimo rozsah předepsaného schématu.');
         }
         Jmhz2027Schema::assertPeriod($year, $month);
         if ($this->rows($payload['people'] ?? null) === []) {
@@ -761,7 +764,7 @@ final class JmhzScenario1Xml2027Serializer
                 $hours,
                 Jmhz2027Schema::NS_FORM,
                 'form:pocet',
-                $this->decimal($values['worked_millihours'] ?? null, 3, '10268'),
+                $this->signedDecimal($values['worked_millihours'] ?? null, 3, '10268'),
             );
             $work->appendChild($hours);
             if (is_int($values['unworked_paid_millihours'] ?? null)) {
@@ -986,7 +989,7 @@ final class JmhzScenario1Xml2027Serializer
         $this->invalid(
             'jmhz_xml_identity_name_incomplete',
             "Zaměstnanec nemá od ČSSZ přidělené OIČ ani ID PPV, hlásí se proto "
-                . "jménem — a k tomu chybí doložený atribut {$attributeId}.",
+                . "jménem, a k tomu chybí doložený atribut {$attributeId}.",
         );
     }
 
@@ -1062,8 +1065,14 @@ final class JmhzScenario1Xml2027Serializer
 
     /**
      * Příjmy osoby: úhrn 10286, osvobozené 10289 (kontroly 97, 283) a podle
-     * typu formuláře odměna nerezidenta 10308 a úhrn příspěvku zaměstnavatele
-     * na spoření na stáří 10417. Při nulovém úhrnu je IN34 odebírá všechny.
+     * typu formuláře příjmy nerezidenta za výkon funkce člena orgánu 10308
+     * a úhrn příspěvku zaměstnavatele na spoření na stáří 10417. Při nulovém
+     * úhrnu je IN34 odebírá všechny.
+     *
+     * 10308 má od 1. 1. 2027 novou náplň (Pokyny MH 1.5, MPSV Dotazy JMHZ,
+     * odpověď 32): veškeré příjmy související s výkonem funkce včetně
+     * osvobozených, ne jen odměna bez osvobozených příjmů. Proto se hodnota
+     * nesmí omezovat rozdílem 10286 - 10289.
      *
      * @param array<string,mixed> $summary
      */
@@ -1089,8 +1098,8 @@ final class JmhzScenario1Xml2027Serializer
             if ($boardFee !== 0 && (!$extended || $incomeTotal === 0)) {
                 $this->invalid(
                     Jmhz2027DocumentContract::INCONSISTENT_CODE,
-                    'Odměnu člena orgánu nerezidenta (10308) tento formulář nebo měsíc'
-                        . ' bez zúčtovaného příjmu nevede.',
+                    'Příjmy nerezidenta za výkon funkce člena orgánu (10308) tento'
+                        . ' formulář nebo měsíc bez zúčtovaného příjmu nevede.',
                 );
             }
             if ($boardFee !== 0) {
@@ -1648,38 +1657,9 @@ final class JmhzScenario1Xml2027Serializer
             $node->appendChild($split);
         }
 
-        $list = $this->eldpList($dom, $employment);
-        if ($deferred === null) {
-            $node->appendChild($list);
-        } else {
-            $periods = $this->rows($deferred['periods'] ?? null);
-            if (count($periods) !== 1) {
-                $this->invalid(
-                    'jmhz_xml_deferred_income_periods_unsupported',
-                    'Odložený příjem nese právě jedno období ELDP.',
-                );
-            }
-            $block = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:eldpObdobi');
-            $period = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:obdobi');
-            $month = $this->int($periods[0]['month'] ?? null, '10537');
-            if ($month < 1 || $month > 12) {
-                $this->invalid(
-                    'jmhz_xml_deferred_income_period_invalid',
-                    'Měsíc odloženého příjmu musí být 1 až 12.',
-                );
-            }
-            $this->text($dom, $period, Jmhz2027Schema::NS_FORM, 'form:mesic', (string) $month);
-            $this->text(
-                $dom,
-                $period,
-                Jmhz2027Schema::NS_FORM,
-                'form:rok',
-                (string) $this->int($periods[0]['year'] ?? null, '10538'),
-            );
-            $period->appendChild($list);
-            $block->appendChild($period);
-            $node->appendChild($block);
-        }
+        $node->appendChild($deferred === null
+            ? $this->eldpList($dom, $employment)
+            : $this->deferredEldp($dom, $employment, $deferred));
 
         $sickness = $this->sicknessInsurance($dom, $employment, false);
         if ($sickness !== null) {
@@ -1754,6 +1734,55 @@ final class JmhzScenario1Xml2027Serializer
         }
 
         return $node;
+    }
+
+    /**
+     * @param array<string,mixed> $employment
+     * @param array<string,mixed> $deferred
+     */
+    private function deferredEldp(DOMDocument $dom, array $employment, array $deferred): DOMElement
+    {
+        $type = $this->string($deferred['type'] ?? null, '10548');
+        $dated = !in_array($type, self::DEFERRED_TYPES_WITHOUT_PERIOD, true);
+        $periods = $this->rows($deferred['periods'] ?? null);
+        $block = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:eldpObdobi');
+
+        if (!$dated) {
+            if (count($periods) > 1) {
+                $this->invalid(
+                    'jmhz_xml_deferred_income_periods_unsupported',
+                    'Odložený příjem tohoto typu nese právě jedno období ELDP bez měsíce a roku.',
+                );
+            }
+            $period = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:obdobi');
+            $period->appendChild($this->eldpList($dom, $employment));
+            $block->appendChild($period);
+
+            return $block;
+        }
+
+        if ($periods === []) {
+            $this->invalid('jmhz_xml_deferred_income_period_invalid', 'Chybí období odloženého příjmu.');
+        }
+        $multiplePeriods = count($periods) > 1;
+        foreach ($periods as $source) {
+            $month = $this->int($source['month'] ?? null, '10537');
+            if ($month < 1 || $month > 12) {
+                $this->invalid('jmhz_xml_deferred_income_period_invalid', 'Měsíc odloženého příjmu musí být 1 až 12.');
+            }
+            $year = $this->int($source['year'] ?? null, '10538');
+            $period = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:obdobi');
+            $this->text($dom, $period, Jmhz2027Schema::NS_FORM, 'form:mesic', (string) $month);
+            $this->text($dom, $period, Jmhz2027Schema::NS_FORM, 'form:rok', (string) $year);
+            $periodEmployment = $employment;
+            if ($multiplePeriods || array_key_exists('eldp_sections', $source)) {
+                $periodEmployment['eldp']['eldp_sections'] = $source['eldp_sections'] ?? null;
+            }
+            $period->appendChild($this->eldpList($dom, $periodEmployment));
+            $block->appendChild($period);
+        }
+
+        return $block;
     }
 
     /** @param array<string,mixed> $employment */
@@ -2242,12 +2271,29 @@ final class JmhzScenario1Xml2027Serializer
                 $this->text($dom, $place, Jmhz2027Schema::NS_FORM, $element, $address[$key]);
             }
         }
+        $country = $this->string($term['jmhz_workplace_country_code'] ?? null, '10231');
+        if ($abroad && $country === 'CZ') {
+            $this->invalid(
+                'jmhz_xml_workplace_address_invalid',
+                'U místa výkonu práce mimo ČR (kód obce 111111) se uvádí stát, ve kterém zaměstnanec práci'
+                    . ' skutečně vykonával (atribut 10231), ne CZ.',
+            );
+        }
+        /*
+         * Obec 10229 je název obce z číselníku obcí datového slovníku 1.5.0.3
+         * („CISOB + navíc hodnota 111111 s názvem Mimo ČR"); Pokyny k vyplnění
+         * MH 1.5 (vydání 4. 11. 2026, atribut 10229) totéž: u práce pouze mimo
+         * ČR „hodnota Mimo ČR a současně stát". Název se u 111111 odvozuje
+         * z kódu, ne z volného textu smlouvy (tam bývá zahraniční město).
+         */
         $this->text(
             $dom,
             $place,
             Jmhz2027Schema::NS_FORM,
             'form:obec',
-            $this->string($term['work_place'] ?? null, '10229'),
+            $abroad
+                ? Jmhz2027DocumentContract::MUNICIPALITY_ABROAD_NAME
+                : $this->string($term['work_place'] ?? null, '10229'),
         );
         $this->text($dom, $place, Jmhz2027Schema::NS_FORM, 'form:kodObce', $municipalityCode);
         if (isset($address[Jmhz2027DocumentContract::TERM_POSTAL_CODE])) {
@@ -2259,13 +2305,9 @@ final class JmhzScenario1Xml2027Serializer
                 $address[Jmhz2027DocumentContract::TERM_POSTAL_CODE],
             );
         }
-        $this->text(
-            $dom,
-            $place,
-            Jmhz2027Schema::NS_FORM,
-            'form:kodStatu',
-            $this->string($term['jmhz_workplace_country_code'] ?? null, '10231'),
-        );
+        if ($abroad) {
+            $this->text($dom, $place, Jmhz2027Schema::NS_FORM, 'form:kodStatu', $country);
+        }
 
         return $place;
     }
@@ -2362,24 +2404,26 @@ final class JmhzScenario1Xml2027Serializer
     private function workedHours(DOMDocument $dom, array $employment, array $values): DOMElement
     {
         $hours = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:odpracovaneHodiny');
-        $worked = $this->int($values['worked_millihours'] ?? null, '10268');
-        $this->text($dom, $hours, Jmhz2027Schema::NS_FORM, 'form:pocet', $this->decimal($worked, 3, '10268'));
+        $worked = $this->signedInt($values['worked_millihours'] ?? null, '10268');
+        $this->text($dom, $hours, Jmhz2027Schema::NS_FORM, 'form:pocet', $this->signedDecimal($worked, 3, '10268'));
         $risk = $this->object($employment['risk_work'] ?? null);
         $categories = $this->riskCategories($risk, $worked);
         $overtime = $values['overtime_millihours'] ?? null;
         $hasOvertime = $overtime !== null;
-        if ($worked === 0 || (!$hasOvertime && $categories === [])) {
+        if (!$hasOvertime && $categories === []) {
             return $hours;
         }
-        $overtime = $this->signedInt($overtime, '10269');
-        if ($overtime > $worked) {
+        $overtime = $hasOvertime ? $this->signedInt($overtime, '10269') : null;
+        if ($overtime !== null && $overtime > $worked) {
             $this->invalid(
                 'jmhz_xml_overtime_exceeds_worked_hours',
                 'Přesčasové hodiny nesmějí být vyšší než počet odpracovaných hodin.',
             );
         }
         $breakdown = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:rozpad');
-        $this->text($dom, $breakdown, Jmhz2027Schema::NS_FORM, 'form:prescas', $this->signedDecimal($overtime, 3, '10269'));
+        if ($overtime !== null) {
+            $this->text($dom, $breakdown, Jmhz2027Schema::NS_FORM, 'form:prescas', $this->signedDecimal($overtime, 3, '10269'));
+        }
         foreach ($categories as $category) {
             $riskNode = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:riziko');
             $this->text(
@@ -2420,7 +2464,7 @@ final class JmhzScenario1Xml2027Serializer
         $rows = $risk[Jmhz2027DocumentContract::RISK_CATEGORIES] ?? null;
         if ($rows === null) {
             if (is_array($codes) && $codes !== []) {
-                Jmhz2027DocumentContract::throwMissingForForm(['10273', '10580']);
+                Jmhz2027DocumentContract::throwMissingForForm(['10273']);
             }
 
             return [];
@@ -2445,16 +2489,14 @@ final class JmhzScenario1Xml2027Serializer
                 );
             }
             $hours = $this->int($row['worked_millihours'] ?? null, '10273');
-            if ($hours > $worked) {
+            if ($hours > max(0, $worked)) {
                 $this->invalid(
                     'jmhz_xml_risk_categorization_invalid',
                     'Hodiny rizikové práce (10273) nesmějí být vyšší než odpracované hodiny (10268).',
                 );
             }
             $shifts = $row['shift_count'] ?? null;
-            if ($shifts !== null && !Jmhz2027DocumentContract::riskShiftCountRequired($code, $hours)) {
-                // Kontrola 386 (katalog 1.5.0.4): 10580 jen při 10274 = 1
-                // a 10273 > 0, „v ostatních případech nesmí být vyplněn".
+            if ($shifts !== null && !Jmhz2027DocumentContract::riskShiftCountAllowed($code, $hours)) {
                 $this->invalid(
                     'jmhz_xml_risk_shift_count_forbidden',
                     'Počet směn (10580) se uvádí jen u kategorie rizika 1 s odpracovanými'
@@ -2466,8 +2508,6 @@ final class JmhzScenario1Xml2027Serializer
                 if ($shifts > 999) {
                     $this->unresolved('10580');
                 }
-            } elseif (Jmhz2027DocumentContract::riskShiftCountRequired($code, $hours)) {
-                $this->unresolved('10580');
             }
             $categories[$code] = ['code' => $code, 'worked_millihours' => $hours, 'shift_count' => $shifts];
         }
@@ -2602,7 +2642,7 @@ final class JmhzScenario1Xml2027Serializer
     /**
      * Mzda formuláře bez příznaku. Ve verzi 2027 smějí být složky mzdy,
      * příplatky, náhrady a odměny záporné (ZP 103 a další, `cislo14Type`,
-     * `cislo8Type`); úhrn 10328 zůstává nezáporný.
+     * `cislo8Type`), včetně úhrnu 10328.
      *
      * @param array<string,mixed> $employment
      */
@@ -2610,7 +2650,7 @@ final class JmhzScenario1Xml2027Serializer
     {
         $earnings = $this->object($employment['earnings_by_attribute_czk'] ?? null);
         $node = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:mzda');
-        $wageTotal = $this->int($this->earning($earnings, '10328'), '10328');
+        $wageTotal = $this->signedInt($this->earning($earnings, '10328'), '10328');
         $this->text($dom, $node, Jmhz2027Schema::NS_FORM, 'form:mzdaZuctovana', (string) $wageTotal);
         $components = [];
         foreach ([
@@ -2621,29 +2661,16 @@ final class JmhzScenario1Xml2027Serializer
             $components[$element] = $this->signedInt($this->earning($earnings, $attributeId), $attributeId);
         }
         $surcharges = $this->wageSurcharges($earnings, $this->reportsOvertime($this->workSummaryValues($employment)));
-        if ($wageTotal === 0) {
-            foreach ([...array_values($components), ...array_values($surcharges)] as $amount) {
-                if ($amount !== 0) {
-                    $this->invalid(
-                        'jmhz_xml_wage_breakdown_without_wage',
-                        'Rozpad mzdy nelze vykázat při nulové zúčtované mzdě.',
-                    );
-                }
-            }
-        } else {
-            $breakdown = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:mzdaRozpad');
-            foreach ($components as $element => $value) {
-                $this->text($dom, $breakdown, Jmhz2027Schema::NS_FORM, $element, (string) $value);
-            }
-            if ($surcharges !== []) {
-                $surchargeNode = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:priplatky');
-                foreach ($surcharges as $element => $value) {
-                    $this->text($dom, $surchargeNode, Jmhz2027Schema::NS_FORM, $element, (string) $value);
-                }
-                $breakdown->appendChild($surchargeNode);
-            }
-            $node->appendChild($breakdown);
+        $breakdown = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:mzdaRozpad');
+        foreach ($components as $element => $value) {
+            $this->text($dom, $breakdown, Jmhz2027Schema::NS_FORM, $element, (string) $value);
         }
+        $surchargeNode = $this->node($dom, Jmhz2027Schema::NS_FORM, 'form:priplatky');
+        foreach ($surcharges + ['form:celkem' => 0] as $element => $value) {
+            $this->text($dom, $surchargeNode, Jmhz2027Schema::NS_FORM, $element, (string) $value);
+        }
+        $breakdown->appendChild($surchargeNode);
+        $node->appendChild($breakdown);
         $this->appendCompensations($dom, $node, $earnings);
         $standby = $this->earning($earnings, '10343');
         if ($standby !== null) {
@@ -2784,7 +2811,7 @@ final class JmhzScenario1Xml2027Serializer
         $summary = $this->object($this->object($employment['work_month'] ?? null)['jmhz_work_summary'] ?? null);
         $values = $this->object($summary['values'] ?? null);
         if ($values === []) {
-            $this->invalid('jmhz_xml_work_summary_missing', 'Součást nemá zmrazený pracovní souhrn.');
+            $this->invalid('jmhz_xml_work_summary_missing', 'Součást nemá uložený pracovní souhrn.');
         }
 
         return $values;
@@ -2950,7 +2977,7 @@ final class JmhzScenario1Xml2027Serializer
     {
         $this->invalid(
             'jmhz_xml_attribute_unresolved',
-            "Atribut {$attributeId} není ve zmrazeném dokumentu doložený, "
+            "Atribut {$attributeId} není v uloženém dokumentu doložený, "
                 . 'a nesmí se proto doplnit nulou ani nepravdou.',
         );
     }

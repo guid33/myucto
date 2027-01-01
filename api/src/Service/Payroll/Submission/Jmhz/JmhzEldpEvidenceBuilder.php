@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Jmhz;
 
+use MyInvoice\Service\Payroll\Employment\PayrollOpenAgreements;
 use MyInvoice\Service\Payroll\PayrollEmploymentJmhzActivityFamily;
+use MyInvoice\Service\Payroll\Pension\PayrollPensionStatus;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpExcludedPeriodDeriver;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpPensionAgeCode;
@@ -120,6 +122,7 @@ final class JmhzEldpEvidenceBuilder
         // Svátek v jinak pracovní den: mzda se nekrátí nebo náleží náhrada
         // (pokyny MPSV k 10276). Nese ho až souhrn v7/v8.
         'holiday_millihours',
+        'holiday_time_off_millihours',
     ];
 
     /**
@@ -241,7 +244,7 @@ final class JmhzEldpEvidenceBuilder
         }
         $employmentFrom = $employment['actual_start_date'] ?? $employment['start_date'] ?? null;
         if (!is_string($employmentFrom)) {
-            $this->invalid('jmhz_eldp_interval_outside_employment', 'Pracovní vztah nemá zmrazené datum nástupu.');
+            $this->invalid('jmhz_eldp_interval_outside_employment', 'Pracovní vztah nemá uložené datum nástupu.');
         }
         $employmentTo = $employment['end_date'] ?? null;
         $insuranceFrom = max($periodStart, $employmentFrom);
@@ -251,7 +254,7 @@ final class JmhzEldpEvidenceBuilder
         }
         $activityCode = $term['activity_code'] ?? null;
         if (!is_string($activityCode)) {
-            $this->invalid('jmhz_eldp_ordinary_activity_unsupported', 'Pracovní vztah nemá zmrazený druh činnosti pro ELDP.');
+            $this->invalid('jmhz_eldp_ordinary_activity_unsupported', 'Pracovní vztah nemá uložený druh činnosti pro ELDP.');
         }
         $relationType = $employment['relation_type'] ?? null;
         if (!is_string($relationType)) {
@@ -264,7 +267,7 @@ final class JmhzEldpEvidenceBuilder
         );
         $relationship = $this->socialRelationship($result, $employeeId, $employmentId);
         $participates = $this->participationMode($relationType, $relationship, $employmentId);
-        $eldpReported = $participates && !self::workingPensioner($input, $employeeId);
+        $eldpReported = $participates && !self::pensionerWithoutEldp($input, $employeeId, $source, $periodStart);
         $assessmentBaseMinor = $this->nonNegativeInt(
             $relationship['assessment_base_minor_units'] ?? null,
             'assessment_base_minor_units',
@@ -436,7 +439,7 @@ final class JmhzEldpEvidenceBuilder
             || !is_string($workSummary['summary_sha256'] ?? null)
             || preg_match('/^[a-f0-9]{64}$/D', $workSummary['summary_sha256']) !== 1
         ) {
-            $this->invalid('jmhz_eldp_work_summary_missing', 'ELDP vyžaduje zmrazený pracovní souhrn JMHZ v2 nebo v3.');
+            $this->invalid('jmhz_eldp_work_summary_missing', 'ELDP vyžaduje uložený pracovní souhrn JMHZ v2 nebo v3.');
         }
         $summaryVersion = (string) $workSummary['derivation_version'];
         $this->assertOrdinaryAbsenceTypes($absences, $summaryVersion);
@@ -474,9 +477,11 @@ final class JmhzEldpEvidenceBuilder
          * pojištění (10356), který se vykáže jako 0". Nemocensky pojištěný
          * zůstává, takže vyloučené dny § 18 odst. 7 se vykazují dál. Přijatá
          * hlášení dvou jiných mzdových systémů to tak mají. Vyměřovací základ
-         * a pojistné (10477, 10370) nejsou třída ELDP a zůstávají.
+         * a pojistné (10477, 10370) nejsou třída ELDP a zůstávají. Měsíc,
+         * od kterého výplata důchodu náleží, ještě třídu ELDP nese
+         * ({@see pensionerWithoutEldp()}).
          */
-        $eldpReported = $participates && !self::workingPensioner($input, $employeeId);
+        $eldpReported = $participates && !self::pensionerWithoutEldp($input, $employeeId, $source, $periodStart);
         $insuranceFrom = $this->date($confirmation['insurance_from'] ?? null, 'insurance_from');
         $insuranceTo = $this->date($confirmation['insurance_to'] ?? null, 'insurance_to');
         $validFrom = $eldpReported ? $this->date($confirmation['valid_from'] ?? null, 'valid_from') : null;
@@ -484,7 +489,7 @@ final class JmhzEldpEvidenceBuilder
         $employmentFrom = $employment['actual_start_date'] ?? $employment['start_date'] ?? null;
         $employmentTo = $employment['end_date'] ?? null;
         if (!is_string($employmentFrom)) {
-            $this->invalid('jmhz_eldp_interval_outside_employment', 'Pracovní vztah nemá zmrazené datum nástupu.');
+            $this->invalid('jmhz_eldp_interval_outside_employment', 'Pracovní vztah nemá uložené datum nástupu.');
         }
         $expectedFrom = max($periodStart, $employmentFrom);
         $expectedTo = is_string($employmentTo) ? min($periodEnd, $employmentTo) : $periodEnd;
@@ -594,7 +599,7 @@ final class JmhzEldpEvidenceBuilder
             if ($splitFrom !== null && !$insured) {
                 $this->invalid(
                     'eldp_pension_age_mid_month_unsupported',
-                    "Kód ELDP se mění uprostřed měsíce (od {$splitFrom}) v měsíci mimo dobu pojištění;"
+                    "Kód ELDP se mění uprostřed měsíce (od " . PayrollOpenAgreements::czechDate($splitFrom) . ") v měsíci mimo dobu pojištění;"
                     . ' takový měsíc aplikace na dvě sekce nerozdělí.',
                 );
             }
@@ -1079,7 +1084,7 @@ final class JmhzEldpEvidenceBuilder
         ) {
             $this->invalid(
                 'jmhz_eldp_deducted_days_split_month_unsupported',
-                "Sekce {$code} od dovršení důchodového věku ({$splitFrom}) má {$deducted['total']} dnů "
+                "Sekce {$code} od dovršení důchodového věku (" . PayrollOpenAgreements::czechDate($splitFrom) . ") má {$deducted['total']} dnů "
                     . 'odečtených dob. Pro měsíc rozdělený na dvě sekce katalog kontrol výpočet dnů '
                     . 'pojištění s odečtenými dobami nestanoví; hlášení zaměstnance podejte mimo aplikaci.',
             );
@@ -1116,6 +1121,37 @@ final class JmhzEldpEvidenceBuilder
         }
 
         return false;
+    }
+
+    /**
+     * Hlásí se za osobu ve vykazovaném měsíci místo třídy ELDP jen interval
+     * 10354 a 10355 s 10356 = 0?
+     *
+     * Ověřená sleva pracujícího důchodce ({@see workingPensioner()}) náleží
+     * i za měsíc, od jehož prvního dne se důchod vyplácí. Ten ale ELDP ještě
+     * nese: vyplňuje se „pouze do měsíce, od něhož náleží výplata starobního
+     * důchodu v plné výši" včetně něj (diskuse JMHZ #363, Metodická pomůcka
+     * ELDP, příklad 8a), stejně jako roční evidenční list
+     * ({@see PayrollPensionStatus::eldpKeptInMonth()}). Bez starobního důchodu
+     * v zákonné evidenci osoby rozhoduje sleva sama, jako dřív.
+     *
+     * @param array<string,mixed> $input
+     * @param array<string,mixed> $source
+     */
+    private static function pensionerWithoutEldp(
+        array $input,
+        int $employeeId,
+        array $source,
+        string $periodStart,
+    ): bool {
+        if (!self::workingPensioner($input, $employeeId)) {
+            return false;
+        }
+        $status = $source['pension_status'] ?? null;
+        $fullPaidFrom = is_array($status) ? ($status['full_pension_paid_from'] ?? null) : null;
+
+        return !is_string($fullPaidFrom)
+            || !PayrollPensionStatus::eldpKeptInMonth($fullPaidFrom, $periodStart);
     }
 
     /**
@@ -1158,7 +1194,7 @@ final class JmhzEldpEvidenceBuilder
     ): array {
         $activityCode = $term['activity_code'] ?? null;
         if (!is_string($activityCode)) {
-            $this->invalid('jmhz_eldp_ordinary_activity_unsupported', 'Pracovní vztah nemá zmrazený druh činnosti pro ELDP.');
+            $this->invalid('jmhz_eldp_ordinary_activity_unsupported', 'Pracovní vztah nemá uložený druh činnosti pro ELDP.');
         }
         $relationship = $this->socialRelationship($result, $employeeId, $employmentId);
         $base = $this->nonNegativeInt(
@@ -1292,7 +1328,7 @@ final class JmhzEldpEvidenceBuilder
             || ($confirmation['assessment_base_czk'] ?? null) !== intdiv($base, 100)
             || $base % 100 !== 0
         ) {
-            $this->invalid('jmhz_eldp_deferred_section_invalid', 'ELDP odloženého příjmu neodpovídá zmrazenému výsledku.');
+            $this->invalid('jmhz_eldp_deferred_section_invalid', 'ELDP odloženého příjmu neodpovídá uloženému výsledku.');
         }
         $entryMetadata = $this->codebook()->requireValue('kod_eldp', $code);
         $spec = $this->specManifest();
@@ -1406,7 +1442,7 @@ final class JmhzEldpEvidenceBuilder
             }
         }
         if ($confirmation !== self::deferredAnnualConfirmation()) {
-            $this->invalid('jmhz_eldp_deferred_section_invalid', 'ELDP odloženého příjmu neodpovídá zmrazenému výsledku.');
+            $this->invalid('jmhz_eldp_deferred_section_invalid', 'ELDP odloženého příjmu neodpovídá uloženému výsledku.');
         }
         $spec = $this->specManifest();
         $codebook = $this->findCodebook($spec['payload'], 'kod_eldp');
@@ -1513,7 +1549,7 @@ final class JmhzEldpEvidenceBuilder
                 $employment = $this->object($entry['employment'] ?? null, 'employment');
                 if (($employment['id'] ?? null) === $employmentId) {
                     if ($match !== null || ($employment['employee_id'] ?? null) !== $employeeId) {
-                        $this->invalid('jmhz_eldp_employment_scope_mismatch', 'Pracovní vztah není ve snapshotu jednoznačný.');
+                        $this->invalid('jmhz_eldp_employment_scope_mismatch', 'Pracovní vztah není v podkladu jednoznačný.');
                     }
                     $match = [$employeeId, $entry];
                 }
@@ -1799,6 +1835,8 @@ final class JmhzEldpEvidenceBuilder
                 self::UNWORKED_FIELDS,
                 self::V3_UNWORKED_FIELDS,
                 ['compensatory_time_off_millihours'],
+                in_array($summaryVersion, PayrollJmhzWorkMonthSummaryBuilder::VERSIONS_WITH_HOLIDAY_TIME_OFF, true)
+                    ? PayrollJmhzWorkMonthSummaryBuilder::holidayTimeOffFields() : [],
                 self::carriesHolidays($summaryVersion)
                     ? PayrollJmhzWorkMonthSummaryBuilder::holidayFields()
                     : [],
@@ -1980,7 +2018,7 @@ final class JmhzEldpEvidenceBuilder
                         . ' dovolenou, nemoc, karanténu, ošetřovné, peněžitou pomoc'
                         . ' v mateřství, otcovskou, rodičovskou, neplacené volno,'
                         . ' neomluvenou absenci, překážky v práci a náhradní volno'
-                        . ' za přesčas (to až v pracovním souhrnu schváleném po jeho'
+                        . ' za přesčas nebo svátek (v odpovídající verzi souhrnu po jeho'
                         . ' zavedení).',
                 );
             }
@@ -2047,6 +2085,9 @@ final class JmhzEldpEvidenceBuilder
             : self::ABSENCE_WORK_SUMMARY_FIELDS;
         if (self::carriesCompensatoryTimeOff($summaryVersion)) {
             $fields['compensatory_time_off'] = ['compensatory_time_off_millihours'];
+        }
+        if (in_array($summaryVersion, PayrollJmhzWorkMonthSummaryBuilder::VERSIONS_WITH_HOLIDAY_TIME_OFF, true)) {
+            $fields['holiday_compensatory_time_off'] = PayrollJmhzWorkMonthSummaryBuilder::holidayTimeOffFields();
         }
 
         return $fields;
@@ -2174,7 +2215,7 @@ final class JmhzEldpEvidenceBuilder
                 'Vyloučené dny podle § 18 odst. 7 zákona č. 187/2006 Sb. nejde z nepřítomností'
                     . ' měsíce odvodit (' . implode(', ', $derived['undecidable_types']) . ') a bez'
                     . ' vyloučených dob je hlášení musí nést. U nemoci znovu schvalte mzdový'
-                    . ' běh, aby se zmrazilo okno náhrady mzdy.',
+                    . ' běh, aby se uzamklo okno náhrady mzdy.',
             );
         }
         if (array_sum($derived['components']) !== $derived['total']) {
@@ -2383,7 +2424,7 @@ final class JmhzEldpEvidenceBuilder
         if (!is_string($json) || !is_string($hash)
             || !hash_equals($hash, hash('sha256', $json))
         ) {
-            $this->invalid('jmhz_eldp_source_hash_mismatch', "Otisk {$field} snapshotu nesouhlasí.");
+            $this->invalid('jmhz_eldp_source_hash_mismatch', "Otisk {$field} podkladu nesouhlasí.");
         }
         $decoded = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
         if (!is_array($decoded) || array_is_list($decoded) || CanonicalJson::encode($decoded) !== $json) {

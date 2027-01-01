@@ -49,8 +49,9 @@ final class ApprovalEmailVarsBuilder
         $subject = self::buildSubject($varsymbolOrId, $supplierName, $locale, $isTest, $isReminder);
 
         return [
-            'invoice'       => $invoice,
-            'work_report'   => $this->workReports->findByInvoice((int) $invoice['id']),
+            // Interní texty (#389, #522) zákazníkovi nikdy.
+            'invoice'       => \MyInvoice\Service\Invoice\InvoiceTexts::withoutInternal($invoice),
+            'work_report'   => $this->workReports->findByInvoice((int) $invoice['id'], (int) ($invoice['supplier_id'] ?? 0)),
             'approval_url'  => $approvalUrl,
             'is_test'       => $isTest,
             'is_reminder'   => $isReminder,

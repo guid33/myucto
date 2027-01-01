@@ -7,13 +7,16 @@ namespace MyInvoice\Tests\Integration\Report;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
+use MyInvoice\Repository\TaxSubmissionRepository;
 use MyInvoice\Service\Report\DphBookBuilder;
 use MyInvoice\Service\Report\DphPriznaniBuilder;
 use MyInvoice\Service\Report\KontrolniHlaseniBuilder;
 use MyInvoice\Service\Report\SouhrnneHlaseniBuilder;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Report\VatCrossCheckService;
 use MyInvoice\Service\Invoice\InvoiceMath;
 use PDO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 
@@ -279,6 +282,7 @@ final class KhDphTaxScenariosTest extends TestCase
 
         // ř.47 hodnota pořízeného majetku (P8)
         $this->assertSame('40000', (string) $v4['nar_maj'], 'ř.47 = 40000 (P8 majetek)');
+        $this->assertSame('8400', (string) $v4['od_maj'], 'ř.47 odpočet v plné výši = 21 % z 40000 (P8), jen informativně');
 
         // ══ KNIHA DPH (interní žurnál) ═══════════════════════════════════════
         // Pin chování PŘED refaktorem na sdílenou VatLedgerService — Kniha DPH
@@ -686,6 +690,83 @@ final class KhDphTaxScenariosTest extends TestCase
         foreach ($book['sections'] as $s) $sec[$s['key']] = $s;
         $this->assertArrayHasKey('43.003', $sec);
         $this->assertEqualsWithDelta(525.26, $sec['43.003']['subtotal_vat'], 0.001, 'Kniha: daň ze základu v CZK');
+    }
+
+    /**
+     * Samovyměřená daň RC se počítá ze SOUČTU základů dokladu v Kč, ne po položkách (§ 37 písm. a)
+     * ZDPH, § 146 odst. 3 DŘ zakazuje zaokrouhlovat ve dvou stupních). Pořízení zboží z JČS v EUR,
+     * kurz 24,385: základy 1 219,25 + 41,45 + 365,78 = 1 626,48 Kč, daň po položkách
+     * 256,04 + 8,70 + 76,81 = 341,55 Kč, správně 1 626,48 × 21 % = 341,56 Kč.
+     */
+    public function testRcSelfAssessmentIsComputedFromDocumentBaseNotPerItem(): void
+    {
+        $pdo = $this->db->pdo();
+        $eurId = (int) ($pdo->query("SELECT id FROM currencies WHERE code = 'EUR' ORDER BY id LIMIT 1")->fetchColumn() ?: 0);
+        if ($eurId === 0) {
+            $pdo->prepare(
+                'INSERT INTO currencies (supplier_id, code, label, symbol, name_cs, name_en, decimals, is_active)
+                 VALUES (?, "EUR", "EUR", "€", "euro", "euro", 2, 1)'
+            )->execute([$this->supplierId]);
+            $eurId = (int) $pdo->lastInsertId();
+        }
+        $d = fn (int $day) => sprintf('%04d-%02d-%02d', self::YEAR, self::MONTH, $day);
+        $euVend = $this->client('EU dodavatel položky', $this->deId, 'DE444444444', vendor: true);
+        $this->purchase('P-2099-RC3', $euVend, '23', true, 'invoice', $d(12), $d(12),
+            [[50.00, 0, 21], [1.70, 0, 21], [15.00, 0, 21]], currencyId: $eurId, exchangeRate: 24.385);
+
+        $kh = new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']);
+        $this->assertCount(1, $kh->DPHKH1->VetaA2);
+        $this->assertSame('1626.48', (string) $kh->DPHKH1->VetaA2[0]['zakl_dane1']);
+        $this->assertSame('341.56', (string) $kh->DPHKH1->VetaA2[0]['dan1'], 'A.2: daň ze základu dokladu, ne součet položek (341,55)');
+
+        $book = $this->book->build($this->supplierId, self::YEAR, self::MONTH);
+        $sec = [];
+        foreach ($book['sections'] as $s) $sec[$s['key']] = $s;
+        $this->assertEqualsWithDelta(341.56, $sec['43.003']['subtotal_vat'], 0.001, 'Kniha DPH: stejná daň');
+
+        $rows = array_values(array_filter(
+            Bootstrap::buildContainer()->get(\MyInvoice\Service\Report\VatLedgerService::class)
+                ->rows($this->supplierId, $d(1), $d(28)),
+            static fn (array $row): bool => ($row['vendor_invoice_number'] ?? null) === 'P-2099-RC3',
+        ));
+        $this->assertCount(3, $rows, 'evidence zůstává po položkách');
+        $this->assertEqualsWithDelta(341.56, array_sum(array_column($rows, 'vat_czk')), 0.001);
+        $this->assertEqualsWithDelta(341.56, array_sum(array_column($rows, 'deduction_vat_czk')), 0.001, 'zrcadlový odpočet stejně');
+        foreach ($rows as $row) {
+            $this->assertLessThanOrEqual(0.011, abs($row['vat_czk'] - $row['base_czk'] * 0.21), 'položka se od své daně liší nejvýš o haléř');
+        }
+    }
+
+    /**
+     * Tuzemské RC (§ 92a) v Kč s krácením podle § 75: samovyměření i zrcadlový odpočet ze součtu.
+     * 3 × 2,50 Kč: po položkách 3 × 0,53 = 1,59 Kč, za doklad 7,50 × 21 % = 1,58 Kč; odpočet 50 %
+     * z 1,58 = 0,79 Kč (po položkách 0,26 + 0,27 + 0,27 = 0,80 Kč), základ odpočtu 3,75 Kč.
+     */
+    public function testDomesticRcProportionalDeductionIsComputedFromDocumentTotals(): void
+    {
+        $d = sprintf('%04d-%02d-13', self::YEAR, self::MONTH);
+        $vendor = $this->client('Dodavatel RC položky', $this->czId, 'CZ45454545', vendor: true);
+        $this->purchase('P-RC-75-3', $vendor, '5', false, 'invoice', $d, $d, [[2.50, 0, 21], [2.50, 0, 21], [2.50, 0, 21]],
+            vatDeduction: 'proportional', vatDeductionPercent: 50.0);
+
+        $kh = (new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']))->DPHKH1;
+        $b1 = null;
+        foreach ($kh->VetaB1 as $veta) {
+            if ((string) $veta['c_evid_dd'] === 'P-RC-75-3') $b1 = $veta;
+        }
+        $this->assertNotNull($b1);
+        $this->assertSame('7.50', (string) $b1['zakl_dane1']);
+        $this->assertSame('1.58', (string) $b1['dan1'], 'B.1: daň ze základu dokladu, ne 1,59');
+
+        $rows = array_values(array_filter(
+            Bootstrap::buildContainer()->get(\MyInvoice\Service\Report\VatLedgerService::class)
+                ->rows($this->supplierId, sprintf('%04d-%02d-01', self::YEAR, self::MONTH), sprintf('%04d-%02d-28', self::YEAR, self::MONTH)),
+            static fn (array $row): bool => ($row['vendor_invoice_number'] ?? null) === 'P-RC-75-3',
+        ));
+        $this->assertCount(3, $rows);
+        $this->assertEqualsWithDelta(1.58, array_sum(array_column($rows, 'vat_czk')), 0.001);
+        $this->assertEqualsWithDelta(3.75, array_sum(array_column($rows, 'deduction_base_czk')), 0.001);
+        $this->assertEqualsWithDelta(0.79, array_sum(array_column($rows, 'deduction_vat_czk')), 0.001, 'odpočet 50 % ze samovyměřené daně dokladu');
     }
 
     /**
@@ -1201,11 +1282,12 @@ final class KhDphTaxScenariosTest extends TestCase
         $id = (int) end($this->purchaseIds);
         $pdo = $this->db->pdo();
         // none + neuznatelný (tax_deductible=0) → očekávaný prefix NN.
-        $pdo->prepare('UPDATE purchase_invoices SET varsymbol = ?, tax_deductible = 0 WHERE id = ?')->execute(['PF2099001', $id]);
+        $period = sprintf('%02d%02d', self::YEAR % 100, self::MONTH);
+        $pdo->prepare('UPDATE purchase_invoices SET varsymbol = ?, tax_deductible = 0 WHERE id = ?')->execute(["PF{$period}001", $id]);
 
         $this->piRepo->reprefixVarsymbol($id, $this->supplierId);
         $vs = (string) $pdo->query("SELECT varsymbol FROM purchase_invoices WHERE id = $id")->fetchColumn();
-        self::assertSame('NN2099001', $vs, 'none + neuznatelný → prefix NN, řada zachována');
+        self::assertSame("NN{$period}001", $vs, 'none + neuznatelný → prefix NN, řada zachována');
 
         // Ruční (cizí) číslo se NEpřepisuje.
         $pdo->prepare('UPDATE purchase_invoices SET varsymbol = ? WHERE id = ?')->execute(['FAK-2099/7', $id]);
@@ -1421,6 +1503,51 @@ final class KhDphTaxScenariosTest extends TestCase
         $kh2 = new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']);
         self::assertSame('81.82', (string) $kh2->DPHKH1->VetaB3['zakl_dane1'], 'KH B.3 základ = 81,82');
         self::assertSame('17.18', (string) $kh2->DPHKH1->VetaB3['dan1'], 'KH B.3 daň = 17,18 (koeficient)');
+    }
+
+    #[DataProvider('walkInVatIds')]
+    public function testConsumerSaleOfThirtyThousandIsSummarizedInKhA5(?string $walkInVatId): void
+    {
+        $date = sprintf('%04d-%02d-10', self::YEAR, self::MONTH);
+        $walkIn = $this->client('Koncový zákazník', $this->czId, $walkInVatId, customer: true);
+        $company = $this->client('Firemní odběratel', $this->czId, 'CZ11111119', customer: true);
+        $pdo = $this->db->pdo();
+        $pdo->prepare('UPDATE clients SET is_walk_in = 1 WHERE id = ?')->execute([$walkIn]);
+
+        $this->sale('B2C-30000', $walkIn, '1', false, $date, $date, [[24793.39, 5206.61, 21]]);
+        $pdo->prepare('UPDATE invoices SET is_consumer_sale = 1, is_simplified = 0 WHERE supplier_id = ? AND varsymbol = ?')
+            ->execute([$this->supplierId, 'B2C-30000']);
+        $this->sale('B2B-12100', $company, '1', false, $date, $date, [[10000, 2100, 21]]);
+
+        $crossCheck = Bootstrap::buildContainer()->get(VatCrossCheckService::class);
+        self::assertSame([], $crossCheck->khCheck($this->supplierId, self::YEAR, self::MONTH, 'monthly'));
+
+        $kh = (new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']))->DPHKH1;
+        self::assertCount(1, $kh->VetaA4);
+        self::assertSame('B2B-12100', (string) $kh->VetaA4[0]['c_evid_dd']);
+        self::assertSame('11111119', (string) $kh->VetaA4[0]['dic_odb']);
+        self::assertCount(1, $kh->VetaA5);
+        self::assertSame('24793.39', (string) $kh->VetaA5[0]['zakl_dane1']);
+        self::assertSame('5206.61', (string) $kh->VetaA5[0]['dan1']);
+
+        $book = $this->book->build($this->supplierId, self::YEAR, self::MONTH, 'monthly');
+        $domestic = array_column($book['sections'], 'rows', 'key');
+        $khByDoc = array_column($domestic['36.001'] ?? [], 'kh_section', 'doc_number');
+        self::assertSame('A.5', $khByDoc['B2C-30000'] ?? null);
+        self::assertSame('A.4', $khByDoc['B2B-12100'] ?? null);
+
+        $dp = (new \SimpleXMLElement($this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly')['xml']))->DPHDP3;
+        self::assertSame('34793', (string) $dp->Veta1['obrat23']);
+        self::assertSame('7307', (string) $dp->Veta1['dan23']);
+    }
+
+    public static function walkInVatIds(): array
+    {
+        return [
+            'anonymní karta' => [null],
+            'DIČ omylem vyplněné na systémové kartě' => ['CZ11111119'],
+            'neplatné DIČ na systémové kartě' => ['CZ123'],
+        ];
     }
 
     /**
@@ -2159,6 +2286,38 @@ final class KhDphTaxScenariosTest extends TestCase
         $this->assertSame('', (string) $dp->Veta4['pln_osv']);
     }
 
+    public function testZeroRateRowsOnRateCodesStayOutOfReturnKhAndBook(): void
+    {
+        // Položka 0 % bez daně na dokladu s kódem 1 / 40 (vratné obaly, poplatek) nepatří
+        // do základu ř. 1 / 40. Přiznání, oddíl C KH i kniha DPH se musí shodovat.
+        $d = sprintf('%04d-%02d-16', self::YEAR, self::MONTH);
+        $customer = $this->client('Odběratel nula', $this->czId, 'CZ45454545', customer: true);
+        $vendor = $this->client('Dodavatel obaly', $this->czId, 'CZ34343434', vendor: true);
+        $this->sale('ZERO-SALE', $customer, '1', false, $d, $d, [[2000, 420, 21], [300, 0, 0]]);
+        $this->purchase('ZERO-PURCH', $vendor, '40', false, 'invoice', $d, $d, [[1000, 210, 21], [-640, 0, 0]]);
+
+        $result = $this->dph->build($this->supplierId, self::YEAR, self::MONTH, 'monthly');
+        $dp = (new \SimpleXMLElement($result['xml']))->DPHDP3;
+        $this->assertSame('2000', (string) $dp->Veta1['obrat23'], 'ř. 1 bez položky 0 %');
+        $this->assertSame('1000', (string) $dp->Veta4['pln23'], 'ř. 40 bez vratných obalů');
+        $this->assertStringContainsString('Doklad ZERO-SALE obsahuje položky se sazbou 0 %', implode(' | ', $result['warnings']));
+
+        $kh = (new \SimpleXMLElement($this->kh->build($this->supplierId, self::YEAR, self::MONTH)['xml']))->DPHKH1;
+        $this->assertSame('2000.00', (string) $kh->VetaC['obrat23']);
+        $this->assertSame('1000.00', (string) $kh->VetaC['pln23']);
+
+        $book = $this->book->build($this->supplierId, self::YEAR, self::MONTH);
+        $bases = [];
+        foreach ($book['sections'] as $section) {
+            $line = (string) ($section['dphdp3_line'] ?? '');
+            foreach ($section['rows'] as $row) {
+                $bases[$line] = ($bases[$line] ?? 0.0) + (float) ($row['base'] ?? $row['base_czk'] ?? 0.0);
+            }
+        }
+        $this->assertEqualsWithDelta(2000.0, $bases['1'] ?? 0.0, 0.001, 'kniha DPH ř. 1');
+        $this->assertEqualsWithDelta(1000.0, $bases['40'] ?? 0.0, 0.001, 'kniha DPH ř. 40');
+    }
+
     public function testKhSpecialAttributesComeFromVatClassification(): void
     {
         $this->insertVatClassification('T90', 'sale', '1', 'A.4', 21.0, '2', 'P');
@@ -2173,6 +2332,273 @@ final class KhDphTaxScenariosTest extends TestCase
         $this->assertSame('2', (string) $kh->VetaA4[0]['kod_rezim_pl']);
         $this->assertSame('P', (string) $kh->VetaA4[0]['zdph_44']);
         $this->assertSame('P', (string) $kh->VetaB2[0]['zdph_44']);
+    }
+
+    /**
+     * Příznaky L/F/S z klasifikace (XSD DPHKH1 od období 2027). Za období od 2027 jdou do
+     * KH tak, jak jsou; F v B.2 neexistuje a jde jako P s upozorněním. Před 2027 smí KH nést
+     * jen N/P/A: S a F → P, L → N, a protože L → N už není vybraná oprava, doklad pod
+     * limitem spadne do souhrnné věty B.3.
+     */
+    public function testKhBadDebtCodesFrom2027AreMappedForEarlierPeriods(): void
+    {
+        $this->insertVatClassification('T9S', 'sale', '1', 'A.4', 21.0, null, 'S');
+        $this->insertVatClassification('T9F', 'sale', '1', 'A.4', 21.0, null, 'F');
+        $this->insertVatClassification('T9L', 'purchase', '40', 'B.2', 21.0, null, 'L');
+        // F na přijatém plnění validace odmítne; tady simuluje starší nebo importovaný záznam.
+        $this->insertVatClassification('T9PF', 'purchase', '40', 'B.2', 21.0, null, 'F');
+        $customer = $this->client('Odběratel ONP', $this->czId, 'CZ67676768', customer: true);
+        $vendor = $this->client('Dodavatel ONP', $this->czId, 'CZ78787879', vendor: true);
+
+        foreach ([self::YEAR, 2026] as $year) {
+            $d = sprintf('%04d-%02d-15', $year, self::MONTH);
+            $this->sale("ONP-S-{$year}", $customer, 'T9S', false, $d, $d, [[5000, 1050, 21]]);
+            $this->sale("ONP-F-{$year}", $customer, 'T9F', false, $d, $d, [[5000, 1050, 21]]);
+            $this->purchase("ONP-L-{$year}", $vendor, 'T9L', false, 'invoice', $d, $d, [[5000, 1050, 21]]);
+            $this->purchase("ONP-PF-{$year}", $vendor, 'T9PF', false, 'invoice', $d, $d, [[5000, 1050, 21]]);
+        }
+
+        $attr = static function (\SimpleXMLElement $kh, string $veta): array {
+            $out = [];
+            foreach ($kh->{$veta} as $v) {
+                $out[(string) $v['c_evid_dd']] = (string) $v['zdph_44'];
+            }
+            return $out;
+        };
+
+        $r2099 = $this->kh->build($this->supplierId, self::YEAR, self::MONTH);
+        $kh = (new \SimpleXMLElement($r2099['xml']))->DPHKH1;
+        $this->assertSame(['ONP-S-2099' => 'S', 'ONP-F-2099' => 'F'], $attr($kh, 'VetaA4'));
+        $this->assertSame(['ONP-L-2099' => 'L', 'ONP-PF-2099' => 'P'], $attr($kh, 'VetaB2'));
+        $w2099 = implode(' | ', $r2099['warnings']);
+        $this->assertStringContainsString('Doklad ONP-PF-2099: příznak opravy „F“ (§ 46fa) v KH B.2 neexistuje', $w2099);
+        $this->assertStringContainsString('Doklad ONP-F-2099 (§ 46fa)', $w2099);
+        $this->assertStringContainsString('Doklad ONP-L-2099 (§ 74a)', $w2099);
+        $this->assertStringContainsString('ř. 48 a současně 40 nebo 41', $w2099);
+        $this->assertStringContainsString('při zrušení registrace na ř. 45 přiznání', $w2099);
+        $this->assertStringNotContainsString('Doklad ONP-PF-2099 (§ 46fa)', $w2099);
+        $this->assertStringNotContainsString('ONP-S-2099', $w2099);
+
+        $r2026 = $this->kh->build($this->supplierId, 2026, self::MONTH);
+        $kh = (new \SimpleXMLElement($r2026['xml']))->DPHKH1;
+        $this->assertSame(['ONP-S-2026' => 'P', 'ONP-F-2026' => 'P'], $attr($kh, 'VetaA4'));
+        $this->assertSame(['ONP-PF-2026' => 'P'], $attr($kh, 'VetaB2'));
+        $this->assertSame('5000.00', (string) $kh->VetaB3['zakl_dane1'], 'L → N: doklad pod limitem do souhrnu B.3');
+        $w2026 = implode(' | ', $r2026['warnings']);
+        $this->assertStringContainsString('Doklad ONP-S-2026: příznak opravy „S“ z klasifikace platí v KH až od období 2027, za rok 2026 je uveden jako „P“.', $w2026);
+        $this->assertStringContainsString('Doklad ONP-L-2026: příznak opravy „L“', $w2026);
+        $this->assertStringContainsString('Doklad ONP-L-2026 (§ 74a)', $w2026);
+        $this->assertStringContainsString('Doklad ONP-PF-2026: příznak opravy „F“ (§ 46fa) v KH B.2 neexistuje', $w2026);
+    }
+
+    public function testPostRegistrationCorrectionsShowRecordedCutoffAndVatLinesWithoutMovingDppd(): void
+    {
+        $this->insertVatClassification('KHL', 'sale', '1', 'A.4', 21.0, null, 'L');
+        $customer = $this->client('Odběratel oprav', $this->czId, 'CZ67676768', customer: true);
+        $this->sale('KONEC-REG-KVETEN', $customer, 'KHL', false, '2099-05-30', '2099-05-30', [[-1000, -210, 21]]);
+        $this->sale('KONEC-REG-CERVEN', $customer, 'KHL', false, '2099-06-05', '2099-06-05', [[-1000, -210, 21]]);
+        $this->sale('KONEC-REG-2024', $customer, 'KHL', false, '2024-06-05', '2024-06-05', [[-1000, -210, 21]]);
+
+        $pdo = $this->db->pdo();
+        $history = $pdo->prepare('INSERT INTO supplier_vat_status_history (supplier_id, effective_from, is_vat_payer) VALUES (?, ?, ?)');
+        $historyIds = [];
+        try {
+            $legacy = $this->kh->build($this->supplierId, 2024, 6);
+            $legacyWarnings = implode(' ', $legacy['warnings']);
+            self::assertStringContainsString('Evidenční řádky 14 a 48 v přiznání před rokem 2025 nebyly', $legacyWarnings);
+            self::assertStringNotContainsString('ř. 14 a současně 1 nebo 2', $legacyWarnings);
+
+            foreach ([['2099-05-01', 1], ['2099-06-01', 0], ['2099-06-03', 0]] as [$date, $payer]) {
+                $history->execute([$this->supplierId, $date, $payer]);
+                $historyIds[] = (int) $pdo->lastInsertId();
+            }
+            $may = $this->kh->build($this->supplierId, 2099, 5);
+            $june = $this->kh->build($this->supplierId, 2099, 6);
+            self::assertStringContainsString('31.05.2099 spadá do zvoleného období KH', implode(' ', $may['warnings']));
+            $warnings = implode(' ', $june['warnings']);
+            self::assertStringContainsString('Doklad KONEC-REG-CERVEN (§ 42a)', $warnings);
+            self::assertStringContainsString('ř. 14 a současně 1 nebo 2', $warnings);
+            self::assertStringContainsString('31.05.2099 spadá před zvolené období KH', $warnings);
+            $xml = (new \SimpleXMLElement($june['xml']))->DPHKH1;
+            self::assertCount(1, $xml->VetaA4);
+            self::assertSame('KONEC-REG-CERVEN', (string) $xml->VetaA4['c_evid_dd']);
+            self::assertSame('05.06.2099', (string) $xml->VetaA4['dppd']);
+
+            $history->execute([$this->supplierId, '2099-06-20', 1]);
+            $historyIds[] = (int) $pdo->lastInsertId();
+            $reregistered = $this->kh->build($this->supplierId, 2099, 6);
+            self::assertStringContainsString('doložte datum zániku plátcovství', implode(' ', $reregistered['warnings']));
+        } finally {
+            $delete = $pdo->prepare('DELETE FROM supplier_vat_status_history WHERE supplier_id = ? AND id = ?');
+            foreach ($historyIds as $id) {
+                $delete->execute([$this->supplierId, $id]);
+            }
+        }
+    }
+
+    public function testKh2025To2027FollowsPeriodAlsoInSubsequentStatements(): void
+    {
+        $this->insertVatClassification('KHS', 'sale', '1', 'A.4', 21.0, null, 'S');
+        $this->insertVatClassification('KHL', 'purchase', '40', 'B.2', 21.0, null, 'L');
+        $customer = $this->client('Odběratel oprav', $this->czId, 'CZ67676768', customer: true);
+        $vendor = $this->client('Dodavatel oprav', $this->czId, 'CZ78787879', vendor: true);
+        $archive = new TaxSubmissionRepository($this->db);
+        $snapshots = [];
+        try {
+            foreach ([2025, 2026, 2027] as $year) {
+                $date = "{$year}-02-12";
+                $this->sale("S-{$year}", $customer, 'KHS', false, $date, $date, [[5000, 1050, 21]]);
+                $this->purchase("L-{$year}", $vendor, 'KHL', false, 'invoice', $date, $date, [[4000, 840, 21]]);
+                $this->sale("N-{$year}", $customer, '1', false, $date, $date, [[-20000, -4200, 21]]);
+                $this->db->pdo()->prepare("UPDATE invoices SET invoice_type = 'credit_note' WHERE id = ?")->execute([end($this->invoiceIds)]);
+                $regular = $this->kh->build($this->supplierId, $year, 2);
+                $id = $archive->archive($this->supplierId, 'dphkh1', $year, 2, null, $regular['xml'], $regular['summary'], 'passed', [], $this->userId);
+                $snapshots[] = $id;
+                $archive->markSubmitted($id, $this->supplierId, "{$year}-03-20 10:00:00", null, $this->userId);
+
+                $result = $this->kh->build($this->supplierId, $year, 2, 'monthly',
+                    $year === 2027 ? 'nasledne_opravne' : 'nasledne', cJedVyzvy: '123/27/4321-12345-123456');
+                $this->assertKhXmlValidatesAgainstXsd($result['xml']);
+                $kh = (new \SimpleXMLElement($result['xml']))->DPHKH1;
+                self::assertSame((string) $year, (string) $kh->VetaD['rok']);
+                self::assertSame($year === 2027 ? 'E' : 'N', (string) $kh->VetaD['khdph_forma']);
+                self::assertSame('123/27/4321-12345-123456', (string) $kh->VetaD['c_jed_vyzvy']);
+                self::assertSame('N', (string) $kh->xpath("./VetaA4[@c_evid_dd='N-{$year}']")[0]['zdph_44']);
+                $saleCode = $year === 2027 ? 'S' : 'P';
+                self::assertSame($saleCode, (string) $kh->xpath("./VetaA4[@c_evid_dd='S-{$year}']")[0]['zdph_44']);
+                self::assertSame([$saleCode => 1], $result['summary']['correction_counts']['A.4']);
+                if ($year === 2027) {
+                    self::assertSame('L', (string) $kh->xpath("./VetaB2[@c_evid_dd='L-{$year}']")[0]['zdph_44']);
+                    self::assertSame(['L' => 1], $result['summary']['correction_counts']['B.2']);
+                } else {
+                    self::assertSame([], $kh->xpath("./VetaB2[@c_evid_dd='L-{$year}']"));
+                    self::assertSame('4000.00', (string) $kh->VetaB3['zakl_dane1']);
+                    self::assertSame([], $result['summary']['correction_counts']['B.2']);
+                }
+            }
+        } finally {
+            $delete = $this->db->pdo()->prepare('DELETE FROM tax_submissions WHERE supplier_id=? AND id=?');
+            foreach ($snapshots as $id) {
+                $delete->execute([$this->supplierId, $id]);
+            }
+        }
+    }
+
+    public function testSelectedCorrectionWithoutValidDicDoesNotLoseItsFlagInAggregate(): void
+    {
+        $this->insertVatClassification('KHF', 'sale', '1', 'A.4', 21.0, null, 'F');
+        $this->insertVatClassification('KHL', 'purchase', '40', 'B.2', 21.0, null, 'L');
+        $customer = $this->client('Odběratel bez DIČ', $this->czId, null, customer: true);
+        $vendor = $this->client('Dodavatel bez DIČ', $this->czId, null, vendor: true);
+        $this->sale('BEZ-DIC-A4', $customer, 'KHF', false, '2027-01-15', '2027-01-15', [[1000, 210, 21]]);
+        $this->purchase('BEZ-DIC-B2', $vendor, 'KHL', false, 'invoice', '2027-01-15', '2027-01-15', [[2000, 420, 21]]);
+        $result = $this->kh->build($this->supplierId, 2027, 1);
+        $kh = (new \SimpleXMLElement($result['xml']))->DPHKH1;
+        self::assertCount(0, $kh->VetaA5);
+        self::assertCount(0, $kh->VetaB3);
+        $warnings = implode(' ', $result['warnings']);
+        self::assertStringContainsString('BEZ-DIC-A4 nelze uvést v KH A.4', $warnings);
+        self::assertStringContainsString('BEZ-DIC-B2 nelze uvést v KH B.2', $warnings);
+        self::assertStringContainsString('Doplňte ho na kartě partnera', $warnings);
+
+        $findings = $this->dicFindings(2027, 1);
+        self::assertSame(['counterparty_dic_correction_missing'], array_keys($findings));
+        $finding = $findings['counterparty_dic_correction_missing'];
+        self::assertTrue($finding['blocking']);
+        self::assertStringContainsString('na kartě partnera', $finding['note']);
+        self::assertEqualsCanonicalizing(
+            [['BEZ-DIC-A4', 'A.4', 'missing', $customer], ['BEZ-DIC-B2', 'B.2', 'missing', $vendor]],
+            array_map(static fn (array $d): array => [$d['doc_number'], $d['section'], $d['issue'], $d['partner_id']], $finding['documents']),
+        );
+    }
+
+    public function testSelectedCorrectionWithForeignDicIsReportedOnceAsMissing(): void
+    {
+        $this->insertVatClassification('KHL', 'purchase', '40', 'B.2', 21.0, null, 'L');
+        $vendor = $this->client('Dodavatel s cizím DIČ', $this->czId, 'DE811111111', vendor: true);
+        $this->purchase('CIZI-DIC-B2', $vendor, 'KHL', false, 'invoice', '2027-01-15', '2027-01-15', [[2000, 420, 21]]);
+
+        $findings = $this->dicFindings(2027, 1);
+        self::assertSame(['counterparty_dic_correction_missing'], array_keys($findings));
+        self::assertSame(['foreign_prefix'], array_column($findings['counterparty_dic_correction_missing']['documents'], 'issue'));
+    }
+
+    public function testIssuedCorrectionLWithoutCzechDicGoesToA5(): void
+    {
+        $this->insertVatClassification('KHL', 'sale', '1', 'A.4', 21.0, null, 'L');
+        $consumer = $this->client('Spotřebitel', $this->czId, null, customer: true);
+        $payer = $this->client('Plátce', $this->czId, 'CZ64949681', customer: true);
+        $this->sale('L-BEZ-DIC', $consumer, 'KHL', false, '2027-01-15', '2027-01-15', [[-20000, -4200, 21]]);
+        $this->sale('L-S-DIC', $payer, 'KHL', false, '2027-01-15', '2027-01-15', [[-1000, -210, 21]]);
+
+        $result = $this->kh->build($this->supplierId, 2027, 1);
+        $kh = (new \SimpleXMLElement($result['xml']))->DPHKH1;
+        self::assertCount(1, $kh->VetaA4);
+        self::assertSame('L-S-DIC', (string) $kh->VetaA4[0]['c_evid_dd']);
+        self::assertSame('L', (string) $kh->VetaA4[0]['zdph_44']);
+        self::assertCount(1, $kh->VetaA5);
+        self::assertSame('-20000.00', (string) $kh->VetaA5[0]['zakl_dane1']);
+        self::assertSame('-4200.00', (string) $kh->VetaA5[0]['dan1']);
+        self::assertSame('-21000.00', (string) $kh->VetaC['obrat23']);
+        $dp = (new \SimpleXMLElement($this->dph->build($this->supplierId, 2027, 1)['xml']))->DPHDP3;
+        self::assertSame(-21000, (int) (string) $dp->Veta1['obrat23']);
+        self::assertStringContainsString('L-BEZ-DIC s příznakem opravy „L“ je v KH A.5', implode(' ', $result['warnings']));
+        self::assertSame([], $this->dicFindings(2027, 1));
+    }
+
+    #[DataProvider('noticeReferences')]
+    public function testNoticeReferenceSeparatorsAreUnified(string $input, ?string $expected): void
+    {
+        if ($expected === null) {
+            $this->expectException(PostingException::class);
+        }
+        $result = $this->kh->build($this->supplierId, 2027, 1, 'monthly', 'vyzva_nulove', null, $input);
+        self::assertSame($expected, (string) (new \SimpleXMLElement($result['xml']))->DPHKH1->VetaD['c_jed_vyzvy']);
+    }
+
+    /** @return iterable<string, array{string, ?string}> */
+    public static function noticeReferences(): iterable
+    {
+        $canonical = '12345678/25/1234-12345-123456';
+        yield 'kanonický tvar' => [$canonical, $canonical];
+        yield 'mezery kolem oddělovačů' => ['12345678 / 25 / 1234 - 12345 - 123456', $canonical];
+        yield 'krátká pomlčka' => ["12345678/25/1234\u{2013}12345\u{2013}123456", $canonical];
+        yield 'dlouhá pomlčka a minus' => ["12345678/25/1234\u{2014}12345\u{2212}123456", $canonical];
+        yield 'nedělitelný spojovník a mezera' => ["\u{00A0}12345678/25/1234\u{2011}12345\u{00A0}\u{2011} 123456", $canonical];
+        yield 'samé pomlčky' => ['12345678-25-1234-12345-123456', $canonical];
+        yield 'mezery místo oddělovačů' => ['12345678 25 1234 12345 123456', $canonical];
+        yield 'číslice s mezerami uvnitř' => ['1234 5678 25 1234 12345 123456', $canonical];
+        yield 'samé číslice' => ['1234567825123412345123456', $canonical];
+        yield 'neviditelný znak z PDF' => ["12345678/25/\u{200B}1234-12345-123456", $canonical];
+        yield 'kratší první část' => ['1234567 / 25 / 1234 - 12345 - 123456', '1234567/25/1234-12345-123456'];
+        yield 'chybějící část' => ['12345678/25/1234-12345', null];
+        yield 'krátká poslední část' => ['12345678/25/1234-12345-12345', null];
+        yield 'posunuté oddělovače' => ['1234567/825/1234-12345-123456', null];
+        yield 'písmena' => ['12345678/25/1234-12345-12345A', null];
+        yield 'jiný oddělovač' => ['12345678.25.1234.12345.123456', null];
+    }
+
+    /** @return array<string, array<string,mixed>> */
+    private function dicFindings(int $year, int $month): array
+    {
+        $findings = Bootstrap::buildContainer()->get(VatCrossCheckService::class)->khCheck($this->supplierId, $year, $month, 'monthly');
+        return array_column(array_filter($findings, static fn (array $f): bool => str_starts_with($f['check'], 'counterparty_dic_')), null, 'check');
+    }
+
+    public function testConflictingCorrectionFlagsUnderThresholdAreReportedAsConflict(): void
+    {
+        $this->insertVatClassification('KHS', 'sale', '1', 'A.4', 21.0, null, 'S');
+        $this->insertVatClassification('KHP', 'sale', '1', 'A.4', 21.0, null, 'P');
+        $customer = $this->client('Odběratel oprav', $this->czId, 'CZ67676768', customer: true);
+        $this->sale('KONFLIKT-OPRAV', $customer, null, false, '2027-01-15', '2027-01-15', [
+            [1000, 210, 21, 'KHS'],
+            [1000, 210, 21, 'KHP'],
+        ]);
+        $result = $this->kh->build($this->supplierId, 2027, 1);
+        $kh = (new \SimpleXMLElement($result['xml']))->DPHKH1;
+        self::assertCount(0, $kh->VetaA4);
+        self::assertCount(0, $kh->VetaA5);
+        self::assertStringContainsString('KONFLIKT-OPRAV nelze uvést v KH A.4', implode(' ', $result['warnings']));
     }
 
     public function testKhRejectsMixedSpecialAttributesOnOneDocument(): void

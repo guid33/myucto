@@ -174,6 +174,7 @@ final class CronJobsAction
             // korektně zjistil, že nemá co dělat. Proto se do last_ok_at počítá.
             $lastOkAt = $last['last_ok_at'] ?? null;
             $ageSec = $lastOkAt !== null ? $now - (int) strtotime((string) $lastOkAt) : null;
+            $lastTickAt = $last['last_tick_at'] ?? null;
 
             [$health, $healthSource] = CronHealth::evaluate(
                 $ageSec,
@@ -182,6 +183,7 @@ final class CronJobsAction
                 in_array($script, $gatedScripts, true),
                 $dispatcherAlive,
                 $installAgeSec,
+                $lastTickAt !== null ? $now - (int) strtotime((string) $lastTickAt) : null,
             );
 
             if (in_array($health, [CronHealth::OVERDUE, CronHealth::OVERDUE_AND_FAILING, CronHealth::NEVER_RAN], true)) {
@@ -244,7 +246,9 @@ final class CronJobsAction
             // režimu plánování: ty nejsou neaktivní, jen se plánují jinak.
             'inactive'    => $inactive,
             'server_time' => date('c'),
-            'install'     => $this->installContext(),
+            // Návod k naplánování úloh nese cesty serveru. Ve spravovaném provozu
+            // úlohy plánuje provozovatel a jeho rozložení serveru nájemníkovi nepatří.
+            'install'     => $gate->isManagedInstallation() ? null : $this->installContext(),
             'schedule'    => $this->scheduleContext($pdo) + [
                 // Stejné pravidlo jako kontrola prostředí: stojí-li plánovač,
                 // je to jeden problém, ne seznam zaseklých úloh.

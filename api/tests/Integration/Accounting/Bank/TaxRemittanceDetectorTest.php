@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Accounting\Bank;
 
 use MyInvoice\Repository\Payroll\PayrollInstitutionAccountRepository;
+use MyInvoice\Service\Accounting\Bank\Detect\BankDetectorChain;
 use MyInvoice\Service\Accounting\Bank\Detect\TaxRemittanceDetector;
 use MyInvoice\Service\Accounting\OperationType;
 use MyInvoice\Service\Payroll\PayrollInstitutionAccountValidator;
@@ -104,6 +105,38 @@ final class TaxRemittanceDetectorTest extends BankPostingTestCase
         self::assertNotNull($detected);
         self::assertSame(OperationType::REMITTANCE_OSS, $detected->operationType);
         self::assertSame('345.100', $detected->debitAccountCode);
+    }
+
+    /**
+     * Úhrada musí dosednout na účet, kam firma daň předepisuje. Firma převedená z jiného
+     * programu vede pod 345.100 jinou daň a OSS i zúčtování DPH má podle vlastních
+     * předkontací jinde; detektor dřív dosadil pevné 345.100 / 343.900 a závazek by visel.
+     */
+    public function testOssAndVatRemittanceFollowFirmPostingRules(): void
+    {
+        $vat = $this->accounts->findByCode($this->supplierId, '343');
+        $oss = $this->accounts->findByCode($this->supplierId, '345');
+        self::assertNotNull($vat);
+        self::assertNotNull($oss);
+        $this->accounts->insert($this->supplierId, ['account_code' => '343.950', 'name' => 'Zúčtování DPH s FÚ', 'account_type' => 'liability',
+            'normal_side' => null, 'is_synthetic' => false, 'parent_id' => (int) $vat['id'], 'is_active' => true]);
+        $this->accounts->insert($this->supplierId, ['account_code' => '345.300', 'name' => 'DPH OSS jiný členský stát', 'account_type' => 'liability',
+            'normal_side' => 'credit', 'is_synthetic' => false, 'parent_id' => (int) $oss['id'], 'is_active' => true]);
+        $rules = new \MyInvoice\Repository\PostingRuleRepository($this->db);
+        $rules->upsertOverride($this->supplierId, 'oss.output.vat', null, '345.300', 'OSS');
+        $rules->upsertOverride($this->supplierId, 'vat.clearing.output', '343.200', '343.950', 'Zúčtování DPH');
+        // Kontace úhrady mimo 343 pojistka přebije; náhradou musí být zúčtovací účet firmy.
+        $rules->upsertOverride($this->supplierId, 'vat.payment', '311', '221', 'Úhrada DPH');
+
+        $vatPayment = $this->detector->detect($this->supplierId, $this->tx(vs: '12345678'));
+        self::assertNotNull($vatPayment);
+        self::assertSame(OperationType::REMITTANCE_VAT, $vatPayment->operationType);
+        self::assertSame('343.950', $vatPayment->debitAccountCode);
+
+        $ossPayment = $this->detector->detect($this->supplierId, $this->tx(currency: 'EUR', account: '34534-177653621', vs: 'CZ/CZ12345678/Q3.2026'));
+        self::assertNotNull($ossPayment);
+        self::assertSame(OperationType::REMITTANCE_OSS, $ossPayment->operationType);
+        self::assertSame('345.300', $ossPayment->debitAccountCode);
     }
 
     public function testUnknownPaymentFallsBackToManualSuggestion(): void
@@ -215,6 +248,43 @@ final class TaxRemittanceDetectorTest extends BankPostingTestCase
                  amount, status, confidence, detector, operation_type, reviewed_by, reviewed_at)
              VALUES (?, ?, 'detector', '336', '221', ?, 'approved', 0.70, 'tax_remittance', ?, ?, NOW())"
         )->execute([$this->supplierId, $txId, $amount, $operationType, $this->userId]);
+    }
+
+    public function testEmployerRemittanceWithMultipleAccountsRequiresPayrollMatching(): void
+    {
+        $this->configurePayrollOffice('1234509876');
+        $this->db->pdo()->prepare(
+            "UPDATE payroll_employer_settings
+                SET social_insurance_credit_account = '336.100', employer_social_insurance_credit_account = '336.200'
+              WHERE supplier_id = ?"
+        )->execute([$this->supplierId]);
+        $payment = $this->detector->detect(
+            $this->supplierId,
+            $this->tx(account: '21012-7928311', vs: '1234509876'),
+        );
+        self::assertNotNull($payment);
+        self::assertSame(OperationType::REMITTANCE_SOCIAL_EMPLOYER, $payment->operationType);
+        self::assertFalse($payment->autoAllowed);
+        self::assertSame('payroll_insurance_split', $payment->note);
+        $this->db->pdo()->prepare(
+            "INSERT INTO auto_posting_policy (supplier_id, operation_type, level, updated_by)
+             VALUES (?, ?, 'suggest', ?)
+             ON DUPLICATE KEY UPDATE level = 'suggest'"
+        )->execute([$this->supplierId, OperationType::DETECTOR_TAX_REMITTANCE, $this->userId]);
+        $chain = $this->container->get(BankDetectorChain::class);
+        foreach ([true, false] as $suggestOnly) {
+            self::assertSame(
+                ['action' => 'skipped', 'reason' => 'payroll_insurance_split'],
+                $chain->run($this->supplierId, $this->tx(account: '21012-7928311', vs: '1234509876'), $this->userId, $suggestOnly),
+            );
+        }
+        $personal = $this->detector->detect(
+            $this->supplierId,
+            $this->tx(account: '21012-7928311', vs: '87654321'),
+        );
+        self::assertNotNull($personal);
+        self::assertSame(OperationType::REMITTANCE_SOCIAL, $personal->operationType);
+        self::assertNotSame('payroll_insurance_split', $personal->note);
     }
 
     public function testPhysicalPersonEmployerUsesPayrollOfficeSocialVariableSymbol(): void

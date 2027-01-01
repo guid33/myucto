@@ -5,7 +5,12 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollTaxDeclarationBulkSignAction;
-use MyInvoice\Bootstrap;
+use MyInvoice\Action\Payroll\PayrollTaxDeclarationSignatureDatesAction;
+use MyInvoice\Repository\Payroll\PayrollPeopleRepository;
+use MyInvoice\Security\AccessLevel;
+use MyInvoice\Security\EffectiveRole;
+use MyInvoice\Service\Payroll\People\PayrollPersonDataGapCatalog;
+use MyInvoice\Service\Payroll\Run\PayrollRunReadinessService;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -15,6 +20,7 @@ use MyInvoice\Service\Payroll\IncomeTax\EmploymentRelationshipTaxInput;
 use MyInvoice\Service\Payroll\IncomeTax\IncomeTaxComponent;
 use MyInvoice\Service\Payroll\IncomeTax\MonthlyEmploymentIncomeTaxCalculator;
 use MyInvoice\Service\Payroll\IncomeTax\MonthlyEmploymentIncomeTaxInput;
+use MyInvoice\Service\Payroll\IncomeTax\MonthlyEmploymentIncomeTaxResult;
 use MyInvoice\Service\Payroll\IncomeTax\TaxCalculationStatus;
 use MyInvoice\Service\Payroll\IncomeTax\TaxDeclarationEvidence;
 use MyInvoice\Service\Payroll\IncomeTax\TaxDeclarationStatus;
@@ -62,7 +68,7 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->bulk = $container->get(PayrollTaxDeclarationBulkSign::class);
             $this->action = $container->get(PayrollTaxDeclarationBulkSignAction::class);
@@ -97,15 +103,20 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
         }
     }
 
-    public function testPersonWithoutDeclarationGetsSignedFromSigningMonth(): void
+    /**
+     * § 38k odst. 7 ZDP: stávající zaměstnanec, který podepíše po 15. 2.,
+     * má slevu až od měsíce následujícího po podpisu.
+     */
+    public function testContinuingEmployeeSigningDuringTheYearStartsTheFollowingMonth(): void
     {
         $employeeId = $this->person();
 
         $preview = $this->bulk->preview($this->supplierId, self::YEAR, self::SIGNED_ON, [$employeeId]);
-        self::assertSame('2026-04-01', $preview['effective_from']);
-        self::assertSame('signing_month', $preview['effective_from_basis']);
+        self::assertSame('2026-05-01', $preview['effective_from']);
+        self::assertSame('following_month', $preview['effective_from_basis']);
         self::assertSame([$employeeId], $preview['ready_employee_ids']);
         self::assertSame('add', $preview['people'][0]['change']);
+        self::assertSame('2026-05-01', $preview['people'][0]['effective_from']);
 
         $result = $this->apply([$employeeId]);
 
@@ -113,7 +124,7 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
         $rows = $this->declarations($employeeId);
         self::assertCount(1, $rows);
         self::assertSame('signed', $rows[0]['status']);
-        self::assertSame('2026-04-01', $rows[0]['effective_from']);
+        self::assertSame('2026-05-01', $rows[0]['effective_from']);
         self::assertNull($rows[0]['effective_to']);
         self::assertSame('declaration:38k-signed', $rows[0]['evidence_reference']);
         self::assertStringStartsWith('Prohlášení poplatníka podepsáno 10. 4. 2026', (string) $rows[0]['evidence_note']);
@@ -137,12 +148,95 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
         self::assertSame('year_start', $preview['effective_from_basis']);
     }
 
+    /**
+     * § 38k odst. 1 a 4 ZDP: brigádník na DPP nastoupí 25. 6. a prohlášení
+     * podepíše 2. 7., tedy do 30 dnů po nástupu. Za červen se proto daní
+     * zálohou se slevou, ne srážkou.
+     */
+    public function testDppStarterSigningWithinThirtyDaysGetsTheStartMonth(): void
+    {
+        $employeeId = $this->person(relationType: 'dpp', start: '2026-06-25');
+
+        $result = $this->apply([$employeeId], '2026-07-02');
+
+        self::assertSame(1, $result['counts']['applied']);
+        self::assertSame('2026-06-01', $result['applied'][0]['effective_from']);
+        self::assertSame('employment_start', $result['applied'][0]['effective_from_basis']);
+        self::assertFalse($result['applied'][0]['annual_settlement']);
+        $result = $this->dppResult($employeeId, '2026-06-30');
+        self::assertSame(TaxRegime::Advance, $result->relationships[0]->regime);
+        self::assertSame(0, $result->withholdingTaxMinorUnits);
+        $view = $this->repository->editorView($this->supplierId, $employeeId, '2026-06-01');
+        self::assertNotNull($view);
+        self::assertTrue($view['derived']['taxpayer_credit']);
+    }
+
+    public function testStarterSigningAfterThirtyDaysStartsTheFollowingMonth(): void
+    {
+        $employeeId = $this->person(relationType: 'dpp', start: '2026-06-25');
+
+        $result = $this->apply([$employeeId], '2026-07-27');
+
+        self::assertSame('2026-08-01', $result['applied'][0]['effective_from']);
+        self::assertSame('following_month', $result['applied'][0]['effective_from_basis']);
+        self::assertNull($this->repository->snapshot($this->supplierId, $employeeId, '2026-07-01')['income_tax']['declaration'] ?? null);
+    }
+
+    /** Karta osoby větu uloží, ale upozorní, že začíná dřív, než zákon dovoluje. */
+    public function testEditorWarnsAboutRowStartingBeforeTheLegalMonth(): void
+    {
+        $employeeId = $this->person(relationType: 'dpp', start: '2026-06-25');
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_person_tax_declarations
+                (supplier_id, employee_id, status, signed_on, effective_from, evidence_reference)
+             VALUES (?, ?, "signed", "2026-07-27", "2026-06-01", "declaration:38k-signed")'
+        )->execute([$this->supplierId, $employeeId]);
+
+        $view = $this->repository->editorView($this->supplierId, $employeeId, '2026-06-01');
+
+        self::assertNotNull($view);
+        $checks = $view['derived']['tax_declaration_checks'];
+        self::assertCount(1, $checks);
+        self::assertSame('earlier_than_allowed', $checks[0]['warning']);
+        self::assertSame('2026-08-01', $checks[0]['legal_from']);
+    }
+
+    /** § 38k odst. 4 ZDP: podpis do 15. 2. platí od ledna, dokud leden není uzavřený. */
+    public function testSignatureBeforeTheAnnualDeadlineStartsInJanuary(): void
+    {
+        $employeeId = $this->person();
+
+        $result = $this->apply([$employeeId], '2026-02-10');
+
+        self::assertSame('2026-01-01', $result['applied'][0]['effective_from']);
+        self::assertSame('year_start', $result['applied'][0]['effective_from_basis']);
+        self::assertFalse($result['applied'][0]['annual_settlement']);
+    }
+
+    /** Uzavřený leden se nepřepočítává: od února a leden dorovná roční zúčtování. */
+    public function testClosedJanuaryMovesTheSignatureToFebruaryWithSettlementWarning(): void
+    {
+        $employeeId = $this->person();
+        $this->approveRun('2026-01-01');
+
+        $preview = $this->bulk->preview($this->supplierId, self::YEAR, '2026-02-10', [$employeeId]);
+        self::assertSame('2026-02-01', $preview['people'][0]['effective_from']);
+        self::assertSame('after_frozen_period', $preview['people'][0]['effective_from_basis']);
+        self::assertTrue($preview['people'][0]['annual_settlement']);
+
+        $result = $this->apply([$employeeId], '2026-02-10');
+
+        self::assertSame('2026-02-01', $result['applied'][0]['effective_from']);
+        self::assertTrue($result['applied'][0]['annual_settlement']);
+        self::assertSame('2026-02-01', $this->declarations($employeeId)[0]['effective_from']);
+    }
+
     public function testUnsignedDeclarationIsClosedBeforeTheSignature(): void
     {
         $closed = $this->person();
         $this->declaration($closed, 'not-signed', '2025-01-01');
         $replaced = $this->person();
-        $replacedId = $this->declaration($replaced, 'unverified', '2026-04-01');
+        $replacedId = $this->declaration($replaced, 'unverified', '2026-05-01');
 
         $result = $this->apply([$closed, $replaced]);
 
@@ -150,7 +244,7 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
         self::assertSame(['close_previous', 'replace'], array_column($result['applied'], 'change'));
         $rows = $this->declarations($closed);
         self::assertSame(
-            [['not-signed', '2025-01-01', '2026-03-31'], ['signed', '2026-04-01', null]],
+            [['not-signed', '2025-01-01', '2026-04-30'], ['signed', '2026-05-01', null]],
             array_map(static fn (array $row): array => [$row['status'], $row['effective_from'], $row['effective_to']], $rows),
         );
         $rows = $this->declarations($replaced);
@@ -264,13 +358,14 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
         $view = $this->repository->editorView($this->supplierId, $cardPerson, '2026-04-01');
         self::assertNotNull($view);
         $sections = $view['sections'];
-        $sections['tax_declarations'][0]['effective_to'] = '2026-03-31';
+        $sections['tax_declarations'][0]['effective_to'] = '2026-04-30';
         $sections['tax_declarations'][] = [
             'status' => 'signed',
             'evidence_reference' => 'declaration:38k-signed',
-            'effective_from' => '2026-04-01',
+            'effective_from' => '2026-05-01',
             'effective_to' => null,
             'evidence_note' => null,
+            'signed_on' => self::SIGNED_ON,
         ];
         $this->repository->save(
             $this->supplierId,
@@ -283,7 +378,7 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
         );
 
         foreach ([$bulkPerson, $cardPerson] as $employeeId) {
-            self::assertSame(TaxRegime::Withholding, $this->dppRegime($employeeId, '2026-03-31'));
+            self::assertSame(TaxRegime::Withholding, $this->dppRegime($employeeId, '2026-04-30'));
             self::assertSame(TaxRegime::Advance, $this->dppRegime($employeeId, '2026-05-31'));
         }
         $withoutId = static fn (array $row): array => array_diff_key($row, ['id' => true]);
@@ -322,7 +417,129 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
         self::assertLessThan(500, $response->getStatusCode());
     }
 
+    public function testBulkAddsOnlyMissingSignaturesAndKeepsApprovedDecemberSnapshot(): void
+    {
+        $ready = $this->person();
+        $unsigned = $this->person();
+        $expired = $this->person();
+        $declaration = $this->declaration($ready, 'signed', '2026-01-01', note: 'Syntetický důkaz');
+        $this->declaration($unsigned, 'not-signed', '2026-01-01');
+        $this->declaration($expired, 'signed', '2026-01-01', '2026-12-31');
+        $this->approveRun('2026-12-01');
+
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
+        $action = $container->get(PayrollTaxDeclarationSignatureDatesAction::class);
+        $preview = $action->preview($this->request([])->withQueryParams(['period' => '2026-12']), new Response());
+        self::assertSame(200, $preview->getStatusCode());
+        $items = json_decode((string) $preview->getBody(), true)['items'];
+        self::assertSame([$declaration], array_column($items, 'id'));
+        self::assertSame('2026-01-01', $items[0]['suggested_signed_on']);
+        $people = $container->get(PayrollPeopleRepository::class);
+        $key = PayrollPersonDataGapCatalog::TAX_DECLARATION_SIGNED_ON;
+        self::assertSame([$ready], array_column($people->listForTenant($this->supplierId, filter: $key)['items'], 'id'));
+        $december = $people->blockingDataGapsForPeriod($this->supplierId, '2026-12-01', '2026-12-31');
+        self::assertArrayNotHasKey($key, $december['gap_totals']);
+        $january = $people->blockingDataGapsForPeriod($this->supplierId, '2027-01-01', '2027-01-31');
+        self::assertSame(1, $january['gap_totals'][$key]);
+
+        $readiness = $container->get(PayrollRunReadinessService::class);
+        $decemberFinding = array_column(
+            $readiness->inspect($this->supplierId, '2026-12-01', '2027-01-10')['findings'], null, 'code',
+        )[$key];
+        self::assertSame('info', $decemberFinding['severity']);
+        self::assertSame('/payroll/people?bulk=tax_declaration_signed_on&period=2026-12', $decemberFinding['remediation_path']);
+        self::assertSame([['kind' => $key, 'count' => 1]], $decemberFinding['bulk_actions']);
+
+
+        $response = $action->apply($this->request(['items' => [[
+            'id' => $declaration,
+            'row_version' => $items[0]['row_version'],
+            'signed_on' => '2026-01-12',
+        ]]]), new Response());
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        self::assertSame('2026-01-12', $this->snapshotDeclaration($ready, '2027-01-01')['signed_on']);
+        self::assertSame('2026-01-01', $this->declarations($ready)[0]['effective_from']);
+        self::assertSame('Syntetický důkaz', $this->declarations($ready)[0]['evidence_note']);
+        self::assertSame(1, $this->activityCount('payroll.tax_declaration_signature_date_filled'));
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT user_id, payload FROM activity_log WHERE supplier_id = ? AND action = "payroll.tax_declaration_signature_date_filled"'
+        );
+        $stmt->execute([$this->supplierId]);
+        $audit = $stmt->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame($this->userId, (int) $audit['user_id']);
+        self::assertSame([
+            'declaration_id' => $declaration, 'signed_on_before' => null, 'signed_on_after' => '2026-01-12',
+            'source' => 'bulk_signature_date_fill',
+        ], json_decode($audit['payload'], true, flags: JSON_THROW_ON_ERROR));
+    }
+
+    public function testBulkSignatureDateIsTenantScopedAndAtomicAndRequiresConfirmationForALateSignature(): void
+    {
+        $employee = $this->person();
+        $secondEmployee = $this->person();
+        $foreignEmployee = $this->person(supplierId: $this->otherSupplierId);
+        $firstId = $this->declaration($employee, 'signed', '2026-01-01');
+        $secondId = $this->declaration($secondEmployee, 'signed', '2026-01-01');
+        $stmt = $this->db->pdo()->prepare(
+            'INSERT INTO payroll_person_tax_declarations (supplier_id, employee_id, status, effective_from)
+             VALUES (?, ?, "signed", "2026-01-01")'
+        );
+        $stmt->execute([$this->otherSupplierId, $foreignEmployee]);
+        $foreignId = (int) $this->db->pdo()->lastInsertId();
+
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(PayrollTaxDeclarationSignatureDatesAction::class);
+        $first = ['id' => $firstId, 'row_version' => 1, 'signed_on' => '2026-01-12'];
+        $second = ['id' => $secondId, 'row_version' => 1, 'signed_on' => '2026-02-01'];
+        $foreign = ['id' => $foreignId, 'row_version' => 1, 'signed_on' => '2026-01-12'];
+        $future = array_replace($second, ['signed_on' => date('Y-m-d', strtotime('+1 day'))]);
+
+        $post = fn (array ...$items): Response => $action->apply($this->request(['items' => $items]), new Response());
+        $preview = $action->preview($this->request([])->withQueryParams(['limit' => '1']), new Response());
+        $page = json_decode((string) $preview->getBody(), true);
+        self::assertSame([$firstId], array_column($page['items'], 'id'));
+        self::assertSame($firstId, $page['next_after_id']);
+        self::assertSame(2, $page['total']);
+        $next = $action->preview($this->request([])->withQueryParams(['limit' => '1', 'after_id' => (string) $firstId]), new Response());
+        self::assertSame([$secondId], array_column(json_decode((string) $next->getBody(), true)['items'], 'id'));
+
+        foreach ([
+            [$post($first, $future), 422, 'validation_failed'],
+            [$post($first, $foreign), 409, 'stale_row_version'],
+            [$post($first, array_replace($second, ['row_version' => 2])), 409, 'stale_row_version'],
+            [$post($first, $second), 409, 'late_signature_confirmation_required'],
+        ] as [$response, $status, $code]) {
+            self::assertSame($status, $response->getStatusCode());
+            self::assertSame($code, json_decode((string) $response->getBody(), true)['error']['code']);
+        }
+        self::assertSame(1, $this->declarations($employee)[0]['row_version']);
+        self::assertSame(0, $this->activityCount('payroll.tax_declaration_signature_date_filled'));
+
+        $confirmed = $post($first, $second + ['acknowledge_late_signature' => true]);
+        self::assertSame(200, $confirmed->getStatusCode(), (string) $confirmed->getBody());
+        self::assertSame(2, json_decode((string) $confirmed->getBody(), true)['updated']);
+        self::assertSame('2026-02-01', $this->snapshotDeclaration($secondEmployee, '2027-01-01')['signed_on']);
+        self::assertSame(2, $this->activityCount('payroll.tax_declaration_signature_date_filled'));
+        self::assertSame(409, $post($first)->getStatusCode());
+    }
+
+    public function testBulkSignatureDatesRequirePersonWritePermissionAndSession(): void
+    {
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(PayrollTaxDeclarationSignatureDatesAction::class);
+        $viewer = new EffectiveRole(0, 'Syntetická role', 'staff', true, ['payroll' => AccessLevel::READ->value]);
+        $readOnly = $this->request(['items' => []])->withAttribute('auth.effective_role', $viewer);
+        $token = $this->request(['items' => []], 'api_token');
+        foreach ([$readOnly, $token] as $request) {
+            self::assertSame(403, $action->preview($request, new Response())->getStatusCode());
+            self::assertSame(403, $action->apply($request, new Response())->getStatusCode());
+        }
+    }
+
     private function dppRegime(int $employeeId, string $calculationDate): TaxRegime
+    {
+        return $this->dppResult($employeeId, $calculationDate)->relationships[0]->regime;
+    }
+
+    private function dppResult(int $employeeId, string $calculationDate): MonthlyEmploymentIncomeTaxResult
     {
         $declaration = $this->snapshotDeclaration($employeeId, substr($calculationDate, 0, 8) . '01');
         $result = (new MonthlyEmploymentIncomeTaxCalculator(
@@ -348,7 +565,7 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
         ));
         self::assertSame(TaxCalculationStatus::Calculated, $result->status, implode(',', $result->issues));
 
-        return $result->relationships[0]->regime;
+        return $result;
     }
 
     /** @return array<string,mixed> */
@@ -366,12 +583,12 @@ final class PayrollTaxDeclarationBulkSignTest extends TestCase
      * @param list<int> $employeeIds
      * @return array<string,mixed>
      */
-    private function apply(array $employeeIds): array
+    private function apply(array $employeeIds, string $signedOn = self::SIGNED_ON): array
     {
         return $this->bulk->apply(
             $this->supplierId,
             self::YEAR,
-            self::SIGNED_ON,
+            $signedOn,
             $employeeIds,
             $this->userId,
             null,

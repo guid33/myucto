@@ -110,7 +110,54 @@ final class LicenseState
         public readonly int $payrollUsersLicensed = 0,
         public readonly int $payrollEmployeesActive = 0,
         public readonly int $payrollUsersActive = 0,
+        /**
+         * Parametry licence z podepsaného tokenu (`params`), např. limity
+         * souběžných relací nebo započítávání tokenů se zápisem do míst.
+         *
+         * ⚠️ Plní se JEN u platné licence. Chybějící parametr znamená „bez
+         * omezení", takže starší token ani instalace bez licence nic nezpřísní.
+         *
+         * @var array<string,bool|int>
+         */
+        public readonly array $params = [],
+        /** Kolik z `usersActive` zabírají započítávané API tokeny se zápisem. */
+        public readonly int $writeTokenSeats = 0,
+        /**
+         * Od kdy jsou započítávané tokeny jen pro čtení, protože počet uživatelů
+         * překračuje licenci. `null` = překročeno není nebo se tokeny nepočítají.
+         */
+        public readonly ?int $writeTokensReadOnlyFrom = null,
     ) {}
+
+    public const PARAM_MAX_BROWSER_SESSIONS = 'max_browser_sessions';
+    public const PARAM_MAX_MOBILE_SESSIONS = 'max_mobile_sessions';
+    public const PARAM_COUNT_WRITE_TOKENS_AS_SEATS = 'count_write_tokens_as_seats';
+
+    /** Celočíselný parametr licence; chybějící nebo neplatný = `$default`. */
+    public function intParam(string $code, int $default = 0): int
+    {
+        $value = $this->params[$code] ?? null;
+        return is_int($value) ? $value : $default;
+    }
+
+    /** Logický parametr licence; chybějící nebo neplatný = `$default`. */
+    public function boolParam(string $code, bool $default = false): bool
+    {
+        $value = $this->params[$code] ?? null;
+        return is_bool($value) ? $value : $default;
+    }
+
+    /** Překračuje počet uživatelů včetně započítávaných tokenů licenci? */
+    public static function writeTokensOverLimit(int $usersActive, int $usersLicensed, int $writeTokenSeats): bool
+    {
+        return $writeTokenSeats > 0 && $usersLicensed > 0 && $usersActive > $usersLicensed;
+    }
+
+    /** Jsou započítávané tokeny právě teď jen pro čtení? */
+    public function writeTokensReadOnly(): bool
+    {
+        return $this->writeTokensReadOnlyFrom !== null && $this->writeTokensReadOnlyFrom <= time();
+    }
 
     /** Prodlužuje se licence automaticky (chystá se další stržení)? */
     public function autoRenews(): bool
@@ -132,6 +179,11 @@ final class LicenseState
     public function hasCommercialFeatures(): bool
     {
         return $this->commercial && $this->licenseLive();
+    }
+
+    public function hasCloudInboxFeatures(): bool
+    {
+        return in_array($this->state, [self::ACTIVE, self::OVERAGE], true) && $this->hasCommercialFeatures();
     }
 
     public function hasPayrollFeatures(): bool
@@ -264,6 +316,7 @@ final class LicenseState
             $this->perpetual, $this->subscription, $this->commercial, $this->managed,
             $this->payrollEnabled, $this->payrollTier, $this->payrollMaxEmployees,
             $this->payrollUsersLicensed, $this->payrollEmployeesActive, $this->payrollUsersActive,
+            $this->params, $this->writeTokenSeats, $this->writeTokensReadOnlyFrom,
         );
     }
 
@@ -278,6 +331,7 @@ final class LicenseState
             $this->perpetual, $this->subscription, $this->commercial, $this->managed,
             $this->payrollEnabled, $this->payrollTier, $this->payrollMaxEmployees,
             $this->payrollUsersLicensed, $this->payrollEmployeesActive, $this->payrollUsersActive,
+            $this->params, $this->writeTokenSeats, $this->writeTokensReadOnlyFrom,
         );
     }
 
@@ -291,6 +345,7 @@ final class LicenseState
             $this->perpetual, $this->subscription, $this->commercial, $this->managed,
             $this->payrollEnabled, $this->payrollTier, $this->payrollMaxEmployees,
             $this->payrollUsersLicensed, $employeesActive, $usersActive,
+            $this->params, $this->writeTokenSeats, $this->writeTokensReadOnlyFrom,
         );
     }
 
@@ -328,6 +383,8 @@ final class LicenseState
             'max_companies'   => $this->maxCompanies,
             'users_licensed'  => $this->usersLicensed,
             'users_active'    => $this->usersActive,
+            'write_token_seats' => $this->writeTokenSeats,
+            'write_tokens_read_only_from' => $this->writeTokensReadOnlyFrom,
             'companies_active' => $this->companiesActive,
             'valid_until'     => $this->validUntil,
             'trial_ends_at'   => $this->trialEndsAt,
@@ -397,6 +454,8 @@ final class LicenseState
             'new_user_blocked' => $this->newUserBlockReason(),
             // Počty pro přehledný overage banner (aktivní vs. licencováno).
             'users_active'     => $this->usersActive,
+            'write_token_seats' => $this->writeTokenSeats,
+            'write_tokens_read_only_from' => $this->writeTokensReadOnlyFrom,
             'users_licensed'   => $this->usersLicensed,
             'companies_active' => $this->companiesActive,
             'max_companies'    => $this->maxCompanies,

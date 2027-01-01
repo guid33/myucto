@@ -19,6 +19,26 @@ export interface PayrollEmploymentOption {
   code: string
   relation_type: string
   status: string
+  start_date: string | null
+  end_date: string | null
+}
+
+/**
+ * Platí vztah v měsíci vstupu? `ended` = skončil před měsícem,
+ * `not_started` = začne až po něm. Stejné pravidlo hlídá náhled dopadu
+ * na serveru (`PayrollInputPreviewService::employmentPeriodWarning`);
+ * tady jde o okamžité varování při výběru vztahu.
+ */
+export function payrollEmploymentPeriodFit(
+  option: Pick<PayrollEmploymentOption, 'start_date' | 'end_date'>,
+  period: string,
+): 'ok' | 'ended' | 'not_started' {
+  if (!/^\d{4}-\d{2}$/.test(period)) return 'ok'
+  const first = `${period}-01`
+  const last = `${period}-31`
+  if (option.end_date && option.end_date < first) return 'ended'
+  if (option.start_date && option.start_date > last) return 'not_started'
+  return 'ok'
 }
 
 /**
@@ -60,10 +80,25 @@ export function localPayrollPeriod(date = new Date()): string {
  * Neplatí to všude: kde jde o dnešek (co je právě teď rozpracované, kdy se co
  * naposledy stalo), zůstává {@link localPayrollPeriod}.
  */
-export function payrollWorkingPeriod(date = new Date()): string {
-  const previous = new Date(date.getFullYear(), date.getMonth() - 1, 1)
+export function previousPayrollPeriod(date = new Date()): string {
+  return localPayrollPeriod(new Date(date.getFullYear(), date.getMonth() - 1, 1))
+}
 
-  return localPayrollPeriod(previous)
+let knownStartPeriod: string | null = null
+
+/** Začátek vedení mezd aktuální firmy; plní ho strážce mzdových stránek. */
+export function setPayrollStartPeriod(period: string | null): void {
+  knownStartPeriod = period
+}
+
+/**
+ * Měsíc před začátkem vedení mezd se nenabízí: dialogy a panely na něm hlásily,
+ * že není co zpracovat, přestože firma už má zaměstnance.
+ */
+export function payrollWorkingPeriod(date = new Date()): string {
+  const previous = previousPayrollPeriod(date)
+
+  return knownStartPeriod !== null && knownStartPeriod > previous ? knownStartPeriod : previous
 }
 
 /**
@@ -145,6 +180,8 @@ export function payrollEmploymentOptionsFromContext(
       code: employment.code,
       relation_type: employment.relation_type,
       status: employment.status,
+      start_date: employment.start_date ?? null,
+      end_date: employment.end_date ?? null,
     }))
     .filter(option => !PAYROLL_INPUT_EXCLUDED_STATUSES.includes(option.status))
     // Řazení drží klient: české řazení podle jména se v collation serveru
@@ -166,8 +203,24 @@ export function parsePayrollAmountToMinor(value: string): number | null {
   return match[1] === '-' ? -minor : minor
 }
 
+/**
+ * Nezáporná částka z formulářového pole: `null` = prázdné pole, `NaN` = napsaný
+ * text částkou není. Prázdno a chyba se nesmí slít, jinak se překlep uloží jako
+ * „nevyplněno".
+ */
+export function parsePayrollAmountField(value: string | number | null | undefined): number | null {
+  const text = String(value ?? '').trim()
+  if (text === '') return null
+  const minor = parsePayrollAmountToMinor(text)
+  return minor === null || minor < 0 ? Number.NaN : minor
+}
+
+export function isInvalidPayrollAmount(value: string | number | null | undefined): boolean {
+  return Number.isNaN(parsePayrollAmountField(value))
+}
+
 export function parsePayrollHoursToMilli(value: string): number | null {
-  const normalized = value.trim().replace(',', '.')
+  const normalized = value.replace(/\s/g, '').replace(',', '.')
   const match = /^(\d+)(?:\.(\d{1,3}))?$/.exec(normalized)
   if (!match) return null
   const whole = Number(match[1])

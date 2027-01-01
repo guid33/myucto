@@ -7,9 +7,12 @@ namespace MyInvoice\Action\Report;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Http\TenantReferenceGuard;
+use MyInvoice\I18n\ErrorCatalog;
+use MyInvoice\I18n\Locale;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Tax\RelatedPartyService;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -68,7 +71,7 @@ final class RelatedPartyAction
         }
         $supplierId = SupplierGuard::currentId($request);
         $year = (int) ($request->getQueryParams()['year'] ?? 0);
-        if ($year < 2000 || $year > 2100) {
+        if (!FiscalPeriodKey::isValid($year, 2000, 2100)) {
             return Json::error($response, 'validation_failed', 'Neplatný rok.', 400);
         }
 
@@ -87,7 +90,7 @@ final class RelatedPartyAction
 
         $body = (array) ($request->getParsedBody() ?? []);
         $year = (int) ($body['fiscal_year'] ?? 0);
-        if ($year < 2000 || $year > 2100) {
+        if (!FiscalPeriodKey::isValid($year, 2000, 2100)) {
             return Json::error($response, 'validation_failed', 'Neplatný fiscal_year.', 400);
         }
 
@@ -97,6 +100,12 @@ final class RelatedPartyAction
         $badRefs = $this->tenantRefs->violations($supplierId, $body, ['client_id']);
         if ($badRefs !== []) {
             return Json::error($response, 'invalid_reference', TenantReferenceGuard::message($badRefs), 400);
+        }
+
+        $fields = RelatedPartyService::adjustmentErrors($body);
+        if ($fields !== []) {
+            return Json::error($response, 'validation_failed', 'Úprava se neuložila, zkontrolujte označená pole', 422, ['fields' => array_map(
+                static fn (string $message): array => [ErrorCatalog::lookup($message, Locale::current())], $fields)]);
         }
 
         try {

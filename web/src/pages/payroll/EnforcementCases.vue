@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { documentsApi, type DocItem } from '@/api/documents'
 import { payrollQueryId } from '@/pages/payroll/payrollAgendaLinks'
+import { payrollQueryPeriod } from './payrollComponentsUi'
 import {
   payrollApi,
   type PayrollInstitutionAccount,
@@ -15,6 +16,7 @@ import {
   type EnforcementCaseCommand,
   type EnforcementCaseDetail,
   type EnforcementCaseKind,
+  type EnforcementCaseParty,
   type EnforcementCaseStatus,
   type EnforcementCaseSummary,
   type EnforcementClaimCategory,
@@ -44,9 +46,10 @@ import { usePayrollYearClosedToast } from '@/composables/usePayrollYearClosedToa
 import PayrollPersonSearchSelect from '@/components/payroll/PayrollPersonSearchSelect.vue'
 import EnforcementLegalFacts from '@/pages/payroll/EnforcementLegalFacts.vue'
 import EnforcementBulkActivationPanel from '@/components/payroll/EnforcementBulkActivationPanel.vue'
+import EnforcementDocumentUpload from './EnforcementDocumentUpload.vue'
 import EnforcementTerminationNoticePanel from '@/pages/payroll/EnforcementTerminationNoticePanel.vue'
 // Formátování je sdílené (useFormat) — místní kopie se rozcházely v locale i tvaru.
-import { formatMoneyMinor as money } from '@/composables/useFormat'
+import { formatDate, formatDateTime, formatMoneyMinor as money, formatPeriod } from '@/composables/useFormat'
 import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
 import ColumnPicker from '@/components/ui/ColumnPicker.vue'
@@ -85,9 +88,10 @@ const currentPage = computed(() => Math.floor(offset.value / pageSize) + 1)
  * Sedí do stávajícího filtru osob, takže je zúžení vidět a jde ho zrušit tam,
  * kde ho uživatel čeká. Neplatné id nic nezúží.
  */
-const employeeFilter = ref<number | null>(payrollQueryId(useRoute().query, 'person'))
+const route = useRoute()
+const employeeFilter = ref<number | null>(payrollQueryId(route.query, 'person'))
 /** Proklik z varování mzdového běhu (`&case=12`) rovnou otevře detail případu. */
-const initialCaseId = payrollQueryId(useRoute().query, 'case')
+const initialCaseId = payrollQueryId(route.query, 'case')
 const statusFilter = ref<EnforcementCaseStatus | ''>('')
 const detail = ref<EnforcementCaseDetail | null>(null)
 const expandedId = ref<number | null>(null)
@@ -108,6 +112,7 @@ const documentCandidates = ref<DocItem[]>([])
 const selectedDocument = ref<DocItem | null>(null)
 const canWrite = computed(() => auth.canWrite('payroll.enforcement'))
 const canReadDocuments = computed(() => auth.canRead('documents'))
+const canUploadDocuments = computed(() => auth.canWrite('documents'))
 const canReadPeople = computed(() => auth.canRead('payroll'))
 const canManageInsolvency = computed(() => auth.canWrite('payroll.insolvency'))
 /*
@@ -167,7 +172,8 @@ function recipientAccountLabel(account: PayrollInstitutionAccount): string {
   ].join(' · ')
 }
 const today = appIsoDate()
-const evidencePeriod = ref(today.slice(0, 7))
+const evidencePeriod = ref(payrollQueryPeriod(route.query))
+watch(() => route.query.period, () => { evidencePeriod.value = payrollQueryPeriod(route.query, evidencePeriod.value) })
 const monthEvidence = ref<EnforcementMonthEvidence | null>(null)
 const dependants = ref<EnforcementDependant[]>([])
 /*
@@ -342,9 +348,9 @@ const canDeleteUnusedCase = computed(() => {
     && current.ledger.length === 0
 })
 
-type LocalNextStepAction = 'claim' | 'claims' | 'evidence' | 'monthly' | 'other' | 'timeline'
+type LocalNextStepAction = 'claim' | 'claims' | 'evidence' | 'monthly' | 'other' | 'parties' | 'timeline'
 type NextStep = {
-  key: 'add_claim' | 'verify_claims' | 'verify_evidence' | 'start_withholding'
+  key: 'add_claim' | 'verify_claims' | 'verify_evidence' | 'add_parties' | 'start_withholding'
     | 'verify_recipient' | 'authorize_remittance' | 'monthly_check' | 'resume_when_ready'
     | 'closed'
   action: LocalNextStepAction | EnforcementCaseCommand | null
@@ -360,7 +366,7 @@ const claimChangeBlockerTranslations: Record<string, string> = {
 }
 
 const localNextStepActions = new Set<LocalNextStepAction>([
-  'claim', 'claims', 'evidence', 'monthly', 'other', 'timeline',
+  'claim', 'claims', 'evidence', 'monthly', 'other', 'parties', 'timeline',
 ])
 
 function isLocalNextStepAction(action: NextStep['action']): action is LocalNextStepAction {
@@ -372,6 +378,10 @@ function nextStepActionVisible(action: NextStep['action']): boolean {
   if (canWrite.value) return true
   return action === 'claims' || action === 'evidence' || action === 'monthly' || action === 'timeline'
 }
+
+type LegalFactsInstance = InstanceType<typeof EnforcementLegalFacts>
+const legalFacts = ref<LegalFactsInstance | null>(null)
+const missingParty = ref<EnforcementCaseParty['party_role'] | null>(null)
 
 const nextStep = computed<NextStep>(() => {
   const current = detail.value
@@ -385,6 +395,7 @@ const nextStep = computed<NextStep>(() => {
   }
   if (!current.evidence_complete) return { key: 'verify_evidence', action: 'evidence' }
   if (current.status === 'received') {
+    if (missingParty.value !== null) return { key: 'add_parties', action: 'parties' }
     return { key: 'start_withholding', action: 'mark_final' }
   }
   if (current.status === 'withhold_and_hold') {
@@ -481,6 +492,10 @@ async function executeNextStep() {
     evidenceSection.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
     return
   }
+  if (action === 'parties') {
+    legalFacts.value?.startParty(missingParty.value ?? 'executor')
+    return
+  }
   if (action === 'monthly') {
     monthlySection.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
     return
@@ -498,7 +513,7 @@ async function executeNextStep() {
 
 function nextStepIcon(): string {
   const action = nextStep.value.action
-  if (action === 'claim') return ICONS.plus
+  if (action === 'claim' || action === 'parties') return ICONS.plus
   if (isLocalNextStepAction(action)) return ICONS.eye
   return ICONS.play
 }
@@ -1225,13 +1240,24 @@ async function deleteClaim(claim: EnforcementClaim) {
   }
 }
 
+function claimMissing(claim: EnforcementCaseDetail['claims'][number]): string[] {
+  const missing: string[] = []
+  if (!claim.priority_date) missing.push(t('payroll.enforcement.priority_date'))
+  if (claim.legal_basis === 'voluntary_agreement') {
+    if (!claim.priority_classification_verified) missing.push(t('payroll.enforcement.verification.priority'))
+    if (!claim.agreement_verified) missing.push(t('payroll.enforcement.verification.agreement'))
+    return missing
+  }
+  if (!claim.order_issued_on) missing.push(t('payroll.enforcement.order_issued_on'))
+  if (!claim.legal_title_verified) missing.push(t('payroll.enforcement.verification.legal_title'))
+  if (!claim.order_or_notice_delivered) missing.push(t('payroll.enforcement.verification.delivered'))
+  if (!claim.priority_classification_verified) missing.push(t('payroll.enforcement.verification.priority'))
+  if (!claim.due_monetary_claim_verified) missing.push(t('payroll.enforcement.verification.due_claim'))
+  return missing
+}
+
 function claimVerified(claim: EnforcementCaseDetail['claims'][number]): boolean {
-  if (!claim.priority_classification_verified || !claim.priority_date) return false
-  if (claim.legal_basis === 'voluntary_agreement') return claim.agreement_verified
-  return claim.legal_title_verified
-    && claim.order_or_notice_delivered
-    && claim.due_monetary_claim_verified
-    && Boolean(claim.order_issued_on)
+  return claimMissing(claim).length === 0
 }
 
 watch(evidencePeriod, () => {
@@ -1258,9 +1284,14 @@ async function openCaseFromBulk(caseId: number, employeeId: number) {
 
 onMounted(async () => {
   await load()
-  if (initialCaseId === null) return
-  const target = cases.value.find((item) => item.id === initialCaseId)
-  if (target) await selectCase(target)
+  const target = initialCaseId === null
+    ? (employeeFilter.value !== null && total.value === 1 ? cases.value[0] : undefined)
+    : cases.value.find((item) => item.id === initialCaseId)
+  if (!target) return
+  await selectCase(target)
+  if (route.query.section !== 'monthly') return
+  await nextTick()
+  monthlySection.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
 })
 </script>
 
@@ -1381,7 +1412,7 @@ onMounted(async () => {
                 <td v-if="tbl.isVisible('status')" class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs font-medium" :class="statusClass(item.status)">{{ t(`payroll.enforcement.status.${item.status}`) }}</span></td>
                 <td v-if="tbl.isVisible('case_kind')" class="px-4 py-3 text-neutral-600">{{ t(`payroll.enforcement.kinds.${item.case_kind}`) }}</td>
                 <td v-if="tbl.isVisible('claims')" class="px-4 py-3 text-right">{{ item.claim_count }}</td>
-                <td v-if="tbl.isVisible('balance')" class="px-4 py-3 text-right font-medium">{{ money(item.outstanding_minor_units) }}</td>
+                <td v-if="tbl.isVisible('balance')" class="px-4 py-3 text-right font-medium">{{ money(item.remaining_to_withhold_minor ?? item.outstanding_minor_units) }}</td>
                 <td v-if="tbl.isVisible('actions')" class="px-4 py-3 text-right"><button :class="btnOutlineSm('neutral')" :data-test="`enforcement-detail-${item.id}`" @click="selectCase(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.doc" /></svg>{{ t(expandedId === item.id ? 'common.close' : 'common.detail') }}</button></td>
               </tr>
               <tr v-if="expandedId === item.id">
@@ -1397,7 +1428,7 @@ onMounted(async () => {
         <div class="space-y-3 p-4 md:hidden">
           <article v-for="item in cases" :key="item.id" class="rounded-lg border border-neutral-200 p-4" :class="expandedId === item.id ? 'bg-payroll-50/50' : ''">
             <div class="flex flex-wrap items-start justify-between gap-2"><h2 class="font-semibold text-neutral-900">{{ item.full_name }}</h2><span class="rounded-full px-2 py-1 text-xs font-medium" :class="statusClass(item.status)">{{ t(`payroll.enforcement.status.${item.status}`) }}</span></div>
-            <dl class="mt-3 grid grid-cols-2 gap-3 text-sm"><div><dt class="text-xs text-neutral-500">{{ t('payroll.enforcement.case_kind') }}</dt><dd>{{ t(`payroll.enforcement.kinds.${item.case_kind}`) }}</dd></div><div><dt class="text-xs text-neutral-500">{{ t('payroll.enforcement.balance') }}</dt><dd class="font-medium">{{ money(item.outstanding_minor_units) }}</dd></div></dl>
+            <dl class="mt-3 grid grid-cols-2 gap-3 text-sm"><div><dt class="text-xs text-neutral-500">{{ t('payroll.enforcement.case_kind') }}</dt><dd>{{ t(`payroll.enforcement.kinds.${item.case_kind}`) }}</dd></div><div><dt class="text-xs text-neutral-500">{{ t('payroll.enforcement.balance') }}</dt><dd class="font-medium">{{ money(item.remaining_to_withhold_minor ?? item.outstanding_minor_units) }}</dd></div></dl>
             <button :class="[btnOutline('neutral'), 'mt-4']" @click="selectCase(item)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.doc" /></svg>{{ t(expandedId === item.id ? 'common.close' : 'common.detail') }}</button>
             <div v-if="expandedId === item.id" ref="mobileDetailHost" class="-mx-4 -mb-4 mt-4 border-t border-neutral-200 bg-neutral-50 px-4 py-4" />
           </article>
@@ -1421,7 +1452,7 @@ onMounted(async () => {
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div class="flex flex-wrap items-center gap-2"><h2 class="text-lg font-semibold text-neutral-900">{{ detail.full_name }}</h2><span class="rounded-full px-2 py-1 text-xs font-medium" :class="statusClass(detail.status)">{{ t(`payroll.enforcement.status.${detail.status}`) }}</span></div>
-            <p class="mt-1 text-xs text-neutral-500">{{ t('payroll.enforcement.case_number', { id: detail.id }) }} · {{ detail.effective_from }}</p>
+            <p class="mt-1 text-xs text-neutral-500">{{ t('payroll.enforcement.case_number', { id: detail.id }) }} · {{ formatDate(detail.effective_from) }}</p>
           </div>
           <ActionBar v-if="canWrite" :actions="detailActions" />
         </div>
@@ -1493,14 +1524,17 @@ onMounted(async () => {
             <button type="button" :class="btnOutlineSm('neutral')" @click="closeTransition"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.x" /></svg>{{ t('common.close') }}</button>
           </div>
           <div class="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <label v-if="documentCommands.has(pendingCommand)" class="relative text-xs font-medium text-neutral-600">
-              {{ t('payroll.enforcement.decision_document') }}
-              <input v-model="documentQuery" :readonly="selectedDocument !== null" required type="search" autocomplete="off" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" :placeholder="t('payroll.enforcement.decision_document_search')">
-              <button v-if="selectedDocument" type="button" class="cursor-pointer absolute right-2 top-7 rounded p-1 text-neutral-400 hover:text-danger-600" :title="t('common.remove')" @click="selectedDocument = null; documentQuery = ''"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.x" /></svg></button>
-              <ul v-if="documentCandidates.length" class="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-md border border-neutral-200 bg-surface shadow-lg">
-                <li v-for="document in documentCandidates" :key="document.id"><button type="button" class="cursor-pointer flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-sm hover:bg-payroll-50" @click="selectDecisionDocument(document)"><span class="truncate">{{ document.title }}</span><span class="shrink-0 text-xs uppercase text-neutral-400">{{ document.doc_type }}</span></button></li>
-              </ul>
-            </label>
+            <div v-if="documentCommands.has(pendingCommand)">
+              <label class="relative block text-xs font-medium text-neutral-600">
+                {{ t('payroll.enforcement.decision_document') }}
+                <input v-model="documentQuery" :readonly="selectedDocument !== null" required type="search" autocomplete="off" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" :placeholder="t('payroll.enforcement.decision_document_search')">
+                <button v-if="selectedDocument" type="button" class="cursor-pointer absolute right-2 top-7 rounded p-1 text-neutral-400 hover:text-danger-600" :title="t('common.remove')" @click="selectedDocument = null; documentQuery = ''"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.x" /></svg></button>
+                <ul v-if="documentCandidates.length" class="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-md border border-neutral-200 bg-surface shadow-lg">
+                  <li v-for="document in documentCandidates" :key="document.id"><button type="button" class="cursor-pointer flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-sm hover:bg-payroll-50" @click="selectDecisionDocument(document)"><span class="truncate">{{ document.title }}</span><span class="shrink-0 text-xs uppercase text-neutral-400">{{ document.doc_type }}</span></button></li>
+                </ul>
+              </label>
+              <EnforcementDocumentUpload v-if="canUploadDocuments && !selectedDocument" @uploaded="selectDecisionDocument" />
+            </div>
             <label v-if="reasonCommands.has(pendingCommand)" class="text-xs font-medium text-neutral-600">
               {{ t('payroll.enforcement.transition_reason') }}
               <textarea v-model="transitionReason" required rows="3" maxlength="500" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
@@ -1555,7 +1589,16 @@ onMounted(async () => {
           </section>
           <section class="rounded-lg border border-neutral-200 bg-surface p-4">
             <h3 class="font-medium text-neutral-900">{{ t('payroll.enforcement.ledger') }}</h3>
-            <dl v-if="detail.ledger.length" class="mt-3 space-y-2 text-sm"><div v-for="entry in detail.ledger" :key="entry.id" class="flex flex-wrap justify-between gap-2 border-b border-neutral-100 pb-2"><dt class="text-neutral-600">{{ t(`payroll.enforcement.ledger_kind.${entry.entry_kind}`) }}</dt><dd class="font-medium text-neutral-900">{{ money(entry.amount_minor_units) }}</dd></div></dl>
+            <dl v-if="detail.ledger.length" class="mt-3 space-y-2 text-sm">
+              <div v-for="entry in detail.ledger" :key="entry.id" class="flex flex-wrap justify-between gap-2 border-b border-neutral-100 pb-2" data-test="enforcement-ledger-entry">
+                <dt class="text-neutral-600">
+                  {{ t(`payroll.enforcement.ledger_kind.${entry.entry_kind}`) }}
+                  <span v-if="entry.period_start" class="text-neutral-500">· {{ formatPeriod(entry.period_start) }}</span>
+                  <span v-if="entry.is_superseded" class="block text-xs text-neutral-500">{{ t('payroll.enforcement.ledger_superseded') }}</span>
+                </dt>
+                <dd class="font-medium" :class="entry.is_superseded ? 'text-neutral-500 line-through' : 'text-neutral-900'">{{ money(entry.amount_minor_units) }}</dd>
+              </div>
+            </dl>
             <p v-else class="mt-3 text-sm text-neutral-500">{{ t('payroll.enforcement.no_ledger') }}</p>
           </section>
         </div>
@@ -1581,7 +1624,7 @@ onMounted(async () => {
             <li v-for="claim in detail.settlement.claims" :key="claim.claim_id" class="rounded-md border border-neutral-200 px-3 py-2">
               <div class="flex flex-wrap items-baseline justify-between gap-2">
                 <span class="text-sm font-medium text-neutral-900">{{ t(`payroll.enforcement.categories.${claim.category}`) }}</span>
-                <span class="text-xs text-neutral-500">{{ claim.priority_date || '—' }}<span v-if="!claim.is_active"> · {{ t('payroll.enforcement.settlement.inactive') }}</span></span>
+                <span class="text-xs text-neutral-500">{{ formatDate(claim.priority_date) }}<span v-if="!claim.is_active"> · {{ t('payroll.enforcement.settlement.inactive') }}</span></span>
               </div>
               <dl class="mt-2 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3 xl:grid-cols-6">
                 <div><dt class="text-neutral-500">{{ t('payroll.enforcement.settlement.original') }}</dt><dd class="font-medium text-neutral-900">{{ money(claim.original_minor) }}</dd></div>
@@ -1597,6 +1640,8 @@ onMounted(async () => {
         </section>
 
         <EnforcementLegalFacts
+          ref="legalFacts"
+          @missing-party="missingParty = $event"
           :key="detail.id"
           :case-id="detail.id"
           :case-status="detail.status"
@@ -1604,6 +1649,7 @@ onMounted(async () => {
           :claims="detail.claims"
           :can-write="canWrite"
           :can-read-documents="canReadDocuments"
+          :can-upload-documents="canUploadDocuments"
           :recipient-accounts="recipientAccounts"
         />
 
@@ -1727,7 +1773,7 @@ onMounted(async () => {
               <div v-if="dependants.length" class="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
                 <div v-for="dependant in dependants" :key="dependant.id" class="rounded-md border border-neutral-200 bg-neutral-50 p-3 text-sm">
                   <div class="flex flex-wrap justify-between gap-2"><span class="font-medium text-neutral-900">{{ t(`payroll.enforcement.dependant_kind.${dependant.dependant_kind}`) }}</span><span :class="dependant.eligibility_verified ? 'text-success-600' : 'text-warning-600'">{{ t(dependant.eligibility_verified ? 'payroll.enforcement.verified' : 'payroll.enforcement.incomplete') }}</span></div>
-                  <p class="mt-1 text-xs text-neutral-500">{{ dependant.valid_from }} – {{ dependant.valid_to || '∞' }}</p>
+                  <p class="mt-1 text-xs text-neutral-500">{{ formatDate(dependant.valid_from) }} – {{ dependant.valid_to ? formatDate(dependant.valid_to) : '∞' }}</p>
                   <!--
                     Bez těchhle dvou tlačítek nešlo špatně zadanou platnost
                     opravit vůbec — a platnost řídí nezabavitelnou částku,
@@ -1752,7 +1798,7 @@ onMounted(async () => {
                     <template v-if="dependant.quarter_pension_evidence === 'documented' && dependant.quarter_pension_kind && dependant.quarter_pension_holder">
                       · {{ t(`payroll.enforcement.spouse_pension.kind.${dependant.quarter_pension_kind}`) }}
                       · {{ t(`payroll.enforcement.spouse_pension.holder.${dependant.quarter_pension_holder}`) }}
-                      · {{ dependant.quarter_pension_documented_on }}
+                      · {{ formatDate(dependant.quarter_pension_documented_on) }}
                     </template>
                   </p>
                 </div>
@@ -1823,22 +1869,22 @@ onMounted(async () => {
           <form v-if="showClaim" data-test="enforcement-claim-form" class="mt-4 grid grid-cols-1 gap-3 rounded-lg bg-neutral-50 p-4 sm:grid-cols-2 lg:grid-cols-4" @submit.prevent="addClaim">
             <h4 class="font-medium text-neutral-900 sm:col-span-2 lg:col-span-4">{{ t(editingClaimId === null ? 'payroll.enforcement.add_claim' : 'payroll.enforcement.edit_claim') }}</h4>
             <label class="text-xs text-neutral-600">{{ t('payroll.enforcement.claim_category') }}<select v-model="newClaim.category" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm"><option v-for="category in claimCategories" :key="category" :value="category">{{ t(`payroll.enforcement.categories.${category}`) }}</option></select></label>
-            <label class="text-xs text-neutral-600">{{ t('payroll.enforcement.outstanding_czk') }}<input v-model="claimAmountCzk" required inputmode="decimal" data-test="claim-amount" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm"></label>
+            <label class="text-xs text-neutral-600">{{ t('payroll.enforcement.outstanding_czk') }}<input v-model="claimAmountCzk" required inputmode="decimal" data-test="claim-amount" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm"><span data-test="claim-amount-hint" class="mt-1 block text-neutral-500">{{ t('payroll.enforcement.outstanding_hint') }}</span></label>
             <label v-if="detail.case_kind !== 'voluntary_agreement'" class="text-xs text-neutral-600">{{ t('payroll.enforcement.first_payer_delivered_on') }}<DateInput v-model="newClaim.first_payer_delivered_on" :readonly="claimDeliveryDateReadonly()" required data-test="first-payer-delivered-on" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" /></label>
             <label v-else class="text-xs text-neutral-600">{{ t('payroll.enforcement.priority_date') }}<DateInput v-model="newClaim.priority_date" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" /></label>
             <label class="text-xs text-neutral-600">{{ t('payroll.enforcement.order_issued_on') }}<DateInput v-model="newClaim.order_issued_on" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" /></label>
-            <label v-if="detail.claims.length && editingClaimId === null" class="text-xs text-neutral-600">{{ t('payroll.enforcement.same_order_as') }}<select v-model="newClaim.same_order_as_claim_id" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" @change="copySameOrderPriority"><option :value="null">{{ t('payroll.enforcement.new_order') }}</option><option v-for="claim in detail.claims" :key="claim.id" :value="claim.id">{{ t(`payroll.enforcement.categories.${claim.category}`) }} · {{ claim.priority_date || '—' }}</option></select></label>
+            <label v-if="detail.claims.length && editingClaimId === null" class="text-xs text-neutral-600">{{ t('payroll.enforcement.same_order_as') }}<select v-model="newClaim.same_order_as_claim_id" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" @change="copySameOrderPriority"><option :value="null">{{ t('payroll.enforcement.new_order') }}</option><option v-for="claim in detail.claims" :key="claim.id" :value="claim.id">{{ t(`payroll.enforcement.categories.${claim.category}`) }} · {{ formatDate(claim.priority_date) }}</option></select></label>
             <label v-if="newClaim.category.includes('maintenance')" class="text-xs text-neutral-600">{{ t('payroll.enforcement.maintenance_weight_czk') }}<input v-model="maintenanceWeightCzk" required inputmode="decimal" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm"></label>
             <div class="space-y-2 text-sm sm:col-span-2 lg:col-span-3"><label v-if="detail.case_kind !== 'voluntary_agreement'" class="flex items-center gap-2"><input v-model="newClaim.legal_title_verified" type="checkbox" class="rounded border-neutral-300 text-payroll-600">{{ t('payroll.enforcement.verification.legal_title') }}</label><label v-if="detail.case_kind !== 'voluntary_agreement'" class="flex items-center gap-2"><input v-model="newClaim.order_or_notice_delivered" type="checkbox" class="rounded border-neutral-300 text-payroll-600">{{ t('payroll.enforcement.verification.delivered') }}</label><label class="flex items-center gap-2"><input v-model="newClaim.priority_classification_verified" type="checkbox" class="rounded border-neutral-300 text-payroll-600">{{ t('payroll.enforcement.verification.priority') }}</label><label v-if="detail.case_kind === 'voluntary_agreement'" class="flex items-center gap-2"><input v-model="newClaim.agreement_verified" type="checkbox" class="rounded border-neutral-300 text-payroll-600">{{ t('payroll.enforcement.verification.agreement') }}</label><label v-if="detail.case_kind !== 'voluntary_agreement'" class="flex items-center gap-2"><input v-model="newClaim.due_monetary_claim_verified" type="checkbox" class="rounded border-neutral-300 text-payroll-600">{{ t('payroll.enforcement.verification.due_claim') }}</label></div>
             <div class="flex flex-wrap items-end justify-end gap-2 sm:col-span-2 lg:col-span-4"><button type="button" :class="btnOutline('neutral')" @click="cancelClaimForm"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.x" /></svg>{{ t('common.cancel') }}</button><button type="submit" data-test="save-claim" :class="btnFilled('primary')" :disabled="saving"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.check" /></svg>{{ t(editingClaimId === null ? 'common.save' : 'payroll.enforcement.save_claim_changes') }}</button></div>
           </form>
-          <div v-if="detail.claims.length" class="mt-4 overflow-x-auto"><table class="min-w-full divide-y divide-neutral-200 text-sm"><thead><tr class="text-left text-xs uppercase tracking-wide text-neutral-500"><th class="px-3 py-2">{{ t('payroll.enforcement.claim_category') }}</th><th class="px-3 py-2">{{ t('payroll.enforcement.priority_date') }}</th><th class="px-3 py-2 text-right">{{ t('payroll.enforcement.balance') }}</th><th class="px-3 py-2">{{ t('payroll.enforcement.verification.title') }}</th><th v-if="canWrite && detail.status === 'received'" class="px-3 py-2"><span class="sr-only">{{ t('common.actions') }}</span></th></tr></thead><tbody class="divide-y divide-neutral-100"><tr v-for="claim in detail.claims" :key="claim.id"><td class="px-3 py-2">{{ t(`payroll.enforcement.categories.${claim.category}`) }}</td><td class="px-3 py-2 text-neutral-600">{{ claim.priority_date || '—' }}</td><td class="px-3 py-2 text-right font-medium">{{ money(claim.outstanding_minor_units) }}</td><td class="px-3 py-2"><span :class="claimVerified(claim) ? 'text-success-600' : 'text-warning-600'">{{ t(claimVerified(claim) ? 'payroll.enforcement.verified' : 'payroll.enforcement.incomplete') }}</span></td><td v-if="canWrite && detail.status === 'received'" class="px-3 py-2"><div class="flex flex-wrap justify-end gap-2"><button type="button" :class="btnOutlineSm('neutral')" :data-test="`edit-claim-${claim.id}`" @click="editClaim(claim)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>{{ t('common.edit') }}</button><button type="button" :class="btnOutlineSm('danger')" :data-test="`delete-claim-${claim.id}`" @click="deleteClaim(claim)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.trash" /></svg>{{ t('common.delete') }}</button></div></td></tr></tbody></table></div>
+          <div v-if="detail.claims.length" class="mt-4 overflow-x-auto"><table class="min-w-full divide-y divide-neutral-200 text-sm"><thead><tr class="text-left text-xs uppercase tracking-wide text-neutral-500"><th class="px-3 py-2">{{ t('payroll.enforcement.claim_category') }}</th><th class="px-3 py-2">{{ t('payroll.enforcement.priority_date') }}</th><th class="px-3 py-2 text-right">{{ t('payroll.enforcement.settlement.original') }}</th><th class="px-3 py-2">{{ t('payroll.enforcement.verification.title') }}</th><th v-if="canWrite && detail.status === 'received'" class="px-3 py-2"><span class="sr-only">{{ t('common.actions') }}</span></th></tr></thead><tbody class="divide-y divide-neutral-100"><tr v-for="claim in detail.claims" :key="claim.id"><td class="px-3 py-2">{{ t(`payroll.enforcement.categories.${claim.category}`) }}</td><td class="px-3 py-2 text-neutral-600">{{ formatDate(claim.priority_date) }}</td><td class="px-3 py-2 text-right font-medium">{{ money(claim.outstanding_minor_units) }}</td><td class="px-3 py-2"><span :class="claimVerified(claim) ? 'text-success-600' : 'text-warning-600'">{{ t(claimVerified(claim) ? 'payroll.enforcement.verified' : 'payroll.enforcement.incomplete') }}</span><p v-if="!claimVerified(claim)" class="mt-1 max-w-sm text-xs text-neutral-600" :data-test="`claim-missing-${claim.id}`">{{ t('payroll.enforcement.claim_missing', { items: claimMissing(claim).join(', ') }) }}</p></td><td v-if="canWrite && detail.status === 'received'" class="px-3 py-2"><div class="flex flex-wrap justify-end gap-2"><button type="button" :class="btnOutlineSm('neutral')" :data-test="`edit-claim-${claim.id}`" @click="editClaim(claim)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>{{ t('common.edit') }}</button><button type="button" :class="btnOutlineSm('danger')" :data-test="`delete-claim-${claim.id}`" @click="deleteClaim(claim)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.trash" /></svg>{{ t('common.delete') }}</button></div></td></tr></tbody></table></div>
           <p v-else class="mt-3 text-sm text-neutral-500">{{ t('payroll.enforcement.no_claims') }}</p>
         </section>
 
         <section ref="timelineSection" class="scroll-mt-4 rounded-lg border border-neutral-200 bg-surface p-4">
           <h3 class="font-medium text-neutral-900">{{ t('payroll.enforcement.timeline') }}</h3>
-          <ol v-if="detail.events.length" class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2"><li v-for="event in detail.events" :key="event.id" class="min-w-0 border-l-2 border-payroll-500/30 pl-3 text-sm"><p class="font-medium text-neutral-800">{{ t(`payroll.enforcement.commands.${event.command_name}`) }}</p><p class="text-xs text-neutral-500">{{ event.created_at }}</p><p v-if="event.reason" class="mt-1 break-words text-neutral-600">{{ event.reason }}</p><RouterLink v-if="event.decision_document_id" class="mt-1 inline-flex items-center gap-1 text-xs text-primary-600 hover:text-primary-700" :to="{ name: 'document-detail', params: { id: event.decision_document_id } }"><svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.doc" /></svg>{{ t('payroll.enforcement.open_decision_document') }}</RouterLink></li></ol>
+          <ol v-if="detail.events.length" class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2"><li v-for="event in detail.events" :key="event.id" class="min-w-0 border-l-2 border-payroll-500/30 pl-3 text-sm"><p class="font-medium text-neutral-800">{{ t(`payroll.enforcement.commands.${event.command_name}`) }}</p><p class="text-xs text-neutral-500">{{ formatDateTime(event.created_at) }}</p><p v-if="event.reason" class="mt-1 break-words text-neutral-600">{{ event.reason }}</p><RouterLink v-if="event.decision_document_id" class="mt-1 inline-flex items-center gap-1 text-xs text-primary-600 hover:text-primary-700" :to="{ name: 'document-detail', params: { id: event.decision_document_id } }"><svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.doc" /></svg>{{ t('payroll.enforcement.open_decision_document') }}</RouterLink></li></ol>
           <p v-else class="mt-3 text-sm text-neutral-500">{{ t('payroll.enforcement.no_events') }}</p>
         </section>
       </div>

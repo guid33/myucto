@@ -59,7 +59,7 @@ final class RateLimitMiddlewareTest extends TestCase
 
     /**
      * 1GB záloha Money S3 je 122 částí po 8 MB; ve sdíleném mutation bucketu
-     * (60–120/min) upload spadl na 429 těsně před koncem.
+     * (120/min) upload spadl na 429 těsně před koncem.
      */
     public function testUploadChunksHaveOwnBucketOutsideMutationLimit(): void
     {
@@ -93,11 +93,75 @@ final class RateLimitMiddlewareTest extends TestCase
     }
 
     /**
+     * Instalace bez sekce `rate_limits` v cfg.php nesmí mít přísnější limity než
+     * doporučené hodnoty v cfg.sample.php. Výchozí čtení 300/min nestačilo stránce
+     * Banka → Všechny pohyby otevřené ve více oknech plochy a uživatel dostal 429.
+     */
+    public function testGenericReadAndMutationDefaultsMatchSampleConfig(): void
+    {
+        $sample = $this->sampleRateLimits();
+
+        self::assertSame(
+            ['rl:read:user:17', (int) $sample['read_per_min_per_user'], 60],
+            $this->rule($this->request('GET', '/api/bank-statements', str_repeat('a', 64))),
+        );
+        self::assertSame(
+            ['rl:mut:user:17', (int) $sample['mutation_per_min_per_user'], 60],
+            $this->rule($this->request('POST', '/api/bank-transactions/5/match', str_repeat('a', 64))),
+        );
+    }
+
+    /**
+     * Každý fallback `$rl['klíč'] ?? N` v middleware, jehož klíč dokumentuje
+     * cfg.sample.php, musí mít stejnou hodnotu jako ukázková konfigurace.
+     */
+    public function testEveryDocumentedFallbackMatchesSampleConfig(): void
+    {
+        $sample = $this->sampleRateLimits();
+        $source = (string) file_get_contents(dirname(__DIR__, 3) . '/src/Middleware/RateLimitMiddleware.php');
+        preg_match_all("#\\\$rl\\['([a-z0-9_]+)'\\]\\s*\\?\\?\\s*([0-9]+)#", $source, $matches, PREG_SET_ORDER);
+        self::assertNotEmpty($matches);
+
+        $checked = 0;
+        foreach ($matches as [, $key, $fallback]) {
+            if (!array_key_exists($key, $sample)) {
+                continue;
+            }
+            self::assertSame((int) $sample[$key], (int) $fallback, "Fallback rate_limits.$key se liší od cfg.sample.php.");
+            $checked++;
+        }
+        self::assertGreaterThanOrEqual(10, $checked);
+    }
+
+    public function testFormerDefaultsCopiedIntoOldConfigDoNotThrottleTheUser(): void
+    {
+        $read = $this->request('GET', '/api/payroll/people/1', str_repeat('a', 64));
+        $write = $this->request('POST', '/api/payroll/people/1', str_repeat('a', 64));
+        $limit = fn (ServerRequestInterface $request, array $limits): int => $this->rule($request, 0, $limits)[1];
+
+        self::assertSame(1200, $limit($read, ['read_per_min_per_user' => 300]));
+        self::assertSame(120, $limit($write, ['mutation_per_min_per_user' => 60]));
+        self::assertSame(200, $limit($read, ['read_per_min_per_user' => 200]), 'Vlastní hodnota platí.');
+        self::assertSame(5000, $limit($read, ['read_per_min_per_user' => 5000]));
+    }
+
+    /** @return array<string,mixed> */
+    private function sampleRateLimits(): array
+    {
+        $sample = require dirname(__DIR__, 4) . '/cfg.sample.php';
+        self::assertIsArray($sample);
+        self::assertIsArray($sample['rate_limits'] ?? null);
+
+        return $sample['rate_limits'];
+    }
+
+    /**
+     * @param array<string,int> $limits
      * @return array{0:string,1:int,2:int}
      */
-    private function rule(ServerRequestInterface $request, int $tokenId = 0): array
+    private function rule(ServerRequestInterface $request, int $tokenId = 0, array $limits = []): array
     {
-        $config = new Config([]);
+        $config = new Config($limits === [] ? [] : ['rate_limits' => $limits]);
         $middleware = new RateLimitMiddleware(
             $config,
             new RedisFactory($config),

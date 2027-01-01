@@ -58,7 +58,9 @@ Firma její certifikát ani tajné údaje nevidí.
 
 ## 97.3 Krok za krokem: nastavit přístup
 
-Na záložce **Přístup** zvolte způsob přihlášení.
+Na záložce **Přístup** nejdřív zkontrolujte prostředí (ostrý provoz, nebo testovací). V části **Uložené přihlášení** pak zvolte
+**Mobilní klíč**, nebo **Jméno a heslo**, vyplňte údaje a uložte je. Při odesílání i načítání zpráv je potom už jen potvrdíte.
+Uložené přihlášení odeberete na stejném místě tlačítkem **Zapomenout přístup**. Bez uložení můžete údaje zadat i při jednotlivém úkonu:
 
 **Mobilní klíč eGovernmentu** (doporučeno):
 
@@ -69,8 +71,17 @@ Na záložce **Přístup** zvolte způsob přihlášení.
 Přístup lze uložit šifrovaně pro kombinaci **firma + uživatel + prostředí**. Uložený profil jedné účetní není dostupný
 jiné účetní ani jiné firmě. Profil můžete kdykoli odstranit tlačítkem **Zapomenout uložený přístup**.
 
-**Jméno a heslo:** server heslo přijme pouze pro právě spuštěné načtení nebo odeslání. Požadavek proběhne synchronně
-a heslo se neukládá do databáze ani do nastavení firmy.
+**Jméno a heslo:** při ručním odeslání nebo načtení můžete zaškrtnout **Zapamatovat pro mě v této firmě**.
+Příště v téže firmě a prostředí zvolíte **Uložený přístup**. Údaje jsou v databázi šifrované a jsou dostupné
+jen vašemu účtu. V nabídce uložených přístupů můžete své údaje odstranit.
+
+**Sdílené přístupy:** v nabídce **Systém → Přístupové údaje** může superadministrátor uložit a ověřit
+přihlášení k datové schránce. Lze použít jméno a heslo, systémový certifikát nebo jméno a heslo s osobním
+certifikátem z trezoru. Pro každou firmu lze zvlášť povolit odesílání, příjem a stažení doručenek.
+Příjem z ověřené schránky lze v jednom prostředí přiřadit jen jedné firmě. Uživatelé s oprávněním k podáním
+vidí označení a ID schránky. Každé použití potvrdí v aplikaci.
+Uložený přístup lze použít i pro doručenku konkrétního podání a pro doručenky ve Mzdách. Přerušené
+odeslání MyÚčto dohledává pod uloženým přístupem ke stejné schránce, ze které se zpráva odesílala.
 
 **Jméno, heslo a SMS kód:** první krok zahájí krátkodobý jednorázový proces. Heslo zůstane po omezenou dobu šifrované
 na serveru; prohlížeč dostane jen náhodný neprůhledný token. Po zadání SMS kódu se proces atomicky spotřebuje. Má
@@ -80,7 +91,7 @@ omezený počet pokusů a po vypršení jej musíte zahájit znovu. SMS kód se 
 
 1. V části **Systémový certifikát firmy** zvolte **Vybrat ze sdíleného trezoru** (certifikát nahraný v `Systém → E-maily a certifikáty`, záložka **Certifikáty a elektronické podpisy**, a povolený pro firmu), nebo **Nahrát soubor** (PFX/P12). Pokud firma ještě nemá uložený přístup a pro firmu je v trezoru povolený platný certifikát, aplikace ho předvybere sama. Když pro firmu v trezoru žádný certifikát povolený není, volba z trezoru nejde zvolit a pod ní se zobrazí vysvětlení.
 2. Vyplňte **Označení**, **ID naší datové schránky** a **Heslo k certifikátu**.
-3. Uložte. Přístup můžete odstranit tlačítkem **Smazat přístup**.
+3. Uložte tlačítkem **Uložit certifikát**. Přístup můžete odstranit tlačítkem **Smazat přístup**.
 
 MyÚčto soubor při uložení ověří a odmítne balíček bez soukromého klíče (musí obsahovat klientský certifikát i odpovídající
 soukromý klíč). Certifikát a jeho heslo ukládá šifrovaně pro vybranou firmu a prostředí. Uložený certifikát slouží
@@ -101,7 +112,8 @@ podání a archív a mzdová podání, takže zprávu odešlete stejně odkudkol
 |---|---|---|
 | **Odesílací brána** | Provozovatel aplikace bránu pro zvolené prostředí zaregistroval a zapnul. Jinak je volba zašedlá s vysvětlením. | Přihlášení a schválení proběhne v ISDS. |
 | **Mobilní klíč eGovernmentu** | Vždy. | Potvrdíte odeslání v mobilu. |
-| **Jméno a heslo** | Vždy. | Zadáte přihlašovací údaje pro toto jedno odeslání. |
+| **Jméno a heslo** | Vždy. | Zadáte přihlašovací údaje a případně si je uložíte pro příště. |
+| **Uložený přístup** | Po uložení vlastních údajů nebo po sdílení přístupu pro firmu. | Vyberete přístup a potvrdíte použití schránky. |
 | **Jméno, heslo a SMS kód** | Vždy; pro účty chráněné jednorázovým kódem z SMS. | Zadáte jméno a heslo, pak kód z SMS. |
 | **Systémový certifikát** | Firma má na záložce **Přístup** uložený systémový certifikát. Jinak je volba zašedlá s odkazem **Nastavit přístup**. | Odeslání výslovně potvrdíte. |
 
@@ -115,6 +127,9 @@ podání a archív a mzdová podání, takže zprávu odešlete stejně odkudkol
 
 Samotné přesměrování ani návrat na callback není potvrzením odeslání. Pokud je výsledek neurčitý, zprávu neposílejte
 znovu, dokud neověříte stav v datové schránce.
+
+Přiznání k dani z příjmů aplikace po dobu schvalování drží jako odesílané, aby neodešlo dvakrát. Když ho v datové
+schránce zamítnete, zařaďte ho k odeslání znovu v `Daně → EPO podání a archív`.
 
 **Mobilní klíč eGovernmentu:**
 
@@ -131,8 +146,7 @@ znovu, dokud neověříte stav v datové schránce.
 2. Zadejte **Uživatelské jméno ISDS** a **Heslo k datové schránce**.
 3. Klikněte na **Přihlásit a odeslat**.
 
-Přihlášení platí jen pro toto jedno odeslání. Heslo projde do ISDS a nikam se neukládá, proto ho zadáváte pokaždé
-znovu. Uložené heslo k odeslání použít nejde.
+Pro další odeslání zvolte **Zapamatovat pro mě v této firmě**. V nabídce **Uložený přístup** pak vyberte osobní nebo sdílený přístup a potvrďte ID schránky.
 
 **Jméno, heslo a SMS kód:**
 
@@ -165,18 +179,22 @@ nebo ji tam zapíšete jako odeslanou ručně.
 
 **Jak poznáte, že je hotovo:** Podání má stav **Odesláno, čeká na doručenku** a po doručence **Doručeno**. Doručená datová
 zpráva ale ještě neznamená, že instituce podání přijala bez výhrad (viz [§ 97.10.1](#97101-stavy-podani-a-doruceni)).
+Výjimkou jsou přehledy a hromadná oznámení zdravotním pojišťovnám: pojišťovna výsledek neposílá, proto je povinnost
+splněná samotným doručením a podání ukazuje **Splněno doručením**.
 
 > [!WARNING]
 > Přímé odeslání vždy vyžaduje váš úkon u konkrétního podání: potvrzení relace v Mobilním klíči, zadání hesla pro
-> toto jedno odeslání, ověření kódem z SMS, nebo výslovné potvrzení odeslání certifikátem. Samo, na pozadí ani z uloženého hesla aplikace
-> nic neodešle. Zahájené, ale nedokončené přihlášení Mobilním klíčem se za přihlášení nepovažuje a aplikace odeslání
+> toto jedno odeslání, ověření kódem z SMS nebo výslovné potvrzení použití certifikátu či uloženého přístupu.
+> Aplikace odesílá až po tomto potvrzení. Zahájené, ale nedokončené přihlášení Mobilním klíčem se za přihlášení nepovažuje a aplikace odeslání
 > odmítne dřív, než cokoli opustí server.
 
 ## 97.5 Krok za krokem: načíst doručenky a příchozí zprávy
 
 **Doručenky ke všem čekajícím podáním:**
 
-1. Na záložce **Odchozí podání** klikněte na **Načíst hromadně doručenky**. Aplikace si vyžádá dodejky ke všem odeslaným zprávám, které je ještě nemají. Není to vyzvednutí schránky.
+Načtením příchozích zpráv se v téže relaci stáhnou i doručenky čekajících podání. Když chcete jen doručenky, bez vyzvednutí schránky:
+
+1. Na záložce **Odchozí podání** klikněte na **Načíst hromadně doručenky**. Aplikace si vyžádá dodejky ke všem odeslaným zprávám, které je ještě nemají.
 2. Klikněte na **Přihlásit a stáhnout doručenky** (u SMS na **Ověřit SMS a stáhnout doručenky**).
 3. Zkontrolujte shrnutí: připojeno, zatím bez dodejky, nepodařilo se zeptat.
 
@@ -189,7 +207,7 @@ Příchozí zprávy se nenačítají automaticky ani na pozadí. Postupujte takt
 
 1. Otevřete záložku **Příchozí zprávy**.
 2. Zvolte produkční nebo testovací prostředí.
-3. Vyberte přihlašovací metodu (**Mobilní klíč eGovernmentu**, **Jméno a heslo**, **Jméno, heslo a SMS kód**, nebo **Systémový certifikát firmy**).
+3. Vyberte přihlašovací metodu (**Mobilní klíč eGovernmentu**, **Jméno a heslo**, **Jméno, heslo a SMS kód**, **Uložený přístup** nebo **Systémový certifikát firmy**).
 4. Klikněte na **Vyzvednout nové zprávy** a potvrďte upozornění, že přístup do schránky může způsobit doručení zpráv a začátek běhu právních lhůt.
 5. Dokončete případné potvrzení v Mobilním klíči nebo zadejte jednorázový SMS kód a klikněte na **Přihlásit a jednou načíst** (u SMS na **Ověřit SMS a jednou načíst**).
 6. Zkontrolujte výsledek a nově uložené zprávy.
@@ -238,7 +256,12 @@ klíčem sleduje jen právě zahájený požadavek, nejde o automatické sledov�
 
 1. Na záložce **Odchozí podání** najděte podání se stavem **Nevíme, jestli odešlo**.
 2. Klikněte na **Dohledat, jestli odešlo**.
-3. Podle výsledku: zpráva v odeslaných našla (podání je odesláno), nebo tam není (podání neodešlo a můžete ho bezpečně zařadit znovu), nebo se nepodařilo dovolat (zkuste později).
+3. Pokud se zpráva našla, podání je odeslané. Při výpadku spojení to zkuste později. U přiznání k dani z příjmů ponechá aplikace výsledek nejistý i tehdy, když hledání nepokrývá dobu pokusu. To platí například po více než 90 dnech nebo během prvních 15 minut. Samotné nenalezení zprávy v těchto případech k opakování nestačí.
+4. Nemáte-li uložený přístup ani systémový certifikát, dohledání neproběhne. U zprávy odeslané branou je potřeba systémový certifikát, uložený přístup nestačí. Přiznání k dani z příjmů, které se ještě odesílá nebo čeká v datové schránce na schválení, dohledání jako neodeslané neoznačí. Totéž platí pro přiznání odeslané bránou, protože aplikace neví, ze které schránky odešlo. Zkontrolujte pak odeslané zprávy přímo v datové schránce. Když mezi nimi přiznání k dani z příjmů je, nahrajte jeho doručenku v detailu podání v archivu. Přiznání k dani z příjmů, které mezi nimi není, označíte v `Daně → EPO podání a archív` akcí **Zpráva neodešla**.
+
+U mzdových podání, která lze podat i přes VREP, zůstává druhý kanál zablokovaný od zařazení do datové schránky, dokud není výsledek známý. Když podání ještě čeká ve frontě, lze zprávu zrušit a zvolit VREP. Pokud už odesílací brána připravila koncept, počkejte, až přestane být možné ho schválit. Ve správné datové schránce zkontrolujte odeslané zprávy i koncepty. Odeslání doložte doručenkou nebo číslem zprávy. Pokud zpráva neodešla a koncept už nelze odeslat, použijte v **Odchozích podáních** akci **Potvrdit, že zpráva neodešla** a zapište, jak jste to ověřili. Podání potom můžete znovu zařadit nebo podat přes VREP.
+
+U přiznání k dani z příjmů můžete ve frontě ručně zaznamenat číslo zprávy a skutečný čas odeslání ze schránky. Pokud doručenka obsahuje pouze číslo, zvolte **Doplnit čas odeslání**. Čas nahrání souboru se za čas podání nepovažuje. Patří-li číslo jiné zprávě, zkontrolujte spisovou značku a vyberte správnou doručenku.
 
 **Jak poznáte, že je hotovo:** Stav podání je jednoznačný (odesláno, nebo neodesláno).
 
@@ -300,10 +323,11 @@ sama žádnou odpověď neodešle. Zapište také vazbu na původní podání.
 | Volba **Systémový certifikát** je zašedlá | Na záložce **Přístup** není pro toto prostředí uložený systémový certifikát firmy | Uložte certifikát ([§ 97.3](#973-krok-za-krokem-nastavit-pristup)), nebo odešlete jinou cestou. |
 | Odeslání skončí hláškou o chybějícím oprávnění | Účet nemá oprávnění k elektronickým podpisům a datové schránce | Požádejte správce o oprávnění, nebo zprávu zapište v odchozích podáních jako odeslanou ručně. |
 | SMS kód ISDS odmítl nebo vypršel | Kód platí krátce a přihlášení snese jen pět pokusů | Klikněte na **Vyžádat nový SMS kód** a začněte znovu. |
+| ISDS odmítl uživatelské jméno nebo komunikační kód Mobilního klíče | Jméno patří jiné schránce, nebo Mobilní klíč není spárovaný s tímto účtem. Každá schránka (podnikající fyzická osoba, fyzická osoba, právnická osoba) má vlastní účet s vlastním uživatelským jménem, i když ji spravuje stejný člověk | Zadejte jméno účtu schránky, ze které podáváte, a komunikační kód (ne heslo). V aplikaci Mobilní klíč ověřte, že je spárovaná právě s tímto účtem. |
 | „Přihlášení k datové schránce není dokončené, takže se odesílat nesmí.“ | Přihlášení Mobilním klíčem nebylo potvrzené | Potvrďte přihlášení a odeslání spusťte znovu. |
 | Relace vypršela během odeslání | Relace Mobilního klíče žije jen pár minut | Přihlaste se znovu a akci zopakujte. Zpráva prokazatelně neodešla, duplicita nehrozí. |
 | Stav **Nevíme, jestli odešlo** | Spojení se přerušilo uprostřed odesílání | Použijte **Dohledat, jestli odešlo** ([§ 97.6](#976-krok-za-krokem-kdyz-neni-jiste-zda-zprava-odesla)). |
-| Doručenka se nenačetla | Doručenka se nestahuje sama | Klikněte na **Načíst hromadně doručenky**, nebo ji nahrajte ručně. |
+| Doručenka se nenačetla | Úřad zprávu ještě nepřevzal, nebo jste od odeslání schránku nenačetli | Načtěte příchozí zprávy nebo klikněte na **Načíst hromadně doručenky**, případně ji nahrajte ručně. |
 | Prázdný seznam příchozích zpráv | Neúplné načtení nebo schránka nedostupná | Zopakujte načtení po kontrole stavu. Prázdný seznam není důkazem, že zprávy nejsou. |
 | Neúplné načtení: u některých zpráv se stažení nezdařilo | Chyba stažení nebo uložení | Načtení zopakujte. |
 | Příjemce nejde zvolit | U záznamu chybí ID datové schránky | Doplňte ID v záložce **Příjemci**. |
@@ -327,7 +351,7 @@ a vždy za ním stojí váš úkon u konkrétního podání:
   a SMS kód** (ISDS vydá relaci až po ověření jednorázového kódu): potvrzení člověka je součástí přihlášení, takže
   odeslání v takové relaci není odeslání bez jeho vědomí. Relaci ověřenou SMS kódem aplikace po odeslání hned
   ukončí odhlášením.
-- **Jméno a heslo**: heslo zadáváte pro jedno odeslání, ISDS ověří každý požadavek zvlášť a heslo se nikam neukládá.
+- **Jméno a heslo**: přihlášení lze použít jednorázově nebo uložit pro svůj účet. Použití uloženého přístupu výslovně potvrzujete.
 - **Systémový certifikát firmy**: za certifikátem nestojí člověk, proto odeslání výslovně potvrzujete v aplikaci
   (podobně jako u EPO) a potvrzení jde doložit.
 

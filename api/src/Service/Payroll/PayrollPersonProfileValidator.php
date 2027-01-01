@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll;
 
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationCodebooks;
+
 use MyInvoice\Service\Payment\CzechBankAccountValidator;
 use MyInvoice\Service\Payment\IbanValidator;
 use MyInvoice\Service\Payroll\Net\PayrollPartnerSettlement;
@@ -41,7 +43,7 @@ use MyInvoice\Service\Payroll\Net\PayrollPartnerSettlement;
  * @phpstan-type AddressInput array{id:?int,delete:bool,address_type:string,address_present:bool,street_line:?string,city:?string,postal_code:?string,country_code:?string,effective_from:string,effective_to:?string}
  * @phpstan-type ContactInput array{id:?int,delete:bool,contact_type:string,value:?string,is_primary:bool,is_active:bool}
  * @phpstan-type IdentifierInput array{id:?int,delete:bool,identifier_type:string,value:?string}
- * @phpstan-type AccountInput array{id:?int,delete:bool,label:string,bank_account:?string,allocation_basis_points:int,effective_from:string,effective_to:?string,is_active:bool}
+ * @phpstan-type AccountInput array{id:?int,delete:bool,label:string,bank_account:?string,variable_symbol_template?:?string,specific_symbol_template?:?string,allocation_basis_points:int,effective_from:string,effective_to:?string,is_active:bool}
  * @phpstan-type ProfileInput array{
  *   profile_status:string,
  *   payout_method:string,
@@ -348,6 +350,7 @@ final class PayrollPersonProfileValidator
                     ? $this->nullableCountryCode(
                         $row['citizenship_country_code'],
                         "{$path}.citizenship_country_code",
+                        citizenship: true,
                     )
                     : null,
                 'sex_present' => array_key_exists('sex', $row),
@@ -514,11 +517,15 @@ final class PayrollPersonProfileValidator
             $city = $addressPresent
                 ? $this->text($row['city'], "addresses.{$index}.city", 128)
                 : null;
-            $postalCode = $addressPresent
-                ? $this->text($row['postal_code'], "addresses.{$index}.postal_code", 24)
-                : null;
             $countryCode = $addressPresent
                 ? $this->countryCode($row['country_code'], "addresses.{$index}.country_code")
+                : null;
+            // Zahraniční adresa nemusí PSČ mít (např. ukrajinská adresa převzatá bez PSČ);
+            // česká ano. Podání ČSSZ, které PSČ vyžaduje, ho chybějící ohlásí samo.
+            $postalCode = $addressPresent
+                ? ($countryCode !== 'CZ' && is_string($row['postal_code']) && trim($row['postal_code']) === ''
+                    ? ''
+                    : $this->text($row['postal_code'], "addresses.{$index}.postal_code", 24))
                 : null;
             foreach ([$street, $city, $postalCode] as $addressPart) {
                 if ($addressPart !== null) {
@@ -694,6 +701,12 @@ final class PayrollPersonProfileValidator
                 'delete' => false,
                 'label' => $this->text($row['label'] ?? null, "accounts.{$index}.label", 128),
                 'bank_account' => $plaintext,
+                ...(array_key_exists('variable_symbol_template', $row)
+                    ? ['variable_symbol_template' => $this->nullableText($row['variable_symbol_template'], "accounts.{$index}.variable_symbol_template", 80)]
+                    : []),
+                ...(array_key_exists('specific_symbol_template', $row)
+                    ? ['specific_symbol_template' => $this->nullableText($row['specific_symbol_template'], "accounts.{$index}.specific_symbol_template", 80)]
+                    : []),
                 'allocation_basis_points' => $this->integer(
                     $row['allocation_basis_points'] ?? 10000,
                     "accounts.{$index}.allocation_basis_points",
@@ -869,13 +882,20 @@ final class PayrollPersonProfileValidator
         return $this->date($value, $path);
     }
 
-    private function countryCode(mixed $value, string $path): string
+    private function countryCode(mixed $value, string $path, bool $citizenship = false): string
     {
         if (!is_string($value) || preg_match('/^[A-Za-z]{2}$/', $value) !== 1) {
             throw new \InvalidArgumentException("{$path} musí být dvoupísmenný kód země.");
         }
+        $value = strtoupper($value);
+        $valid = $citizenship
+            ? PayrollRegistrationCodebooks::isCitizenship($value)
+            : PayrollRegistrationCodebooks::isCountry($value);
+        if (!$valid) {
+            throw new \InvalidArgumentException("{$path}: kód státu „{$value}\" není v číselníku států. Vyberte stát z nabídky.");
+        }
 
-        return strtoupper($value);
+        return $value;
     }
 
     /** @param list<string> $allowed */
@@ -888,13 +908,13 @@ final class PayrollPersonProfileValidator
         return $this->enum($value, $allowed, $path);
     }
 
-    private function nullableCountryCode(mixed $value, string $path): ?string
+    private function nullableCountryCode(mixed $value, string $path, bool $citizenship = false): ?string
     {
         if ($value === null || $value === '') {
             return null;
         }
 
-        return $this->countryCode($value, $path);
+        return $this->countryCode($value, $path, $citizenship);
     }
 
     private function rejectMaskPlaceholder(string $value, string $path): void

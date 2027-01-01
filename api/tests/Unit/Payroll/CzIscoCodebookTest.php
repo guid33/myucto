@@ -38,7 +38,7 @@ final class CzIscoCodebookTest extends TestCase
         $exact = array_column($this->codebook()->search('ÚČETNÍ', 20), 'code');
 
         self::assertContains('43111', $folded);
-        self::assertSame($exact, $folded, 'Diakritika ani velikost písmen nesmí měnit výsledek.');
+        self::assertEqualsCanonicalizing($exact, $folded, 'Diakritika ani velikost písmen nesmí nic z výsledku vynechat.');
     }
 
     public function testRejectsEmptyQuery(): void
@@ -111,7 +111,7 @@ final class CzIscoCodebookTest extends TestCase
 
     public function testProvenanceNamesSourceLicenceAndVersion(): void
     {
-        $provenance = $this->codebook()->provenance();
+        $provenance = $this->codebook()->provenance('2026-12-31');
 
         self::assertSame(CzIscoCodebook::PACKAGE_KEY, $provenance['package_key']);
         self::assertSame(CzIscoCodebook::DEFAULT_MANIFEST_SHA256, $provenance['manifest_sha256']);
@@ -120,8 +120,39 @@ final class CzIscoCodebookTest extends TestCase
         self::assertStringContainsString('csu.gov.cz', $provenance['source_url']);
     }
 
+    public function testRevisionStartsOnJanuaryFirstAndKeepsHistoricalEntries(): void
+    {
+        $codebook = $this->codebook();
+        self::assertSame(CzIscoCodebook::STATUS_UNKNOWN, $codebook->status('21527', '2026-12-31'));
+        self::assertSame([], $codebook->search('21527', effectiveOn: '2026-12-31'));
+        self::assertSame(CzIscoCodebook::STATUS_ACTIVE, $codebook->status('21527', '2027-01-01'));
+        self::assertSame('21527', $codebook->search('21527', effectiveOn: '2027-01-01')[0]['code']);
+        self::assertSame('2152', $codebook->find('21527', '2027-01-01')['parent_code']);
+        self::assertSame('Sociální pedagogové', $codebook->find('23596', '2027-01-01')['label']);
+        self::assertSame('2027-01-01', $codebook->provenance('2027-01-01')['classification_version']);
+        self::assertSame(1993, $codebook->provenance('2027-01-01')['entry_count']);
+        self::assertSame(CzIscoCodebook::STATUS_RETIRED, $codebook->status('32114', '2027-01-01'));
+        self::assertNull($codebook->find('21527', '2026-12-31'));
+    }
+
     private function codebook(): CzIscoCodebook
     {
         return new CzIscoCodebook();
+    }
+
+    public function testSingularFormFindsThePluralLabel(): void
+    {
+        $codes = array_column((new CzIscoCodebook())->search('administrativní pracovník'), 'code');
+        self::assertContains('41100', $codes);
+        self::assertSame([], (new CzIscoCodebook())->search('administrativní kosmonaut'));
+    }
+
+    public function testExactDiacriticsWinOverFoldedMatch(): void
+    {
+        $items = (new CzIscoCodebook())->search('řidič', 5);
+        self::assertNotSame([], $items);
+        foreach ($items as $item) {
+            self::assertStringContainsString('řidič', mb_strtolower($item['label'], 'UTF-8'));
+        }
     }
 }

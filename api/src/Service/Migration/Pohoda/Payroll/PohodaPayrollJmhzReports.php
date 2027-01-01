@@ -9,6 +9,7 @@ use MyInvoice\Service\Payroll\Import\Jmhz\JmhzAttributeDocument;
 use MyInvoice\Service\Payroll\Import\Jmhz\JmhzReportForm;
 use MyInvoice\Service\Payroll\Import\Jmhz\JmhzReportReader;
 use MyInvoice\Service\Payroll\Import\Registration\RegistrationImportFileException;
+use MyInvoice\Service\Payroll\Submission\Registration\PayrollCsszDistrictCodebook;
 
 /**
  * Podání ČSSZ z `91_mzdy.xml` (PAMICA): měsíční hlášení JMHZ (`MH`, `MHitems`) a registrace
@@ -24,6 +25,11 @@ use MyInvoice\Service\Payroll\Import\Registration\RegistrationImportFileExceptio
  * opravované podání), `ElOdeslano` = podání odešlo, `DatPod`/`DatPrij` = odeslání
  * a přijetí; `RegZAMitems.RelTyp` viz {@see PohodaPayrollPeople}. Doručenka datové
  * schránky k hlášení je v `DataBoxSent` s agendou 190 a `RefID` = `MH.ID`.
+ *
+ * Hlášení s vyplněným `DatPod`, ale bez příznaku odeslání, stavu přijetí, data přijetí
+ * i doručenky (`submission_unverified`) PAMICA nejspíš jen vyexportovala jako XML, které
+ * se podalo mimo ni (ePortál ČSSZ). Za neodeslané ho převod vede dál, protože doklad
+ * o podání chybí, ale protokol nevyzývá k podání, jen k ověření.
  */
 final class PohodaPayrollJmhzReports
 {
@@ -52,11 +58,15 @@ final class PohodaPayrollJmhzReports
         $deliveries = [];
         /** @var array<string,array<string,string>> $ppvRelations osoba => ID PPV => vztah (souběžné bloky položky) */
         $ppvRelations = [];
+        $relations = [];
         foreach (PohodaXml::scan($file, ['MH', 'DataBoxSent', 'ZAMpomer']) as $table => $row) {
             if ($table === 'ZAMpomer') {
                 $ppv = preg_replace('/\D/', '', PohodaXml::text($row, 'IDPPV')) ?? '';
+                $id = PohodaXml::text($row, 'ID');
+                $owner = PohodaXml::text($row, 'RefZAM');
+                $relations[$id] = ['person' => $owner, 'ppv' => $ppv];
                 if ($ppv !== '') {
-                    $ppvRelations[PohodaXml::text($row, 'RefZAM')][$ppv] = PohodaXml::text($row, 'ID');
+                    $ppvRelations[$owner][$ppv] = isset($ppvRelations[$owner][$ppv]) ? '' : $id;
                 }
             } elseif ($table === 'MH') {
                 if ((int) PohodaXml::text($row, 'Rok') === $year) {
@@ -96,18 +106,31 @@ final class PohodaPayrollJmhzReports
                 continue;
             }
             $personKey = PohodaXml::text($item, 'RefZAM');
+            $mainRelation = PohodaXml::text($item, 'RefPomer');
             $columns = self::columns($item, ['Data']);
             // Položka osoby se souběžnými vztahy (`Soubeh`) nese za každé PPV vlastní blok
             // atributů (`order2`: 0 hlavní vztah položky, 1… další). Každý blok je samostatný
             // formulář hlášení; slité do jednoho by pozdější blok přepsal hodnoty hlavního vztahu.
-            $blocks = [];
-            foreach (PohodaXml::attributes($item, 'Data') as $attribute) {
-                $blocks[(int) $attribute['order2']][] = $attribute;
+            $attributes = PohodaXml::attributes($item, 'Data');
+            $hasConcurrentBlocks = self::bool(PohodaXml::text($item, 'Soubeh'));
+            if (!$hasConcurrentBlocks) {
+                foreach ($attributes as $attribute) {
+                    if ($attribute['id'] === 10012 && $attribute['order2'] > 0) {
+                        $hasConcurrentBlocks = true;
+                        break;
+                    }
+                }
             }
-            ksort($blocks);
-            if ($blocks === []) {
-                $blocks = [0 => []];
+            $blocks = [0 => $attributes];
+            if ($hasConcurrentBlocks && $attributes !== []) {
+                $blocks = [];
+                foreach ($attributes as $attribute) {
+                    $blocks[$attribute['order2']][] = $attribute;
+                }
+                ksort($blocks);
             }
+            $seenRelations = [];
+            $seenGuids = [];
             foreach ($blocks as $block => $attributes) {
                 $position = count($forms[$parent] ?? []) + 1;
                 $form = null;
@@ -122,9 +145,27 @@ final class PohodaPayrollJmhzReports
                     }
                 }
                 $ppv = preg_replace('/\D/', '', self::first($attributes, 10228) ?? '') ?? '';
+                $relation = $block === 0 ? $mainRelation : ($ppvRelations[$personKey][$ppv] ?? '');
+                $card = $relations[$relation] ?? null;
+                if (($block !== 0 && $relation === '')
+                    || ($card !== null && (($personKey !== '' && $card['person'] !== '' && $card['person'] !== $personKey)
+                        || ($ppv !== '' && $card['ppv'] !== '' && $card['ppv'] !== $ppv)))) {
+                    $error = 'Osoba nebo ID PPV v hlášení neodpovídá jednoznačně pracovnímu vztahu na kartě PAMICA.';
+                    $relation = '';
+                    $form = null;
+                } elseif ($block !== 0 && ($relation === $mainRelation || isset($seenRelations[$relation])
+                    || ($form !== null && isset($seenGuids[$form->formGuid])))) {
+                    $error = 'Souběžný blok hlášení opakuje pracovní vztah nebo ID jiného formuláře téže položky.';
+                    $relation = '';
+                    $form = null;
+                }
+                if ($form !== null && $relation !== '') {
+                    $seenRelations[$relation] = true;
+                    $seenGuids[$form->formGuid] = true;
+                }
                 $forms[$parent][] = [
                     'item_id' => PohodaXml::text($item, 'ID') . ($block === 0 ? '' : ':' . $block),
-                    'relation_key' => $block === 0 ? PohodaXml::text($item, 'RefPomer') : ($ppvRelations[$personKey][$ppv] ?? ''),
+                    'relation_key' => $relation,
                     'person_key' => $personKey,
                     'item' => $columns,
                     'attributes' => $attributes,
@@ -142,6 +183,7 @@ final class PohodaPayrollJmhzReports
             ['month' => $month, 'type' => $type, 'guid' => $guid, 'filled' => $filled, 'summary' => $summary] = $meta[$id];
             $submitted = self::moment(PohodaXml::text($row, 'DatPod'));
             $refId = PohodaXml::text($row, 'RefID');
+            $sent = self::submitted($row, isset($deliveries[$id]));
 
             $out[] = [
                 'source_key' => 'MH:' . $id,
@@ -151,7 +193,8 @@ final class PohodaPayrollJmhzReports
                 'year' => $year,
                 'month' => $month,
                 'period' => sprintf('%04d-%02d', $year, $month),
-                'sent' => self::submitted($row, isset($deliveries[$id])),
+                'sent' => $sent,
+                'submission_unverified' => !$sent && $submitted !== null,
                 'state' => PohodaXml::text($row, 'RelStavDP'),
                 'filled_at' => $filled,
                 'submitted_at' => $submitted,
@@ -174,29 +217,104 @@ final class PohodaPayrollJmhzReports
      * (opravné po řádném). Neodeslané podání se nebere - ČSSZ ho nikdy nedostala.
      *
      * @param list<array<string,mixed>> $reports {@see self::read()}
-     * @return array<string,array<string,array{form:JmhzReportForm,report:array<string,mixed>}>> vztah (RefPomer) => období => formulář
+     * @return array<string,array<string,array{form:JmhzReportForm,report:array<string,mixed>,attributes:array}>> vztah (RefPomer) => období => formulář
      */
     public static function effective(array $reports): array
     {
         $out = [];
+        $roots = [];
         foreach ($reports as $report) {
-            if ($report['sent'] !== true || $report['type'] === 'S') {
+            if ($report['sent'] !== true) {
+                continue;
+            }
+            $period = $report['period'];
+            $source = $report['source_key'];
+            $ref = $report['corrected_source_key'] ?? null;
+            $root = $ref === null ? $source : ($roots[$period][$ref] ?? $ref);
+            $roots[$period][$source] = $root;
+            if ($report['type'] === 'S') {
+                foreach ($out as $relation => $months) {
+                    $active = $months[$period]['report'] ?? null;
+                    if ($active !== null && (($ref !== null && $roots[$period][$active['source_key']] === $root)
+                        || (($report['guid'] ?? null) !== null && $report['guid'] === $active['guid']))) {
+                        unset($out[$relation][$period]);
+                    }
+                }
                 continue;
             }
             foreach ($report['forms'] as $form) {
-                if ($form['form'] === null || $form['relation_key'] === '' || $form['form']->formType === 'S') {
+                $relation = $form['relation_key'];
+                $data = $form['form'];
+                if ($data?->formType === 'S') {
+                    foreach ($out as $key => $months) {
+                        if (($months[$period]['form']->formGuid ?? null) === $data->formGuid) {
+                            unset($out[$key][$period]);
+                        }
+                    }
                     continue;
                 }
-                // Hlášení jsou seřazená podle odeslání, pozdější přepíše dřívější.
-                $out[$form['relation_key']][$report['period']] = ['form' => $form['form'], 'report' => $report];
+                if ($relation === '') {
+                    continue;
+                }
+                if ($data === null) {
+                    unset($out[$relation][$period]);
+                    continue;
+                }
+                $out[$relation][$period] = ['form' => $data, 'report' => $report, 'attributes' => $form['attributes']];
             }
         }
+        $out = array_filter($out);
         foreach ($out as $relation => $periods) {
             ksort($periods, SORT_STRING);
             $out[$relation] = $periods;
         }
 
         return $out;
+    }
+
+    /**
+     * OIČ a ID PPV z hlášení, která ČSSZ přijala. ČSSZ hlášení s identifikátorem, který
+     * nezná, odmítne, takže číslo z přijatého hlášení je doložené protokolem ČSSZ a převod
+     * ho převezme bez potvrzení v průvodci. Hlášení odeslané, ale nepřijaté, doklad není.
+     *
+     * @param list<array<string,mixed>> $reports {@see self::read()}
+     * @return array<string,array{oic?:array<string,true>,id_ppv?:array<string,true>}> vztah (RefPomer) => druh => hodnoty
+     */
+    public static function acceptedIdentifiers(array $reports): array
+    {
+        $out = [];
+        foreach (self::effective($reports) as $relation => $periods) {
+            foreach ($periods as $entry) {
+                if (!self::accepted($entry['report'])) {
+                    continue;
+                }
+                foreach (['oic' => $entry['form']->personIdentifier, 'id_ppv' => $entry['form']->employmentIdentifier] as $kind => $value) {
+                    $value = trim((string) $value);
+                    if ($value !== '') {
+                        $out[$relation][$kind][$value] = true;
+                    }
+                }
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Všechny identifikátory vztahu, které převod zapisuje, nesou přijatá hlášení téhož vztahu.
+     *
+     * @param array<string,array{oic?:array<string,true>,id_ppv?:array<string,true>}> $accepted {@see self::acceptedIdentifiers()}
+     */
+    public static function identifiersAccepted(array $accepted, string $relationKey, ?string $oic, ?string $idPpv): bool
+    {
+        $values = array_filter(['oic' => trim((string) $oic), 'id_ppv' => trim((string) $idPpv)], static fn (string $v): bool => $v !== '');
+        foreach ($values as $kind => $value) {
+            if (!isset($accepted[$relationKey][$kind][$value])) {
+                return false;
+            }
+        }
+
+        return $values !== [];
     }
 
     /**
@@ -304,14 +422,53 @@ final class PohodaPayrollJmhzReports
      * VS zaměstnavatele u ČSSZ (ID 10221) a kód OSSZ (ID 10004) z odeslaných registrací.
      * Hodnota se vrátí jen tehdy, když ji všechny věty uvádějí shodně.
      *
+     * Když odeslané registrace údaj nenesou vůbec, vezme se z registrací, které PAMICA
+     * vede s datem podání, ale bez dokladu o odeslání (podávané mimo PAMICA, typicky
+     * na ePortálu ČSSZ), opět jen při shodě všech vět. Takový údaj je v `unverified`
+     * a převod ho hlásí k ověření. Kód OSSZ z nich se bere jen z číselníku OSSZ.
+     * Údaj z odeslaných registrací má vždy přednost a fallback ho nemění.
+     *
      * @param list<array<string,mixed>> $registrations {@see self::registrations()}
-     * @return array{symbol:?string,office:?string,ambiguous:list<int>}
+     * @return array{symbol:?string,office:?string,ambiguous:list<int>,unverified:list<int>,ambiguous_unverified:list<int>}
      */
     public static function employerIdentifiers(array $registrations): array
     {
+        $sent = self::registrationValues($registrations, static fn (array $r): bool => $r['sent'] === true);
+        $dated = self::registrationValues($registrations,
+            static fn (array $r): bool => $r['sent'] !== true && ($r['submitted_at'] ?? null) !== null);
+        $dated[10004] = array_filter($dated[10004], static fn (string $code): bool => PayrollCsszDistrictCodebook::contains($code), ARRAY_FILTER_USE_KEY);
+        $pick = static fn (array $values): ?string => count($values) === 1 ? (string) array_key_first($values) : null;
+
+        $out = ['symbol' => null, 'office' => null, 'ambiguous' => [], 'unverified' => [], 'ambiguous_unverified' => []];
+        foreach ([10221 => 'symbol', 10004 => 'office'] as $id => $key) {
+            if ($sent[$id] !== []) {
+                $out[$key] = $pick($sent[$id]);
+                if (count($sent[$id]) > 1) {
+                    $out['ambiguous'][] = $id;
+                }
+                continue;
+            }
+            if (count($dated[$id]) === 1) {
+                $out[$key] = $pick($dated[$id]);
+                $out['unverified'][] = $id;
+            } elseif (count($dated[$id]) > 1) {
+                $out['ambiguous_unverified'][] = $id;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param list<array<string,mixed>> $registrations
+     * @param callable(array<string,mixed>):bool $accept
+     * @return array{10221:array<string,true>,10004:array<string,true>}
+     */
+    private static function registrationValues(array $registrations, callable $accept): array
+    {
         $seen = [10221 => [], 10004 => []];
         foreach ($registrations as $registration) {
-            if ($registration['sent'] !== true) {
+            if (!$accept($registration)) {
                 continue;
             }
             foreach ($registration['items'] as $item) {
@@ -323,13 +480,8 @@ final class PohodaPayrollJmhzReports
                 }
             }
         }
-        $pick = static fn (array $values): ?string => count($values) === 1 ? (string) array_key_first($values) : null;
 
-        return [
-            'symbol' => $pick($seen[10221]),
-            'office' => $pick($seen[10004]),
-            'ambiguous' => array_keys(array_filter($seen, static fn (array $values): bool => count($values) > 1)),
-        ];
+        return $seen;
     }
 
     /**

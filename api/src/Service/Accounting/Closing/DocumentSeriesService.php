@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting\Closing;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\CashRegisterRepository;
 use MyInvoice\Repository\DocumentSeriesRepository;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 
 /**
  * Číselné řady deníku (Epic F4, R13 / F1 B-b — §11 ZoÚ označení dokladu).
@@ -20,10 +22,10 @@ use MyInvoice\Repository\DocumentSeriesRepository;
  * systému): `number_format` se stejnými placeholdery jako u faktur, NULL =
  * vestavěný `{PREFIX}-{YYYY}-{CCCC}` (tedy `UZ-2026-0001` jako dosud).
  *
- * `$registerId` rozlišuje řadu pokladny od společné řady firmy (L-3, migrace 1506):
- * 0 = společná řada (výchozí a jediná, pokud si to firma nepřepne), >0 = vlastní řada
- * pokladny s tímhle id. Používá se jen u `cash_in`/`cash_out`; ostatní řady jsou vždy
- * firemní, protože jiný doklad než pokladní k pokladně nepatří.
+ * `$registerId` rozlišuje vlastní řadu od společné řady firmy: 0 = společná řada
+ * (výchozí a jediná, pokud si to firma nepřepne), >0 = vlastní řada. U `cash_in`/`cash_out`
+ * je to id pokladny (L-3, migrace 1506), u `other_receivable`/`other_payable` id vlastního
+ * druhu ostatní položky (migrace 2228). Ostatní řady jsou vždy firemní.
  */
 final class DocumentSeriesService
 {
@@ -57,6 +59,16 @@ final class DocumentSeriesService
      */
     public const DOUBLE_ENTRY_ONLY_SERIES = ['closing', 'opening', 'fx', 'transfer', 'manual', 'offset'];
 
+    /**
+     * Řady, které vydávají čísla do jedné tabulky dokladů s jednou unikátností čísla
+     * (`uq_cashdoc_supplier_number`, `uq_other_item_doc_no`). Všechny začínají od jedničky,
+     * takže dvě řady skupiny se stejným prefixem vydají totéž číslo dokladu.
+     */
+    public const PREFIX_GROUPS = [
+        'pokladní řada' => ['cash_in', 'cash_out'],
+        'řada ostatních položek' => ['other_receivable', 'other_payable'],
+    ];
+
     /** Vestavěná šablona = dosavadní chování (`UZ-2026-0001`). */
     public const DEFAULT_TEMPLATE = '{PREFIX}-{YYYY}-{CCCC}';
 
@@ -78,16 +90,20 @@ final class DocumentSeriesService
     public function __construct(
         private readonly Connection $db,
         private readonly DocumentSeriesRepository $series,
+        private readonly CashRegisterRepository $registers,
     ) {}
 
     /**
      * Vydá další číslo řady, např. `UZ-2026-0001`. Vyžaduje transakci
-     * volajícího — atomicita výdeje s INSERTem zápisu (R13).
+     * volajícího — atomicita výdeje s INSERTem zápisu (R13). Nový rok převezme prefix
+     * a tvar čísla z předchozího roku řady ({@see self::settingsForYear()}).
      */
     public function next(int $supplierId, string $seriesCode, int $fiscalYear, int $registerId = 0): string
     {
-        $defaultPrefix = self::DEFAULT_PREFIXES[$seriesCode]
-            ?? throw new ClosingException('unknown_series', 'Neznámá číselná řada "' . $seriesCode . '".');
+        $fiscalYear = FiscalPeriodKey::year($fiscalYear); // druhé období téhož roku pokračuje v číslování
+        if (!isset(self::DEFAULT_PREFIXES[$seriesCode])) {
+            throw new ClosingException('unknown_series', 'Neznámá číselná řada "' . $seriesCode . '".');
+        }
         if (!$this->db->pdo()->inTransaction()) {
             throw new ClosingException(
                 'series_transaction_required',
@@ -96,7 +112,7 @@ final class DocumentSeriesService
             );
         }
 
-        $this->series->ensure($supplierId, $seriesCode, $fiscalYear, $defaultPrefix, $registerId);
+        $this->ensureYear($supplierId, $seriesCode, $fiscalYear, $registerId);
         $row = $this->series->lockRow($supplierId, $seriesCode, $fiscalYear, $registerId);
         if ($row === null) {
             throw new ClosingException(
@@ -105,9 +121,66 @@ final class DocumentSeriesService
                 500,
             );
         }
-        $this->series->bumpNextNumber($row['id']);
+        $number = $this->continuedNumber($supplierId, $seriesCode, $fiscalYear, $registerId, $row);
+        if ($number === $row['next_number']) {
+            $this->series->bumpNextNumber($row['id']);
+        } else {
+            $this->series->setNextNumber($row['id'], $number + 1);
+        }
 
-        return self::format($row['prefix'], $fiscalYear, $row['next_number'], $row['number_format']);
+        return self::format($row['prefix'], $fiscalYear, $number, $row['number_format']);
+    }
+
+    /**
+     * Prefix, tvar a příští číslo řady v roce bez zápisu: řádek roku, jinak nastavení
+     * nejbližšího dřívějšího roku s čítačem od jedné, jinak vestavěný prefix a tvar.
+     *
+     * @return array{prefix:string, number_format:string|null, next_number:int}
+     */
+    public function settingsForYear(int $supplierId, string $seriesCode, int $fiscalYear, int $registerId = 0): array
+    {
+        $fiscalYear = FiscalPeriodKey::year($fiscalYear);
+        $row = $this->series->findYear($supplierId, $seriesCode, $fiscalYear, $registerId);
+        if ($row === null) {
+            $previous = $this->series->findLatestBefore($supplierId, $seriesCode, $fiscalYear, $registerId);
+            $row = [
+                'prefix'        => $previous['prefix'] ?? self::DEFAULT_PREFIXES[$seriesCode] ?? '',
+                'number_format' => $previous['number_format'] ?? null,
+                'next_number'   => 1,
+            ];
+        }
+        $row['next_number'] = $this->continuedNumber($supplierId, $seriesCode, $fiscalYear, $registerId, $row);
+        return $row;
+    }
+
+    private function ensureYear(int $supplierId, string $seriesCode, int $fiscalYear, int $registerId): void
+    {
+        $previous = $this->series->findLatestBefore($supplierId, $seriesCode, $fiscalYear, $registerId);
+        $this->series->ensure(
+            $supplierId,
+            $seriesCode,
+            $fiscalYear,
+            $previous['prefix'] ?? self::DEFAULT_PREFIXES[$seriesCode],
+            $registerId,
+            $previous['number_format'] ?? null,
+        );
+    }
+
+    /**
+     * Tvar bez roku by po lednovém návratu čítače na jedničku vydal čísla loňských dokladů,
+     * proto taková řada pokračuje za nejvyšším číslem téhož prefixu a tvaru v ostatních letech.
+     *
+     * @param array{prefix:string, number_format:string|null, next_number:int} $row
+     */
+    private function continuedNumber(int $supplierId, string $seriesCode, int $fiscalYear, int $registerId, array $row): int
+    {
+        $format = $row['number_format'];
+        if ($format === null || str_contains($format, '{YYYY}') || str_contains($format, '{YY}')) {
+            return $row['next_number'];
+        }
+        return max($row['next_number'], $this->series->highestNextInOtherYears(
+            $supplierId, $seriesCode, $fiscalYear, $registerId, $row['prefix'], $format,
+        ));
     }
 
     /**
@@ -116,6 +189,7 @@ final class DocumentSeriesService
      */
     public static function format(string $prefix, int $fiscalYear, int $number, ?string $template = null): string
     {
+        $fiscalYear = FiscalPeriodKey::year($fiscalYear); // druhé období téhož roku pokračuje v číslování
         $template = trim((string) $template);
         if ($template === '') {
             $template = self::DEFAULT_TEMPLATE;
@@ -181,6 +255,7 @@ final class DocumentSeriesService
         ?string $numberFormat = null,
         int $registerId = 0,
     ): void {
+        $fiscalYear = FiscalPeriodKey::year($fiscalYear); // druhé období téhož roku pokračuje v číslování
         if (!isset(self::DEFAULT_PREFIXES[$seriesCode])) {
             throw new ClosingException('unknown_series', 'Neznámá číselná řada "' . $seriesCode . '".');
         }
@@ -190,9 +265,7 @@ final class DocumentSeriesService
                 'Prefix řady musí být 1–10 znaků A–Z/0–9 (zadáno "' . $prefix . '").',
             );
         }
-        if (in_array($seriesCode, ['cash_in', 'cash_out'], true)) {
-            $this->assertCashPrefixFree($supplierId, $prefix, $seriesCode, $registerId);
-        }
+        $this->assertPrefixFree($supplierId, $prefix, $seriesCode, $fiscalYear, $registerId);
         $this->series->ensure(
             $supplierId,
             $seriesCode,
@@ -205,6 +278,7 @@ final class DocumentSeriesService
 
     public function updateSeries(int $supplierId, string $seriesCode, int $fiscalYear, array $changes, int $registerId = 0): bool
     {
+        $fiscalYear = FiscalPeriodKey::year($fiscalYear); // druhé období téhož roku pokračuje v číslování
         if (!isset(self::DEFAULT_PREFIXES[$seriesCode])) {
             throw new ClosingException('unknown_series', 'Neznámá číselná řada "' . $seriesCode . '".');
         }
@@ -241,47 +315,98 @@ final class DocumentSeriesService
             throw new ClosingException('validation_failed', 'Není co měnit — zadej prefix, number_format nebo next_number.');
         }
 
-        // Pokladní řady se navzájem potkávají v jedné tabulce dokladů: firemní PPD
-        // a vlastní řada pokladny obě začínají od jedničky, takže shodný prefix =
-        // duplicitní číslo dokladu (uq_cashdoc_supplier_number) při ukládání. Ruční
-        // editaci prefixu v Nástrojích proto hlídáme tady, ne až v databázi.
-        if (isset($patch['prefix']) && in_array($seriesCode, ['cash_in', 'cash_out'], true)) {
-            $this->assertCashPrefixFree($supplierId, $patch['prefix'], $seriesCode, $registerId);
+        $scopedCash = $registerId > 0 && in_array($seriesCode, self::PREFIX_GROUPS['pokladní řada'], true);
+        $pdo = $this->db->pdo();
+        $ownTx = $scopedCash && !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
         }
+        try {
+            if ($scopedCash && !$this->registers->existsForUpdate($supplierId, $registerId)) {
+                throw new ClosingException('validation_failed', 'Pokladna register_id=' . $registerId . ' u této firmy neexistuje.');
+            }
 
-        return $this->series->upsert(
-            $supplierId,
-            $seriesCode,
-            $fiscalYear,
-            self::DEFAULT_PREFIXES[$seriesCode],
-            $patch,
-            $registerId,
-        );
+            // Řady jedné skupiny (pokladní, ostatní položky) se potkávají v jedné tabulce
+            // dokladů: firemní řada a vlastní řada pokladny nebo druhu obě začínají od
+            // jedničky, takže shodný prefix = duplicitní číslo dokladu při ukládání. Ruční
+            // editaci prefixu v Nástrojích proto hlídáme tady, ne až v databázi.
+            if (isset($patch['prefix'])) {
+                $this->assertPrefixFree($supplierId, $patch['prefix'], $seriesCode, $fiscalYear, $registerId);
+            }
+
+            // Řádek nového roku vzniká s nastavením z předchozího roku i tehdy, když se mění
+            // jen část (třeba příští číslo).
+            $this->ensureYear($supplierId, $seriesCode, $fiscalYear, $registerId);
+            $changed = $this->series->upsert(
+                $supplierId,
+                $seriesCode,
+                $fiscalYear,
+                self::DEFAULT_PREFIXES[$seriesCode],
+                $patch,
+                $registerId,
+            );
+            if ($ownTx) {
+                $pdo->commit();
+            }
+            return $changed;
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
     }
 
     /**
-     * Prefix pokladní řady nesmí držet jiná pokladní řada firmy — ani ta firemní
-     * (register_id = 0), ani jiné pokladny. Kontroluje se přes obě řady (PPD i VPD),
-     * protože příjmový a výdajový doklad sdílejí jednu unikátnost čísla.
+     * Prefix řady ze skupiny {@see PREFIX_GROUPS} nesmí držet jiná řada téže skupiny —
+     * ani firemní (register_id = 0), ani vlastní řada jiné pokladny nebo druhu.
+     * Kontroluje se přes obě řady skupiny (PPD i VPD, OP i OZ), protože sdílejí jednu
+     * unikátnost čísla. Řady mimo skupiny se nekontrolují.
+     *
+     * Řádek firemní řady vzniká až s prvním dokladem roku (lazy `ensure()` ve {@see next()})
+     * a dostane výchozí prefix. Ten si proto firemní řada drží i bez řádku: vlastní řada si
+     * vestavěné prefixy skupiny (PPD/VPD, OP/OZ) nevezme nikdy, jiná firemní řada skupiny
+     * ne v roce, kdy jejich řada ještě nemá řádek.
      */
-    private function assertCashPrefixFree(int $supplierId, string $prefix, string $seriesCode, int $registerId): void
+    private function assertPrefixFree(int $supplierId, string $prefix, string $seriesCode, int $fiscalYear, int $registerId): void
     {
-        // Vestavěné PPD/VPD si drží firemní řada — i když její řádek pro daný rok ještě
-        // nevznikl (zakládá se lazy), pokladna si je vzít nesmí, jinak by kolize nastala
-        // až při prvním firemním dokladu.
+        $label = self::prefixGroup($seriesCode);
+        if ($label === null) {
+            return;
+        }
+        $group = self::PREFIX_GROUPS[$label];
+        $rows = $this->series->list($supplierId);
         if ($registerId > 0) {
-            foreach (['cash_in', 'cash_out'] as $companyCode) {
+            foreach ($group as $companyCode) {
                 if (strcasecmp(self::DEFAULT_PREFIXES[$companyCode], $prefix) === 0) {
                     throw new ClosingException(
                         'series_prefix_taken',
-                        'Prefix "' . $prefix . '" patří společné řadě firmy — vlastní řada pokladny potřebuje jiný.',
+                        'Prefix "' . $prefix . '" patří společné řadě firmy — vlastní řada potřebuje jiný.',
                     );
                 }
             }
         }
 
-        foreach ($this->series->list($supplierId) as $row) {
-            if (!in_array((string) $row['series_code'], ['cash_in', 'cash_out'], true)) {
+        $companyRowThisYear = [];
+        foreach ($rows as $row) {
+            if ((int) $row['register_id'] === 0 && (int) $row['fiscal_year'] === $fiscalYear) {
+                $companyRowThisYear[(string) $row['series_code']] = true;
+            }
+        }
+        foreach ($group as $companyCode) {
+            if ($companyCode === $seriesCode || isset($companyRowThisYear[$companyCode])) {
+                continue;
+            }
+            if ($registerId === 0 && strcasecmp(self::DEFAULT_PREFIXES[$companyCode], $prefix) === 0) {
+                throw new ClosingException(
+                    'series_prefix_taken',
+                    'Prefix "' . $prefix . '" dostane při prvním dokladu roku jiná ' . $label . ' — zvolte jiný.',
+                );
+            }
+        }
+
+        foreach ($rows as $row) {
+            if (!in_array((string) $row['series_code'], $group, true)) {
                 continue;
             }
             $sameScope = (int) $row['register_id'] === $registerId && (string) $row['series_code'] === $seriesCode;
@@ -290,9 +415,69 @@ final class DocumentSeriesService
             }
             throw new ClosingException(
                 'series_prefix_taken',
-                'Prefix "' . $prefix . '" už používá jiná pokladní řada — dvě řady se stejným prefixem by vydaly totéž číslo dokladu.',
+                'Prefix "' . $prefix . '" už používá jiná ' . $label . ' — dvě řady se stejným prefixem by vydaly totéž číslo dokladu.',
             );
         }
+    }
+
+    /** Skupina řady z {@see PREFIX_GROUPS} (klíč = název do hlášky); null = řada mimo skupiny. */
+    private static function prefixGroup(string $seriesCode): ?string
+    {
+        foreach (self::PREFIX_GROUPS as $label => $group) {
+            if (in_array($seriesCode, $group, true)) {
+                return $label;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Vlastní řada (pokladny nebo druhu ostatní položky) pro rok: má-li řádek, nic nemění;
+     * jinak ho založí s prefixem a šablonou z nejnovějšího roku téže řady. Prefix i šablona
+     * se přes roky nemění — účetní řadu zná a řada převzatá z jiného systému
+     * (`{YY}{PREFIX}{CCCCC}`) by v lednu jinak tiše přešla na vestavěný tvar.
+     *
+     * Lazy `ensure()` v {@see next()} zná jen výchozí prefix firemní řady, takže by pro rok
+     * bez řádku vyrobil kolizní řadu; proto volající tohle volá před každým výdejem čísla.
+     * Vrací false, když řada nemá žádný rok — prefix pak musí zvolit volající.
+     */
+    public function ensureOwnSeriesYear(int $supplierId, string $seriesCode, int $registerId, int $fiscalYear): bool
+    {
+        $fiscalYear = FiscalPeriodKey::year($fiscalYear); // druhé období téhož roku pokračuje v číslování
+        if ($registerId <= 0) {
+            throw new \LogicException('ensureOwnSeriesYear je jen pro vlastní řadu (register_id > 0).');
+        }
+        $latest = null;
+        // list() řadí roky sestupně, první shoda je nejnovější rok řady.
+        foreach ($this->series->list($supplierId) as $row) {
+            if ((string) $row['series_code'] !== $seriesCode || (int) $row['register_id'] !== $registerId) {
+                continue;
+            }
+            if ((int) $row['fiscal_year'] === $fiscalYear) {
+                return true;
+            }
+            $latest ??= $row;
+        }
+        if ($latest === null) {
+            return false;
+        }
+        // `ensure` semantika, ne `updateSeries`: čítač se smí nastavit jen při skutečném
+        // zakládání řádku, jinak ho souběžné vystavení vrátí na 1.
+        $this->ensureSeriesRow($supplierId, $seriesCode, $fiscalYear, (string) $latest['prefix'],
+            $latest['number_format'] !== null ? (string) $latest['number_format'] : null, $registerId);
+        return true;
+    }
+
+    /**
+     * Smaže vlastní řadu (všechny roky) — volá se při mazání nepoužitého druhu ostatní
+     * položky, aby v Nástrojích nezůstala řada, ze které už nikdo nevydá číslo.
+     */
+    public function deleteOwnSeries(int $supplierId, string $seriesCode, int $registerId): void
+    {
+        if ($registerId <= 0) {
+            throw new \LogicException('Společnou řadu firmy nelze smazat.');
+        }
+        $this->series->deleteScope($supplierId, $seriesCode, $registerId);
     }
 
     /**

@@ -6,10 +6,16 @@ namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Accounting\Activation\OpeningBalanceDocuments;
+use MyInvoice\Service\Accounting\AdvanceSettlementEvidenceReader;
+use MyInvoice\Service\Accounting\Card\CardSettlementService;
 use MyInvoice\Service\Accounting\DocumentPostingGroup;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
+use MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceLinks;
+use MyInvoice\Support\Sql\AdvanceDrawSql;
 use MyInvoice\Support\Sql\CreditNoteRefundExpr;
 use MyInvoice\Support\Sql\JournalSettlementAllocationSql;
 use MyInvoice\Support\Sql\LinkedManualSettlementSql;
+use MyInvoice\Support\Sql\LockingReadIndexes;
 use MyInvoice\Support\Sql\PurchaseSettledExpr;
 use PDO;
 
@@ -110,6 +116,15 @@ final class SaldoRepository
      * a co kontrola hlásí, saldo neschová.
      */
     private const SHORTFALL_TOLERANCE_CZK = 1.0;
+    /**
+     * Uhrazeno u ostatní položky k asOf: přiřazené úhrady (`paid`) a úhrada převzatá z jiného
+     * programu mimo evidované kanály (`settled_outside_amount`, migrace 2207). Ta datum nenese,
+     * stejně jako u přijatých faktur, a je to jediný údaj, kterým převod uzavře položku vyrovnanou
+     * zápočtem nebo interním dokladem: ruční zápis na položku navázat nejde a bankovní párování
+     * ji jako uhrazenou nenabídne. Úhradu mimo evidenci započítává stejně {@see OtherItemRepository}
+     * (detail, seznam, párování v bance). Pro EUR používáme zaúčtovanou korunovou jistinu.
+     */
+    private const OTHER_ITEM_PAID_SQL = '(COALESCE(paid.paid_sum, 0) + oi.settled_outside_amount)';
     private const CANDIDATE_PAGE_SIZE = 5000;
 
     public function __construct(
@@ -183,6 +198,10 @@ final class SaldoRepository
      * @param string|null $dueBefore volitelná horní hranice splatnosti (exclusive),
      *                        aplikovaná v SQL před stránkováním.
      * @param bool $orderByDue řadit kandidáty primárně od nejstarší splatnosti.
+     * @param bool $withOverdrawnAdvances na 324 i neuhrazené zálohy, které konečná faktura
+     *                        čerpala dřív než přišla platba ({@see fetchReceivedAdvances()}
+     *                        s `$overdrawn`). Jen pro sestavu saldokonta: párování a čerpání
+     *                        záloh (převod Money S3, AdvanceDeductionService) s nimi nepočítá.
      * @return list<array{doc_type:string, doc_id:int, doc_no:string, issue_date:string,
      *                    due_date:string, status:string, partner_id:int, partner_name:string,
      *                    currency_code:string, booked_signed:float, foreign_signed:float,
@@ -197,6 +216,7 @@ final class SaldoRepository
         ?int $partnerId = null,
         ?string $dueBefore = null,
         bool $orderByDue = false,
+        bool $withOverdrawnAdvances = false,
     ): array {
         $pdo = $this->db->pdo();
         $ownsSnapshot = !$pdo->inTransaction();
@@ -207,12 +227,15 @@ final class SaldoRepository
         }
 
         try {
-            if ($accountCode === '324') {
+            if (str_starts_with((string) $accountCode, '324')) {
                 $result = array_merge(
                     $this->fetchReceivedAdvances($supplierId, $accountId, $asOf, $limit, $partnerId, $dueBefore, $orderByDue),
+                    $withOverdrawnAdvances && $dueBefore === null
+                        ? $this->fetchReceivedAdvances($supplierId, $accountId, $asOf, $limit, $partnerId, null, $orderByDue, overdrawn: true)
+                        : [],
                     $this->fetchOpenOtherItems($supplierId, $accountId, $asOf, $limit, $partnerId, $dueBefore, $orderByDue),
                 );
-            } elseif ($accountCode === '314') {
+            } elseif (str_starts_with((string) $accountCode, '314')) {
                 $result = array_merge(
                     $this->fetchPaidAdvances($supplierId, $accountId, $asOf, $limit, $partnerId, $dueBefore, $orderByDue),
                     $this->fetchOpeningDocuments($supplierId, $accountId, $asOf, 'advances', $partnerId, $dueBefore),
@@ -260,9 +283,12 @@ final class SaldoRepository
         bool $orderByDue,
     ): array {
         $booked = "ROUND(SUM(CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END), 2)";
-        $paid = 'COALESCE(paid.paid_sum, 0)';
+        $paid = "CASE WHEN oi.currency = 'EUR' THEN COALESCE(paid.paid_czk, 0) ELSE " . self::OTHER_ITEM_PAID_SQL . " END";
+        $valuation = "COALESCE(fx.delta_czk, 0)";
         $ratio = "CASE WHEN ABS({$booked}) < 0.005 THEN 0
                        ELSE LEAST(1, GREATEST(0, {$paid} / ABS({$booked}))) END";
+        $adjustment = "CASE WHEN oi.currency = 'EUR'
+            THEN SIGN({$booked}) * ({$valuation} - GREATEST(0, {$paid} - ABS({$booked}))) ELSE 0 END";
         $partnerFilter = $partnerId === null ? '' : ' AND oi.partner_id = ' . $partnerId;
         $dueFilter = self::dueBeforeSql('oi', $dueBefore, 'due_on');
         $order = $orderByDue
@@ -273,7 +299,8 @@ final class SaldoRepository
                        COALESCE(oi.partner_id, -CAST(oi.id AS SIGNED)) AS partner_id,
                        COALESCE(cl.company_name, NULLIF(oi.partner_name, ''), 'Bez partnera') AS partner_name,
                        oi.currency AS currency_code, oi.amount AS amount_foreign,
-                       {$booked} AS booked_signed, {$paid} AS paid_as_of
+                       {$booked} AS booked_signed, {$paid} AS paid_as_of,
+                       COALESCE(paid.paid_sum, 0) AS paid_foreign, {$valuation} AS delta_czk
                   FROM journal_entries e
                   JOIN journal_entry_lines l ON l.entry_id = e.id AND l.supplier_id = e.supplier_id
                   JOIN chart_of_accounts ca ON ca.id = l.account_id
@@ -281,19 +308,20 @@ final class SaldoRepository
                   JOIN other_items oi ON oi.id = e.source_id AND oi.supplier_id = e.supplier_id
                   LEFT JOIN clients cl ON cl.id = oi.partner_id AND cl.supplier_id = oi.supplier_id
                   LEFT JOIN (
-                    SELECT a.other_item_id, SUM(a.amount) AS paid_sum
+                    SELECT a.other_item_id, SUM(a.amount) AS paid_sum, SUM(a.principal_czk) AS paid_czk
                       FROM other_item_allocations a
                       JOIN other_items payment_item ON payment_item.id = a.other_item_id
                            AND payment_item.supplier_id = a.supplier_id
                      WHERE a.supplier_id = {$supplierId}
                        AND (a.reversed_on IS NULL OR a.reversed_on > ?)
-                       AND EXISTS (
+                       AND ((a.journal_allocation_id IS NULL AND EXISTS (
                            SELECT 1 FROM journal_entries pe
                            JOIN journal_entry_lines pl ON pl.entry_id = pe.id AND pl.supplier_id = pe.supplier_id
                            LEFT JOIN journal_entries prev ON prev.id = pe.reversed_by
                           WHERE pe.supplier_id = a.supplier_id
                             AND pe.source_type = CASE WHEN a.bank_transaction_id IS NOT NULL THEN 'bank' ELSE 'cash' END
                             AND pe.source_id = COALESCE(a.bank_transaction_id, a.cash_document_id)
+                            AND (a.fx_entry_id IS NULL OR pe.id = a.fx_entry_id)
                             AND pe.posted_at IS NOT NULL AND pe.entry_date <= ?
                             AND (pe.reversed_by IS NULL OR prev.entry_date > ?)
                             AND pl.side = CASE WHEN payment_item.side = 'receivable' THEN 'credit' ELSE 'debit' END
@@ -308,9 +336,30 @@ final class SaldoRepository
                                    AND item_line.account_id = pl.account_id
                                    AND item_line.side = CASE WHEN payment_item.side = 'receivable' THEN 'debit' ELSE 'credit' END
                             )
-                       )
+                       )) OR (a.journal_allocation_id IS NOT NULL AND EXISTS (
+                           SELECT 1 FROM journal_settlement_allocations oja
+                           JOIN journal_entries pe ON pe.id = oja.entry_id AND pe.supplier_id = oja.supplier_id
+                           " . JournalSettlementAllocationSql::lineJoin('oja', 'pl') . "
+                           LEFT JOIN journal_entries prev ON prev.id = pe.reversed_by
+                          WHERE oja.id = a.journal_allocation_id AND oja.supplier_id = a.supplier_id
+                            AND pe.posted_at IS NOT NULL AND pe.entry_date <= ?
+                            AND (pe.reversed_by IS NULL OR prev.entry_date > ?)
+                            AND oja.side = CASE WHEN payment_item.side = 'receivable' THEN 'credit' ELSE 'debit' END
+                            AND EXISTS (
+                                SELECT 1 FROM journal_entries item_entry
+                                JOIN journal_entry_lines item_line ON item_line.entry_id = item_entry.id
+                                     AND item_line.supplier_id = item_entry.supplier_id
+                                 WHERE item_entry.supplier_id = payment_item.supplier_id
+                                   AND item_entry.source_type = 'other_item'
+                                   AND item_entry.source_id = payment_item.id
+                                   AND item_entry.posted_at IS NOT NULL
+                                   AND item_line.account_id = oja.account_id
+                                   AND item_line.side = CASE WHEN payment_item.side = 'receivable' THEN 'debit' ELSE 'credit' END
+                            )
+                       )))
                      GROUP BY a.other_item_id
                   ) paid ON paid.other_item_id = oi.id
+                  " . self::otherItemRevaluationsSql($supplierId) . "
                  WHERE e.supplier_id = {$supplierId} AND e.source_type = 'other_item'
                    AND e.posted_at IS NOT NULL AND e.entry_date <= ?
                    AND (e.reversed_by IS NULL OR rev.entry_date > ?)
@@ -319,13 +368,14 @@ final class SaldoRepository
                    AND oi.deleted_at IS NULL
                    {$partnerFilter}{$dueFilter}
                  GROUP BY oi.id, oi.document_no, oi.issued_on, oi.due_on, oi.status,
-                          oi.partner_id, cl.company_name, oi.partner_name, oi.currency, oi.amount, paid.paid_sum
-                HAVING " . self::openFilterSql($booked, $ratio) . $order;
+                          oi.partner_id, cl.company_name, oi.partner_name, oi.currency, oi.amount,
+                          oi.settled_outside_amount, paid.paid_sum, paid.paid_czk, fx.delta_czk
+                HAVING " . self::openFilterSql($booked, $ratio, $adjustment) . $order;
 
         $map = static function (array $row): array {
             $booked = round((float) $row['booked_signed'], 2);
             $paid = (float) $row['paid_as_of'];
-            return [
+            $item = [
                 'doc_type' => 'other_item',
                 'doc_id' => (int) $row['doc_id'],
                 'doc_no' => (string) $row['doc_no'],
@@ -340,6 +390,14 @@ final class SaldoRepository
                     : ($booked < 0 ? -1 : 1) * (float) $row['amount_foreign'],
                 'paid_ratio' => abs($booked) < 0.005 ? 0.0 : min(1.0, max(0.0, $paid / abs($booked))),
             ];
+            if ($row['currency_code'] === 'EUR') {
+                $sign = $booked < 0 ? -1 : 1;
+                $delta = (float) $row['delta_czk'];
+                $item['fx_booked'] = $sign * $delta;
+                $item['fx_remaining'] = $sign * ($delta - max(0.0, $paid - abs($booked)));
+                $item['remaining_foreign_signed'] = $sign * round((float) $row['amount_foreign'] - (float) $row['paid_foreign'], 2);
+            }
+            return $item;
         };
         $rows = $this->fetchDefinitiveOpenRows(
             $sql,
@@ -384,7 +442,8 @@ final class SaldoRepository
                        COALESCE(cl.company_name, NULLIF(oi.partner_name, ''), 'Bez partnera') AS partner_name,
                        oi.currency AS currency_code, oi.amount AS amount_foreign,
                        ROUND(SUM(CASE WHEN l.side = 'debit' THEN ja.amount ELSE -ja.amount END), 2) AS booked_signed,
-                       COALESCE(paid.paid_sum, 0) AS paid_as_of
+                       CASE WHEN oi.currency = 'EUR' THEN COALESCE(paid.paid_czk, 0) ELSE " . self::OTHER_ITEM_PAID_SQL . " END AS paid_as_of,
+                       COALESCE(paid.paid_sum, 0) AS paid_foreign, COALESCE(fx.delta_czk, 0) AS delta_czk
                   FROM journal_settlement_allocations ja
                   JOIN journal_entries e ON e.id = ja.entry_id AND e.supplier_id = ja.supplier_id
                   " . JournalSettlementAllocationSql::lineJoin('ja', 'l') . "
@@ -393,7 +452,7 @@ final class SaldoRepository
                   JOIN other_items oi ON oi.id = ja.doc_id AND oi.supplier_id = ja.supplier_id
                   LEFT JOIN clients cl ON cl.id = oi.partner_id AND cl.supplier_id = oi.supplier_id
                   LEFT JOIN (
-                    SELECT a.other_item_id, SUM(a.amount) AS paid_sum
+                    SELECT a.other_item_id, SUM(a.amount) AS paid_sum, SUM(a.principal_czk) AS paid_czk
                       FROM other_item_allocations a
                       JOIN other_items payment_item ON payment_item.id = a.other_item_id
                            AND payment_item.supplier_id = a.supplier_id
@@ -402,7 +461,7 @@ final class SaldoRepository
                                                 WHERE oja.supplier_id = {$supplierId} AND oja.doc_type = 'other_item'
                                                   AND oja.kind = 'origin')
                        AND (a.reversed_on IS NULL OR a.reversed_on > ?)
-                       AND EXISTS (
+                       AND ((a.journal_allocation_id IS NULL AND EXISTS (
                            SELECT 1 FROM journal_entries pe
                            JOIN journal_entry_lines pl ON pl.entry_id = pe.id AND pl.supplier_id = pe.supplier_id
                            JOIN chart_of_accounts pca ON pca.id = pl.account_id
@@ -410,13 +469,26 @@ final class SaldoRepository
                           WHERE pe.supplier_id = a.supplier_id
                             AND pe.source_type = CASE WHEN a.bank_transaction_id IS NOT NULL THEN 'bank' ELSE 'cash' END
                             AND pe.source_id = COALESCE(a.bank_transaction_id, a.cash_document_id)
+                            AND (a.fx_entry_id IS NULL OR pe.id = a.fx_entry_id)
                             AND pe.posted_at IS NOT NULL AND pe.entry_date <= ?
                             AND (pe.reversed_by IS NULL OR prev.entry_date > ?)
                             AND pl.side = CASE WHEN payment_item.side = 'receivable' THEN 'credit' ELSE 'debit' END
                             AND (pca.id = {$accountId} OR pca.parent_id = {$accountId})
-                       )
+                       )) OR (a.journal_allocation_id IS NOT NULL AND EXISTS (
+                           SELECT 1 FROM journal_settlement_allocations oja
+                           JOIN journal_entries pe ON pe.id = oja.entry_id AND pe.supplier_id = oja.supplier_id
+                           " . JournalSettlementAllocationSql::lineJoin('oja', 'pl') . "
+                           JOIN chart_of_accounts pca ON pca.id = pl.account_id
+                           LEFT JOIN journal_entries prev ON prev.id = pe.reversed_by
+                          WHERE oja.id = a.journal_allocation_id AND oja.supplier_id = a.supplier_id
+                            AND pe.posted_at IS NOT NULL AND pe.entry_date <= ?
+                            AND (pe.reversed_by IS NULL OR prev.entry_date > ?)
+                            AND oja.side = CASE WHEN payment_item.side = 'receivable' THEN 'credit' ELSE 'debit' END
+                            AND (pca.id = {$accountId} OR pca.parent_id = {$accountId})
+                       )))
                      GROUP BY a.other_item_id
                   ) paid ON paid.other_item_id = oi.id
+                  " . self::otherItemRevaluationsSql($supplierId) . "
                  WHERE ja.supplier_id = {$supplierId} AND ja.kind = 'origin' AND ja.doc_type = 'other_item'
                    AND e.posted_at IS NOT NULL AND e.entry_date <= ?
                    AND (e.reversed_by IS NULL OR rev.entry_date > ?)
@@ -425,14 +497,16 @@ final class SaldoRepository
                    AND oi.deleted_at IS NULL
                    {$partnerFilter}" . self::dueBeforeSql('oi', $dueBefore, 'due_on') . "
                  GROUP BY oi.id, oi.document_no, oi.issued_on, oi.due_on, oi.status,
-                          oi.partner_id, cl.company_name, oi.partner_name, oi.currency, oi.amount, paid.paid_sum
+                          oi.partner_id, cl.company_name, oi.partner_name, oi.currency, oi.amount,
+                          oi.settled_outside_amount, paid.paid_sum, paid.paid_czk, fx.delta_czk
                  ORDER BY {$order}";
         $stmt = $this->db->pdo()->prepare($sql);
         $stmt->execute(self::asOfParams($sql, $asOf));
         $out = [];
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $item = $map($row);
-            if (self::settlementAmounts((float) $item['booked_signed'], (float) $item['paid_ratio'])['open']) {
+            if (self::settlementAmounts((float) $item['booked_signed'], (float) $item['paid_ratio'],
+                (float) ($item['fx_remaining'] ?? 0))['open']) {
                 $out[] = $item;
                 if ($limit !== null && count($out) >= $limit) {
                     break;
@@ -440,6 +514,19 @@ final class SaldoRepository
             }
         }
         return $out;
+    }
+
+    private static function otherItemRevaluationsSql(int $supplierId): string
+    {
+        return "LEFT JOIN (
+            SELECT f.other_item_id, SUM(f.delta_czk) AS delta_czk
+              FROM other_item_fx_revaluations f
+              JOIN journal_entries fe ON fe.id = f.journal_entry_id AND fe.supplier_id = f.supplier_id
+              LEFT JOIN journal_entries fr ON fr.id = fe.reversed_by AND fr.supplier_id = fe.supplier_id
+             WHERE f.supplier_id = {$supplierId} AND fe.posted_at IS NOT NULL AND fe.entry_date <= ?
+               AND (fe.reversed_by IS NULL OR fr.entry_date > ?)
+             GROUP BY f.other_item_id
+        ) fx ON fx.other_item_id = oi.id AND oi.currency = 'EUR'";
     }
 
     /**
@@ -482,7 +569,7 @@ final class SaldoRepository
             "EXISTS (SELECT 1 FROM journal_entry_document_links ol
                        JOIN journal_entries oe ON oe.id = ol.entry_id AND oe.supplier_id = ol.supplier_id
                        JOIN journal_entry_lines oln ON oln.entry_id = oe.id AND oln.supplier_id = oe.supplier_id
-                       JOIN chart_of_accounts oca ON oca.id = oln.account_id
+                       JOIN chart_of_accounts oca ON oca.id = COALESCE(ol.opening_account_id, oln.account_id) AND oca.supplier_id = ol.supplier_id
                       WHERE ol.supplier_id = {$alias}.supplier_id AND ol.doc_type = '{$docType}' AND ol.doc_id = {$alias}.id
                         AND oe.source_type = 'opening' AND oe.posted_at IS NOT NULL AND oe.reversed_by IS NULL
                         AND oe.entry_date <= ?
@@ -496,7 +583,9 @@ final class SaldoRepository
             if ($synthetic === '311') {
                 $sql = "SELECT d.id, COALESCE(NULLIF(d.varsymbol, ''), CONCAT('#', d.id)) AS doc_no, d.issue_date, d.due_date, d.status,
                                cl.id AS partner_id, cl.company_name AS partner_name, cur.code AS currency_code,
-                               {$home('d.total_with_vat', 'd')} AS booked, d.amount_to_pay, d.paid_total,
+                               " . IssuedCzkAmounts::grossSql('d', $home('d.total_with_vat', 'd')) . " AS booked,
+                               CASE WHEN d.import_total_with_vat_czk IS NOT NULL THEN d.total_with_vat ELSE 0 END AS foreign_booked,
+                               d.amount_to_pay, d.paid_total, d.invoice_type, d.paid_at, d.parent_invoice_id,
                                (SELECT COALESCE(SUM(ip.amount), 0) FROM invoice_payments ip
                                   LEFT JOIN bank_transactions ipbt ON ipbt.id = ip.bank_transaction_id
                                  WHERE ip.invoice_id = d.id AND COALESCE(DATE(ipbt.posted_at), ip.paid_on) <= ?) AS paid_as_of,
@@ -512,21 +601,31 @@ final class SaldoRepository
                     $toPay = abs((float) $r['amount_to_pay']);
                     $prior = max(0.0, abs((float) $r['paid_total']) - (float) $r['paid_all']);
                     $ratio = $toPay < 0.005 ? 1.0 : min(1.0, max(0.0, ((float) $r['paid_as_of'] + $prior) / $toPay));
+                    // Proplacený nebo započtený dobropis z počátečních stavů v `invoice_payments` není
+                    // (peníze tečou opačně), uzavírá ho stav dokladu shodně s fetchOpenInvoices.
+                    if (CreditNoteRefundExpr::isRefundedAsOf((string) $r['invoice_type'], (string) $r['status'],
+                        $r['paid_at'] !== null ? (string) $r['paid_at'] : null, $asOf, (float) $r['amount_to_pay'],
+                        $r['parent_invoice_id'] !== null ? (int) $r['parent_invoice_id'] : null)) {
+                        $ratio = 1.0;
+                    }
                     $out[] = self::openingItem('invoice', $r, round((float) $r['booked'], 2), $ratio);
                 }
             }
 
             if ($synthetic === '321') {
+                $bankAmount = PurchaseSettledExpr::bankAmountSql('pm', 'bt', 'bs', 'd', 'cur');
+                $cashAmount = PurchaseSettledExpr::cashAmountSql('cd', 'd', 'cur');
                 $sql = "SELECT d.id, COALESCE(NULLIF(d.vendor_invoice_number, ''), NULLIF(d.varsymbol, ''), CONCAT('#', d.id)) AS doc_no,
                                d.issue_date, d.due_date, d.status, d.paid_at,
                                cl.id AS partner_id, cl.company_name AS partner_name, cur.code AS currency_code,
                                {$home('d.total_with_vat', 'd')} AS booked, d.amount_to_pay,
-                               (SELECT COALESCE(SUM(pm.amount), 0) FROM payment_matches pm
+                               (SELECT COALESCE(SUM({$bankAmount}), 0) FROM payment_matches pm
                                   JOIN bank_transactions bt ON bt.id = pm.bank_transaction_id
+                                  JOIN bank_statements bs ON bs.id = bt.statement_id
                                  WHERE pm.supplier_id = d.supplier_id AND pm.purchase_invoice_id = d.id AND DATE(bt.posted_at) <= ?)
-                             + (SELECT COALESCE(SUM(cd.total_amount), 0) FROM cash_documents cd
-                                 WHERE cd.supplier_id = d.supplier_id AND cd.purchase_invoice_id = d.id AND cd.status = 'posted' AND cd.issue_date <= ?)
-                             + " . PurchaseSettledExpr::offsetSettledAsOf('d') . " + d.settled_outside_amount AS settled
+                             + (SELECT COALESCE(SUM({$cashAmount}), 0) FROM cash_documents cd
+                                 WHERE cd.supplier_id = d.supplier_id AND cd.purchase_invoice_id = d.id AND cd.status = 'posted' AND cd.issue_date <= ?) AS paid,
+                               " . PurchaseSettledExpr::offsetSettledAsOf('d') . " + d.settled_outside_amount AS offset_paid
                           FROM purchase_invoices d
                           JOIN clients cl ON cl.id = d.vendor_id
                           JOIN currencies cur ON cur.id = d.currency_id
@@ -541,7 +640,8 @@ final class SaldoRepository
                     // obdobu `paid_total`). Počáteční stav účtu ji pak také nenese.
                     $paidByStatus = (string) $r['status'] === 'paid'
                         && ($r['paid_at'] === null || substr((string) $r['paid_at'], 0, 10) <= $asOf);
-                    $ratio = $paidByStatus || $toPay < 0.005 ? 1.0 : min(1.0, max(0.0, abs((float) $r['settled']) / $toPay));
+                    $ratio = $paidByStatus || $toPay < 0.005 ? 1.0 : min(1.0, max(0.0,
+                        ((float) $r['paid'] * ((float) $r['amount_to_pay'] < 0 ? -1 : 1) + abs((float) $r['offset_paid'])) / $toPay));
                     // Závazek je na 321 kreditní: orientace jako fetchOpenPurchases (debet − kredit).
                     $out[] = self::openingItem('purchase_invoice', $r, -round((float) $r['booked'], 2), $ratio);
                 }
@@ -555,6 +655,18 @@ final class SaldoRepository
                        {$home('d.total_with_vat', 'd')} AS booked, {$home('d.total_vat', 'd')} AS vat,
                        (SELECT COUNT(*) FROM purchase_invoices td WHERE td.supplier_id = d.supplier_id AND td.parent_purchase_invoice_id = d.id
                            AND td.document_kind = 'tax_document' AND td.status NOT IN ('draft', 'cancelled')) AS tax_documents,
+                       (SELECT COALESCE(SUM(CASE WHEN td.exchange_rate IS NULL OR tcur.code = 'CZK' THEN td.total_vat
+                                                 ELSE ROUND(td.total_vat * td.exchange_rate, 2) END), 0)
+                          FROM purchase_invoices td
+                          JOIN currencies tcur ON tcur.id = td.currency_id
+                         WHERE td.supplier_id = d.supplier_id AND td.parent_purchase_invoice_id = d.id
+                           AND td.document_kind = 'tax_document' AND td.status NOT IN ('draft', 'cancelled')
+                           AND NOT " . DocumentPostingGroup::activePostingExistsSql("'purchase_invoice'", 'td.id', 'td.supplier_id') . "
+                           AND td.issue_date < (
+                               SELECT MIN(pe.entry_date) FROM journal_entry_document_links pl
+                                 JOIN journal_entries pe ON pe.id = pl.entry_id AND pe.supplier_id = pl.supplier_id
+                                WHERE pl.supplier_id = d.supplier_id AND pl.doc_type = 'purchase_invoice' AND pl.doc_id = d.id
+                                  AND pe.source_type = 'opening' AND pe.reversed_by IS NULL)) AS prior_tax_vat,
                        (SELECT COALESCE(SUM(CASE WHEN " . self::txCurrencySql('bt', 'bs') . " = 'CZK' THEN pm.amount
                                                  ELSE COALESCE((SELECT SUM(rl.signed_amount)
                                                                   FROM journal_entries re
@@ -579,10 +691,13 @@ final class SaldoRepository
                           LEFT JOIN journal_entries rev ON rev.id = e.reversed_by
                          WHERE ch.supplier_id = d.supplier_id
                            AND (ch.advance_purchase_invoice_id = d.id
-                                OR (ch.document_kind = 'tax_document' AND ch.parent_purchase_invoice_id = d.id AND ch.advance_purchase_invoice_id IS NULL))
+                                OR (ch.document_kind IN ('tax_document', 'credit_note') AND ch.parent_purchase_invoice_id = d.id AND ch.advance_purchase_invoice_id IS NULL))
                            AND e.posted_at IS NOT NULL AND e.entry_date <= ?
                            AND (e.reversed_by IS NULL OR rev.entry_date > ?)
                            AND (ca.id = {$accountId} OR ca.parent_id = {$accountId}))
+                     + (SELECT COALESCE(SUM(cd.total_amount), 0) FROM cash_documents cd
+                         WHERE cd.supplier_id = d.supplier_id AND cd.purchase_invoice_id = d.id
+                           AND cd.doc_type = 'in' AND cd.status = 'posted' AND cd.issue_date <= ?)
                      + (SELECT COALESCE(SUM(pad.amount), 0) FROM purchase_advance_deductions pad
                          WHERE pad.supplier_id = d.supplier_id AND pad.advance_invoice_id = d.id
                            AND " . self::advanceDeductionCountsSql('pad', 'purchase_invoice', '?') . ") AS settled
@@ -590,15 +705,25 @@ final class SaldoRepository
                   JOIN clients cl ON cl.id = d.vendor_id
                   JOIN currencies cur ON cur.id = d.currency_id
                  WHERE d.supplier_id = {$supplierId} AND d.status NOT IN ('draft', 'cancelled') AND d.document_kind = 'advance'
+                   AND NOT " . OpeningBalanceDocuments::xlsxImportedSql('purchase_invoice', 'd') . "
                    AND " . $onOpening('purchase_invoice', 'd') . self::partnerSql($partnerId) . self::dueBeforeSql('d', $dueBefore);
         $stmt = $pdo->prepare($sql);
         $stmt->execute(self::asOfParams($sql, $asOf));
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $allocated = $this->advanceAllocations($supplierId, 'purchase_invoice', $accountId, $asOf, array_map(static fn (array $r): int => (int) $r['id'], $rows));
+        foreach ($rows as $r) {
             // DPH zálohy zaplacené před počátečním stavem čerpal DDKP minulého roku, počáteční
-            // stav zálohového účtu tak nese jen základ - pokud DDKP mezi převedenými doklady není.
-            $booked = round((float) $r['booked'] - ((int) $r['tax_documents'] === 0 ? (float) $r['vat'] : 0.0), 2);
-            $ratio = $booked > 0.0 ? min(1.0, max(0.0, (float) $r['settled'] / $booked)) : 0.0;
-            // Zálohu z počátečního stavu vyrovná čerpání konečnou fakturou (`settled` ho nese).
+            // stav zálohového účtu tak nese jen základ: bez DDKP mezi převedenými doklady DPH zálohy,
+            // jinak DPH DDKP vystavených před počátečním stavem bez vlastního zápisu (převzatých
+            // jako doklad minulého roku, i když DPH z nich uplatnil až vybraný rok).
+            $booked = round((float) $r['booked'] - (float) $r['prior_tax_vat']
+                - ((int) $r['tax_documents'] === 0 ? (float) $r['vat'] : 0.0), 2);
+            $settled = (float) $r['settled'] + ($allocated[(int) $r['id']] ?? 0.0);
+            $ratio = $booked > 0.0 ? min(1.0, max(0.0, $settled / $booked)) : 0.0;
+            // Zálohu z počátečního stavu vyrovná čerpání konečnou fakturou (`settled` ho nese)
+            // nebo rozpad ručního zápisu na zálohu.
+            // Debet ZDD na zálohovém účtu tu pohybem zálohy není (na rozdíl od fetchPaidAdvances):
+            // předpis položky je záloha zaplacená před počátečním stavem, který ji už nese.
             $out[] = [...self::openingItem('purchase_invoice', $r, $booked, $ratio), 'settleable' => true];
         }
         return array_values(array_filter($out, static fn (array $i): bool => self::settlementAmounts($i['booked_signed'], $i['paid_ratio'])['open']));
@@ -636,7 +761,8 @@ final class SaldoRepository
                    AND e.posted_at IS NOT NULL AND e.entry_date <= ? AND (e.reversed_by IS NULL OR rev.entry_date > ?)
                    AND (ca.id = {$accountId} OR ca.parent_id = {$accountId})
                    AND EXISTS (SELECT 1 FROM journal_entry_lines dl JOIN chart_of_accounts dca ON dca.id = dl.account_id
-                                WHERE dl.entry_id = e.id AND dl.supplier_id = e.supplier_id AND dl.side = 'debit'
+                                WHERE dl.entry_id = e.id AND dl.supplier_id = e.supplier_id
+                                  AND (dl.side = 'debit') = (dl.signed_amount > 0)
                                   AND (dca.id = {$accountId} OR dca.parent_id = {$accountId}))"
                    . self::partnerSql($partnerId) . self::dueBeforeSql('d', $dueBefore) . "
                  ORDER BY d.id, e.id, l.id";
@@ -647,26 +773,33 @@ final class SaldoRepository
             $docs[(int) $r['id']]['row'] = $r;
             $docs[(int) $r['id']]['lines'][(int) $r['entry_id']][] = $r;
         }
+        $credited = $this->creditNotesOnPrepayments($supplierId, $accountId, $asOf, array_keys($docs));
+        $allocated = $this->advanceAllocations($supplierId, 'purchase_invoice', $accountId, $asOf, array_keys($docs));
         $out = [];
-        foreach ($docs as $doc) {
+        foreach ($docs as $docId => $doc) {
             // Debet, ke kterému má tentýž zápis stejně velký kredit na jiné analytice účtu,
             // je přeúčtování uvnitř zálohového účtu (např. DPH zálohy 314.641 / 314.640 v
             // konečné faktuře z Money S3), ne záloha placená fakturou.
+            // Strana řádku podle znaménka jako v hlavní knize: červené storno debetu
+            // (ABRA Flexi tak účtuje odpočet zálohy, 314 MD −x / 321 D −x) je pohyb na
+            // DAL, tedy čerpání zálohy. To vede `purchase_advance_deductions` u zálohy;
+            // jako záporná záloha placená fakturou by se odečetlo podruhé.
             $booked = 0.0;
             foreach ($doc['lines'] as $lines) {
                 $credits = [];
+                $debits = [];
                 foreach ($lines as $l) {
-                    if ($l['side'] === 'credit') {
-                        $credits[] = [(int) $l['account_id'], round((float) $l['signed_amount'], 2)];
+                    $signed = round((float) $l['signed_amount'], 2);
+                    $debit = ($l['side'] === 'debit') === ($signed > 0);
+                    if ($debit) {
+                        $debits[] = [(int) $l['account_id'], abs($signed)];
+                    } else {
+                        $credits[] = [(int) $l['account_id'], abs($signed)];
                     }
                 }
-                foreach ($lines as $l) {
-                    if ($l['side'] !== 'debit') {
-                        continue;
-                    }
-                    $amount = round((float) $l['signed_amount'], 2);
+                foreach ($debits as [$debitAccount, $amount]) {
                     foreach ($credits as $i => [$creditAccount, $creditAmount]) {
-                        if ($creditAccount !== (int) $l['account_id'] && abs($creditAmount - $amount) < 0.005) {
+                        if ($creditAccount !== $debitAccount && abs($creditAmount - $amount) < 0.005) {
                             unset($credits[$i]);
                             continue 2;
                         }
@@ -678,10 +811,100 @@ final class SaldoRepository
             if ($booked < 0.005) {
                 continue;
             }
-            $ratio = min(1.0, max(0.0, (float) $doc['row']['settled'] / $booked));
+            $settled = (float) $doc['row']['settled'] + ($credited[$docId] ?? 0.0) + ($allocated[$docId] ?? 0.0);
+            $ratio = min(1.0, max(0.0, $settled / $booked));
             $item = [...self::openingItem('purchase_invoice', $doc['row'], $booked, $ratio), 'settleable' => true];
             if (self::settlementAmounts($item['booked_signed'], $item['paid_ratio'])['open']) {
                 $out[] = $item;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Rozpad řádků ručních zápisů na zálohu na zálohovém účtu `$accountId` (vč. analytik),
+     * agregace `doc_id`, `settled` (Kč, kladné = čerpá zálohu). Jen výslovné rozpady
+     * (`journal_settlement_allocations`), ne stará vazba bez částky: ta zálohové položky
+     * nikdy nevyrovnávala a její započtení by změnilo saldo existujících dat.
+     *
+     * @param 'invoice'|'purchase_invoice' $docType
+     */
+    private static function advanceAllocationsSql(string $docType, int $supplierId, int $accountId, string $asOfExpr): string
+    {
+        return JournalSettlementAllocationSql::settledSql($docType, LinkedManualSettlementSql::accountIdPredicate($accountId), (string) $supplierId, $asOfExpr);
+    }
+
+    /**
+     * {@see advanceAllocationsSql()} pro vybrané doklady jedním dotazem.
+     *
+     * @param 'invoice'|'purchase_invoice' $docType
+     * @param list<int> $docIds
+     * @return array<int,float> čerpáno rozpadem podle id dokladu (Kč)
+     */
+    private function advanceAllocations(int $supplierId, string $docType, int $accountId, string $asOf, array $docIds): array
+    {
+        if ($docIds === []) {
+            return [];
+        }
+        $out = [];
+        foreach (array_chunk(array_values(array_unique($docIds)), 500) as $chunk) {
+            $sql = 'SELECT ja.doc_id, ja.settled FROM (' . self::advanceAllocationsSql($docType, $supplierId, $accountId, '?') . ') ja
+                     WHERE ja.doc_id IN (' . implode(',', array_map('intval', $chunk)) . ')';
+            $stmt = $this->db->pdo()->prepare($sql);
+            $stmt->execute(self::asOfParams($sql, $asOf));
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $out[(int) $r['doc_id']] = round((float) $r['settled'], 2);
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Dobropis k faktuře se zálohou placenou fakturou ({@see fetchInvoicePrepayments}): opravný
+     * doklad vrací debet zálohového účtu kreditem (321 MD / 314 D). Hlavní kniha je pak na nule,
+     * jenže položka čekala jen na čerpání vyúčtováním a svítila dál celou částkou bez cesty, jak
+     * ji uzavřít. Vyrovnáním je čistý kredit dobropisu na účtu, pokud je s fakturou svázaný
+     * (`parent_purchase_invoice_id`, nebo zápočet dobropisu `credit_note_offsets`). Dobropis,
+     * který zálohu čerpá jako konečný doklad (`purchase_advance_deductions`), se nepočítá:
+     * jeho čerpání už nese `settled`.
+     *
+     * @param list<int> $docIds
+     * @return array<int,float> vyrovnáno dobropisy podle id faktury (Kč)
+     */
+    private function creditNotesOnPrepayments(int $supplierId, int $accountId, string $asOf, array $docIds): array
+    {
+        if ($docIds === []) {
+            return [];
+        }
+        $out = [];
+        foreach (array_chunk($docIds, 500) as $chunk) {
+            $ids = implode(',', array_map('intval', $chunk));
+            $sql = "SELECT lnk.doc_id, SUM(CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END) AS credited
+                      FROM (SELECT cn.parent_purchase_invoice_id AS doc_id, cn.id AS credit_note_id
+                              FROM purchase_invoices cn
+                             WHERE cn.supplier_id = {$supplierId} AND cn.parent_purchase_invoice_id IN ({$ids})
+                               AND cn.document_kind = 'credit_note' AND cn.status NOT IN ('draft', 'cancelled')
+                            UNION
+                            SELECT o.invoice_id, o.credit_note_id
+                              FROM credit_note_offsets o
+                              JOIN purchase_invoices ocn ON ocn.id = o.credit_note_id AND ocn.supplier_id = o.supplier_id
+                             WHERE o.supplier_id = {$supplierId} AND o.doc_type = 'purchase_invoice' AND o.invoice_id IN ({$ids})
+                               AND ocn.document_kind = 'credit_note' AND ocn.status NOT IN ('draft', 'cancelled')) lnk
+                      JOIN (" . DocumentPostingGroup::entriesSql('purchase_invoice', $supplierId) . ") de ON de.doc_id = lnk.credit_note_id
+                      JOIN journal_entries e ON e.supplier_id = {$supplierId} AND e.id = de.entry_id
+                      JOIN journal_entry_lines l ON l.entry_id = e.id AND l.supplier_id = e.supplier_id
+                      JOIN chart_of_accounts ca ON ca.id = l.account_id
+                      LEFT JOIN journal_entries rev ON rev.id = e.reversed_by
+                     WHERE e.posted_at IS NOT NULL AND e.entry_date <= ? AND (e.reversed_by IS NULL OR rev.entry_date > ?)
+                       AND (ca.id = {$accountId} OR ca.parent_id = {$accountId})
+                       AND NOT EXISTS (SELECT 1 FROM purchase_advance_deductions pad
+                                        WHERE pad.supplier_id = {$supplierId} AND pad.advance_invoice_id = lnk.doc_id
+                                          AND pad.final_invoice_id = lnk.credit_note_id)
+                     GROUP BY lnk.doc_id";
+            $stmt = $this->db->pdo()->prepare($sql);
+            $stmt->execute(self::asOfParams($sql, $asOf));
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $out[(int) $r['doc_id']] = max(0.0, round((float) $r['credited'], 2));
             }
         }
         return $out;
@@ -694,7 +917,9 @@ final class SaldoRepository
      * vychází rozdíl. Položkou je úhrada se znaménkem přeplatku; jakmile je doklad
      * k rozvahovému dni zaúčtovaný, vyrovná ji jeho vlastní řádek a tady zmizí.
      * Proforma a daňový doklad k platbě se nezaúčtovávají nikdy, platbu na nich řeší
-     * zálohové položky ({@see fetchInvoicePrepayments}).
+     * zálohové položky ({@see fetchInvoicePrepayments}). Zaúčtováním je i zápis skupiny
+     * zaúčtování (`journal_document_postings`, převod účtující doklad po řádcích bez
+     * `source_id`), stejně jako u předpisu ve {@see fetchOpenPurchases}.
      *
      * @return list<array<string,mixed>>
      */
@@ -704,6 +929,11 @@ final class SaldoRepository
             "NOT EXISTS (SELECT 1 FROM journal_entries own LEFT JOIN journal_entries orev ON orev.id = own.reversed_by
                           WHERE own.supplier_id = d.supplier_id AND own.source_type = '{$type}' AND own.source_id = d.id
                             AND own.posted_at IS NOT NULL AND own.entry_date <= ? AND (own.reversed_by IS NULL OR orev.entry_date > ?))
+             AND NOT EXISTS (SELECT 1 FROM journal_document_postings gp
+                               JOIN journal_entries ge ON ge.id = gp.entry_id AND ge.supplier_id = gp.supplier_id
+                               LEFT JOIN journal_entries grev ON grev.id = ge.reversed_by
+                              WHERE gp.supplier_id = d.supplier_id AND gp.doc_type = '{$type}' AND gp.doc_id = d.id
+                                AND ge.posted_at IS NOT NULL AND ge.entry_date <= ? AND (ge.reversed_by IS NULL OR grev.entry_date > ?))
              AND NOT EXISTS (SELECT 1 FROM journal_entry_document_links ol JOIN journal_entries oe ON oe.id = ol.entry_id
                               WHERE ol.supplier_id = d.supplier_id AND ol.doc_type = '{$type}' AND ol.doc_id = d.id AND oe.source_type = 'opening')";
         $bankOnAccount = static fn (string $txExpr, string $side): string =>
@@ -773,7 +1003,7 @@ final class SaldoRepository
             'partner_name'   => (string) $r['partner_name'],
             'currency_code'  => (string) $r['currency_code'],
             'booked_signed'  => $booked,
-            'foreign_signed' => 0.0,
+            'foreign_signed' => (float) ($r['foreign_booked'] ?? 0.0),
             'paid_ratio'     => $ratio,
         ];
     }
@@ -823,28 +1053,12 @@ final class SaldoRepository
      */
     private static function proformaPaymentCzkSql(): string
     {
-        $posted = static fn (string $from, string $where): string =>
-            "(SELECT SUM(CASE WHEN fl.side = 'credit' THEN fl.signed_amount ELSE 0 END)
-                {$from}
-                JOIN journal_entry_lines fl ON fl.entry_id = fe.id AND fl.supplier_id = fe.supplier_id
-                JOIN chart_of_accounts fca ON fca.id = fl.account_id
-                LEFT JOIN journal_entries frev ON frev.id = fe.reversed_by
-               WHERE {$where}
-                 AND fe.posted_at IS NOT NULL AND fe.entry_date <= x.as_of
-                 AND (fe.reversed_by IS NULL OR frev.entry_date > x.as_of)
-                 AND (fca.id = x.account_id OR fca.parent_id = x.account_id))";
-        $bank = $posted('FROM journal_entries fe',
-            "fe.supplier_id = ip.supplier_id AND fe.source_type = 'bank' AND fe.source_id = ip.bank_transaction_id");
-        $cash = $posted("FROM cash_documents fcd
-                JOIN journal_entries fe ON fe.supplier_id = fcd.supplier_id AND fe.source_type = 'cash' AND fe.source_id = fcd.id",
-            'fcd.supplier_id = ip.supplier_id AND fcd.invoice_payment_id = ip.id');
+        $accounts = 'fca.id = x.account_id OR fca.parent_id = x.account_id';
+        $bank = AdvanceSettlementEvidenceReader::proformaBankReceiptCzkSql($accounts, 'x.as_of');
+        $cash = AdvanceSettlementEvidenceReader::proformaCashReceiptCzkSql($accounts, 'x.as_of');
+        $fallback = IssuedCzkAmounts::allocationSql('ipf', 'ip.amount', 'ROUND(ip.amount * COALESCE(NULLIF(ipf.exchange_rate, 0), 1), 2)');
         return "CASE WHEN UPPER(COALESCE(NULLIF(ip.currency, ''), 'CZK')) = 'CZK' THEN ip.amount
-                     ELSE COALESCE(
-                         {$bank} * ip.amount / NULLIF((SELECT SUM(fip.amount) FROM invoice_payments fip
-                                                        WHERE fip.supplier_id = ip.supplier_id
-                                                          AND fip.bank_transaction_id = ip.bank_transaction_id), 0),
-                         {$cash},
-                         ROUND(ip.amount * COALESCE(NULLIF(ipf.exchange_rate, 0), 1), 2)) END";
+                     ELSE COALESCE({$bank}, {$cash}, {$fallback}) END";
     }
 
     /** `AND cl.id = <id>` (int literál, viz fetchOpenInvoices) nebo prázdný řetězec. */
@@ -951,9 +1165,19 @@ final class SaldoRepository
      * @param string $booked SQL výraz se signed zaúčtovanou částkou (zaokrouhlenou na 2 des. místa)
      * @param string $ratio  SQL výraz s poměrem uhrazeno/celkem v ⟨0;1⟩
      */
-    private static function openFilterSql(string $booked, string $ratio): string
+    private static function openFilterSql(string $booked, string $ratio, string $adjustment = '0'): string
     {
-        return 'ABS(' . $booked . ' * (1 - (' . $ratio . '))) >= ' . self::OPEN_EPSILON;
+        return 'ABS(' . $booked . ' * (1 - (' . $ratio . ')) + (' . $adjustment . ')) >= ' . self::OPEN_EPSILON;
+    }
+
+    private static function revaluationRemainingSql(string $toPay, string $ratio, int $sign): string
+    {
+        return "COALESCE((SELECT SUM(
+                    CASE WHEN ({$ratio}) >= 1 THEN 0
+                         WHEN fx.basis IS NULL OR fx.basis <= 0 THEN fx.delta
+                         ELSE ROUND(fx.delta * LEAST(1, ABS({$toPay}) * (1 - ({$ratio})) / fx.basis), 2)
+                    END)
+                  FROM fx WHERE fx.doc_id = d.id), 0) * {$sign}";
     }
 
     /**
@@ -1050,12 +1274,12 @@ final class SaldoRepository
     /**
      * @return array{paid:float, remaining:float, open:bool}
      */
-    public static function settlementAmounts(float $bookedAmount, float $paidRatio): array
+    public static function settlementAmounts(float $bookedAmount, float $paidRatio, float $fxRemaining = 0.0, float $fxBooked = 0.0): array
     {
         $paid = round($bookedAmount * $paidRatio, 2);
-        $remaining = round($bookedAmount - $paid, 2);
+        $remaining = round($bookedAmount - $paid + $fxRemaining, 2);
         return [
-            'paid' => $paid,
+            'paid' => round($paid + $fxBooked - $fxRemaining, 2),
             'remaining' => $remaining,
             'open' => (int) round($remaining * 100.0) !== 0,
         ];
@@ -1082,14 +1306,16 @@ final class SaldoRepository
         $offset = 0;
         $count = 0;
         do {
-            $pageSql = $sql . self::limitSql($pageSize, $offset) . ($currentRead ? ' FOR UPDATE' : '');
+            $pageSql = $currentRead
+                ? LockingReadIndexes::apply($sql . self::limitSql($pageSize, $offset) . ' FOR UPDATE')
+                : $sql . self::limitSql($pageSize, $offset);
             $stmt = $this->db->pdo()->prepare($pageSql);
             $stmt->execute($params($pageSql));
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
             $stmt->closeCursor();
             foreach ($rows as $row) {
                 $item = $map($row);
-                if (!$componentsOnly && !self::settlementAmounts((float) $item['booked_signed'], (float) $item['paid_ratio'])['open']) {
+                if (!$componentsOnly && !self::settlementAmounts((float) $item['booked_signed'], (float) $item['paid_ratio'], $item['fx_remaining'] ?? 0.0)['open']) {
                     continue;
                 }
                 yield $item;
@@ -1113,21 +1339,63 @@ final class SaldoRepository
     {
         return match ($docType) {
             'invoice' => iterator_to_array($this->fetchOpenInvoices($supplierId, $accountId, $asOf, null, stream: true, invoiceIds: [$docId]), false),
-            'purchase_invoice' => $this->fetchOpenPurchases($supplierId, $accountId, $asOf, null, documentId: $docId),
+            'purchase_invoice' => $this->fetchOpenPurchases($supplierId, $accountId, $asOf, null, documentIds: [$docId]),
             default => throw new \InvalidArgumentException('Invalid settlement document type.'),
         };
     }
 
+    /**
+     * Otevřené položky jednoho dokladu na zálohovém účtu 314/324 (poskytnutá, přijatá záloha),
+     * spočtené jako sestava saldokonta omezená na partnera dokladu. Pro rozpad zápisu na zálohu:
+     * zálohové položky skládá víc zdrojů (úhrada, čerpání, záloha placená fakturou, počáteční
+     * stav), proto se nepočítají zvlášť.
+     *
+     * @param 'invoice'|'purchase_invoice' $docType
+     * @return list<array<string,mixed>>
+     */
+    public function advanceDocumentOpenItems(int $supplierId, string $docType, int $docId, int $partnerId, int $accountId, string $accountCode, string $asOf): array
+    {
+        if (!str_starts_with($accountCode, '314') && !str_starts_with($accountCode, '324')) {
+            throw new \InvalidArgumentException('Advance account expected.');
+        }
+        return array_values(array_filter(
+            $this->openItems($supplierId, $accountId, $asOf, $accountCode, null, $partnerId),
+            static fn (array $it): bool => $it['doc_type'] === $docType && (int) $it['doc_id'] === $docId,
+        ));
+    }
+
     public function settlementComponents(int $supplierId, string $docType, int $docId, int $accountId, string $asOf, bool $currentRead = false): ?array
     {
+        return $this->settlementComponentsBatch($supplierId, $docType, $accountId, [$docId], $asOf, $currentRead)[$docId] ?? null;
+    }
+
+    /**
+     * Složky vypořádání více dokladů jednoho účtu jedním dotazem. Dotaz agreguje kanály úhrad
+     * za celou firmu a omezení na doklad přichází až na konci, proto je jeho cena skoro stejná
+     * pro jeden doklad jako pro stovky; volání po dokladech (přecenění, kontroly uzávěrky)
+     * ho opakovalo stokrát se stejnými parametry. Výsledek je pro každý doklad stejný jako
+     * u {@see settlementComponents()}: řádky se skládají po `d.id`.
+     *
+     * @param 'invoice'|'purchase_invoice' $docType
+     * @param list<int> $docIds
+     * @return array<int,array<string,mixed>> podle id dokladu; doklad bez řádku chybí
+     */
+    public function settlementComponentsBatch(int $supplierId, string $docType, int $accountId, array $docIds, string $asOf, bool $currentRead = false): array
+    {
         if ($currentRead && !$this->db->pdo()->inTransaction()) throw new \LogicException('Current settlement reads require caller period-first locks and a transaction.');
-        $rows = match ($docType) {
-            'invoice' => iterator_to_array($this->fetchOpenInvoices($supplierId, $accountId, $asOf, null, stream: true, invoiceIds: [$docId], currentRead: $currentRead, componentsOnly: true), false),
-            'purchase_invoice' => $this->fetchOpenPurchases($supplierId, $accountId, $asOf, null, currentRead: $currentRead, componentsOnly: true, documentId: $docId),
-            default => throw new \InvalidArgumentException('Invalid settlement document type.'),
-        };
-        if (count($rows) > 1) throw new \LogicException('Ambiguous document settlement components.');
-        return $rows[0] ?? null;
+        if (!in_array($docType, ['invoice', 'purchase_invoice'], true)) throw new \InvalidArgumentException('Invalid settlement document type.');
+        $out = [];
+        foreach (array_chunk(array_values(array_unique(array_map('intval', $docIds))), 500) as $chunk) {
+            $rows = $docType === 'invoice'
+                ? iterator_to_array($this->fetchOpenInvoices($supplierId, $accountId, $asOf, null, stream: true, invoiceIds: $chunk, currentRead: $currentRead, componentsOnly: true), false)
+                : $this->fetchOpenPurchases($supplierId, $accountId, $asOf, null, currentRead: $currentRead, componentsOnly: true, documentIds: $chunk);
+            foreach ($rows as $row) {
+                $id = (int) $row['doc_id'];
+                if (isset($out[$id])) throw new \LogicException('Ambiguous document settlement components.');
+                $out[$id] = $row;
+            }
+        }
+        return $out;
     }
 
     public function iterateOpenInvoiceItems(int $supplierId, int $accountId, string $asOf, ?array $invoiceIds = null, bool $currentRead = false): \Generator
@@ -1211,19 +1479,23 @@ final class SaldoRepository
         ?string $dueBefore = null,
         bool $orderByDue = false,
         bool $onReceivable = false,
+        bool $overdrawn = false,
     ): array
     {
-        if ($onReceivable) {
+        if ($onReceivable && $overdrawn) {
+            throw new \LogicException('Přečerpaná záloha je jen položkou zálohového účtu.');
+        }
+        if ($overdrawn) {
+            // Čerpání čistým pohybem zápisů konečné faktury na zálohovém účtu: převod z Money S3
+            // v nich přeúčtovává DPH zálohy (debet i kredit 324), samotný debet by čerpání nadsadil.
+            $settledAmount = "CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END";
+            $settledFilter = '';
+            $receivableFilter = '';
+        } elseif ($onReceivable) {
             $settledAmount = "CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END";
             $settledFilter = "AND child.invoice_type = 'tax_document'";
             $receivableFilter = '
-               AND NOT ' . self::invoiceBookedOnAccountSql('p.id') . "
-               AND NOT EXISTS (
-                   SELECT 1 FROM invoices fin
-                    WHERE fin.supplier_id = p.supplier_id AND fin.parent_invoice_id = p.id
-                      AND fin.invoice_type NOT IN ('proforma', 'tax_document')
-                      AND " . self::invoiceBookedOnAccountSql('fin.id') . '
-               )';
+               AND NOT ' . self::invoiceBookedOnAccountSql('p.id');
         } else {
             $settledAmount = 'l.signed_amount';
             $settledFilter = "AND l.side = 'debit'";
@@ -1231,19 +1503,83 @@ final class SaldoRepository
         }
         // Čerpání po dvojicích záloha × konečná faktura (`invoice_advance_deductions`, zrcadlo
         // purchase_advance_deductions): faktura, která vyúčtuje víc záloh, nebo záloha čerpaná
-        // víc fakturami. Platí od zaúčtování konečné faktury. Jen pro zálohový účet: zálohu
-        // inkasovanou přímo na 311 vypořádává konečná faktura poměrem ve fetchOpenInvoices.
+        // víc fakturami. Patří sem i faktura čerpající víc záloh odpočtovými řádky, která vazbu
+        // dokladu nemá ({@see AdvanceDeductionRepository::deductionsSource()}). Platí od zaúčtování
+        // konečné faktury. Jen pro zálohový účet: zálohu inkasovanou přímo na 311 vypořádává
+        // konečná faktura poměrem ve fetchOpenInvoices.
         $deductedCte = $onReceivable ? '' : ",
             deducted AS (
                 SELECT iad.advance_invoice_id AS invoice_id, SUM(iad.amount) AS amount
-                  FROM invoice_advance_deductions iad
+                  FROM " . AdvanceDeductionRepository::deductionsSource('invoice', $supplierId) . " iad
                   CROSS JOIN params x
                  WHERE iad.supplier_id = x.supplier_id
                    AND " . self::advanceDeductionCountsSql('iad', 'invoice', 'x.as_of') . '
                  GROUP BY iad.advance_invoice_id
             )';
-        $deductedJoin = $onReceivable ? '' : ' LEFT JOIN deducted dd ON dd.invoice_id = p.id';
-        $settledTotal = $onReceivable ? 'COALESCE(s.settled_czk, 0)' : 'COALESCE(s.settled_czk, 0) + COALESCE(dd.amount, 0)';
+        // Záloha inkasovaná přímo na 311: zaúčtovaná konečná faktura z ní ubírá jen to, co sama
+        // odečítá ({@see drawnOnReceivableCte}). Faktura bez odpočtu i odečtu úhrady v hlavičce
+        // (ručně navázaná, převzatá) zálohu vypořádá celou, shodně s dřívějším vyřazením zálohy.
+        if ($onReceivable) {
+            $deductedCte = ",
+            drawn AS (
+                " . self::drawnOnReceivableCte() . '
+            )';
+        }
+        $deductedJoin = $onReceivable ? ' LEFT JOIN drawn dd ON dd.invoice_id = p.id' : ' LEFT JOIN deducted dd ON dd.invoice_id = p.id';
+        $settledTotal = $onReceivable
+            ? 'CASE WHEN COALESCE(dd.full_cover, 0) = 1 THEN c.collected_czk ELSE COALESCE(s.settled_czk, 0) + COALESCE(dd.amount, 0) END'
+            : 'COALESCE(s.settled_czk, 0) + COALESCE(dd.amount, 0)';
+        // Záloha přijatá před otevřením knih (proforma v počátečních stavech): inkasem je
+        // úhrada převzatá z počátečních stavů ({@see AdvanceSettlementEvidenceReader::openingReceiptSql()})
+        // proti otevíracímu zápisu s řádkem na zálohovém účtu. Daň jejího převzatého DDKP
+        // odčerpal předchozí systém (otevírací zápis nese 324 už po dani), proto se počítá
+        // jako vyrovnaná stejně jako debet zaúčtovaného DDKP. Jen pro zálohový účet.
+        $openingCollected = '';
+        $openingVatCte = '';
+        $openingVatJoin = '';
+        if (!$onReceivable && !$overdrawn) {
+            $openingCollected = '
+                       OR (' . AdvanceSettlementEvidenceReader::openingReceiptSql('ip', 'ipf', 'x.as_of') . '
+                           AND EXISTS (
+                               SELECT 1
+                                 FROM journal_entry_document_links ocl
+                                 JOIN journal_entries oce ON oce.id = ocl.entry_id AND oce.supplier_id = ocl.supplier_id
+                                 JOIN journal_entry_lines ocn ON ocn.entry_id = oce.id AND ocn.supplier_id = oce.supplier_id
+                                 JOIN chart_of_accounts oca ON oca.id = COALESCE(ocl.opening_account_id, ocn.account_id) AND oca.supplier_id = ocl.supplier_id
+                                WHERE ocl.supplier_id = ipf.supplier_id AND ocl.doc_type = \'invoice\' AND ocl.doc_id = ipf.id
+                                  AND oce.source_type = \'opening\' AND oce.posted_at IS NOT NULL AND oce.reversed_by IS NULL
+                                  AND oce.entry_date <= x.as_of AND (ocl.opening_account_id IS NOT NULL OR ocn.side = \'credit\')
+                                  AND (oca.id = x.account_id OR oca.parent_id = x.account_id)
+                           ))';
+            $openingVatCte = ",
+            opening_vat AS (
+                SELECT td.parent_invoice_id AS invoice_id,
+                       SUM(" . IssuedCzkAmounts::vatSql('td', "CASE WHEN tdc.code = 'CZK' OR td.exchange_rate IS NULL THEN td.total_vat
+                                ELSE ROUND(td.total_vat * td.exchange_rate, 2) END") . ") AS vat_czk
+                  FROM invoices td
+                  CROSS JOIN params x
+                  JOIN currencies tdc ON tdc.id = td.currency_id
+                 WHERE td.supplier_id = x.supplier_id AND td.invoice_type = 'tax_document'
+                   AND td.parent_invoice_id IS NOT NULL AND td.status NOT IN ('draft', 'cancelled')
+                   AND td.id IN (SELECT tdl.doc_id
+                                   FROM journal_entries tde
+                                   JOIN journal_entry_document_links tdl
+                                     ON tdl.supplier_id = tde.supplier_id AND tdl.entry_id = tde.id AND tdl.doc_type = 'invoice'
+                                  WHERE tde.supplier_id = x.supplier_id AND tde.source_type = 'opening'
+                                    AND tde.posted_at IS NOT NULL AND tde.reversed_by IS NULL AND tde.entry_date <= x.as_of)
+                 GROUP BY td.parent_invoice_id
+            )";
+            $openingVatJoin = ' LEFT JOIN opening_vat ov ON ov.invoice_id = p.id';
+            // Rozpad ručního zápisu na zálohu (vrácení zálohy 324 MD / 221 D, které úhradu
+            // proformy nepárovalo): debet zálohového účtu přiřazený záloze ji vyrovnává.
+            $openingVatCte .= ",
+            allocated AS (
+                SELECT ja.doc_id AS invoice_id, ja.settled
+                  FROM (" . self::advanceAllocationsSql('invoice', $supplierId, $accountId, '(SELECT px.as_of FROM params px)') . ") ja
+            )";
+            $openingVatJoin .= ' LEFT JOIN allocated al ON al.invoice_id = p.id';
+            $settledTotal = 'COALESCE(s.settled_czk, 0) + COALESCE(ov.vat_czk, 0) + COALESCE(dd.amount, 0) + COALESCE(al.settled, 0)';
+        }
 
         $sql =
             "WITH params AS (
@@ -1286,6 +1622,7 @@ final class SaldoRepository
                               AND l.side = 'credit'
                               AND (ca.id = x.account_id OR ca.parent_id = x.account_id)
                        )
+                       OR (" . AdvanceSettlementEvidenceReader::takenOverSettlementReceiptSql('ip', 'x.account_id', 'x.as_of') . "){$openingCollected}
                    )
                  GROUP BY ip.invoice_id
             ), settled AS (
@@ -1303,25 +1640,37 @@ final class SaldoRepository
                    {$settledFilter}
                    AND (ca.id = x.account_id OR ca.parent_id = x.account_id)
                  GROUP BY child.parent_invoice_id
-            ){$deductedCte}
+            ){$deductedCte}{$openingVatCte}
             SELECT p.id AS doc_id,
                    COALESCE(NULLIF(p.varsymbol, ''), CONCAT('#', p.id)) AS doc_no,
                    p.issue_date, p.due_date, p.status,
                    cl.id AS partner_id, cl.company_name AS partner_name,
                    cur.code AS currency_code,
+                   " . ($overdrawn ? 'LEAST(' . IssuedCzkAmounts::grossSql('p', 'p.total_with_vat') . ', ' . $settledTotal . ')' : '0') . " AS overdrawn_czk,
                    c.collected_czk, {$settledTotal} AS settled_czk,
                    (SELECT td.id FROM invoices td
                      WHERE td.supplier_id = p.supplier_id AND td.parent_invoice_id = p.id
                        AND td.invoice_type = 'tax_document' AND td.status NOT IN ('draft', 'cancelled')
                      ORDER BY td.id LIMIT 1) AS tax_document_id
-              FROM collected c
-              JOIN invoices p ON p.id = c.invoice_id
+              FROM " . ($overdrawn
+                ? '(SELECT invoice_id FROM settled UNION SELECT invoice_id FROM deducted) od
+              LEFT JOIN collected c ON c.invoice_id = od.invoice_id
+              JOIN invoices p ON p.id = od.invoice_id'
+                : 'collected c
+              JOIN invoices p ON p.id = c.invoice_id') . "
               JOIN params x ON x.supplier_id = p.supplier_id
               JOIN clients cl ON cl.id = p.client_id
               JOIN currencies cur ON cur.id = p.currency_id
-              LEFT JOIN settled s ON s.invoice_id = p.id{$deductedJoin}
+              LEFT JOIN settled s ON s.invoice_id = p.id{$deductedJoin}{$openingVatJoin}
              WHERE p.invoice_type = 'proforma'
-               AND " . self::advanceOpenFilterSql('c.collected_czk', $settledTotal)
+               AND " . ($overdrawn
+                   // Zcela neuhrazená korunová záloha, kterou konečná faktura už čerpala. Uhrazená
+                   // nebo částečně uhrazená proforma sem nepatří: převzatý deník (Helios, Money S3)
+                   // čerpá kurzem či zaokrouhlením jinak než úhrada a úhradu ne vždy účtuje bankovním
+                   // zápisem MyÚčta, rozdíl by se tvářil jako nezaplacená záloha.
+                   ? "p.status <> 'paid' AND cur.code = 'CZK' AND p.paid_total = 0 AND COALESCE(c.collected_czk, 0) = 0
+                      AND ROUND(LEAST(p.total_with_vat, {$settledTotal}), 2) > 0"
+                   : self::advanceOpenFilterSql('c.collected_czk', $settledTotal))
                . $receivableFilter
                . self::partnerSql($partnerId)
                . self::dueBeforeSql('p', $dueBefore)
@@ -1330,9 +1679,30 @@ final class SaldoRepository
         return $this->fetchDefinitiveOpenRows(
             $sql,
             static fn (string $pageSql): array => [$supplierId, $asOf, $accountId],
-            static function (array $r) use ($onReceivable): array {
+            static function (array $r) use ($onReceivable, $overdrawn): array {
                 $collected = round((float) $r['collected_czk'], 2);
                 $settled = round((float) $r['settled_czk'], 2);
+                if ($overdrawn) {
+                    // Zálohový účet má na zálohu debet: pohledávka za odběratelem, dokud nepřijde
+                    // platba. Vyrovná ji úhrada proformy, ne další čerpání.
+                    return [
+                        'kind'           => 'document',
+                        'settleable'     => false,
+                        'tax_document_id' => null,
+                        'doc_type'       => 'invoice',
+                        'doc_id'         => (int) $r['doc_id'],
+                        'doc_no'         => (string) $r['doc_no'],
+                        'issue_date'     => (string) $r['issue_date'],
+                        'due_date'       => (string) $r['due_date'],
+                        'status'         => (string) $r['status'],
+                        'partner_id'     => (int) $r['partner_id'],
+                        'partner_name'   => (string) $r['partner_name'],
+                        'currency_code'  => (string) $r['currency_code'],
+                        'booked_signed'  => round((float) $r['overdrawn_czk'], 2),
+                        'foreign_signed' => 0.0,
+                        'paid_ratio'     => 0.0,
+                    ];
+                }
                 return [
                     // Záloha na saldokontním účtu čekající na vyúčtování — sestava ji musí
                     // popsat jinak než fakturu (částka = přijatá platba, uhrazeno = daň DDKP).
@@ -1404,7 +1774,14 @@ final class SaldoRepository
                AND NOT EXISTS (
                    SELECT 1 FROM purchase_invoices fin
                     WHERE fin.supplier_id = p.supplier_id AND fin.advance_purchase_invoice_id = p.id
-                      AND " . self::purchaseBookedOnAccountSql('fin.id') . '
+                      AND " . self::purchaseBookedOnAccountSql('fin.id') . "
+               )
+               -- Totéž pro zálohu faktury s víc zálohami (PurchaseAdvanceLinks).
+               AND NOT EXISTS (
+                   SELECT 1 FROM purchase_advance_deductions lnk
+                    WHERE lnk.supplier_id = p.supplier_id AND lnk.advance_invoice_id = p.id
+                      AND lnk.source = '" . PurchaseAdvanceLinks::SOURCE . "'
+                      AND " . self::purchaseBookedOnAccountSql('lnk.final_invoice_id') . '
                )';
             $links = "SELECT id AS child_id, supplier_id, parent_purchase_invoice_id AS advance_id
                         FROM purchase_invoices
@@ -1432,6 +1809,9 @@ final class SaldoRepository
             // obecné parent_invoice_id IS NOT NULL, které chytí DDKP i finál.
             // Podmínka advance_purchase_invoice_id IS NULL v druhé větvi brání dvojímu
             // započtení, kdyby jeden doklad nesl obě vazby.
+            // Dobropis k záloze nebo k samostatnému DDKP (vrácení zálohy s opravným dokladem) čerpá
+            // zálohu stejně jako DDKP: kredit zálohového účtu. Vydaná větev ho bere obecnou
+            // vazbou parent_invoice_id, přijatá ho dřív vynechávala a záloha zůstala otevřená.
             // Samostatný DDKP je sám sobě zálohou i jejím čerpáním: na 314 mu sedí debet
             // z úhrady a kredit vlastní daně, zbytek (základ) čeká na konečnou fakturu. Bez
             // třetí větve by svítil jako otevřený o celou zaplacenou částku včetně daně.
@@ -1441,7 +1821,7 @@ final class SaldoRepository
                       UNION ALL
                       SELECT id, supplier_id, parent_purchase_invoice_id
                         FROM purchase_invoices
-                       WHERE document_kind = 'tax_document'
+                       WHERE document_kind IN ('tax_document', 'credit_note')
                          AND parent_purchase_invoice_id IS NOT NULL
                          AND advance_purchase_invoice_id IS NULL
                       UNION ALL
@@ -1451,6 +1831,23 @@ final class SaldoRepository
                          AND parent_purchase_invoice_id IS NULL
                          AND advance_purchase_invoice_id IS NULL";
         }
+        // Daňový doklad k platbě s čistým DEBETEM na zálohovém účtu zálohu nečerpá, ale
+        // přeúčtovává na něj: ABRA Flexi účtuje úhradu zálohy 321 MD / 221 D a ZDD pak
+        // 314 MD základ + 343 MD daň / 321 D. Na 314 tak záloha dopadne jen tímhle debetem
+        // a bez něj by v saldokontu chyběla, přestože ji hlavní kniha nese až do čerpání
+        // konečnou fakturou. Debet se proto přičte k pohybu zálohy, ne odečte od čerpání
+        // (záporné čerpání by poměr srazilo na nulu a položka by se vůbec nevybrala).
+        // Na saldokontním účtu (`$onPayable`) ZDD dál jen čerpá: debet ZDD na 321 by byl
+        // úhradou, kterou vede banka.
+        $childSettled = $onPayable ? 'amount' : "CASE WHEN document_kind = 'tax_document' AND amount < 0 THEN 0 ELSE amount END";
+        $childFunded = $onPayable ? '0' : "CASE WHEN document_kind = 'tax_document' AND amount < 0 THEN -amount ELSE 0 END";
+        $movement = 'COALESCE(paid.paid_czk, 0) + COALESCE(s.funded_czk, 0)';
+        // Rozpad ručního zápisu na zálohu (vrácení zálohy zaúčtované ručně, přeúčtování 321/314
+        // mimo doklady): kredit zálohového účtu přiřazený záloze ji čerpá. Jen na zálohovém účtu.
+        $allocatedBranch = $onPayable ? '' : "
+                UNION ALL
+                SELECT ja.doc_id, ja.settled
+                  FROM (" . self::advanceAllocationsSql('purchase_invoice', $supplierId, $accountId, '(SELECT px.as_of FROM params px)') . ') ja';
 
         $sql =
             "WITH params AS (
@@ -1503,10 +1900,21 @@ final class SaldoRepository
                                 AND l.side = 'debit'
                                 AND (ca.id = x.account_id OR ca.parent_id = x.account_id)
                          )
+                      UNION ALL
+                      SELECT l.doc_id, l.opening_amount
+                        FROM params x
+                        JOIN journal_entries e ON e.supplier_id = x.supplier_id AND e.source_type = 'opening'
+                             AND e.posted_at IS NOT NULL AND e.reversed_by IS NULL AND e.entry_date <= x.as_of
+                        JOIN journal_entry_document_links l ON l.supplier_id = e.supplier_id AND l.entry_id = e.id
+                             AND l.doc_type = 'purchase_invoice' AND l.opening_amount > 0
+                        JOIN chart_of_accounts ca ON ca.id = l.opening_account_id AND ca.supplier_id = l.supplier_id
+                        JOIN purchase_invoices opa ON opa.id = l.doc_id AND opa.supplier_id = l.supplier_id
+                             AND opa.document_kind = 'advance' AND opa.status NOT IN ('draft', 'cancelled')
+                       WHERE ca.id = x.account_id OR ca.parent_id = x.account_id
                   ) movements
                  GROUP BY advance_id
-            ), settled AS (
-                SELECT link.advance_id, SUM({$settledAmount}) AS settled_czk
+            ), settled_child AS (
+                SELECT link.advance_id, link.child_id, chd.document_kind, SUM({$settledAmount}) AS amount
                   FROM (
                       {$links}
                   ) link
@@ -1522,7 +1930,11 @@ final class SaldoRepository
                    AND (e.reversed_by IS NULL OR rev.entry_date > x.as_of)
                    {$settledSide}
                    AND (ca.id = x.account_id OR ca.parent_id = x.account_id)
-                 GROUP BY link.advance_id
+                 GROUP BY link.advance_id, link.child_id, chd.document_kind
+            ), settled AS (
+                SELECT advance_id, SUM({$childSettled}) AS settled_czk, SUM({$childFunded}) AS funded_czk
+                  FROM settled_child
+                 GROUP BY advance_id
             ), deducted AS (
                 -- Čerpání po dvojicích záloha × konečná faktura (purchase_advance_deductions):
                 -- faktura, která odečítá víc záloh, nebo záloha čerpaná víc fakturami.
@@ -1551,6 +1963,25 @@ final class SaldoRepository
                                   AND (re.reversed_by IS NULL OR rrev.entry_date > x.as_of)
                                   AND rl.side = 'credit' AND (rca.id = x.account_id OR rca.parent_id = x.account_id))
                  GROUP BY pm.purchase_invoice_id
+                UNION ALL
+                -- Vratka zálohy pokladnou: příjmový doklad navázaný na zálohu účtuje 211 MD / 314 D
+                -- ({@see \MyInvoice\Service\Accounting\Cash\CashDocumentService}). Bez téhle větve
+                -- hlavní kniha zálohu vynulovala, saldokonto ji drželo otevřenou celou.
+                SELECT cd.purchase_invoice_id, SUM(cd.total_amount)
+                  FROM cash_documents cd
+                  CROSS JOIN params x
+                  JOIN purchase_invoices cpi ON cpi.id = cd.purchase_invoice_id AND cpi.supplier_id = cd.supplier_id
+                 WHERE cd.supplier_id = x.supplier_id AND cd.purchase_invoice_id IS NOT NULL
+                   AND cd.doc_type = 'in' AND cd.issue_date <= x.as_of
+                   AND EXISTS (SELECT 1 FROM journal_entries re
+                                 JOIN journal_entry_lines rl ON rl.entry_id = re.id AND rl.supplier_id = re.supplier_id
+                                 JOIN chart_of_accounts rca ON rca.id = rl.account_id
+                                 LEFT JOIN journal_entries rrev ON rrev.id = re.reversed_by
+                                WHERE re.supplier_id = cd.supplier_id AND re.source_type = 'cash' AND re.source_id = cd.id
+                                  AND re.posted_at IS NOT NULL AND re.entry_date <= x.as_of
+                                  AND (re.reversed_by IS NULL OR rrev.entry_date > x.as_of)
+                                  AND rl.side = 'credit' AND (rca.id = x.account_id OR rca.parent_id = x.account_id))
+                 GROUP BY cd.purchase_invoice_id{$allocatedBranch}
             ), deducted_sum AS (
                 SELECT advance_id, SUM(amount) AS amount FROM deducted GROUP BY advance_id
             )
@@ -1559,20 +1990,23 @@ final class SaldoRepository
                    p.issue_date, p.due_date, p.status,
                    cl.id AS partner_id, cl.company_name AS partner_name,
                    cur.code AS currency_code,
-                   paid.paid_czk, COALESCE(s.settled_czk, 0) + COALESCE(dd.amount, 0) AS settled_czk,
+                   {$movement} AS paid_czk, COALESCE(s.settled_czk, 0) + COALESCE(dd.amount, 0) AS settled_czk,
                    (SELECT td.id FROM purchase_invoices td
                      WHERE td.supplier_id = p.supplier_id AND td.parent_purchase_invoice_id = p.id
                        AND td.document_kind = 'tax_document' AND td.status NOT IN ('draft', 'cancelled')
                      ORDER BY td.id LIMIT 1) AS tax_document_id
-              FROM paid
-              JOIN purchase_invoices p ON p.id = paid.advance_id
+              FROM (SELECT advance_id FROM paid
+                    UNION
+                    SELECT advance_id FROM settled WHERE funded_czk > 0) src
+              JOIN purchase_invoices p ON p.id = src.advance_id
               JOIN params x ON x.supplier_id = p.supplier_id
               JOIN clients cl ON cl.id = p.vendor_id
               JOIN currencies cur ON cur.id = p.currency_id
+              LEFT JOIN paid ON paid.advance_id = p.id
               LEFT JOIN settled s ON s.advance_id = p.id
               LEFT JOIN deducted_sum dd ON dd.advance_id = p.id
              WHERE {$kindFilter}
-               AND " . self::advanceOpenFilterSql('paid.paid_czk', 'COALESCE(s.settled_czk, 0) + COALESCE(dd.amount, 0)')
+               AND " . self::advanceOpenFilterSql($movement, 'COALESCE(s.settled_czk, 0) + COALESCE(dd.amount, 0)')
                . self::partnerSql($partnerId)
                . self::dueBeforeSql('p', $dueBefore)
                . self::orderSql('p', $orderByDue);
@@ -1655,20 +2089,29 @@ final class SaldoRepository
         $advanceCte = $this->advanceOnAccountCte('credit', $supplierId, $accountId, $currentRead);
 
         $paidExpr    = 'COALESCE(paid.paid_sum, 0)';
-        $advanceExpr = 'ROUND(COALESCE(adv.advance_sum, 0), 2)';
+        // Předplacení zálohami uhrazenými přímo na účet, po konečných fakturách ({@see advanceDrawLinesCte}).
+        $advanceExpr = 'ROUND(COALESCE(advl.lines_sum, 0), 2)';
         $toPayExpr   = 'COALESCE(d.amount_to_pay, 0)';
         $bookedExpr  = 'ROUND(SUM(b.booked_part), 2)';
-        $foreignExpr = 'ROUND(SUM(b.foreign_part), 2)';
+        $foreignExpr = "CASE WHEN SUM(b.foreign_trace) = 0 AND d.import_amount_to_pay_czk IS NOT NULL
+                             THEN CASE WHEN {$bookedExpr} = d.import_total_with_vat_czk THEN d.total_with_vat
+                                       WHEN {$bookedExpr} = -ABS(d.import_total_with_vat_czk) THEN -ABS(d.total_with_vat)
+                                       ELSE COALESCE(ROUND({$bookedExpr} * ABS(d.amount_to_pay) / NULLIF(ABS(d.import_amount_to_pay_czk), 0), 2), 0) END
+                             ELSE ROUND(SUM(b.foreign_part), 2) END";
         // Proplacený dobropis se v `invoice_payments` neobjeví (PAYABLE_TYPES ho tam
         // nepustí) — zkratka „vrácené peníze ⇒ poměr 1" je proto jediný způsob, jak
         // ho uzavřít. Zrcadlí zkratku `d.status='paid'` z fetchOpenPurchases().
         // SSOT predikátu: {@see CreditNoteRefundExpr}.
         $refundedExpr = CreditNoteRefundExpr::refundedAsOfSql('d');
         $manualExpr = 'ROUND(COALESCE(man.settled, 0), 2)';
-        $ratio = self::withManualSettlementSql("CASE WHEN {$refundedExpr} THEN 1 ELSE " . self::paidRatioSql(
+        $paymentRatio = "CASE WHEN {$refundedExpr} THEN 1 ELSE " . self::paidRatioSql(
             "{$paidExpr} + {$advanceExpr}",
             "{$toPayExpr} + {$advanceExpr}",
-        ) . ' END', $manualExpr, $bookedExpr);
+        ) . ' END';
+        $ratio = self::withManualSettlementSql($paymentRatio, $manualExpr, $bookedExpr);
+        $fxCte = LinkedManualSettlementSql::revaluationsSql('invoice', 'credit',
+            LinkedManualSettlementSql::accountIdPredicate($accountId), (string) $supplierId);
+        $fxRemaining = self::revaluationRemainingSql($toPayExpr, $paymentRatio, 1);
         $manualCte = LinkedManualSettlementSql::settledSql(
             'invoice',
             'credit',
@@ -1680,6 +2123,8 @@ final class SaldoRepository
         $sql =
             "WITH bank_settle AS (
                 " . self::bankSettleCte($supplierId, $currentRead) . "
+            ), fx AS (
+                {$fxCte}
             ), man AS (
                 {$manualCte}
             ), paid AS (
@@ -1692,7 +2137,8 @@ final class SaldoRepository
                  GROUP BY ip.invoice_id{$lock}
             ), advances AS (
                 {$advanceCte}
-            )
+            ), " . self::advanceDrawLinesCte($supplierId, $currentRead) . "
+            
             SELECT d.id AS doc_id,
                    COALESCE(NULLIF(d.varsymbol, ''), CONCAT('#', d.id)) AS doc_no,
                    d.issue_date, d.due_date, d.status, d.invoice_type, d.paid_at, d.parent_invoice_id,
@@ -1702,6 +2148,8 @@ final class SaldoRepository
                    {$paidExpr} AS paid_as_of,
                    {$advanceExpr} AS advance_on_account,
                    {$manualExpr} AS manual_settled,
+                   {$fxRemaining} AS fx_remaining,
+                   COALESCE((SELECT SUM(fx.delta) FROM fx WHERE fx.doc_id = d.id), 0) AS fx_booked,
                    {$bookedExpr} AS booked_signed,
                    {$foreignExpr} AS foreign_signed
               FROM (" . self::bookedByDocSql('invoice', $supplierId, $accountId, $currentRead, $invoiceIds) . ") b
@@ -1709,15 +2157,15 @@ final class SaldoRepository
               JOIN clients cl      ON cl.id = d.client_id
               JOIN currencies cur  ON cur.id = d.currency_id
               LEFT JOIN paid       ON paid.invoice_id = d.id
-              LEFT JOIN advances adv ON adv.advance_id = d.parent_invoice_id
+              LEFT JOIN advance_lines advl ON advl.final_id = d.id
               LEFT JOIN man        ON man.doc_id = d.id
              WHERE d.status <> 'draft'
                AND (d.status <> 'cancelled' OR d.cancelled_at IS NULL OR DATE(d.cancelled_at) > ?)
                " . self::partnerSql($partnerId) . self::dueBeforeSql('d', $dueBefore) . $invoiceFilter . "
              GROUP BY d.id, doc_no, d.issue_date, d.due_date, d.status, d.invoice_type, d.paid_at, d.parent_invoice_id,
-                      cl.id, cl.company_name, cur.code, d.amount_to_pay,
-                      paid.paid_sum, adv.advance_sum, man.settled
-            HAVING " . ($componentsOnly ? '1=1' : self::openFilterSql($bookedExpr, $ratio)) . "
+                      cl.id, cl.company_name, cur.code, d.amount_to_pay, d.total_with_vat, d.import_amount_to_pay_czk, d.import_total_with_vat_czk,
+                      paid.paid_sum, advl.lines_sum, man.settled
+            HAVING " . ($componentsOnly ? '1=1' : self::openFilterSql($bookedExpr, $ratio, 'fx_remaining')) . "
              " . ($stream ? ' ORDER BY cl.id, d.due_date, d.id' : self::orderSql('d', $orderByDue));
 
         $fetch = $stream ? 'iterateDefinitiveOpenRows' : 'fetchDefinitiveOpenRows';
@@ -1743,6 +2191,8 @@ final class SaldoRepository
                     'currency_code'  => (string) $r['currency_code'],
                     'booked_signed'  => round((float) $r['booked_signed'], 2),
                     'foreign_signed' => round((float) $r['foreign_signed'], 2),
+                    'fx_remaining'   => (float) $r['fx_remaining'],
+                    'fx_booked'      => (float) $r['fx_booked'],
                     // Doklad s vlastním předpisem na účtu: jen ten jde vyrovnat rozpadem zápisu.
                     'settleable'     => true,
                     // Stejnoměnný poměr k asOf; invoice_payments pokrývá bankovní,
@@ -1794,7 +2244,8 @@ final class SaldoRepository
         $sums = "SUM(CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END) AS booked_part,
                  SUM(CASE WHEN l.currency_code IS NOT NULL AND l.currency_code <> 'CZK'
                           THEN (CASE WHEN l.side = 'debit' THEN l.signed_amount_foreign ELSE -l.signed_amount_foreign END)
-                          ELSE 0 END) AS foreign_part";
+                          ELSE 0 END) AS foreign_part,
+                 COUNT(CASE WHEN l.currency_code <> 'CZK' AND l.amount_foreign IS NOT NULL THEN 1 END) AS foreign_trace";
         $lines = "JOIN journal_entry_lines l ON l.entry_id = e.id AND l.supplier_id = e.supplier_id
                   JOIN chart_of_accounts ca ON ca.id = l.account_id
                   LEFT JOIN journal_entries rev ON rev.id = e.reversed_by";
@@ -1842,6 +2293,91 @@ final class SaldoRepository
     }
 
     /**
+     * Předplacení dokladů zálohami uhrazenými přímo na saldokontní účet: `final_id`,
+     * `lines_sum` (v měně dokladu). Doklad navázaný na zálohu (vazbou dokladu nebo
+     * odpočtovým řádkem faktury s víc zálohami, {@see AdvanceDrawSql}) má předplaceno to,
+     * co ze zálohy sám odečítá: odpočtové řádky zálohy s DPH a k nim odečet úhrady bez DDKP
+     * v hlavičce (`advance_paid_amount`), nejvýš úhradu zálohy zaúčtovanou na účtu. Postupné
+     * čerpání jedné zálohy víc fakturami tak každé faktuře připíše jen její díl. Doklad bez
+     * odpočtových řádků zálohy (ručně navázaný, převzatý, vyúčtování jen odečtem v hlavičce,
+     * daňový doklad k platbě) má předplacenou celou úhradu zálohy jako dřív. Odkazuje na CTE
+     * `advances` ({@see advanceOnAccountCte}), vrací tři CTE (bez úvodního `WITH`).
+     */
+    private static function advanceDrawLinesCte(int $supplierId, bool $currentRead = false): string
+    {
+        // Aktuální čtení (uzávěrka pod zámkem) musí vidět i vazbu, kterou mezitím zapsal jiný
+        // požadavek, stejně jako `advances`: každá větev je proto samostatný zamykací SELECT.
+        $lock = $currentRead ? ' FOR UPDATE' : '';
+        // Index zálohy na řádku faktury je společný všem firmám, zamykací čtení proto jde od záloh firmy.
+        $stampedItems = $currentRead
+            ? 'advances a1 STRAIGHT_JOIN invoice_items ii FORCE INDEX (ix_ii_advance_invoice) ON ii.advance_invoice_id = a1.advance_id'
+            : 'invoice_items ii';
+        $parentLines = "SELECT -SUM(pii.total_with_vat) FROM invoice_items pii
+                          WHERE pii.invoice_id = f.id AND COALESCE(pii.advance_invoice_id, f.parent_invoice_id) = f.parent_invoice_id
+                            AND " . AdvanceDrawSql::deductionLine('pii');
+        return "advance_parent AS (
+                SELECT f.id AS final_id, f.parent_invoice_id AS advance_id, f.invoice_type AS final_type,
+                       CASE WHEN COALESCE(({$parentLines}), 0) > 0.005
+                            THEN f.advance_paid_amount + ({$parentLines}) ELSE 0 END AS explicit
+                  FROM advances a0
+                  JOIN invoices f ON f.supplier_id = {$supplierId} AND f.parent_invoice_id = a0.advance_id{$lock}
+            ), advance_stamped AS (
+                SELECT ii.invoice_id AS final_id, ii.advance_invoice_id AS advance_id, 'invoice' AS final_type,
+                       -SUM(ii.total_with_vat) AS explicit
+                  FROM {$stampedItems}
+                  JOIN invoices f ON f.id = ii.invoice_id
+                 WHERE ii.advance_invoice_id IS NOT NULL AND f.supplier_id = {$supplierId}
+                   AND f.invoice_type = 'invoice' AND ii.advance_invoice_id <> COALESCE(f.parent_invoice_id, 0)
+                   AND " . AdvanceDrawSql::deductionLine('ii') . "
+                 GROUP BY ii.invoice_id, ii.advance_invoice_id{$lock}
+            ), advance_lines AS (
+                SELECT dl.final_id,
+                       SUM(CASE WHEN dl.final_type = 'invoice' AND dl.explicit > 0.005
+                                THEN LEAST(dl.explicit, a.advance_sum) ELSE a.advance_sum END) AS lines_sum
+                  FROM (SELECT final_id, advance_id, final_type, explicit FROM advance_parent
+                        UNION ALL
+                        SELECT final_id, advance_id, final_type, explicit FROM advance_stamped) dl
+                  JOIN advances a ON a.advance_id = dl.advance_id
+                 GROUP BY dl.final_id
+            )";
+    }
+
+    /**
+     * Záloha inkasovaná přímo na pohledávku: kolik z ní ubraly konečné faktury zaúčtované
+     * na účtu k `x.as_of` (`invoice_id` zálohy, `amount` v Kč, `full_cover`). Faktura
+     * s odpočtovými řádky zálohy ubírá jejich základ (daň zálohy už z účtu odčerpal daňový
+     * doklad k platbě) a k nim odečet úhrady bez DDKP v hlavičce. Faktura bez odpočtových
+     * řádků zálohy (ručně navázaná, převzatá, vyúčtování jen odečtem v hlavičce) zálohu
+     * vypořádá celou (`full_cover`), shodně s dřívějším vyřazením zálohy. Vyžaduje CTE `collected` a `params x`.
+     */
+    private static function drawnOnReceivableCte(): string
+    {
+        $rate = "CASE WHEN fcur.code = 'CZK' OR f.exchange_rate IS NULL OR f.exchange_rate <= 0 THEN 1 ELSE f.exchange_rate END";
+        $parentCzk = AdvanceDrawSql::parentDrawCzk('f', $rate);
+        return "SELECT dr.advance_id AS invoice_id, SUM(dr.amount) AS amount, MAX(dr.amount <= 0.005) AS full_cover
+                  FROM (SELECT f.parent_invoice_id AS advance_id, {$parentCzk} AS amount
+                          FROM collected c0
+                          CROSS JOIN params x
+                          JOIN invoices f ON f.supplier_id = x.supplier_id AND f.parent_invoice_id = c0.invoice_id
+                                         AND f.invoice_type NOT IN ('proforma', 'tax_document')
+                          JOIN currencies fcur ON fcur.id = f.currency_id
+                         WHERE " . self::invoiceBookedOnAccountSql('f.id') . "
+                        UNION ALL
+                        SELECT ii.advance_invoice_id, ROUND(-SUM(COALESCE(ii.import_tax_base_czk, ii.total_without_vat * {$rate})), 2)
+                          FROM collected c0
+                          CROSS JOIN params x
+                          JOIN invoice_items ii ON ii.advance_invoice_id = c0.invoice_id
+                          JOIN invoices f ON f.id = ii.invoice_id AND f.supplier_id = x.supplier_id
+                                         AND f.invoice_type = 'invoice'
+                                         AND ii.advance_invoice_id <> COALESCE(f.parent_invoice_id, 0)
+                          JOIN currencies fcur ON fcur.id = f.currency_id
+                         WHERE " . AdvanceDrawSql::deductionLine('ii') . '
+                           AND ' . self::invoiceBookedOnAccountSql('f.id') . "
+                         GROUP BY ii.invoice_id, ii.advance_invoice_id, fcur.code, f.exchange_rate) dr
+                 GROUP BY dr.advance_id";
+    }
+
+    /**
      * Korelovaný poddotaz: kolik z dokladu `d` je předplaceno ZÁLOHOU (proformou /
      * zálohovou PF), jejíž úhrada je zaúčtovaná PŘÍMO NA TENHLE saldokontní účet —
      * tedy bez průchodu přes 324/314.
@@ -1865,8 +2401,8 @@ final class SaldoRepository
      * nějaký navazující doklad" ({@see $childExists}) není nový filtr, jen předvýběr:
      * zálohy bez následníka se stejně nemají na co napojit, takže výsledek je shodný.
      *
-     * Obsahuje ČTYŘI placeholdery, všechny asOf (entry_date a storno za každou větev);
-     * ID jsou literály.
+     * Všechny placeholdery jsou asOf (entry_date a storno za každou větev), hodnoty dodává
+     * {@see asOfParams()}; ID jsou literály.
      *
      * @param 'credit'|'debit' $side strana, na kterou úhrada zálohy dopadá na daném účtu
      *                               (311 pohledávka → credit, 321 závazek → debit)
@@ -1874,59 +2410,85 @@ final class SaldoRepository
     private function advanceOnAccountCte(string $side, int $supplierId, int $accountId, bool $currentRead = false): string
     {
         $lock = $currentRead ? ' FOR UPDATE' : '';
+        // Každý kanál úhrady je samostatný EXISTS, ne jeden s OR uvnitř.
+        // Jediný EXISTS MariaDB přepsala na semi-join a vedla ho od CELÉHO deníku firmy
+        // přes všechny zálohy do plateb (velká firma: 3,7 mil. bodových čtení, 3,5 s). Takhle
+        // je každá větev bodový dotaz přes idx_je_supplier_source na jednu platbu.
+        $posted = static fn (string $sourceTypes, string $sourceId, string $firm, string $entrySide): string =>
+            "EXISTS (SELECT 1
+                       FROM journal_entries pe
+                       JOIN journal_entry_lines pl ON pl.entry_id = pe.id AND pl.supplier_id = pe.supplier_id
+                       JOIN chart_of_accounts pca ON pca.id = pl.account_id
+                       LEFT JOIN journal_entries prev ON prev.id = pe.reversed_by
+                      WHERE pe.supplier_id = {$firm} AND pe.source_type IN ({$sourceTypes}) AND pe.source_id = {$sourceId}
+                        AND pe.posted_at IS NOT NULL AND pe.entry_date <= ?
+                        AND (pe.reversed_by IS NULL OR prev.entry_date > ?)
+                        AND pl.side = {$entrySide} AND pca.supplier_id = {$supplierId}
+                        AND (pca.id = {$accountId} OR pca.parent_id = {$accountId}){$lock})";
+
         if ($side === 'credit') {
-            $key = 'pip.invoice_id';
-            $from = "FROM invoice_payments pip
-                     JOIN invoices pf ON pf.id = pip.invoice_id AND pf.supplier_id = pip.supplier_id
-                                     AND pf.invoice_type = 'proforma'";
-            $childExists = "EXISTS (SELECT 1 FROM invoices ch
-                                     WHERE ch.supplier_id = pf.supplier_id AND ch.parent_invoice_id = pf.id{$lock})";
-            $cashLink = 'cd.invoice_payment_id = pip.id';
-        } else {
-            $key = 'pip.purchase_invoice_id';
-            $from = "FROM payment_matches pip
-                     JOIN purchase_invoices pf ON pf.id = pip.purchase_invoice_id AND pf.supplier_id = pip.supplier_id
-                                              AND pf.document_kind = 'advance'";
-            $childExists = "EXISTS (SELECT 1 FROM purchase_invoices ch
-                                     WHERE ch.supplier_id = pf.supplier_id AND ch.advance_purchase_invoice_id = pf.id{$lock})";
-            $cashLink = 'cd.purchase_invoice_id = pf.id';
+            // Navazující doklad: vazba dokladu, nebo konečná faktura čerpající zálohu
+            // odpočtovým řádkem (faktura s víc zálohami, AdvanceDrawSql).
+            $childExists = "(EXISTS (SELECT 1 FROM invoices ch
+                                     WHERE ch.supplier_id = pf.supplier_id AND ch.parent_invoice_id = pf.id{$lock})
+                             OR " . AdvanceDrawSql::advanceHasDrawLines('pf') . ')';
+
+            return
+                "SELECT pip.invoice_id AS advance_id, SUM(pip.amount) AS advance_sum
+                   FROM invoice_payments pip
+                   JOIN invoices pf ON pf.id = pip.invoice_id AND pf.supplier_id = pip.supplier_id
+                                   AND pf.invoice_type = 'proforma'
+                  WHERE pip.supplier_id = {$supplierId}
+                    AND {$childExists}
+                    AND (
+                        (pip.bank_transaction_id IS NOT NULL AND " . $posted("'bank'", 'pip.bank_transaction_id', 'pip.supplier_id', "'credit'") . ")
+                        OR EXISTS (SELECT 1 FROM cash_documents cd
+                                    WHERE cd.supplier_id = pip.supplier_id AND cd.invoice_payment_id = pip.id
+                                      AND " . $posted("'cash'", 'cd.id', 'cd.supplier_id', "'credit'") . "{$lock})
+                        OR (pip.source = 'settlement' AND EXISTS (SELECT 1 FROM invoice_settlements stl
+                                    WHERE stl.supplier_id = pip.supplier_id AND stl.doc_type = 'invoice'
+                                      AND stl.doc_id = pip.invoice_id AND stl.invoice_payment_id = pip.id
+                                      AND " . $posted("'settlement'", 'stl.id', 'stl.supplier_id', "'credit'") . "{$lock}))
+                    )
+                  GROUP BY pip.invoice_id{$lock}";
         }
 
-        // Bankovní a pokladní větev jsou dva samostatné EXISTS, ne jeden s OR uvnitř.
-        // Jediný EXISTS MariaDB přepsala na semi-join a vedla ho od CELÉHO deníku firmy
-        // přes všechny zálohy do plateb (ZENERGO: 3,7 mil. bodových čtení, 3,5 s). Takhle
-        // je každá větev bodový dotaz přes idx_je_supplier_source na jednu platbu.
-        $postedOnAccount = "JOIN journal_entry_lines pl ON pl.entry_id = pe.id AND pl.supplier_id = pe.supplier_id
-                      JOIN chart_of_accounts pca ON pca.id = pl.account_id
-                      LEFT JOIN journal_entries prev ON prev.id = pe.reversed_by
-                     WHERE pe.posted_at IS NOT NULL AND pe.entry_date <= ?
-                       AND (pe.reversed_by IS NULL OR prev.entry_date > ?)
-                       AND pl.side = '{$side}'
-                       AND (pca.id = {$accountId} OR pca.parent_id = {$accountId})";
+        // Přijatá strana nemá jednu tabulku úhrad: záloha se platí bankou (i kartou přes mezičlen,
+        // kde závazek odúčtuje až vypořádání), pokladnou nebo zápočtem proti účtu. Dohodu
+        // o zápočtu zálohová faktura uzavřít nejde ({@see OffsetRepository::openPayables()}).
+        // Částky jsou v měně zálohy a se znaménkem, vratka od dodavatele odečítá.
+        $advance = "JOIN purchase_invoices pf ON pf.id = %s AND pf.supplier_id = {$supplierId} AND pf.document_kind = 'advance'
+                    JOIN currencies pfc ON pfc.id = pf.currency_id";
+        $linked = PurchaseAdvanceLinks::linksSql((string) $supplierId);
+        $bankAmount = PurchaseSettledExpr::bankAmountSql('pip', 'pbt', 'pbs', 'pf', 'pfc');
+        $cashAmount = PurchaseSettledExpr::cashAmountSql('cd', 'pf', 'pfc');
 
         return
-            "SELECT {$key} AS advance_id, SUM(pip.amount) AS advance_sum
-               {$from}
-              WHERE pip.supplier_id = {$supplierId}
-                AND {$childExists}
-                AND (
-                    (pip.bank_transaction_id IS NOT NULL AND EXISTS (
-                        SELECT 1
-                          FROM journal_entries pe
-                          {$postedOnAccount}
-                           AND pe.supplier_id = pip.supplier_id
-                           AND pe.source_type = 'bank' AND pe.source_id = pip.bank_transaction_id{$lock}
-                    ))
-                    OR EXISTS (
-                        SELECT 1
-                          FROM cash_documents cd
-                          JOIN journal_entries pe ON pe.supplier_id = cd.supplier_id
-                                                 AND pe.source_type = 'cash' AND pe.source_id = cd.id
-                          {$postedOnAccount}
-                           AND cd.supplier_id = pip.supplier_id AND {$cashLink}{$lock}
-                    )
-                )
-              GROUP BY {$key}{$lock}";
+            "SELECT paid.advance_id, SUM(paid.amount) AS advance_sum
+               FROM (
+                    SELECT pip.purchase_invoice_id AS advance_id, {$bankAmount} AS amount
+                      FROM payment_matches pip
+                      JOIN bank_transactions pbt ON pbt.id = pip.bank_transaction_id
+                      JOIN bank_statements pbs ON pbs.id = pbt.statement_id
+                      " . sprintf($advance, 'pip.purchase_invoice_id') . "
+                     WHERE pip.supplier_id = {$supplierId}
+                       AND " . $posted("'bank', '" . CardSettlementService::SOURCE_SETTLEMENT . "'", 'pip.bank_transaction_id', 'pip.supplier_id',
+                "(CASE WHEN pbt.amount > 0 THEN 'credit' ELSE 'debit' END)") . "
+                    UNION ALL
+                    SELECT cd.purchase_invoice_id, {$cashAmount}
+                      FROM cash_documents cd
+                      " . sprintf($advance, 'cd.purchase_invoice_id') . "
+                     WHERE cd.supplier_id = {$supplierId}
+                       AND " . $posted("'cash'", 'cd.id', 'cd.supplier_id', "(CASE WHEN cd.doc_type = 'in' THEN 'credit' ELSE 'debit' END)") . "
+                    UNION ALL
+                    SELECT stl.doc_id, stl.amount
+                      FROM invoice_settlements stl
+                      " . sprintf($advance, 'stl.doc_id') . "
+                     WHERE stl.supplier_id = {$supplierId} AND stl.doc_type = 'purchase_invoice'
+                       AND " . $posted("'settlement'", 'stl.id', 'stl.supplier_id', "'debit'") . "
+               ) paid
+              WHERE paid.advance_id IN (SELECT used.advance_id FROM ({$linked}) used)
+              GROUP BY paid.advance_id{$lock}";
     }
 
     /**
@@ -1951,11 +2513,11 @@ final class SaldoRepository
         bool $orderByDue = false,
         bool $currentRead = false,
         bool $componentsOnly = false,
-        ?int $documentId = null,
+        ?array $documentIds = null,
     ): array
     {
         $lock = $currentRead ? ' FOR UPDATE' : '';
-        $documentFilter = $documentId === null ? '' : ' AND d.id = ' . $documentId;
+        $documentFilter = $documentIds === null ? '' : ' AND d.id IN (' . implode(',', array_map('intval', $documentIds ?: [0])) . ')';
         $advanceCte = $this->advanceOnAccountCte('debit', $supplierId, $accountId, $currentRead);
         $offsets = PurchaseSettledExpr::offsetSettledAsOf('d', $currentRead);
 
@@ -1995,6 +2557,9 @@ final class SaldoRepository
                      THEN 1 ELSE {$signalRatio} END";
         };
         $manualExpr = 'ROUND(COALESCE(man.settled, 0), 2)';
+        $fxCte = LinkedManualSettlementSql::revaluationsSql('purchase_invoice', 'debit',
+            LinkedManualSettlementSql::accountIdPredicate($accountId), (string) $supplierId);
+        $fxRemaining = self::revaluationRemainingSql($toPayExpr, $ratioFor($offsets), -1);
         $manualCte = LinkedManualSettlementSql::settledSql(
             'purchase_invoice',
             'debit',
@@ -2032,6 +2597,8 @@ final class SaldoRepository
                  GROUP BY cd.purchase_invoice_id{$lock}
             ), advances AS (
                 {$advanceCte}
+            ), fx AS (
+                {$fxCte}
             ), man AS (
                 {$manualCte}
             )
@@ -2048,15 +2615,21 @@ final class SaldoRepository
                    d.settled_outside_amount,
                    {$advanceExpr} AS advance_on_account,
                    {$manualExpr} AS manual_settled,
+                   {$fxRemaining} AS fx_remaining,
+                   -COALESCE((SELECT SUM(fx.delta) FROM fx WHERE fx.doc_id = d.id), 0) AS fx_booked,
                    {$bookedExpr} AS booked_signed,
                    {$foreignExpr} AS foreign_signed
-              FROM (" . self::bookedByDocSql('purchase_invoice', $supplierId, $accountId, $currentRead, $documentId === null ? null : [$documentId]) . ") b
+              FROM (" . self::bookedByDocSql('purchase_invoice', $supplierId, $accountId, $currentRead, $documentIds === null ? null : ($documentIds ?: [0])) . ") b
               JOIN purchase_invoices d ON d.id = b.doc_id AND d.supplier_id = {$supplierId}
               JOIN clients cl          ON cl.id = d.vendor_id
               JOIN currencies cur      ON cur.id = d.currency_id
               LEFT JOIN matches m      ON m.doc_id = d.id
               LEFT JOIN cash ch        ON ch.doc_id = d.id
-              LEFT JOIN advances adv   ON adv.advance_id = d.advance_purchase_invoice_id
+              -- Zálohy faktury: hlavička i víc záloh (PurchaseAdvanceLinks), součet po faktuře.
+              LEFT JOIN (SELECT lnk.final_id, SUM(a.advance_sum) AS advance_sum
+                           FROM (" . PurchaseAdvanceLinks::linksSql((string) $supplierId) . ") lnk
+                           JOIN advances a ON a.advance_id = lnk.advance_id
+                          GROUP BY lnk.final_id) adv ON adv.final_id = d.id
               LEFT JOIN man            ON man.doc_id = d.id
              WHERE d.status <> 'draft'
                AND (d.status <> 'cancelled' OR d.cancelled_at IS NULL OR DATE(d.cancelled_at) > ?)
@@ -2068,7 +2641,7 @@ final class SaldoRepository
                 $ratioFor(PurchaseSettledExpr::offsetSettledAsOf('d', $currentRead)),
                 $manualExpr,
                 "-({$bookedExpr})",
-            ))) . "
+            ), 'fx_remaining')) . "
              " . self::orderSql('d', $orderByDue);
 
         return iterator_to_array($this->iterateDefinitiveOpenRows(
@@ -2111,6 +2684,8 @@ final class SaldoRepository
                     'currency_code'  => (string) $r['currency_code'],
                     'booked_signed'  => round((float) $r['booked_signed'], 2),
                     'foreign_signed' => round((float) $r['foreign_signed'], 2),
+                    'fx_remaining'   => (float) $r['fx_remaining'],
+                    'fx_booked'      => (float) $r['fx_booked'],
                     'settleable'     => true,
                     // status='paid' je autoritativní až od paid_at (a jen bez nedoplatku); jinak
                     // se poměr skládá z kanálů, kterými se přijatá faktura umí vyrovnat: banka

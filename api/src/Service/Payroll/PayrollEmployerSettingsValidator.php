@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll;
 
 use MyInvoice\Repository\ChartOfAccountsRepository;
+use MyInvoice\Service\Accounting\AccountingFrameworkService;
 use MyInvoice\Service\Codebook\HealthInsurers;
 use MyInvoice\Service\Payroll\Calculation\PayrollWageRounding;
 use MyInvoice\Service\Payroll\Posting\PayrollPostingAccountPolicy;
@@ -19,6 +20,9 @@ final class PayrollEmployerSettingsValidator
      * položek právě tři číslice. Délkový limit 16 sám o sobě propouštěl cokoliv
      * až do zákonného podání i do platebních příkazů.
      */
+    /** Zaúčtování mzdového předpisu: souhrnně za firmu a středisko, nebo po zaměstnancích. */
+    public const POSTING_GRANULARITIES = ['summary', 'employee'];
+
     private const SOCIAL_SECURITY_OFFICE_CODE_PATTERN = '/^[0-9]{3}$/';
 
     /**
@@ -56,7 +60,10 @@ final class PayrollEmployerSettingsValidator
         'employer_insurance_debit' => 'employer_insurance_cost',
     ];
 
-    public function __construct(private readonly ChartOfAccountsRepository $accounts) {}
+    public function __construct(
+        private readonly ChartOfAccountsRepository $accounts,
+        private readonly ?AccountingFrameworkService $frameworks = null,
+    ) {}
 
     /**
      * Kód OSSZ po ořezání mezer; totéž pravidlo platí pro převzetí z Nastavení
@@ -80,7 +87,8 @@ final class PayrollEmployerSettingsValidator
      *   payroll_contact_email:?string,
      *   payroll_contact_phone:?string,
      *   wage_rounding:?string,
-     *   accounts:array<string,string>,
+     *   posting_granularity:?string,
+     *   accounts:?array<string,string>,
      *   offices:list<array{
      *     code:string,
      *     name:string,
@@ -91,7 +99,7 @@ final class PayrollEmployerSettingsValidator
      *   }>
      * }
      */
-    public function validate(int $supplierId, array $input): array
+    public function validate(int $supplierId, array $input, bool $postingRequired = true): array
     {
         $normalized = [];
         foreach (self::OPTIONAL_FIELDS as $field => $maxLength) {
@@ -130,6 +138,22 @@ final class PayrollEmployerSettingsValidator
         }
         $normalized['wage_rounding'] = $rounding === null ? null : (string) $rounding;
 
+        if (array_key_exists('meal_minimum_work_minutes', $input)) {
+            $minimum = $input['meal_minimum_work_minutes'];
+            if ($minimum !== null && (!is_int($minimum) || $minimum < 180 || $minimum > 1440)) {
+                throw new \InvalidArgumentException('Firemní minimum pro stravování musí být 180 až 1440 celých minut.');
+            }
+            $normalized['meal_minimum_work_minutes'] = $minimum;
+        }
+
+        // Zaúčtování předpisu souhrnně, nebo po zaměstnancích; chybějící volba
+        // nemění uloženou stejně jako u zaokrouhlení.
+        $granularity = $postingRequired ? ($input['posting_granularity'] ?? null) : null;
+        if ($granularity !== null && !in_array($granularity, self::POSTING_GRANULARITIES, true)) {
+            throw new \InvalidArgumentException('Zaúčtování mezd musí být summary nebo employee.');
+        }
+        $normalized['posting_granularity'] = $granularity;
+
         $offices = $this->offices($input['offices'] ?? null);
         $defaultOfficeCode = strtoupper(trim((string) ($input['default_office_code'] ?? '')));
         $activeByCode = array_column($offices, 'is_active', 'code');
@@ -139,7 +163,7 @@ final class PayrollEmployerSettingsValidator
 
         $normalized['default_office_code'] = $defaultOfficeCode;
         $normalized['offices'] = $offices;
-        $normalized['accounts'] = $this->accountCodes($supplierId, $input['accounts'] ?? null);
+        $normalized['accounts'] = $postingRequired ? $this->accountCodes($supplierId, $input['accounts'] ?? null) : null;
 
         return $normalized;
     }
@@ -266,8 +290,18 @@ final class PayrollEmployerSettingsValidator
             throw new \InvalidArgumentException('Chybí nastavení účetních kontací.');
         }
         $available = $this->accounts->codeToIdMap($supplierId);
+        $framework = $this->frameworks?->forDate($supplierId, date('Y-m-d')) ?? AccountingFrameworkService::CZ_500;
+        $defaults = PayrollAccountingDefaults::codes($framework);
         $result = [];
         foreach (PayrollAccountingDefaults::ACCOUNTS as $key => $definition) {
+            $insuranceDetail = PayrollAccountingDefaults::isInsuranceDetail($key);
+            if ($insuranceDetail && !array_key_exists($key, $value)) {
+                continue;
+            }
+            if ($insuranceDetail && isset($value[$key]) && !is_string($value[$key])) {
+                throw new \InvalidArgumentException("Účet {$key} nemá platný kód.");
+            }
+            $default = $defaults[$key] ?? $definition['code'];
             $code = trim((string) ($value[$key] ?? ''));
             // Předkontace, které do sady přibyly později, starší klient
             // neposílá. Doplní se výchozím účtem ze směrné osnovy — jinak by
@@ -277,16 +311,25 @@ final class PayrollEmployerSettingsValidator
             // PayrollAccountingDefaults::NULLABLE_ACCOUNTS). Výchozí účet se
             // doplní jen klientovi, který klíč vůbec neposlal — a jen když ho
             // firma v osnově má.
+            // Předkontaci, která by stávající firmě změnila zápis (odměna
+            // jednatele bez podílu), nezapne klient, který ji neposlal.
+            if ($code === ''
+                && PayrollAccountingDefaults::isExplicitOnly($key)
+                && !array_key_exists($key, $value)
+            ) {
+                $result[$key] = '';
+                continue;
+            }
             if ($code === ''
                 && PayrollAccountingDefaults::isNullable($key)
                 && (array_key_exists($key, $value)
-                    || ($available[$definition['code']]['is_active'] ?? false) !== true)
+                    || ($available[$default]['is_active'] ?? false) !== true)
             ) {
                 $result[$key] = '';
                 continue;
             }
             if ($code === '' && PayrollAccountingDefaults::isOptional($key)) {
-                $code = $definition['code'];
+                $code = $default;
                 // Výchozí účet už nemusí být SYNTETIKA: od Ú-08 (336.100/336.200)
                 // a Ú-13 (342.100/342.200) je analytický. Firma, která analytiku
                 // v osnově nemá, by na doplněné hodnotě spadla na
@@ -315,6 +358,11 @@ final class PayrollEmployerSettingsValidator
             if ($account['account_type'] !== $definition['type']) {
                 throw new \InvalidArgumentException(
                     "Účet {$code} nemá očekávaný typ {$definition['type']}."
+                );
+            }
+            if ($insuranceDetail && !str_starts_with($code, $definition['code'])) {
+                throw new \InvalidArgumentException(
+                    "Účet {$code} musí být účet {$definition['code']} nebo jeho analytika."
                 );
             }
             try {

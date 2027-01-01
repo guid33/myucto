@@ -96,7 +96,7 @@ describe('property registry UI', () => {
   })
 
   it('adds only attribute codes accepted by the registry backend', async () => {
-    const state: UnitState = { unit_no: '12', kind: 'apartment', active: true, attributes: { share: { num: '1', den: '1' } }, ownerships: [], roles: [], identifiers: [], services: [] }
+    const state = reactive<UnitState>({ unit_no: '12', kind: 'apartment', active: true, attributes: { share: { num: '1', den: '1' } }, ownerships: [], roles: [], identifiers: [], services: [] })
     const wrapper = mount(PropertyStateEditor, { props: { modelValue: state, kind: 'unit', supplierId: 1, services: [], partyLabels: {} }, global: { plugins: plugins() } })
     const code = wrapper.get(`input[aria-label="${cs.propertyRegistry.attributeCode}"]`)
     const add = wrapper.findAll('button').find(button => button.text() === cs.propertyRegistry.addAttribute)!
@@ -110,7 +110,7 @@ describe('property registry UI', () => {
   })
 
   it('edits marital community as one interest and two members without duplicating or halving its share', async () => {
-    const state: UnitState = { unit_no: '12', kind: 'apartment', active: true, attributes: { share: { num: '90', den: '1000' } }, ownerships: [], roles: [], identifiers: [], services: [] }
+    const state = reactive<UnitState>({ unit_no: '12', kind: 'apartment', active: true, attributes: { share: { num: '90', den: '1000' } }, ownerships: [], roles: [], identifiers: [], services: [] })
     const wrapper = mount(PropertyStateEditor, { props: { modelValue: state, kind: 'unit', supplierId: 1, services: [], partyLabels: {} }, global: { plugins: plugins(), stubs: { PropertyPartyPicker: partyStub } } })
     await wrapper.findAll('button').find(b => b.text() === cs.propertyRegistry.addOwner)!.trigger('click')
     const select = wrapper.findAll('select').find(s => s.find('option[value="marital_community"]').exists())!
@@ -121,6 +121,19 @@ describe('property registry UI', () => {
     expect(state.ownerships[0]?.members).toEqual([11, 12])
     expect(state.ownerships[0]?.share).toEqual({ num: '1', den: '1' })
     expect(state.roles).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('edits foreign-law spouses (MCP) as one interest with two members', async () => {
+    const state = reactive<UnitState>({ unit_no: '14', kind: 'apartment', active: true, attributes: { share: { num: '778', den: '8987' } }, ownerships: [], roles: [], identifiers: [], services: [] })
+    const wrapper = mount(PropertyStateEditor, { props: { modelValue: state, kind: 'unit', supplierId: 1, services: [], partyLabels: {} }, global: { plugins: plugins(), stubs: { PropertyPartyPicker: partyStub } } })
+    await wrapper.findAll('button').find(b => b.text() === cs.propertyRegistry.addOwner)!.trigger('click')
+    const select = wrapper.findAll('select').find(s => s.find('option[value="marital_foreign"]').exists())!
+    expect(select.find('option[value="marital_foreign"]').text()).toBe(cs.propertyRegistry.ownershipKinds.marital_foreign)
+    await select.setValue('marital_foreign')
+    await wrapper.findAll('[data-party]')[0]!.setValue('21')
+    await wrapper.findAll('[data-party]')[1]!.setValue('22')
+    expect(state.ownerships[0]).toMatchObject({ kind: 'marital_foreign', members: [21, 22], share: { num: '1', den: '1' } })
     wrapper.unmount()
   })
 

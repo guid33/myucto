@@ -31,6 +31,7 @@ final class CommercialFeatureAccess
     /** @var list<string> */
     private const RESTRICTED_API_PATTERNS = [
         '#^/api/(stock|eshop|catalog)(/|$)#',
+        '#^/api/sales-quotes(/|$)#',
         // Mzdy jsou komerční modul celé, včetně capabilities a nastavení —
         // frontend si podle 403 schová sekci stejně jako u skladu.
         '#^/api/payroll(/|$)#',
@@ -53,7 +54,7 @@ final class CommercialFeatureAccess
         '#^/api/tax(/|$)#',
         '#^/api/invoices/[0-9]+/stock-documents(/|$)#',
         '#^/api/invoices/[0-9]+/book$#',
-        '#^/api/purchase-invoices/[0-9]+/stock-receipts?(/|$)#',
+        '#^/api/purchase-invoices/[0-9]+/(?:stock-receipts?|stock-(?:return-)?matches)(/|$)#',
         '#^/api/purchase-invoices/[0-9]+/ai-suggest$#',
         '#^/api/bank-transactions/[0-9]+/(post|unpost|ai-suggest)$#',
         // ⚠️ Pokladní doklad se VEDE zdarma, ale ZAÚČTOVAT ho je účetnictví.
@@ -71,6 +72,9 @@ final class CommercialFeatureAccess
         '#^/api/bank-ai-suggestion-availability$#',
         '#^/api/accounting(?:$|/(?!cash-(?:documents|registers)(?:/|$)|bank-accounts(?:/|$)))#',
         '#^/api/(automation|portfolio)(/|$)#',
+        // Agenda SVJ (registr, předpisy, vyúčtování, fondy, platby) je placený modul
+        // a sama skládá účetní zápisy.
+        '#^/api/property(/|$)#',
         '#^/api/ai/suggestions(/|$)#',
         '#^/api/purchase-ai-suggestion-availability$#',
         '#^/api/settings/accounting-activation(/|$)#',
@@ -108,12 +112,19 @@ final class CommercialFeatureAccess
 
     public static function restrictsApiPath(string $path): bool
     {
+        if (self::restrictsCloudInboxPath($path)) return true;
+
         foreach (self::RESTRICTED_API_PATTERNS as $pattern) {
             if (preg_match($pattern, $path) === 1) {
                 return true;
             }
         }
         return false;
+    }
+
+    public static function restrictsCloudInboxPath(string $path): bool
+    {
+        return preg_match('#^/api/(?:(?:portal/)?purchase-invoice-submissions/cloud-settings|public/purchase-cloud)(?:/|$)#', $path) === 1;
     }
 
     public static function restrictsPayrollPath(string $path): bool

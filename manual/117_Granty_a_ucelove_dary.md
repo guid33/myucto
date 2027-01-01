@@ -2,11 +2,13 @@
 
 V podvojném účetnictví podle vyhlášky 504 otevřete **Účetnictví → Granty a účelové dary**. Přehled spojuje poskytovatele, smluvní účel a schválený rozpočet s účetně doloženým zdrojem a skutečným použitím v potvrzeném daňovém posouzení.
 
+Stránka má dvě záložky. **Průběžné čerpání** je pracovní evidence, do které během roku přiřazujete přijaté výnosy a nákladové řádky k jednotlivým zdrojům ([117.6](#1176-prubezne-cerpani)). **Potvrzené zdroje (J6)** obsahují potvrzené účelové zdroje a jejich použití v daňovém posouzení, popsané v oddílech 117.1 až 117.5.
+
 ## 117.1 Příprava účetního zdroje
 
-Nejprve zaúčtujte příjem nebo nárok na dotaci či dar běžným účetním postupem. Výsledkové řádky musí mít druh činnosti, činnost a předběžný daňový režim. V daňovém posouzení období doložte právní titul příjmu. U daru potvrďte volbu osvobození a odpovídající účel. Potvrzená volba osvobození zůstává součástí historie.
+Nejprve zaúčtujte příjem nebo nárok na dotaci či dar běžným účetním postupem. Výsledkové řádky musí mít druh činnosti, činnost a předběžný daňový režim. V daňovém posouzení období doložte právní titul příjmu. U daru potvrďte volbu osvobození a odpovídající účel. Potvrzená volba osvobození zůstává součástí historie a pravidla její změny popisuje [72.13](72_Uzaverka.md#7213-danove-posouzeni-cinnosti-v-ramci-504).
 
-Ve výběru nového zdroje jsou aktuálně potvrzené provozní dotace a dary. Doložené opravy příjmu patří do téhož zdrojového celku. Přehled jejich hodnoty sčítá v čisté účetní částce.
+Ve výběru nového zdroje jsou aktuálně potvrzené provozní dotace a dary. Zdrojem financování může být výnos zaúčtovaný ručně, z banky, pokladny, vydané nebo přijaté faktury či ostatní položky, včetně ručního zúčtování daru z fondu (911/648). Výnos, který zaúčtoval jiný modul (například rozpuštění časového rozlišení, uzávěrka nebo zúčtování z modulu fondů), zdrojem není: zúčtování z modulu fondů krátí náklad, na který čerpá, samo. Doložené opravy příjmu patří do téhož zdrojového celku. Přehled jejich hodnoty sčítá v čisté účetní částce.
 
 ## 117.2 Potvrzení účelu a rozpočtu
 
@@ -14,11 +16,12 @@ Vyberte otevřené účetní období a zvolte **Nový účelový zdroj**. Vybert
 
 Vyplňte název, účel, odkaz na smlouvu nebo rozhodnutí, schválený rozpočet, časové rozmezí způsobilých nákladů, druhy činností a nákladové účty. Podmínky musí odpovídat doloženému titulu. Uveďte důvod revize a otevřete náhled.
 
-Náhled ukazuje účetně doloženou částku, rozpočet, potvrzené použití a nevyčerpaný rozpočet. Rozpočet může zahrnovat i dosud nečerpanou část schváleného titulu. Ověřte podklady a výslovně potvrďte revizi. Potvrzování podmínek vyžaduje oprávnění k účetní uzávěrce a přihlášenou relaci.
+Náhled ukazuje účetně doloženou částku, rozpočet, potvrzené použití a nevyčerpaný rozpočet. Rozpočet může zahrnovat i dosud nečerpanou část schváleného titulu. Ověřte podklady a výslovně potvrďte revizi. Potvrzování podmínek vyžaduje oprávnění k účetní uzávěrce a přihlášenou
+relaci, případně API token s [Plným zápisem](103_API.md#103973-plny-zapis-tokenem-systemwrite).
 
 ## 117.3 Skutečné použití
 
-Přes **Posoudit daň a použití zdroje** otevřete daňové posouzení vybraného období. Vazbou financování spojte zdroj s konkrétním kladným nákladem a doložte použitou částku. Posouzení kontroluje čistý zdroj po opravách, předchozí použití i čistou nákladovou částku.
+Přes **Posoudit daň a použití zdroje** otevřete daňové posouzení vybraného období. Vazbou financování spojte zdroj s konkrétním kladným nákladem a doložte použitou částku. Posouzení kontroluje čistý zdroj po opravách, předchozí použití i čistou nákladovou částku. Náklad s dobropisem nebo stornem spojte s jeho opravou ve fondu nákladů, postup je v [§ 72.13](72_Uzaverka.md#7213-danove-posouzeni-cinnosti-v-ramci-504).
 
 U evidovaného účelového zdroje se navíc kontroluje jeho rozpočet, datum nákladu, druh činnosti a účet. Rozpočet je společný pro všechna účetní období. Způsob vyloučení financované daňově uznatelné části nákladu vychází ze stejného potvrzeného posouzení.
 
@@ -39,3 +42,41 @@ Přehled uvádí název a účel zdroje, historické údaje poskytovatele, rozpo
 U daru jsou dostupné také původní účetní řádky s datem a částkou včetně oprav a potvrzená volba osvobození. Tyto podklady slouží ke kontrole evidence a k přípravě potvrzení externím nástrojem. Použitý kontakt poskytovatele archivujte; jeho historická vazba brání smazání.
 
 Pro potvrzení o daru nabízí REST API a MCP server čtení ověřitelných podkladů zdroje z potvrzeného stránkovaného posouzení J6: datum a částku přijetí daru, právní titul, rozhodnutí o osvobození se zákonným kódem, souhrn čerpání a jednotlivé čerpané náklady. Dárce je uveden jen identifikátorem kontaktu; volné texty a důkazy se nevracejí. Text potvrzení ani dopis aplikace netvoří, připraví je externí nástroj nad těmito podklady. Podrobnosti jsou v kapitolách [REST API](103_API.md) a [MCP server](105_MCP_server.md).
+
+## 117.6 Průběžné čerpání
+
+Záložka **Průběžné čerpání** slouží k evidenci čerpání v průběhu roku, ještě před daňovým posouzením. Daňový výpočet J6 z ní nečte a potvrzené zdroje nemění. Nevytváří ani účetní zápis.
+
+Vyberte účetní období a zvolte **Nový zdroj**. Vyplňte poskytovatele, druh zdroje, název, číslo smlouvy nebo rozhodnutí, schválený rozpočet a období způsobilosti. Druhy činnosti a nákladové účty jsou nepovinné; pokud je vyplníte, nabídka nákladů je respektuje. Odpovídá-li zdroj už potvrzenému zdroji J6, můžete ho k němu přiřadit.
+
+Tlačítkem **Přidat výnos** v detailu zdroje vyberte zaúčtovaný řádek přijaté dotace nebo daru na účtu třídy 6. Zdroj může mít více výnosových řádků (splátek), jeden výnosový řádek ale patří jen jednomu zdroji. Tlačítkem **Přidat náklady** vyberte zaúčtované nákladové řádky téhož období a u každého částku, kterou zdroj nese. Jeden náklad mohou nést i dva zdroje, dohromady nejvýše do výše řádku. Součet přiřazených nákladů nesmí překročit rozpočet; aplikace v takovém případě uloží všechny vybrané řádky, nebo žádný, a ukáže zbývající částku.
+
+Souhrn zdroje ukazuje rozpočet, přijatou částku, přiřazené a doložené náklady, zůstatek rozpočtu a vazby, které vyžadují kontrolu. U nákladu z přijaté faktury je pro informaci uveden stav její úhrady.
+
+Evidence nebrání opravám v účetnictví. Když se nákladový nebo výnosový řádek po přiřazení přeúčtuje, stornuje nebo změní, vazba zůstane a ukáže se ke kontrole i s důvodem. Ke kontrole se ukáže také náklad z přijaté faktury, ke které je zaúčtovaný dobropis (i když vznikl už před přiřazením; nabídka nákladů na něj upozorní), a náklad, jehož podmínky zdroj po úpravě už nesplňuje. Po přeúčtování zvolte **Navázat znovu** a vyberte aktuální řádek téhož zápisu nebo téhož dokladu se stejným účtem; nabídka pracuje i po odúčtování a novém zaúčtování dokladu. U dobropisu upravte částku a vazbu potvrďte stejným tlačítkem. Po stornu se nabídne řádek nového zápisu téhož dokladu, pokud doklad znovu zaúčtujete (například oprava převzatého dokladu); jinak vazbu odeberte.
+
+Pracovní evidence potvrzené zdroje J6 neodečítá. Výnos, který je i v potvrzeném zdroji, a náklad, který potvrzený zdroj J6 už čerpá, jsou jen označené upozorněním. Odebrání vazby i zrušení zdroje vyžaduje důvod. Zdroj s přiřazenými náklady zrušit nelze.
+
+Každá změna se zapisuje do **Historie změn** zdroje i do auditní stopy. Upravit evidenci může uživatel s právem zápisu do účetnictví z přihlášené relace; v uzavřeném účetním období je evidence jen ke čtení.
+
+## 117.7 Soupiska dokladů zdroje
+
+Tlačítko **Soupiska dokladů** stáhne XLSX se seznamem dokladů, jejichž náklady zdroj nese. V záložce **Průběžné čerpání** je v detailu zdroje, v záložce **Potvrzené zdroje (J6)** u každého zdroje. Doklady jsou seskupené stejně jako v [soupisce z Účetního deníku](52_Ucetni_denik.md): faktura s více řádky nebo zápisy je jeden doklad a sloupce mají stejný význam. Stáhnout ji může každý, kdo smí číst účetnictví.
+
+Částka **K doložení** je díl nákladu přiřazený tomuto zdroji. Nese-li náklad více zdrojů, má doklad v každé soupisce jen částku daného zdroje, **Celkem dokladu** zůstává celé. Hlavička uvádí zdroj, poskytovatele, smlouvu nebo podklad, období, rozpočet, čerpání, zbývající rozpočet, datum vytvoření a druh podkladu.
+
+- **Průběžné čerpání** dává pracovní evidenci. Vazby, které vyžadují kontrolu (storno, přeúčtovaný, smazaný nebo změněný řádek, nový dobropis, přečerpaný řádek), mají částku ve sloupci **Ke kontrole** a důvod ve sloupci **K ověření**. Do částky K doložení se nepočítají. Oba součty odpovídají souhrnu zdroje, položkám **Doloženo** a **Vyžaduje kontrolu**.
+- **Potvrzený zdroj** dává použití z potvrzených daňových posouzení. Součet odpovídá položce **Potvrzené použití**. Obsahuje i použití z posouzení, které už není aktuální; takový doklad má důvod ve sloupci **K ověření** a hlavička uvádí, jaká část čerpání na neaktuální posouzení připadá.
+
+Doklad, jehož zápis byl po přiřazení odúčtován, v soupisce průběžného čerpání zůstává i se svým číslem. V soupisce potvrzeného zdroje zůstává faktura a pokladní doklad; u interního dokladu se ukáže číslo zápisu a upozornění, že doklad je potřeba dohledat. Náklad rozdělený [společnou alokací](114_Dimenze.md) je v soupisce u původní faktury nebo jiného dokladu, s částkou přiřazenou zdroji. Když původní doklad určit nejde, zůstane účetním zápisem s důvodem ke kontrole. Soupiska platí ke dni vytvoření, pozdější přeúčtování nebo úprava vazeb ji změní. Obsahuje nejvýše 5 000 dokladů a 20 000 přiřazených řádků.
+
+## 117.8 Podklady k vyúčtování (ZIP)
+
+Tlačítko **Podklady k vyúčtování** vedle soupisky připraví balíček ZIP se soupiskou zdroje, originály dokladů a kontrolním seznamem. Obsah složek, volby **Přidat k řádkům účetní doklad (PDF)**, **Přidat doklady o úhradě** a **Přidat jedno sloučené PDF všech podkladů**, limity i doba uchování jsou stejné jako u [balíčku z Účetního deníku](52_Ucetni_denik.md). Připravit ho může každý, kdo smí číst účetnictví; soubory v něm jsou jen ty, ke kterým máte přístup.
+
+- Balíček se skládá na pozadí a doklady vybírá až ve chvíli sestavení. Změny vazeb provedené těsně po spuštění v něm proto už jsou. Datum vytvoření a stav vazeb uvádí hlavička soupisky.
+- Nese-li fakturu více zdrojů, má každý balíček částku svého zdroje a celý originál.
+- Vazby průběžného čerpání, které vyžadují kontrolu, a neaktuální použití potvrzeného zdroje shrnuje **Kontrolní seznam**. Uvádí i doklady, jejichž účetní zápis už v Deníku není: řádek v soupisce zůstává a přiloží se doklad, pokud je v evidenci. Stejně uvádí i náklad ze zrušené společné alokace, jejíž původní zápis byl smazán.
+- Seznam připravených balíčků je společný s Účetním deníkem, u balíčku ze zdroje je název zdroje. Společný je i limit deseti uložených balíčků a jedné běžící přípravy.
+- Prázdný nebo zrušený zdroj balíček nemá. Když se zdroj vyprázdní nebo zruší během přípravy anebo se změní vaše oprávnění či přístup firmy ke Grantům, příprava skončí s vysvětlením v seznamu.
+- Balíček pojme nejvýše 1 000 dokladů a 500 MB souborů. Při překročení velikosti vynechte volitelné doklady. Jinak stáhněte jen soupisku, která má limit 5 000 dokladů a 20 000 přiřazených řádků, a originály přiložte zvlášť.

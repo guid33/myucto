@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import type { DataBoxCredential, InboxMessage, OutboxSubmission } from '@/api/dataBox'
 
@@ -14,6 +14,7 @@ import type { DataBoxCredential, InboxMessage, OutboxSubmission } from '@/api/da
  */
 
 const m = vi.hoisted(() => ({
+  canRead: vi.fn().mockReturnValue(false),
   credentials: vi.fn(),
   recipients: vi.fn(),
   outbox: vi.fn(),
@@ -22,10 +23,18 @@ const m = vi.hoisted(() => ({
   unmatchedReceipts: vi.fn(),
   receiptCandidates: vi.fn(),
   matchReceipt: vi.fn(),
+  markSentManually: vi.fn(),
+  downloadArtifact: vi.fn().mockResolvedValue(undefined),
   downloadReceiptsBatch: vi.fn(),
+  downloadReceiptsBatchWithPassword: vi.fn(),
+  choices: vi.fn().mockResolvedValue([]),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
   toastInfo: vi.fn(),
+}))
+
+vi.mock('@/api/epoSubmissions', () => ({
+  epoSubmissionsApi: { xmlUrl: (id: number) => `/api/reports/submissions/${id}/xml` },
 }))
 
 vi.mock('@/api/dataBox', () => ({
@@ -38,9 +47,14 @@ vi.mock('@/api/dataBox', () => ({
     unmatchedReceipts: m.unmatchedReceipts,
     receiptCandidates: m.receiptCandidates,
     matchReceipt: m.matchReceipt,
+    markSentManually: m.markSentManually,
+    downloadArtifact: m.downloadArtifact,
     downloadReceiptsBatch: m.downloadReceiptsBatch,
+    downloadReceiptsBatchWithPassword: m.downloadReceiptsBatchWithPassword,
   },
 }))
+
+vi.mock('@/api/isdsAccess', () => ({ isdsAccessApi: { choices: m.choices } }))
 
 vi.mock('vue-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('vue-router')>()),
@@ -48,7 +62,7 @@ vi.mock('vue-router', async (importOriginal) => ({
   useRouter: () => ({ replace: vi.fn() }),
 }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'cs' }, t: (key: string) => key }) }))
-vi.mock('@/composables/useFormat', () => ({ formatUtcDateTime: (value: string) => value }))
+vi.mock('@/composables/useFormat', () => ({ formatDateTime: (value: string) => value, formatUtcDateTime: (value: string) => value }))
 vi.mock('@/api/errors', () => ({ apiErrorMessage: (e: unknown) => String(e) }))
 vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ success: m.toastSuccess, error: m.toastError, info: m.toastInfo }),
@@ -56,6 +70,8 @@ vi.mock('@/composables/useToast', () => ({
 vi.mock('@/stores/supplier', () => ({
   useSupplierStore: () => ({ currentSupplier: { company_name: 'Testovací firma' } }),
 }))
+
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: m.canRead, submissionTestEnvironmentAllowed: false }) }))
 
 import DataBox from '../DataBox.vue'
 
@@ -167,6 +183,8 @@ async function mountWith(
 }
 
 describe('DataBox — ruční odeslání a doručenka', () => {
+  beforeEach(() => { m.choices.mockReset().mockResolvedValue([]) })
+
   it('u připraveného podání ukáže konkrétní postup i se spisovou značkou', async () => {
     const wrapper = await mountWith([submission()])
 
@@ -181,6 +199,19 @@ describe('DataBox — ruční odeslání a doručenka', () => {
     expect(podklad.text()).toContain('dphdp3.xml')
     // Bez značky se doručenka nespáruje sama — musí být vidět, ne schovaná.
     expect(text).toContain('DPHDP3-20260815-ABCDEF')
+  })
+
+  it('u zprávy se dvěma přílohami dá stáhnout obě', async () => {
+    const wrapper = await mountWith([submission({ artifact_filename: 'ppz.pdf', companion_filename: 'ppz.xml' })])
+    await wrapper.get('[data-test="outbox-artifact-download-step"]').trigger('click')
+    await flushPromises()
+    expect(m.downloadArtifact).toHaveBeenLastCalledWith(10, 'ppz.pdf')
+    await wrapper.get('[data-test="outbox-artifact-download-step-companion"]').trigger('click')
+    await flushPromises()
+    expect(m.downloadArtifact).toHaveBeenLastCalledWith(10, 'ppz.xml', true)
+
+    const single = await mountWith([submission()])
+    expect(single.find('[data-test="outbox-artifact-download-step-companion"]').exists()).toBe(false)
   })
 
   it('nabídne „označit jako odesláno“ i nahrání doručenky', async () => {
@@ -198,6 +229,87 @@ describe('DataBox — ruční odeslání a doručenka', () => {
 
     expect(wrapper.text()).toContain('databox.outbox.messageIdLabel')
     expect(wrapper.text()).toContain('databox.outbox.messageIdHint')
+  })
+
+  it.each([
+    [true, 'databox.outbox.provenValidationFailed'],
+    [false, 'databox.outbox.validationFailed'],
+  ])('po zápisu čísla zprávy s vadným podkladem u uzavřeného přiznání (%s) neradí podat ho znovu', async (closed, message) => {
+    const row = submission({ dispatch_state: 'failed', resend_blocked: closed })
+    const wrapper = await mountWith([row])
+    m.outbox.mockResolvedValue({ items: [], total: 0 })
+    m.markSentManually.mockResolvedValue({ row: { ...row, dispatch_state: closed ? 'failed' : 'sent' }, recorded: true, validation: { status: 'failed', checked: true, errors: [] } })
+    m.toastError.mockClear()
+    const vm = wrapper.vm as any
+    vm.markSentMessageId = 'DM-1'
+    await vm.submitMarkSent(row)
+    expect(m.markSentManually).toHaveBeenCalledWith(row.id, 'DM-1')
+    expect(m.toastError.mock.calls).toEqual([[message]])
+  })
+
+  it.each(['ready', 'failed', 'cancelled', 'send_uncertain'] as const)('u DPPO ve stavu %s vyžádá skutečný čas odeslání', async dispatch_state => {
+    const row = submission({ agenda_code: 'DPPD10', dispatch_state })
+    const wrapper = await mountWith([row])
+    m.markSentManually.mockReset().mockResolvedValue({ row, recorded: true })
+    await wrapper.get('[data-test="outbox-mark-sent"]').trigger('click')
+    const vm = wrapper.vm as any
+    vm.markSentMessageId = '12345'
+    await vm.submitMarkSent(row)
+    expect(m.markSentManually).not.toHaveBeenCalled()
+    const time = wrapper.get('[data-test="outbox-sent-at"]')
+    await time.setValue('2099-12-31T23:59')
+    await vm.submitMarkSent(row)
+    expect(m.markSentManually).not.toHaveBeenCalled()
+    await time.setValue('2025-01-31T16:53:22')
+    await vm.submitMarkSent(row)
+    expect(m.markSentManually).toHaveBeenCalledWith(row.id, '12345', new Date('2025-01-31T16:53:22').toISOString())
+  })
+
+  it.each(['sent', 'delivered', 'cancelled', 'failed'] as const)('doplní čas k doloženému ID u DPFO ve stavu %s', async dispatch_state => {
+    const row = submission({
+      agenda_code: 'DPFDP7', dispatch_state, receipt_document_id: 7, external_message_id: '772345',
+      resend_blocked: true, sent_at_required: true,
+    })
+    const wrapper = await mountWith([row])
+    m.markSentManually.mockReset().mockResolvedValue({ row, recorded: true })
+    expect(wrapper.text()).toContain('databox.outbox.sentAtRequired')
+    await wrapper.get('[data-test="outbox-mark-sent"]').trigger('click')
+    const message = wrapper.get<HTMLInputElement>('[data-test="outbox-message-id"]')
+    expect(message.element.value).toBe('772345')
+    expect(message.element.readOnly).toBe(true)
+    await wrapper.get('[data-test="outbox-sent-at"]').setValue('2025-07-01T10:35')
+    await wrapper.get('[data-test="outbox-mark-sent-confirm"]').trigger('click')
+    expect(m.markSentManually).toHaveBeenCalledWith(row.id, '772345', new Date('2025-07-01T10:35').toISOString())
+  })
+
+  it('u zrušené zprávy DPPO nabídne i původní XML z archivu a ruční nahrání doručenky', async () => {
+    m.canRead.mockReturnValue(true)
+    try {
+      const row = submission({ agenda_code: 'DPPDP9', dispatch_state: 'cancelled', resend_blocked: true })
+      const wrapper = await mountWith([row])
+      expect(wrapper.get('[data-test="outbox-archive-xml"]').attributes('href')).toBe('/api/reports/submissions/5/xml')
+      expect(wrapper.text()).toContain('databox.outbox.xmlPortal')
+      expect(wrapper.text()).toContain('databox.outbox.uploadReceipt')
+    } finally {
+      m.canRead.mockReturnValue(false)
+    }
+  })
+
+  it('z archivu najde i starší zprávu mimo první stránku a otevře doplnění času', async () => {
+    const old = submission({ id: 2, agenda_code: 'DPFDP7', dispatch_state: 'failed', resend_blocked: true, sent_at_required: true, external_message_id: 'DM-2' })
+    const recent = Array.from({ length: 25 }, (_, index) => submission({ id: 100 - index }))
+    const path = window.location.href
+    window.history.replaceState(null, '', '/admin/databox?tab=outbox&outbox=2&income_tax=1')
+    try {
+      m.outbox.mockResolvedValueOnce({ items: recent, total: 26, years: [2026, 2025] })
+        .mockResolvedValueOnce({ items: [old], total: 26, years: [2026, 2025] })
+      const wrapper = await mountWith(recent)
+      expect(m.outbox).toHaveBeenLastCalledWith('production', 25, 25, null, null)
+      expect(wrapper.get('[data-test="outbox-focused"]').find('[data-test="outbox-sent-at"]').exists()).toBe(true)
+      expect(wrapper.get<HTMLInputElement>('[data-test="outbox-message-id"]').element.value).toBe('DM-2')
+    } finally {
+      window.history.replaceState(null, '', path)
+    }
   })
 
   it('u připojené doručenky říká nahlas, že podpis neověřuje', async () => {
@@ -300,6 +412,29 @@ describe('DataBox — ruční odeslání a doručenka', () => {
     expect(result.text()).toContain('Doručenka je připojená k podání.')
     // Ruční nahrání u řádku zůstává vedle jako záloha, ne náhrada.
     expect(wrapper.text()).toContain('databox.outbox.uploadReceipt')
+  })
+
+  it('doručenky stáhne uloženým přístupem až po potvrzení účtu', async () => {
+    m.choices.mockImplementation(async (_environment: string, operation: string) => operation === 'receipts'
+      ? [{ id: 83, label: 'Kancelář', box_id: 'abcdefg', scope: 'shared', method: 'password' }]
+      : [])
+    m.downloadReceiptsBatchWithPassword.mockResolvedValue({ attached: 0, pending: 1, failed: 0, items: [] })
+    const wrapper = await mountWith([
+      submission({ dispatch_state: 'sent', external_message_id: '9900001', sent_at: '2026-08-15 09:00:00' }),
+    ])
+    await flushPromises()
+
+    const block = wrapper.get('[data-test="outbox-receipts-batch"]')
+    await block.get('input[type="radio"][value="saved"]').setValue(true)
+    await block.get('[data-test="isds-saved-access-select"]').setValue('83')
+    const submit = block.get('[data-test="outbox-receipts-batch-submit"]')
+    expect(submit.attributes('disabled')).toBeDefined()
+    await block.get('[data-test="isds-saved-access-confirm"]').setValue(true)
+    await submit.trigger('click')
+    await flushPromises()
+
+    expect(m.choices).toHaveBeenCalledWith('production', 'receipts')
+    expect(m.downloadReceiptsBatchWithPassword).toHaveBeenCalledWith('production', { access_id: 83, authorized: true })
   })
 
   /**

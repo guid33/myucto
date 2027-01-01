@@ -4,12 +4,12 @@ import { useI18n } from 'vue-i18n'
 import { reportsApi, type InvoiceSeriesCompletenessResult, type InvoiceSeriesGroup } from '@/api/reports'
 import { apiErrorMessage } from '@/api/errors'
 import { useYearOptions } from '@/composables/useYearOptions'
+import { currentAppYear, useYearQuery } from '@/composables/useTaxYear'
 import EmptyState from '@/components/ui/EmptyState.vue'
 
 const { t } = useI18n()
 
-const now = new Date()
-const year = ref(now.getFullYear())
+const year = useYearQuery({ fallback: () => currentAppYear() })
 
 const result = ref<InvoiceSeriesCompletenessResult | null>(null)
 const loading = ref(false)
@@ -31,6 +31,7 @@ async function load() {
 
 function typeLabel(type: string): string {
   if (type === 'simplified') return t('reports.series_completeness.type_simplified')
+  if (type === 'payment_tax_document') return t('reports.series_completeness.type_payment_tax_document')
   return type === 'credit_note' ? t('reports.series_completeness.type_credit_note') : t('reports.series_completeness.type_invoice')
 }
 
@@ -42,7 +43,9 @@ function groupLabel(g: InvoiceSeriesGroup): string {
     })
   }
   let scope: string
-  if (g.client_id !== 0) {
+  if (g.series_name) {
+    scope = t('reports.series_completeness.series_codebook', { name: g.series_name })
+  } else if (g.client_id !== 0) {
     scope = t('reports.series_completeness.series_client', { name: g.client_name || `#${g.client_id}` })
   } else if (g.revenue_category_id !== 0) {
     scope = t('reports.series_completeness.series_revenue_category', {

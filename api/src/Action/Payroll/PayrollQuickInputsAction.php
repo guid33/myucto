@@ -64,6 +64,9 @@ final class PayrollQuickInputsAction
                     $offset,
                     $employmentId,
                     $search,
+                    self::hoursFilter($query),
+                    self::listSort($query),
+                    self::listSortDirection($query),
                 );
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 422);
@@ -118,6 +121,9 @@ final class PayrollQuickInputsAction
         try {
             // Uložení vrací stránku TOHO hledání, na kterém uživatel byl.
             $search = self::searchParam($query, 'q');
+            $hoursFilter = self::hoursFilter($query);
+            $sort = self::listSort($query);
+            $direction = self::listSortDirection($query);
             $body = $request->getParsedBody();
             $data = $this->validator->validate(
                 is_array($body) ? PayrollTimeValue::row($body, 'request_body') : [],
@@ -133,6 +139,9 @@ final class PayrollQuickInputsAction
                 $autoApprove,
                 $failures,
                 $search,
+                $hoursFilter,
+                $sort,
+                $direction,
             );
         } catch (PayrollEmploymentConflictException $e) {
             return Json::error(
@@ -203,6 +212,39 @@ final class PayrollQuickInputsAction
     }
 
     /** @param array<array-key,mixed> $query */
+    private static function hoursFilter(array $query): string
+    {
+        $status = $query['hours_status'] ?? 'all';
+        if (!in_array($status, ['all', 'hourly', 'imported', ...PayrollQuickInputRepository::HOURS_STATUSES], true)) {
+            throw new \InvalidArgumentException('Neplatný stav podkladů hodin.');
+        }
+
+        return $status;
+    }
+
+    /** @param array<array-key,mixed> $query */
+    private static function listSort(array $query): string
+    {
+        $sort = $query['sort'] ?? PayrollQuickInputRepository::LIST_SORTS[0];
+        if (!in_array($sort, PayrollQuickInputRepository::LIST_SORTS, true)) {
+            throw new \InvalidArgumentException('Neplatné řazení seznamu.');
+        }
+
+        return $sort;
+    }
+
+    /** @param array<array-key,mixed> $query */
+    private static function listSortDirection(array $query): string
+    {
+        $direction = $query['dir'] ?? 'asc';
+        if (!in_array($direction, ['asc', 'desc'], true)) {
+            throw new \InvalidArgumentException('Neplatný směr řazení.');
+        }
+
+        return $direction;
+    }
+
+    /** @param array<array-key,mixed> $query */
     private static function pageLimit(array $query): int
     {
         return max(1, min(
@@ -263,7 +305,7 @@ final class PayrollQuickInputsAction
 
     private function authorize(Request $request, Response $response, AccessLevel $level): ?Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

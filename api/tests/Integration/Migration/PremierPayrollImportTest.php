@@ -14,6 +14,7 @@ use MyInvoice\Tests\Fixtures\Premier\DbfWriter;
 use MyInvoice\Tests\Fixtures\Premier\SyntheticPremierBackup;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use MyInvoice\Tests\Support\SyntheticCnbRates;
 
 /**
  * Zaměstnanci a mzdy z PREMIER nad skutečnou DB: osoby a vztahy (jednatelka, skončená
@@ -24,6 +25,7 @@ use PHPUnit\Framework\TestCase;
 #[Group('integration')]
 final class PremierPayrollImportTest extends TestCase
 {
+    use SyntheticCnbRates;
     private Connection $db;
     private PremierImporter $importer;
     private PayrollRegistrationIdentityService $identities;
@@ -41,6 +43,7 @@ final class PremierPayrollImportTest extends TestCase
         }
         try {
             $container = Bootstrap::buildContainer();
+            $this->useSyntheticCnbRates($container);
             $this->db = $container->get(Connection::class);
             $this->importer = $container->get(PremierImporter::class);
             $this->identities = $container->get(PayrollRegistrationIdentityService::class);
@@ -68,6 +71,9 @@ final class PremierPayrollImportTest extends TestCase
 
     protected function tearDown(): void
     {
+        if (isset($this->db) && !$this->db->pdo()->inTransaction()) {
+            $this->purgeSyntheticCnbRates($this->db);
+        }
         if (isset($this->db) && $this->inTx) {
             $pdo = $this->db->pdo();
             if ($pdo->inTransaction()) {
@@ -162,8 +168,9 @@ final class PremierPayrollImportTest extends TestCase
     }
 
     /**
-     * Mzdové zápisy deníku dávají návrh kontací mezd stejnou cestou jako převod z PAMICA:
-     * uloží se jen návrh, nastavení zaměstnavatele se nemění.
+     * Mzdové zápisy deníku dávají návrh kontací mezd stejnou cestou jako převod z PAMICA.
+     * Nastavení firmy tu neprojde validátorem (neplatný kód OSSZ), takže převod
+     * neuplatní nic, nastavení zaměstnavatele se nemění a vše čeká na potvrzení.
      */
     public function testPostingMapProposalFromPayrollJournal(): void
     {
@@ -196,6 +203,7 @@ final class PremierPayrollImportTest extends TestCase
         self::assertSame($expected, $actual, $this->explain($protocol));
         self::assertSame([], json_decode((string) $stored[0]['proposal_json'], true)['unmapped']);
         self::assertContains('posting_map', $this->messageCodes($protocol));
+        self::assertStringContainsString('Jednoznačné kontace převod neuplatnil', $this->explain($protocol));
         self::assertSame(0, $this->scalar("SELECT COUNT(*) FROM payroll_posting_map_proposals WHERE supplier_id = ? AND status = 'confirmed'", $supplierId));
     }
 

@@ -142,6 +142,60 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
     }
 
     /**
+     * Jediný vykázaný vztah osoby je ve formuláři primární (10495), i když ho
+     * evidence vede jako vedlejší — viz JmhzPrimaryEmployment.
+     */
+    public function testSoleSecondaryEmploymentIsReportedAsPrimary(): void
+    {
+        $preparation = $this->preparation();
+        $payload = $preparation->payload;
+        $payload['schema_reference'] = JmhzPreparationSnapshot::CURRENT_SCHEMA_REFERENCE;
+        $payload['builder_version'] = JmhzPreparationSnapshotBuilder::BUILDER_VERSION;
+        unset($payload['scope']['scenario_key']);
+        $payload['scope']['scenario_set'] = ['scenario_1'];
+        $payload['ordinary_evidence'] = [[
+            'scope' => ['employee_id' => 11, 'employment_id' => 101],
+            'attribute_values' => ['10116' => false, '10546' => false],
+        ]];
+        $payload['source_versions']['ordinary_evidence'] = [[
+            'employment_id' => 101,
+            'id' => 601,
+            'source_manifest_sha256' => str_repeat('4', 64),
+            'snapshot_fingerprint' => str_repeat('5', 64),
+        ]];
+        self::assertCount(1, $payload['people'][0]['employments']);
+        $payload['people'][0]['employments'][0]['employment']['is_primary'] = false;
+        $preparation = new JmhzVerifiedPreparationSnapshot(
+            $preparation->id,
+            $preparation->supplierId,
+            $preparation->environment,
+            $preparation->runId,
+            $preparation->sourceRevisionId,
+            $preparation->revisionNo,
+            $preparation->periodStart,
+            $preparation->periodEnd,
+            $preparation->scenarioKey,
+            JmhzPreparationSnapshotBuilder::BUILDER_VERSION,
+            $preparation->sourceManifestSha256,
+            $preparation->readinessSha256,
+            $preparation->snapshotFingerprint,
+            $preparation->manifest,
+            $preparation->readiness,
+            $payload,
+        );
+
+        $resolution = (new JmhzScenario1DocumentResolver())->resolve(
+            $preparation,
+            $this->pvpoj(),
+        );
+
+        self::assertSame([], $resolution->blockers);
+        self::assertTrue(
+            $resolution->candidate?->payload['people'][0]['employments'][0]['primary'],
+        );
+    }
+
+    /**
      * ČSSZ (potvrzeno v úřední diskuzi k JMHZ): čistý příjem (10344) NIKDY
      * nesmí být záporný, hlásí se jako 0. Šířeji (sdělení ČSSZ výrobcům SW,
      * do 31. 12. 2026) totéž platí pro mzdu a její rozpad (10328–10331) a
@@ -396,6 +450,26 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
         ]];
 
         return $payload;
+    }
+
+    public function testEmptyScenarioSetExplainsMissingActivityOnlyForSelectedOffice(): void
+    {
+        $base = $this->multiOfficePreparation();
+        $payload = $base->payload;
+        $payload['scope']['scenario_set'] = [];
+        $payload['readiness_issues'] = [
+            ['code' => 'jmhz_scenario_activity_code_missing', 'entity_type' => 'employment', 'entity_id' => 101, 'attribute_ids' => ['10239']],
+            ['code' => 'jmhz_scenario_activity_code_missing', 'entity_type' => 'employment', 'entity_id' => 102, 'attribute_ids' => ['10239']],
+        ];
+        $preparation = $this->withVersionedPayload(
+            $base, JmhzPreparationSnapshotBuilder::BUILDER_VERSION, $payload, ['status' => 'blocked'],
+        );
+        $resolution = (new JmhzScenario1DocumentResolver())->resolve($preparation, null, null, 5);
+        self::assertNull($resolution->candidate);
+        self::assertSame($base->periodStart, $resolution->blockedPeriodStart);
+        self::assertCount(1, $resolution->blockers);
+        self::assertSame('jmhz_scenario_activity_code_missing', $resolution->blockers[0]->code);
+        self::assertSame(102, $resolution->blockers[0]->entityId);
     }
 
     public function testV11MixedScenarioPreparationCannotBecomeScenarioOneDocument(): void
@@ -1759,6 +1833,7 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
         JmhzVerifiedPreparationSnapshot $preparation,
         string $builderVersion,
         array $payload,
+        ?array $readiness = null,
     ): JmhzVerifiedPreparationSnapshot {
         return new JmhzVerifiedPreparationSnapshot(
             $preparation->id,
@@ -1775,7 +1850,7 @@ final class JmhzScenario1DocumentResolverTest extends TestCase
             $preparation->readinessSha256,
             $preparation->snapshotFingerprint,
             $preparation->manifest,
-            $preparation->readiness,
+            $readiness ?? $preparation->readiness,
             $payload,
         );
     }

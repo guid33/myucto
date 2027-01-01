@@ -53,7 +53,7 @@ final class PayrollDocumentAction
             AccessLevel::WRITE,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $documentId = (int) ($args['id'] ?? 0);
         if ($documentId <= 0) {
@@ -93,7 +93,7 @@ final class PayrollDocumentAction
             AccessLevel::READ,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $query = $request->getQueryParams();
         $period = trim((string) ($query['period'] ?? ''));
@@ -139,7 +139,7 @@ final class PayrollDocumentAction
             AccessLevel::READ,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $query = $request->getQueryParams();
         $year = (int) ($query['year'] ?? 0);
@@ -193,7 +193,7 @@ final class PayrollDocumentAction
             AccessLevel::WRITE,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $supplierId = $this->currentSupplierId($request);
         $userId = $this->userId($request);
@@ -246,7 +246,7 @@ final class PayrollDocumentAction
             AccessLevel::WRITE,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $supplierId = $this->currentSupplierId($request);
         $userId = $this->userId($request);
@@ -313,7 +313,7 @@ final class PayrollDocumentAction
             AccessLevel::WRITE,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $supplierId = $this->currentSupplierId($request);
         $userId = $this->userId($request);
@@ -362,8 +362,8 @@ final class PayrollDocumentAction
         // Dávka se začne zpracovávat hned, ne až příštím tickem cronu — na
         // instalaci bez cronu by jinak visela na 0 z N. Cron zůstává pojistkou,
         // souběh dvou workerů serializuje zámek souboru.
-        if (($report['status'] ?? null) !== 'completed') {
-            $this->spawnWorker();
+        if (($report['status'] ?? null) !== 'completed' && ($failure = $this->spawnWorker()) !== null) {
+            $report['worker_start_error'] = $failure->toArray();
         }
 
         return Json::ok($response, ['batch' => $report], 202)
@@ -381,7 +381,7 @@ final class PayrollDocumentAction
             AccessLevel::READ,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $batch = $this->batch->detail(
             $this->currentSupplierId($request),
@@ -411,7 +411,7 @@ final class PayrollDocumentAction
             AccessLevel::WRITE,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $batch = $this->batch->detail(
             $this->currentSupplierId($request),
@@ -420,8 +420,8 @@ final class PayrollDocumentAction
         if ($batch === null) {
             return Json::error($response, 'not_found', 'Dávka dokumentů nebyla nalezena.', 404);
         }
-        if ($batch['status'] !== 'completed') {
-            $this->spawnWorker();
+        if ($batch['status'] !== 'completed' && ($failure = $this->spawnWorker()) !== null) {
+            $batch['worker_start_error'] = $failure->toArray();
         }
 
         return Json::ok($response, ['batch' => $batch], 202)
@@ -431,12 +431,13 @@ final class PayrollDocumentAction
 
     /**
      * Worker na pozadí (vzor PayrollPeriodExportAction::spawnWorker). Neúspěšný
-     * spawn není chyba požadavku: dávka zůstává ve frontě a UI ukáže, že stojí.
+     * spawn není chyba požadavku: dávka zůstává ve frontě, doběhne ji cron
+     * a UI ukáže, že stojí. Důvod se ale nezamlčí, vrací se v `worker_start_error`.
      */
-    private function spawnWorker(): void
+    private function spawnWorker(): ?\MyInvoice\Service\BackgroundSpawnFailure
     {
         $rootDir = \MyInvoice\Bootstrap::rootDir();
-        \MyInvoice\Service\BackgroundProcess::spawnPhp(
+        return \MyInvoice\Service\BackgroundProcess::start(
             $rootDir . '/api/bin/payroll-document-worker.php',
             ['--limit=500'],
             \MyInvoice\Infrastructure\Config\RuntimePaths::log('payroll-document-worker.log'),
@@ -454,7 +455,7 @@ final class PayrollDocumentAction
             AccessLevel::READ,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $query = $request->getQueryParams();
         try {
@@ -482,7 +483,7 @@ final class PayrollDocumentAction
             AccessLevel::WRITE,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         try {
             $item = $this->batch->retry(
@@ -513,7 +514,7 @@ final class PayrollDocumentAction
             AccessLevel::READ,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $supplierId = $this->currentSupplierId($request);
         $userId = $this->userId($request);
@@ -545,7 +546,7 @@ final class PayrollDocumentAction
             AccessLevel::READ,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $supplierId = $this->currentSupplierId($request);
         $userId = $this->userId($request);
@@ -628,7 +629,7 @@ final class PayrollDocumentAction
             AccessLevel::READ,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         try {
             $events = $this->deliveryLedger->forDocument(
@@ -653,7 +654,7 @@ final class PayrollDocumentAction
             AccessLevel::WRITE,
             $error,
         ) || !$this->requirePayrollEnabled($request, $response, $this->moduleAccess, $error)) {
-            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáš oprávnění.', 403);
+            return $error ?? Json::error($response, 'forbidden', 'Pro tuto akci nemáte oprávnění.', 403);
         }
         $actorUserId = $this->userId($request);
         $body = (array) $request->getParsedBody();

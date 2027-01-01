@@ -15,10 +15,12 @@ use MyInvoice\Service\Migration\Shared\MigratedPurchaseDocument;
 use MyInvoice\Service\Report\VatLedgerService;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use MyInvoice\Tests\Support\SyntheticCnbRates;
 
 #[Group('integration')]
 final class AbraAccountingImporterTest extends TestCase
 {
+    use SyntheticCnbRates;
     private Connection $db;
     private AbraAccountingImporter $importer;
     private AbraCatalogImporter $catalogImporter;
@@ -27,6 +29,7 @@ final class AbraAccountingImporterTest extends TestCase
     protected function setUp(): void
     {
         $container = Bootstrap::buildContainer();
+        $this->useSyntheticCnbRates($container);
         $this->db = $container->get(Connection::class);
         $this->importer = $container->get(AbraAccountingImporter::class);
         $this->catalogImporter = $container->get(AbraCatalogImporter::class);
@@ -48,6 +51,9 @@ final class AbraAccountingImporterTest extends TestCase
     }
     protected function tearDown(): void
     {
+        if (isset($this->db) && !$this->db->pdo()->inTransaction()) {
+            $this->purgeSyntheticCnbRates($this->db);
+        }
         if (isset($this->db) && $this->db->pdo()->inTransaction()) $this->db->pdo()->rollBack();
     }
     private function transfer(array $snapshot): array
@@ -371,7 +377,7 @@ final class AbraAccountingImporterTest extends TestCase
         $statement = $bank->createStatement($this->supplier, 'SYN-ROUND', 'SYN-ROUND',
             '1000000005', '0100', 'CZK', '2025-03-02', $this->user);
         $transaction = $bank->insertTransaction($this->supplier, $statement, 'SYN-ROUND-BANK', [
-            'source_ref' => 'SYN-ROUND-BANK', 'posted_at' => '2025-03-02', 'amount' => '121.00',
+            'source_ref' => 'SYN-ROUND-BANK', 'posted_at' => '2025-03-02', 'amount' => '-121.00',
             'currency' => 'CZK', 'bank_ref' => null,
         ]);
         $attach = new \ReflectionMethod(AbraAccountingImporter::class, 'attachBankPayment');
@@ -383,7 +389,7 @@ final class AbraAccountingImporterTest extends TestCase
         $payments = new MigratedPaymentWriter($this->db);
         $register = $payments->cashRegister($this->supplier, 'Synthetic register');
         $cash = $payments->insertCash($this->supplier, $register, 'SYN-ROUND-CASH',
-            '2025-03-02', 'Rounded payment', 121.0, true, $this->user);
+            '2025-03-02', 'Rounded payment', -121.0, true, $this->user);
         $payments->attach($this->supplier, $this->user, 'purchase', 'cash', $cashPurchase, $cash, 121.0);
         (new AbraImportRepository($this->db))->remember($this->supplier, 'pokladni-pohyb', '501',
             hash('sha256', 'synthetic-cash'), 'cash_document', $cash, 2025);
@@ -391,6 +397,29 @@ final class AbraAccountingImporterTest extends TestCase
         $refresh->invoke($this->importer, $this->supplier, $payments);
         $cashStatus = $pdo->query("SELECT status FROM purchase_invoices WHERE id = {$cashPurchase}")->fetchColumn();
         self::assertSame('paid', $cashStatus);
+
+        $refunded = $create('SYN-REFUND-CASH');
+        $credit = $documents->insertPurchase(new MigratedPurchaseDocument(
+            $this->supplier, $clientId, true, 'SYN-CREDIT-CASH', 'SYN-CREDIT-CASH', 'credit_note',
+            '2025-03-01', '2025-03-01', '2025-03-14', '2025-03-01', 'import',
+            (int) $supplier['default_currency_id'], null, false, false, '{}',
+            -100.0, -21.0, -121.0, 0.0, 'booked', 'none', null, null, $this->user,
+        ));
+        foreach ([[$refunded, -121.0], [$refunded, 21.0], [$credit, 121.0]] as $i => [$document, $signed]) {
+            $movement = $payments->insertCash($this->supplier, $register, 'SYN-REFUND-' . $i, '2025-03-0' . ($i + 2),
+                'Synthetic', $signed, true, $this->user);
+            $payments->attach($this->supplier, $this->user, 'purchase', 'cash', $document, $movement, abs($signed));
+            (new AbraImportRepository($this->db))->remember($this->supplier, 'pokladni-pohyb', '60' . $i,
+                hash('sha256', 'synthetic-refund-' . $i), 'cash_document', $movement, 2025);
+        }
+        $refresh->invoke($this->importer, $this->supplier, $payments);
+        $state = $pdo->prepare('SELECT status, paid_amount_invoice_ccy FROM purchase_invoices WHERE id = ?');
+        foreach ([[$refunded, 'booked', 100.0], [$credit, 'paid', 121.0]] as [$document, $status, $paid]) {
+            $state->execute([$document]);
+            $row = $state->fetch(\PDO::FETCH_ASSOC);
+            self::assertSame($status, $row['status']);
+            self::assertEquals($paid, (float) $row['paid_amount_invoice_ccy']);
+        }
     }
 
     public function testInvalidAssetRollsBackWholeAccountingImport(): void
@@ -402,6 +431,30 @@ final class AbraAccountingImporterTest extends TestCase
         self::assertGreaterThan(0, $report['failed']);
         self::assertSame(0, $this->countRows('invoices'));
         self::assertSame(0, $this->countRows('journal_entries'));
+    }
+
+    /** IČO bez vodicí nuly a DIČ s mezerou na existující kartě: převod kartu spáruje, druhou nezaloží. */
+    public function testExistingClientWithDifferentlyFormattedIdentityIsReused(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare('INSERT INTO clients (supplier_id, company_name, ic, dic, street, city, zip, country_id, currency_default_id)
+            SELECT id, ?, ?, ?, ?, ?, ?, country_id, default_currency_id FROM supplier WHERE id = ?')
+            ->execute(['Synthetic partner (karta)', '1234567', 'CZ 01234567', 'Testovací 1', 'Vzorov', '10000', $this->supplier]);
+        $existing = (int) $pdo->lastInsertId();
+        $snapshot = $this->snapshot();
+        $snapshot['faktura-vydana'][0] += ['ic' => '01234567', 'dic' => 'CZ01234567'];
+
+        $report = $this->transfer($snapshot);
+
+        self::assertFalse($report['blocked'], json_encode($report));
+        self::assertSame(1, $this->countRows('clients'));
+        self::assertSame($existing, (int) $pdo->query("SELECT client_id FROM invoices WHERE supplier_id = {$this->supplier}")->fetchColumn());
+
+        $pdo->prepare('UPDATE clients SET ic = NULL WHERE id = ?')->execute([$existing]);
+        $snapshot['faktura-vydana'][0]['firma'] = ['id' => '8', 'evidencePath' => 'adresar/8'];
+        $snapshot['faktura-vydana'][0]['ic'] = '';
+        self::assertFalse($this->transfer($snapshot)['blocked']);
+        self::assertSame(1, $this->countRows('clients'), 'bez IČO se karta páruje podle DIČ v kanonickém tvaru');
     }
 
     public function testDocumentSnapshotKeepsHistoricalPartnerName(): void
@@ -709,7 +762,7 @@ final class AbraAccountingImporterTest extends TestCase
         self::assertEquals(80.0, (float) $invoice['total_with_vat']);
         self::assertEquals(25.0, (float) $invoice['exchange_rate']);
         $rows = array_values(array_filter(
-            Bootstrap::buildContainer()->get(VatLedgerService::class)->rows($this->supplier, '2025-06-01', '2025-06-30'),
+            $this->syntheticContainer()->get(VatLedgerService::class)->rows($this->supplier, '2025-06-01', '2025-06-30'),
             static fn (array $row): bool => $row['source'] === 'purchase' && (int) $row['invoice_id'] === (int) $invoice['id'],
         ));
         self::assertCount(1, $rows);
@@ -736,7 +789,7 @@ final class AbraAccountingImporterTest extends TestCase
         $stmt->execute([$this->supplier]);
         $target = $stmt->fetch(\PDO::FETCH_ASSOC);
         self::assertSame('cancelled', $target['status']);
-        $vat = Bootstrap::buildContainer()->get(VatLedgerService::class);
+        $vat = $this->syntheticContainer()->get(VatLedgerService::class);
         self::assertSame([], array_values(array_filter($vat->rows($this->supplier, '2025-06-01', '2025-06-30'),
             static fn (array $row): bool => $row['source'] === 'purchase' && $row['invoice_id'] === (int) $target['id'])));
 
@@ -837,7 +890,7 @@ final class AbraAccountingImporterTest extends TestCase
             . $this->supplier)->fetchColumn();
         $this->db->pdo()->prepare('UPDATE purchase_invoice_items SET import_projection_vat_czk = 0
             WHERE purchase_invoice_id = ?')->execute([$id]);
-        $ledger = Bootstrap::buildContainer()->get(VatLedgerService::class);
+        $ledger = $this->syntheticContainer()->get(VatLedgerService::class);
         $rows = array_values(array_filter($ledger->rows($this->supplier, '2025-06-01', '2025-06-30'),
             static fn (array $row): bool => $row['source'] === 'purchase' && $row['invoice_id'] === $id));
         self::assertCount(1, $rows);
@@ -872,7 +925,7 @@ final class AbraAccountingImporterTest extends TestCase
             . $this->supplier)->fetchColumn();
         $this->db->pdo()->prepare('UPDATE invoices SET invoice_type = "credit_note", import_tax_sign = 1
             WHERE id = ?')->execute([$id]);
-        $ledger = Bootstrap::buildContainer()->get(VatLedgerService::class);
+        $ledger = $this->syntheticContainer()->get(VatLedgerService::class);
         $rows = array_values(array_filter($ledger->rows($this->supplier, '2025-06-01', '2025-06-30'),
             static fn (array $row): bool => $row['source'] === 'sale' && $row['invoice_id'] === $id));
         self::assertCount(1, $rows);
@@ -936,7 +989,7 @@ final class AbraAccountingImporterTest extends TestCase
             WHERE supplier_id = ' . $this->supplier)->fetch(\PDO::FETCH_ASSOC);
         self::assertSame('credit_note', $invoice['invoice_type']);
         self::assertSame(1, (int) $invoice['import_tax_sign']);
-        $rows = array_values(array_filter(Bootstrap::buildContainer()->get(VatLedgerService::class)
+        $rows = array_values(array_filter($this->syntheticContainer()->get(VatLedgerService::class)
             ->rows($this->supplier, '2025-06-01', '2025-06-30'),
             static fn (array $row): bool => $row['source'] === 'sale' && $row['invoice_id'] === (int) $invoice['id']));
         self::assertCount(1, $rows);
@@ -977,7 +1030,7 @@ final class AbraAccountingImporterTest extends TestCase
             FROM purchase_invoice_items WHERE purchase_invoice_id = ? ORDER BY order_index');
         $items->execute([$id]);
         self::assertSame('-20.90', $items->fetchColumn());
-        $rows = array_values(array_filter(Bootstrap::buildContainer()->get(VatLedgerService::class)
+        $rows = array_values(array_filter($this->syntheticContainer()->get(VatLedgerService::class)
             ->rows($this->supplier, '2025-06-01', '2025-06-30'),
             static fn (array $row): bool => $row['source'] === 'purchase' && $row['invoice_id'] === $id));
         self::assertCount(1, $rows);
@@ -1024,7 +1077,7 @@ final class AbraAccountingImporterTest extends TestCase
         $invoice = $pdo->query('SELECT id, import_tax_sign FROM invoices WHERE supplier_id = '
             . $this->supplier)->fetch(\PDO::FETCH_ASSOC);
         self::assertSame(1, (int) $invoice['import_tax_sign']);
-        $oss = Bootstrap::buildContainer()->get(VatLedgerService::class)
+        $oss = $this->syntheticContainer()->get(VatLedgerService::class)
             ->ossSelectedSupplyRows($this->supplier, '2025-06-01', '2025-06-30');
         self::assertCount(1, $oss);
         self::assertEquals(100.0, $oss[0]['base_czk']);
@@ -1169,7 +1222,7 @@ final class AbraAccountingImporterTest extends TestCase
         self::assertSame(0, (int) $invoice['oss_applicable']);
         self::assertSame('GB', $invoice['rate_country']);
 
-        $ledger = Bootstrap::buildContainer()->get(VatLedgerService::class);
+        $ledger = $this->syntheticContainer()->get(VatLedgerService::class);
         $rows = array_values(array_filter($ledger->rows($this->supplier, '2025-06-01', '2025-06-30'),
             static fn (array $row): bool => $row['source'] === 'sale' && $row['invoice_id'] === (int) $invoice['id']));
         self::assertCount(1, $rows);
@@ -1767,10 +1820,10 @@ final class AbraAccountingImporterTest extends TestCase
             FROM stock_item_prices WHERE supplier_id = ? ORDER BY currency_code');
         $price->execute([$this->supplier]);
         self::assertSame([
-            ['currency_code' => 'CZK', 'price_mode' => 'fixed', 'fixed_price' => '100.00', 'computed_price' => '100.00'],
-            ['currency_code' => 'EUR', 'price_mode' => 'fixed', 'fixed_price' => '100.00', 'computed_price' => '100.00'],
-            ['currency_code' => 'GBP', 'price_mode' => 'fixed', 'fixed_price' => '20.00', 'computed_price' => '20.00'],
-            ['currency_code' => 'USD', 'price_mode' => 'fixed', 'fixed_price' => '24.79', 'computed_price' => '24.79'],
+            ['currency_code' => 'CZK', 'price_mode' => 'fixed', 'fixed_price' => '100.000000', 'computed_price' => '100.000000'],
+            ['currency_code' => 'EUR', 'price_mode' => 'fixed', 'fixed_price' => '100.000000', 'computed_price' => '100.000000'],
+            ['currency_code' => 'GBP', 'price_mode' => 'fixed', 'fixed_price' => '20.000000', 'computed_price' => '20.000000'],
+            ['currency_code' => 'USD', 'price_mode' => 'fixed', 'fixed_price' => '24.793388', 'computed_price' => '24.793388'],
         ], $price->fetchAll(\PDO::FETCH_ASSOC));
         $this->db->pdo()->prepare('UPDATE stock_items SET name = "Manually edited" WHERE supplier_id = ?')->execute([$this->supplier]);
         $changed = $this->catalogImporter->importPage($this->supplier, $rows, $cancelled);
@@ -1781,12 +1834,242 @@ final class AbraAccountingImporterTest extends TestCase
     {
         $snapshot = $this->snapshot();
         self::assertFalse($this->transfer($snapshot)['blocked']);
-        $snapshot['faktura-vydana'][0]['popis'] = 'Changed synthetic source';
-        $report = $this->transfer($snapshot);
+        $changed = $snapshot;
+        $changed['faktura-vydana'][0]['sumCelkem'] = '131.00';
+        $changed['faktura-vydana'][0]['sumZklCelkem'] = '110.00';
+        $changed['faktura-vydana'][0]['polozkyDokladu'][0]['sumZkl'] = '110.00';
+        $changed['faktura-vydana'][0]['polozkyDokladu'][0]['sumCelkem'] = '131.00';
+        $report = $this->transfer($changed);
         self::assertTrue($report['blocked']);
         self::assertGreaterThan(0, $report['changed']);
+        self::assertSame('faktura-vydana', $report['conflicts'][0]['evidence']);
+        self::assertSame('SYN-2025-001', $report['conflicts'][0]['label']);
         self::assertSame(1, $this->countRows('invoices'));
         self::assertSame(3, $this->countRows('journal_entries'));
+        $stmt = $this->db->pdo()->prepare('SELECT total_with_vat FROM invoices WHERE supplier_id = ?');
+        $stmt->execute([$this->supplier]);
+        self::assertEquals(121.0, (float) $stmt->fetchColumn());
+    }
+
+    public function testSyncAcceptsSourceChangeOutsideAccountingContentWithoutOverwriting(): void
+    {
+        $snapshot = $this->snapshot();
+        self::assertFalse($this->transfer($snapshot)['blocked']);
+        $sync = $snapshot;
+        $sync['_meta']['mode'] = 'sync';
+        $sync['faktura-vydana'][0] += ['updatedBy' => 'code:SYNTHETIC', 'eetStavK' => 'eetStav.nevyzaduje',
+            'juhSum' => '121.00', 'stavMailK' => 'stavMail.odeslano'];
+        $sync['faktura-vydana'][0]['popis'] = 'Changed synthetic description';
+        $sync['banka'][0] += ['protiUcet' => 'code:311000', 'zuctovano' => 'true', 'nazFirmy' => 'Synthetic partner',
+            'buc' => '1000000013', 'smerKod' => 'code:0100'];
+
+        $report = $this->transfer($sync);
+
+        self::assertFalse($report['blocked'], json_encode($report));
+        self::assertSame(0, $report['changed']);
+        self::assertSame(1, $report['counts']['document_hash_refreshed'] ?? 0);
+        self::assertSame(1, $report['counts']['bank_hash_refreshed'] ?? 0);
+        self::assertSame(1, $this->countRows('invoices'));
+        self::assertSame(3, $this->countRows('journal_entries'));
+        $bank = $this->db->pdo()->prepare('SELECT bt.counterparty_account, bt.counterparty_bank, bt.counterparty_name
+            FROM bank_transactions bt JOIN bank_statements bs ON bs.id = bt.statement_id WHERE bs.supplier_id = ?');
+        $bank->execute([$this->supplier]);
+        self::assertSame(['counterparty_account' => '1000000013', 'counterparty_bank' => '0100',
+            'counterparty_name' => 'Synthetic partner'], $bank->fetch(\PDO::FETCH_ASSOC));
+        $repeat = $this->transfer($sync);
+        self::assertFalse($repeat['blocked']);
+        self::assertArrayNotHasKey('document_hash_refreshed', $repeat['counts']);
+    }
+
+    public function testSyncRepostsJournalEntryWhoseAccountChangedInSource(): void
+    {
+        $snapshot = $this->snapshot();
+        foreach (['604', '604000'] as $code) {
+            $snapshot['ucetni-osnova'][] = ['id' => $code, 'kod' => $code, 'nazev' => 'Synthetic account'];
+        }
+        self::assertFalse($this->transfer($snapshot)['blocked']);
+        $sync = $snapshot;
+        $sync['_meta']['mode'] = 'sync';
+        $sync['ucetni-denik'][0]['dalUcet'] = 'code:604000';
+        $sync['pohyb-na-uctech'][0]['dalUcet'] = 'code:604000';
+
+        $report = $this->transfer($sync);
+
+        self::assertFalse($report['blocked'], json_encode($report));
+        self::assertSame(1, $report['counts']['journal_entries_reposted'] ?? 0);
+        self::assertSame(3, $this->countRows('journal_entries'));
+        $credit = $this->db->pdo()->prepare("SELECT a.account_code FROM abra_flexi_import_map m
+            JOIN journal_entry_lines l ON l.entry_id = m.target_id AND l.side = 'credit'
+            JOIN chart_of_accounts a ON a.id = l.account_id
+            WHERE m.supplier_id = ? AND m.kind = 'ucetni-denik' AND m.abra_key = '1'");
+        $credit->execute([$this->supplier]);
+        self::assertSame('604000', $credit->fetchColumn());
+
+        $sync['ucetni-denik'][0]['sumTuz'] = '90.00';
+        $changedAmount = $this->transfer($sync);
+        self::assertTrue($changedAmount['blocked']);
+        self::assertSame('journal_amount_changed', $changedAmount['conflicts'][0]['reason']);
+    }
+
+    public function testSyncReversesJournalEntryRemovedFromSource(): void
+    {
+        $snapshot = $this->snapshot();
+        self::assertFalse($this->transfer($snapshot)['blocked']);
+        $sync = $snapshot;
+        $sync['_meta']['mode'] = 'sync';
+        $sync['_meta']['journal_deleted'] = ['3'];
+        $sync['ucetni-denik'] = array_slice($sync['ucetni-denik'], 0, 2);
+        $sync['pohyb-na-uctech'] = array_slice($sync['pohyb-na-uctech'], 0, 2);
+
+        $report = $this->transfer($sync);
+
+        self::assertFalse($report['blocked'], json_encode($report));
+        self::assertSame(1, $report['counts']['journal_entries_reversed_deleted'] ?? 0);
+        $reversed = $this->db->pdo()->prepare("SELECT e.reversed_by IS NOT NULL FROM abra_flexi_import_map m
+            JOIN journal_entries e ON e.id = m.target_id WHERE m.supplier_id = ? AND m.kind = 'ucetni-denik' AND m.abra_key = '3'");
+        $reversed->execute([$this->supplier]);
+        self::assertSame(1, (int) $reversed->fetchColumn());
+        $balance = $this->db->pdo()->prepare("SELECT COALESCE(SUM(CASE WHEN l.side = 'debit' XOR l.is_red_storno = 1 THEN l.amount ELSE -l.amount END), 0)
+            FROM journal_entry_lines l JOIN chart_of_accounts a ON a.id = l.account_id
+            WHERE l.supplier_id = ? AND a.account_code = '221000'");
+        $balance->execute([$this->supplier]);
+        self::assertEquals(0.0, (float) $balance->fetchColumn());
+        self::assertSame(0, $this->transfer($sync)['counts']['journal_entries_reversed_deleted'] ?? 0);
+    }
+
+    public function testFirstSyncRepairsCounterpartyFromEarlierImport(): void
+    {
+        $snapshot = $this->snapshot();
+        self::assertFalse($this->transfer($snapshot)['blocked']);
+        $this->db->pdo()->prepare("UPDATE bank_transactions bt JOIN bank_statements bs ON bs.id = bt.statement_id
+            SET bt.counterparty_account = 'code:311000', bt.counterparty_bank = NULL WHERE bs.supplier_id = ?")
+            ->execute([$this->supplier]);
+        $sync = $snapshot;
+        $sync['_meta']['mode'] = 'sync';
+        $sync['_meta']['repair'] = ['banka' => [['id' => '301', 'buc' => '1000000013', 'smerKod' => 'code:0100']]];
+
+        $report = $this->transfer($sync);
+
+        self::assertFalse($report['blocked'], json_encode($report));
+        self::assertSame(1, $report['counts']['bank_counterparties_repaired'] ?? 0);
+        $bank = $this->db->pdo()->prepare('SELECT bt.counterparty_account, bt.counterparty_bank
+            FROM bank_transactions bt JOIN bank_statements bs ON bs.id = bt.statement_id WHERE bs.supplier_id = ?');
+        $bank->execute([$this->supplier]);
+        self::assertSame(['counterparty_account' => '1000000013', 'counterparty_bank' => '0100'], $bank->fetch(\PDO::FETCH_ASSOC));
+
+        $this->db->pdo()->prepare("UPDATE bank_transactions bt JOIN bank_statements bs ON bs.id = bt.statement_id
+            SET bt.counterparty_account = '1000000021' WHERE bs.supplier_id = ?")->execute([$this->supplier]);
+        self::assertArrayNotHasKey('bank_counterparties_repaired', $this->transfer($sync)['counts']);
+    }
+
+    public function testInternalVatReceiptBecomesPaidReceiptLinkedToSourceJournal(): void
+    {
+        $snapshot = $this->snapshot();
+        foreach (['325', '501', '325000', '501000'] as $code) {
+            $snapshot['ucetni-osnova'][] = ['id' => $code, 'kod' => $code, 'nazev' => 'Synthetic account'];
+        }
+        $entries = [
+            ['idUcetniDenik' => '11', 'datUcto' => '2025-06-05', 'mdUcet' => 'code:501000', 'dalUcet' => 'code:325000',
+                'sumTuz' => '100.00', 'doklad' => 'SYN-REV-1', 'idDokl@evidencePath' => 'interni-doklad/601'],
+            ['idUcetniDenik' => '12', 'datUcto' => '2025-06-05', 'mdUcet' => 'code:343000', 'dalUcet' => 'code:325000',
+                'sumTuz' => '21.00', 'doklad' => 'SYN-REV-1', 'idDokl@evidencePath' => 'interni-doklad/601'],
+        ];
+        $snapshot['ucetni-denik'] = [...$snapshot['ucetni-denik'], ...$entries];
+        $snapshot['pohyb-na-uctech'] = [...$snapshot['pohyb-na-uctech'], ...array_map(
+            static fn ($row) => $row + ['sumTuzMd' => $row['sumTuz'], 'sumTuzDal' => $row['sumTuz']], $entries)];
+        $snapshot['interni-doklad'] = [[
+            'id' => '601', 'kod' => 'SYN-REV-1', 'datVyst' => '2025-06-05', 'datUcto' => '2025-06-05', 'duzpPuv' => '2025-06-05',
+            'mena' => 'code:CZK', 'sumZklCelkem' => '100.00', 'sumDphCelkem' => '21.00', 'sumCelkem' => '121.00', 'zuctovano' => 'true',
+            'clenDph' => 'code:40-41', 'popis' => 'Synthetic card receipt',
+            'polozkyDokladu' => [['id' => '6011', 'mnozMj' => '1', 'szbDph' => '21', 'sumZkl' => '100.00', 'sumDph' => '21.00',
+                'sumCelkem' => '121.00', 'clenDph' => 'code:40-41']],
+        ]];
+
+        $report = $this->transfer($snapshot);
+
+        self::assertFalse($report['blocked'], json_encode($report));
+        self::assertSame(5, $this->countRows('journal_entries'));
+        $receipt = $this->db->pdo()->prepare("SELECT id, document_kind, status, total_vat FROM purchase_invoices WHERE supplier_id = ?");
+        $receipt->execute([$this->supplier]);
+        $row = $receipt->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame(['receipt', 'paid'], [$row['document_kind'], $row['status']]);
+        self::assertEquals(21.0, (float) $row['total_vat']);
+        $links = $this->db->pdo()->prepare("SELECT COUNT(*) FROM journal_entry_document_links WHERE supplier_id = ? AND doc_type = 'purchase_invoice' AND doc_id = ?");
+        $links->execute([$this->supplier, (int) $row['id']]);
+        self::assertSame(2, (int) $links->fetchColumn());
+        self::assertSame(1, $this->countRows('purchase_invoices'));
+        $repeat = $this->transfer($snapshot);
+        self::assertFalse($repeat['blocked'], json_encode($repeat));
+        self::assertSame(1, $this->countRows('purchase_invoices'));
+    }
+
+    public function testInternalBadDebtDocumentRecordsSourceVatCorrection(): void
+    {
+        $snapshot = $this->snapshot();
+        $snapshot['faktura-vydana'][0]['kod'] = '2025001';
+        $snapshot['faktura-vydana'][0]['varSym'] = '2025001';
+        $snapshot['interni-doklad'] = [[
+            'id' => '602', 'kod' => 'SYN-ID-1', 'varSym' => '2025001', 'datVyst' => '2025-07-31', 'datUcto' => '2025-07-31',
+            'mena' => 'code:CZK', 'sumZklCelkem' => '-100.00', 'sumDphCelkem' => '-21.00', 'sumCelkem' => '-121.00',
+            'clenDph' => 'code:01-02, 33', 'popis' => 'Oprava výše daně u pohledávek za dlužníky v insolvenci',
+            'polozkyDokladu' => [['id' => '6021', 'mnozMj' => '1', 'szbDph' => '21', 'sumZkl' => '-100.00', 'sumDph' => '-21.00',
+                'sumCelkem' => '-121.00', 'clenDph' => 'code:01-02, 33']],
+        ]];
+
+        $report = $this->transfer($snapshot);
+
+        self::assertFalse($report['blocked'], json_encode($report));
+        $stmt = $this->db->pdo()->prepare('SELECT movement, vat_amount, period_year, period_month, legal_ground
+            FROM vat_s46_corrections WHERE supplier_id = ?');
+        $stmt->execute([$this->supplier]);
+        self::assertSame([['movement' => 'correction', 'vat_amount' => '21.00', 'period_year' => 2025, 'period_month' => 7,
+            'legal_ground' => 'insolvency']], array_map(static fn (array $r): array => ['movement' => $r['movement'],
+            'vat_amount' => $r['vat_amount'], 'period_year' => (int) $r['period_year'], 'period_month' => (int) $r['period_month'],
+            'legal_ground' => $r['legal_ground']], $stmt->fetchAll(\PDO::FETCH_ASSOC)));
+        self::assertSame(0, $this->countRows('purchase_invoices'));
+        $this->transfer($snapshot);
+        self::assertSame(1, $this->countRows('vat_s46_corrections'));
+    }
+
+    public function testSyncTakesOverCorrectedAmountOfUnbookedAdvance(): void
+    {
+        $snapshot = $this->snapshot();
+        $advance = ['id' => '701', 'kod' => 'SYN-Z-1', 'typDokl' => 'code:ZÁLOHA', 'datVyst' => '2025-06-10', 'datSplat' => '2025-06-20',
+            'mena' => 'code:CZK', 'sumZklCelkem' => '1000.00', 'sumDphCelkem' => '0.00', 'sumCelkem' => '1000.00',
+            'nazFirmy' => 'Synthetic vendor', 'firma' => ['id' => '8', 'evidencePath' => 'adresar/8'], 'stat' => 'code:CZ',
+            'polozkyDokladu' => [['id' => '7011', 'mnozMj' => '1', 'szbDph' => '0', 'sumZkl' => '1000.00', 'sumDph' => '0.00',
+                'sumCelkem' => '1000.00', 'clenDph' => 'code:000P']]];
+        $snapshot['faktura-prijata'] = [$advance];
+        self::assertFalse($this->transfer($snapshot)['blocked']);
+        $sync = $snapshot;
+        $sync['_meta']['mode'] = 'sync';
+        foreach (['sumZklCelkem', 'sumCelkem'] as $field) $sync['faktura-prijata'][0][$field] = '950.00';
+        foreach (['sumZkl', 'sumCelkem'] as $field) $sync['faktura-prijata'][0]['polozkyDokladu'][0][$field] = '950.00';
+
+        $report = $this->transfer($sync);
+
+        self::assertFalse($report['blocked'], json_encode($report));
+        self::assertSame(1, $report['counts']['advances_updated_from_source'] ?? 0);
+        $stmt = $this->db->pdo()->prepare("SELECT total_with_vat, amount_to_pay FROM purchase_invoices WHERE supplier_id = ? AND document_kind = 'advance'");
+        $stmt->execute([$this->supplier]);
+        self::assertEquals([950.0, 950.0], array_map('floatval', array_values($stmt->fetch(\PDO::FETCH_ASSOC))));
+    }
+
+    public function testZeroAmountBankMovementIsSkippedInsteadOfFailingImport(): void
+    {
+        $snapshot = $this->snapshot();
+        $snapshot['banka'][] = ['id' => '302', 'kod' => 'SYN-B-002', 'datUcto' => '2025-06-03', 'mena' => 'code:CZK',
+            'sumCelkem' => '0.0', 'sumCelkemMen' => '0.0', 'typPohybuK' => 'typPohybu.prijem',
+            'banka' => ['id' => '1', 'evidencePath' => 'bankovni-ucet/1'], 'bankaUcet' => '1000000005', 'bankaKod' => '0100',
+            'popis' => 'Synthetic duplicate removed'];
+
+        $report = $this->transfer($snapshot);
+
+        self::assertFalse($report['blocked'], json_encode($report));
+        self::assertSame(0, $report['failed']);
+        self::assertSame(1, $report['counts']['movements_zero_skipped'] ?? 0);
+        self::assertContains('payment_zero_movements_skipped', $report['warnings']);
+        self::assertSame(1, $this->countRows('bank_transactions'));
     }
     public function testNewPaymentSynchronizesWithoutConflictingWithInvoicePaymentState(): void
     {
@@ -2009,7 +2292,8 @@ final class AbraAccountingImporterTest extends TestCase
         self::assertSame(1, $this->countRows('other_item_allocations'));
     }
 
-    public function testPayrollPayableStaysOnlyInJournal(): void
+    /** Firma mzdy v MyÚčtu nepočítá: mzdový závazek je ostatní závazek nad svým zápisem a páruje úhradu. */
+    public function testPayrollPayableBecomesPostedOtherItemPaidFromBank(): void
     {
         $snapshot = $this->payableSnapshot('331000', [['518000', '331000', '1000.00']], '1000.00', true);
 
@@ -2017,9 +2301,21 @@ final class AbraAccountingImporterTest extends TestCase
 
         self::assertFalse($report['blocked'], json_encode($report));
         self::assertSame(0, $this->countRows('purchase_invoices'));
-        self::assertSame(0, $this->countRows('other_items'));
-        self::assertSame(1, $report['counts']['other_items_payroll_or_tax_skipped'] ?? 0);
-        self::assertSame(1, $report['counts']['payment_links_not_transferred_skipped'] ?? 0);
+        $item = $this->otherItem();
+        self::assertNotFalse($item);
+        self::assertSame(['payable', 'posted', '331000'], [$item['side'], $item['status'], $item['account_code']]);
+        self::assertEquals(1000.0, (float) $item['allocated']);
+        $owner = $this->db->pdo()->prepare('SELECT source_type, source_id FROM journal_entries WHERE id = ?');
+        $owner->execute([$item['journal_entry_id']]);
+        self::assertSame(['source_type' => 'other_item', 'source_id' => (int) $item['id']], array_map(
+            static fn ($v) => is_numeric($v) ? (int) $v : $v, $owner->fetch(\PDO::FETCH_ASSOC)));
+        self::assertSame(0, $report['counts']['other_items_payroll_or_tax_skipped'] ?? 0);
+        self::assertSame(1, $report['counts']['other_items_payroll_created'] ?? 0);
+
+        $repeat = $this->transfer($snapshot);
+        self::assertFalse($repeat['blocked'], json_encode($repeat));
+        self::assertSame(1, $this->countRows('other_items'));
+        self::assertSame(1, $this->countRows('other_item_allocations'));
     }
 
     public function testLoanInstalmentWithUnchangedPrincipalIsUnpostedAndSettledFromSource(): void

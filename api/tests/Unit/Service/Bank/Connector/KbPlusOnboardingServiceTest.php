@@ -9,6 +9,7 @@ use MyInvoice\Repository\BankConnectionRepository;
 use MyInvoice\Repository\KbPlusOAuthRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Bank\Connector\BankConnectorCallGuard;
+use MyInvoice\Service\Bank\Connector\BankConnectorException;
 use MyInvoice\Service\Bank\Connector\BankConnectorOperationException;
 use MyInvoice\Service\Bank\Connector\KbPlusApiClient;
 use MyInvoice\Service\Bank\Connector\KbPlusCredentialVault;
@@ -66,6 +67,7 @@ final class KbPlusOnboardingServiceTest extends TestCase
             static fn (string $credential, callable $callback): mixed => $callback(),
         );
 
+        $this->linker = $this->createMock(\MyInvoice\Service\Bank\Connector\KbPlusAccountLinker::class);
         $this->service = new KbPlusOnboardingService(
             $this->oauth,
             $this->connections,
@@ -77,7 +79,18 @@ final class KbPlusOnboardingServiceTest extends TestCase
             $this->secrets,
             $this->config,
             $this->flow,
+            $this->broker(),
+            $this->linker,
         );
+    }
+
+    private \MyInvoice\Service\Bank\Connector\KbPlusAccountLinker&\PHPUnit\Framework\MockObject\MockObject $linker;
+
+    private function broker(bool $enabled = false): \MyInvoice\Service\Bank\Connector\BankBroker
+    {
+        $broker = $this->createMock(\MyInvoice\Service\Bank\Connector\BankBroker::class);
+        $broker->method('enabled')->willReturn($enabled);
+        return $broker;
     }
 
     public function testFailedOnboardingCanBeStartedAgain(): void
@@ -92,6 +105,25 @@ final class KbPlusOnboardingServiceTest extends TestCase
         self::assertSame('not_registered', $status['status']);
         self::assertTrue($status['server_ready']);
         self::assertContains('certificate_p12', $status['required_fields']);
+    }
+
+    public function testSoftwareStatementFailureDoesNotCreateARegistrationSession(): void
+    {
+        $this->oauth->method('account')->willReturn($this->account());
+        $this->oauth->method('client')->willReturn(null);
+        $this->registrationClient->expects(self::once())->method('createSoftwareStatement')->willThrowException(
+            new BankConnectorException(BankConnectorException::REMOTE_UNAVAILABLE, 'Synthetic error', false, 500),
+        );
+        $this->registration->expects(self::never())->method('begin');
+        $this->oauth->expects(self::never())->method('cancelPending');
+        $this->flow->expects(self::never())->method('store');
+
+        try {
+            $this->service->start(7, 11, 5, $this->registrationInput() + ['api_plan' => 'basic']);
+            self::fail('Při výpadku služby nesmí registrace pokračovat.');
+        } catch (BankConnectorOperationException $e) {
+            self::assertSame('kb_plus_registration_unavailable', $e->errorCode);
+        }
     }
 
     public function testStartsRegistrationAndPersistsOnlyEncryptedSingleUseState(): void
@@ -132,6 +164,44 @@ final class KbPlusOnboardingServiceTest extends TestCase
         self::assertArrayNotHasKey('credentials', $result);
     }
 
+    /**
+     * Přes aplikaci MyÚčta firma nic nezadává: statement vytvoří licenční server a rozpracovaná
+     * registrace nese jen příznak, ne klíče aplikace. Zadané klíče server odmítne.
+     */
+    public function testViaMyUctoApplicationRegistersWithoutKeysOrCertificate(): void
+    {
+        $service = new KbPlusOnboardingService(
+            $this->oauth, $this->connections, $this->registrationClient, $this->registration,
+            $this->api, $this->vault, $this->calls, $this->secrets, $this->config, $this->flow, $this->broker(true), $this->linker,
+        );
+        $this->oauth->method('account')->willReturn($this->account());
+        $this->oauth->method('client')->willReturn(null);
+        $this->connections->method('findPublicByCurrency')->willReturn(null);
+        $status = $service->status(7, 11);
+        self::assertTrue($status['platform']);
+        self::assertSame([], $status['required_fields']);
+        self::assertSame([], $status['registration_fields']);
+
+        $this->registrationClient->expects(self::once())->method('createSoftwareStatement')
+            ->with(['broker' => true], self::anything())->willReturn('eyJhbGciOiJIUzI1NiJ9.e30.c2lnbmF0dXJl');
+        $this->registration->method('begin')->willReturnCallback(static fn (string $statement, array $application, string $state): array => [
+            'url' => 'https://api-gateway.kb.cz/client-registration-ui/v2/saml/register?state=' . $state,
+            'state' => $state, 'encryption_key' => base64_encode(str_repeat('K', 32)),
+        ]);
+        $this->flow->expects(self::once())->method('store')->with(self::anything(), 7, 5, 'bank', 'kb_plus', 11,
+            OAuthClientFlow::FLOW_REDIRECT, self::callback(static fn (array $secret): bool => $secret['broker'] === true
+                && !array_key_exists('oauth_api_key', $secret) && $secret['payment_batches'] === true), 1800, 'registration');
+
+        self::assertSame('registration_pending', $service->start(7, 11, 5, ['payment_batches' => true])['status']);
+
+        try {
+            $service->start(7, 11, 5, $this->registrationInput());
+            self::fail('Klíče zadané firmou se přes aplikaci MyÚčta nepřijímají.');
+        } catch (BankConnectorOperationException $e) {
+            self::assertSame('kb_plus_registration_input_invalid', $e->errorCode);
+        }
+    }
+
     public function testMissingStateCanRecoverOnlyAnAuthenticatedRegistrationResponse(): void
     {
         $state = str_repeat('r', 43);
@@ -150,7 +220,7 @@ final class KbPlusOnboardingServiceTest extends TestCase
         $this->oauth->expects(self::once())->method('finish')->with(hash('sha256', $state), true);
         $service = new KbPlusOnboardingService(
             $this->oauth, $this->connections, $this->registrationClient, new KbPlusRegistrationService(),
-            $this->api, $this->vault, $this->calls, $this->secrets, $this->config, $this->flow,
+            $this->api, $this->vault, $this->calls, $this->secrets, $this->config, $this->flow, $this->broker(), $this->linker,
         );
         $payload = [
             'application_type' => 'web', 'redirect_uris' => ['https://example.invalid/callback'],
@@ -193,7 +263,7 @@ final class KbPlusOnboardingServiceTest extends TestCase
         );
         $service = new KbPlusOnboardingService(
             $this->oauth, $this->connections, $this->registrationClient, $this->registration,
-            $this->api, $this->vault, $this->calls, $this->secrets, $this->config, $this->flow,
+            $this->api, $this->vault, $this->calls, $this->secrets, $this->config, $this->flow, $this->broker(), $this->linker,
         );
         $this->registrationClient->expects(self::never())->method('createSoftwareStatement');
         $this->flow->expects(self::never())->method('store');
@@ -273,7 +343,7 @@ final class KbPlusOnboardingServiceTest extends TestCase
         $this->oauth->expects(self::never())->method('claim');
         $service = new KbPlusOnboardingService(
             $this->oauth, $this->connections, $this->registrationClient, $this->registration,
-            $this->api, $this->vault, $this->calls, $this->secrets, $this->config, $this->flow,
+            $this->api, $this->vault, $this->calls, $this->secrets, $this->config, $this->flow, $this->broker(), $this->linker,
         );
 
         try {

@@ -54,8 +54,9 @@ vlastní adresu; žádný společný server MyÚčta není potřeba.
    Pro online připojení není Node na vašem zařízení potřeba.
 
 > [!WARNING]
-> Do účetnictví a daní asistent nezapisuje. Zaúčtovat doklad, uzavřít období,
-> zaevidovat opravu podle § 46 / § 74b ani odeslat podání na EPO nemůže.
+> Běžné připojení čte účetní a daňové sestavy.
+> Lokální připojení s již povoleným plným zápisem má navíc vybrané účetní operace
+> po vašem potvrzení. Podrobnosti jsou v [§ 105.8.16](#105816-potvrzene-ucetni-zapisy-v-lokalnim-mcp).
 > Mzdy: může jen číst a zapisovat připravované vstupy, nikdy mzdy nepočítá,
 > neschvaluje, neodesílá. Podrobnosti v [§ 105.8.2](#10582-rozsah-co-asistent-umi).
 
@@ -113,35 +114,137 @@ Mobilní aplikace Claude používá konektor přidaný k účtu. Ručně přidan
 v ChatGPT je vázaný na desktopového hostitele a do běžného mobilního chatu se
 nepřenáší (viz [§ 105.8.3.5](#105835-vzdalene-pripojeni-bez-stahovani)).
 
-### 105.4.1 Připojení klienta na vlastní doméně firmy
+### 105.4.1 Připojení klienta na vlastní doméně firmy nebo adrese instalace
 
 Správce může klientské roli výslovně přidělit oprávnění **Připojit AI asistenta (MCP)**.
 Úroveň **Čtení** dovolí připojení pouze pro čtení, úroveň **Zápis** umožní schválit
 čtení a zápis. Jednotlivé operace nadále vyžadují odpovídající oprávnění dané agendy.
 Výchozí klientské role toto oprávnění nemají.
 
-1. Otevřete aktivní klientskou doménu své firmy a v části **Firma → MCP server**
-   zkopírujte adresu, například `https://portal.firma.cz/mcp`.
+Klient se připojí dvěma způsoby se stejným rozsahem:
+
+- **Přes klientskou doménu firmy**, má-li firma aktivní doménu s klientským
+  rozhraním (například `https://portal.firma.cz/mcp`).
+- **Přes adresu instalace** (například `https://ucto.vase-firma.cz/mcp`), když
+  firma klientskou doménu nemá.
+
+1. V klientském portálu otevřete **Firma → MCP server** a zkopírujte uvedenou
+   adresu. Má-li firma aktivní klientskou doménu, stránka nabídne její adresu,
+   jinak adresu instalace.
 2. Adresu vložte do asistenta podporujícího vzdálené MCP s OAuth.
-3. Přihlaste se na hlavní doméně MyÚčta a potvrďte firmu, klientskou doménu
-   a rozsah. Při zapnutém MFA ověřte passkey nebo nový kód ověřovací aplikace.
+3. Přihlaste se na hlavní doméně MyÚčta a potvrďte firmu a rozsah. Přes adresu
+   instalace s přístupem k více firmám zvolte v poli **Firma** jednu z nich; pro
+   další firmu vytvořte samostatné připojení. Při zapnutém MFA ověřte passkey
+   nebo nový kód ověřovací aplikace.
 4. V asistentovi ověřte připojení a dostupnou firmu.
 
-Toto připojení platí pouze pro firmu a doménu uvedenou v souhlasu. Ani pozdější
-přidělení další firmy jeho rozsah nerozšíří. Seznam nástrojů je klientský výběr
+Stránka **Firma → MCP server** obsahuje návod pro přidání konektoru v ChatGPT a Claude, přihlášení a ověření připojení. Do asistenta zadávejte adresu serveru končící `/mcp`; stránka `/portal/mcp` slouží ke správě připojení. Cloudový asistent potřebuje adresu dostupnou z internetu přes HTTPS s důvěryhodným certifikátem; na `127.0.0.1` ani `localhost` vašeho počítače se nepřipojí.
+
+Blok **MCP server této instalace** zobrazuje adresu vrácenou serverem a tlačítko **Kopírovat adresu**. Adresu lze zkopírovat i při vypnutém MCP; samotné připojení vyžaduje jeho zapnutí.
+
+Připojení platí pouze pro firmu uvedenou v souhlasu, u klientské domény navíc
+jen pro tuto doménu. Ani pozdější přidělení další firmy jeho rozsah nerozšíří.
+Oprávnění **API tokeny** klientskou roli k připojení neopravňuje. Seznam nástrojů je klientský výběr
 fakturace, kontaktů, zakázek, přijatých dokladů, pravidelné fakturace, knihy jízd,
 ceníku a čtení skladových položek; konkrétní nabídka závisí na právech a rozsahu.
 Účetní a mzdové nástroje se klientským připojením nezpřístupňují.
 
-Na stejné stránce v klientském portálu vidíte svá připojení pro tuto firmu
-na této doméně a můžete je odvolat i po odebrání oprávnění k novým připojením.
-Odebrání oprávnění nebo členství, vypnutí domény či její převedení na jinou
-firmu zablokuje další použití i obnovu tokenu. Přístupový token tohoto
-připojení nelze použít na jiné doméně ani přímo proti REST API.
+Dostupnost nástroje se odvozuje z jeho deklarovaných API operací podle stejných
+pravidel klientské domény a oprávnění role jako v aplikaci, s omezením rozsahem
+tokenu. Nástroj se nabídne jen tehdy, když máte práva ke všem jeho operacím,
+včetně pomocného dohledávání. U výkazů práce a materiálu potřebujete čtení nebo
+zápis vydaných faktur podle prováděné akce. Přidání řádku vyžaduje také čtení
+zakázek a klientů; přidání práce navíc čtení nastavení firmy pro dohledání sazby.
+Platí to i při přímém zadání ID faktury a sazby. Výkaz lze přes MCP upravovat
+pouze u konceptu faktury. Seznam sazeb DPH vyžaduje čtení nastavení firmy.
 
-Připojení vyžaduje zapnuté vzdálené MCP, dostupný serverový most a aktivní
-ověřenou doménu s klientským rozhraním. Doména pouze pro veřejné odkazy nestačí.
-Klientské MCP nevytváří oprávnění ke správě obecných API tokenů.
+Klientské připojení podporuje také seznam měn a nacenění položky ceníku pro
+odběratele, úpravy hlavičky a položek konceptu přijaté faktury, nahrávání
+příloh vydané faktury nebo PDF přijaté faktury a import přijaté faktury ze
+souboru. Seznam měn vyžaduje čtení nastavení firmy, ceníku, skladu nebo zakázek;
+nacenění položky čtení ceníku, vydaných faktur nebo opakované fakturace. Úprava hlavičky přijatého
+konceptu vyžaduje také čtení klientů a přístup k číselníku měn. Nahrazení již
+archivovaného PDF vyžaduje výslovné potvrzení. Import přijaté faktury ze souboru
+zpracovává ISDOC, ISDOCX a PDF s vloženým ISDOC. K importu je potřeba právo
+vytvořit přijatou fakturu; k úpravám a nahrávání právo zápisu příslušné agendy.
+Všechny tyto zápisové nástroje vyžadují také token pro čtení a zápis.
+
+S čtecím tokenem a právem čtení banky lze zobrazit také zůstatky bankovních
+účtů a návrhy párování výpisu. Návrhy server filtruje podle práv k dotčeným
+dokladům. Čtení pravidelné fakturace zpřístupňuje historii faktur vytvořených
+ze šablony. Čtení skladu umožňuje rychlé hledání zboží, množství vybraných karet
+ve skladech určených k prodeji (bez odečtení rezervací) a seznam nebo detail
+skladů. Hodnotu zásob skladu klientská role nevidí.
+
+Čtení skladu zpřístupňuje také množství po odečtení rezervací přes
+`stock_quantities`, skladové lokace, balení a převody jednotek a aktuální
+zásobu šarží nebo sériových čísel včetně expirace. Klientská odpověď obsahuje
+jen souhrnná množství na cestě a u dodavatelů, ne zdrojové objednávky, nabídky
+dodavatelů ani historii pohybů šarží a sériových čísel. S právem čtení přijatých faktur lze zobrazit platební údaje dokladu;
+MCP vrací údaje bez obrázku QR kódu a platbu neprovádí. Seznam kategorií
+nákladů vyžaduje čtení nastavení firmy.
+
+Čtení vydaných faktur zpřístupňuje přehled záloh vhodných k propojení s fakturou,
+konečných faktur vhodných k propojení se zálohou a záloh s částkou dostupnou
+k postupnému čerpání na konceptu faktury. Umožňuje také náhled úroku z prodlení
+k vydané faktuře. Čtení přijatých faktur zpřístupňuje obdobné přehledy záloh
+a vyúčtovacích faktur od dodavatele. Tyto nástroje pouze zobrazují podklady;
+zápis provádějí samostatné nástroje se zápisovým tokenem:
+
+| Operace | Nástroje | Potřebné právo zápisu |
+|---|---|---|
+| Propojení nebo odpojení vydané zálohy | `link_invoice_advance`, `unlink_invoice_advance` | Vydané faktury |
+| Čerpání na konceptu nebo jeho odebrání | `apply_invoice_advance_drawdown`, `apply_invoice_advance_drawdown_full`, `remove_invoice_advance_drawdown` | Vydané faktury |
+| Hromadné odečtení záloh podle VS | `preview_invoice_advance_drawdown_by_vs`, `apply_invoice_advance_drawdown_by_vs` | Vydané faktury |
+| Finální faktura ze zálohy | `create_final_invoice_from_proforma` | Vystavování vydaných faktur (`invoices.issue`) |
+| Daňový doklad k přijaté platbě | `create_payment_tax_document` | Evidence úhrad (`invoices.mark_paid`) |
+| Propojení nebo odpojení přijaté zálohy | `link_purchase_advance`, `unlink_purchase_advance` | Přijaté faktury |
+
+Obecný zápis vydaných faktur nenahrazuje samostatné právo vystavování nebo
+evidence úhrad. Zámky dokladů a uzavřených období platí stejně jako v aplikaci;
+klient je nemůže obejít. Tvorba penalizační faktury se klientským připojením
+nezpřístupňuje.
+
+Při ručním režimu daňového dokladu k platbě postupujte takto:
+
+1. Přijatou platbu zálohy vyhledejte přes `list_invoice_payments` a její koncept
+   dokladu založte přes `create_payment_tax_document`.
+2. Koncept zkontrolujte a vystavte přes `issue_invoice`. Opakované založení
+   k téže platbě vrátí existující doklad.
+3. Zálohu čerpejte na konceptu běžné faktury přes `apply_invoice_advance_drawdown`,
+   nebo založte finální koncept přes `create_final_invoice_from_proforma`.
+   Finální koncept zkontrolujte a samostatně vystavte. Opakované založení finálu
+   vrátí již existující doklad.
+
+Čerpání vyžaduje vystavený daňový doklad k platbě, stejnou protistranu a měnu
+a nevyčerpanou částku zálohy; OSS nepodporuje. Jeden koncept může čerpat víc
+záloh: každé volání `apply_invoice_advance_drawdown` přidá zálohu `proforma_id`,
+nebo nahradí čerpání téže zálohy, ostatní zálohy zůstanou. Částka je `amount`
+(`basis` `gross` s DPH, nebo `net` bez DPH), nebo `percent` z plnění faktury.
+Odpočty záloh smí převýšit plnění faktury, jen když faktura čerpá každou zálohu
+celou: to dělá `apply_invoice_advance_drawdown_full` (seznam `proforma_ids`), vyúčtování
+pak skončí přeplatkem k vrácení (firma musí mít povolené vyúčtování s částkou k vyplacení,
+jinak 409 `refund_not_allowed`). Zálohy navržené podle variabilního symbolu vrátí
+`get_invoice_advance_drawdown_suggestions` (i upozornění na zálohy se stejným VS u jiného
+odběratele). Pro víc faktur najednou (nejvýš 50 v jednom volání) slouží `preview_invoice_advance_drawdown_by_vs`
+(náhled po fakturách) a `apply_invoice_advance_drawdown_by_vs` (zápis po potvrzení, každá
+faktura zvlášť). Odpojení vazby vydané i přijaté faktury
+a odebrání čerpání se provedou až s `confirm: true`. Bez potvrzení asistent
+ukáže náhled. Samotné odpojení vazby ponechá odečtenou zálohu na dokladu;
+odebrání čerpání odstraní i odpočtové řádky konceptu.
+
+Na stejné stránce v klientském portálu vidíte svá připojení a můžete je odvolat
+i po odebrání oprávnění k novým připojením. Na hlavní doméně jsou to všechna vaše
+připojení, na klientské doméně připojení její firmy přes tuto doménu i přes adresu
+instalace. Odebrání oprávnění nebo členství ve firmě zablokuje další použití
+i obnovu tokenu, u připojení přes doménu také vypnutí domény či její převedení
+na jinou firmu. Přístupový token nelze použít na jiné adrese, než pro kterou
+vznikl, ani přímo proti REST API.
+
+Připojení vyžaduje zapnuté vzdálené MCP a dostupný serverový most. Připojení přes
+klientskou doménu navíc vyžaduje aktivní ověřenou doménu s klientským rozhraním;
+doména pouze pro veřejné odkazy nestačí. Klientské MCP nevytváří oprávnění ke
+správě obecných API tokenů.
 
 ## 105.5 Krok za krokem: lokální server (.mjs)
 
@@ -196,7 +299,7 @@ chybu přihlášení. Záznamy se drží 90 dní.
 | `401 invalid_token` | Token je zrušený nebo expirovaný | Vygenerujte nový |
 | `403 token_ip_forbidden` | Token má omezení podle IP a tahle adresa mezi nimi není | Přidejte IP v omezení tokenu |
 | `403 insufficient_scope` | Token má jen rozsah čtení, operace vyžaduje zápis | Vytvořte token s rozsahem čtení a zápis |
-| `403 token_write_forbidden` | Zápis do účetnictví nebo daní přes API nejde (viz [§ 103.9.7](103_API.md#10397-scopes)) | Úkon proveďte v aplikaci; výjimkou jsou koncepty ostatních pohledávek a závazků a analytické účty osnovy ([§ 105.8.8.5](#105885-ostatni-pohledavky-a-zavazky)) |
+| `403 token_write_forbidden` | Běžný token nepovoluje tuto účetní nebo daňovou operaci (viz [§ 103.9.7](103_API.md#10397-scopes)) | Úkon proveďte v aplikaci; výjimkou jsou koncepty ostatních pohledávek a závazků a analytické účty osnovy ([§ 105.8.8.5](#105885-ostatni-pohledavky-a-zavazky)) |
 | `403 other_items.error.auto_post_session_only` | Automatické účtování opakování nebo koncept, který by se automaticky zaúčtoval | Řeší se ve webovém rozhraní |
 | `403 stock_disabled` | Skladový a e-shopový modul není pro firmu zapnutý | Zapněte ho v nastavení firmy |
 | `409` u mazání zboží, výrobce, kategorie, skladu | Záznam je někde použitý | Archivujte ho (`archived`), případně zboží či sklad jen deaktivujte |
@@ -231,30 +334,37 @@ Podstatné vlastnosti:
 
 | Oblast | Rozsah |
 |---|---|
-| Fakturace | čtení, založení, úprava a smazání konceptu (hlavička i jednotlivé položky), vystavování, odesílání a příjemci, storno a dobropis, kopie dokladu, vyúčtování a propojení zálohy, penalizační faktura, evidence a mazání úhrad, daňový doklad k platbě, platební kalendář s rozpisem plateb, ISDOC, upomínky jednotlivě i hromadně |
+| Fakturace | čtení, založení, úprava a smazání konceptu (hlavička i jednotlivé položky včetně účtů, předkontací, členění DPH a dimenzí), vystavování, odesílání a příjemci, storno nezaúčtovaného dokladu a dobropis, zápočet dobropisu, vratka odběrateli, kopie dokladu, vyúčtování a propojení zálohy, penalizační faktura, evidence a mazání úhrad, daňový doklad k platbě, platební kalendář s rozpisem plateb, výkaz práce do položek, náhled zaúčtování, ISDOC, upomínky jednotlivě i hromadně, historie a verzovaný archiv PDF. Více dokladů lze zkopírovat do samostatných konceptů |
 | Pravidelná fakturace | čtení šablon a vygenerovaných faktur, založení, úprava, smazání, pozastavení, obnovení, přeplánování a ruční vygenerování faktury |
-| Odběratelé | vyhledání, založení a úprava karty, dotažení údajů z ARES |
-| Přijaté faktury | čtení, založení a úprava konceptu (hlavička i jednotlivé položky), přijetí, úhrada, storno, zálohy, zakázka, druh nákladu, účet dodavatele, příprava příkazu k úhradě; zaúčtování a odeslání do banky ne (viz [§ 105.8.8.4](#105884-prijate-faktury)) |
+| Odběratelé | vyhledání, založení a úprava karty, dotažení údajů z ARES, bankovní účty partnera, ověření plátcovství DPH, zakázky klienta, duplicitní karty, archivace a obnovení karty, čtení výchozích dimenzí |
+| Banka | výpisy, zůstatky účtů, přehled a detail pohybů, kandidáti párování, ruční spárování s jedním i více doklady, zrušení párování nezaúčtovaného pohybu, ignorování, přijetí a zamítnutí návrhu, koncept přijaté faktury z platby, vlastní účty a vyúčtování GoPay. Více volných pohybů k jedné faktuře lze nejprve zobrazit v náhledu a poté potvrdit s verzí tohoto náhledu. Lokální plný zápis umožňuje po potvrzení zaúčtovat volný pohyb a uložit původní částku v jiné měně (viz [§ 105.8.16](#105816-potvrzene-ucetni-zapisy-v-lokalnim-mcp)) |
+| Přijaté faktury | čtení, založení a úprava konceptu (hlavička i jednotlivé položky včetně účtů, předkontací a dimenzí), přijetí, úhrada, storno nezaúčtovaného dokladu, zálohy, zápočet dobropisu, zakázka, druh nákladu a účet po položkách, oprava nároku na odpočet, náhled zaúčtování, účet dodavatele, příprava příkazu k úhradě, čtení podkladů odpočtu zálohy a vytvoření konceptu skladové příjemky. Zaúčtování a odeslání do banky ne (viz [§ 105.8.8.4](#105884-prijate-faktury)) |
 | Výkazy práce a materiálu | přidání a odebrání řádků u konceptu faktury, automatická hodinová sazba |
-| Zakázky | **čtení i zápis** - založení, úprava, archivace, rozpočty a ziskovost |
-| Dokumenty | metadata, fulltext a omezené čtení vytěženého textu; úprava tagů a vazeb; nahrání a stažení originálu |
+| Zakázky | **čtení i zápis** - založení, úprava, archivace a rozpočty; čtení ziskovosti a výchozích dimenzí |
+| Dokumenty | metadata, fulltext a omezené čtení vytěženého textu; úprava názvu, popisu, tagů, vazeb a složky; složky a štítky, stažení jednotlivých souborů a změna primárního souboru. Dokument i složku lze přesunout do koše a obnovit |
+| Požadavky na doklady | čtení, vyžádání dokladu od klienta (i k bankovnímu pohybu), uzavření, znovuotevření a zrušení požadavku |
 | Soubory a přílohy | stažení PDF a ISDOC vydané faktury, příloh, PDF přijaté faktury a originálu dokumentu; nahrání přílohy faktury, PDF přijaté faktury, dokumentu a obrázku ke zboží; založení přijaté faktury ze souboru ISDOC (viz [§ 105.8.8.6](#105886-soubory-a-prilohy)) |
-| Kniha jízd | **čtení i zápis** - vozidla, jízdy a tankování; daňový souhrn jen ke čtení |
+| Kniha jízd | **čtení i zápis** - vozidla, jízdy, tankování, šablony cest a stavy tachometru. Kontrola návaznosti kilometrů, podklady tankování a daňový souhrn jsou čtecí. Jednotlivá tankování lze přiřadit k existujícím dokladům |
 | Pohledávky a závazky | zaplacené / nezaplacené / po splatnosti, stáří pohledávek |
-| Daně | odhad DPH za měsíc i kvartál, kontrolní a souhrnné hlášení, daň z příjmů, daňový kalendář - **jen čtení** |
-| Účetnictví | obratovka, rozvaha, výsledovka, hlavní kniha, saldo, deník: **jen čtení**; výjimkou jsou koncepty ostatních pohledávek a závazků a založení či úprava analytického účtu v osnově |
-| Ostatní pohledávky a závazky | čtení dokladů, úhrad, opakování a splátek; **zápis jen konceptů**: založení, úprava, smazání, splátkový kalendář (i vyčtený ze smlouvy), opakování bez automatického účtování, dimenze a připojení smlouvy. Nic se nezaúčtuje ([§ 105.8.8.5](#105885-ostatni-pohledavky-a-zavazky)) |
-| Dimenze | typy a hodnoty, zisk, roční a měsíční vývoj, manažerské cash flow, rozvaha a výsledovka s filtrem dimenze, přiřazení na dokladech a kontrola pravidel - **jen čtení** |
+| Daně | odhad DPH za měsíc i kvartál, kontrolní a souhrnné hlášení, daň z příjmů, daňový kalendář, kontroly před podáním DPH (změny po podání, § 46, § 74b, koeficient, spojené osoby), detail podání s platebními údaji, odhad daně OSVČ, rozhodnutí FÚ o zálohách, roční daňové konstanty, evidence a archiv OSS s rekonciliací, zdroje podaného KH a obnovení daně podle § 46 - **jen čtení** |
+| Účetnictví | obratovka, rozvaha, výsledovka, hlavní kniha, saldo, nevyúčtované zálohy (`unsettled_advances`), deník včetně dvojic jednoduchého zápisu a formy zápisu firmy, historie a vazby zápisu, zápisy faktury, otevřené položky, fronty zaúčtování, nálezy kontrol období, karty účtů, interní doklady, účetní šablony, náhledy uzávěrky, plány časového rozlišení, vypořádání DPH a měsíční přehled pro klienta. Zápis zahrnuje koncepty ostatních pohledávek a závazků a analytické účty v osnově. Lokální plný zápis umožňuje po potvrzení vytvořit také ruční zápis deníku (viz [§ 105.8.16](#105816-potvrzene-ucetni-zapisy-v-lokalnim-mcp)) |
+| Ostatní pohledávky a závazky | čtení dokladů, úhrad, opakování a splátek. Zápis a import konceptů v CZK a EUR. S tokenem `system_write` lze po výslovném potvrzení převzít zůstatek řádku deníku, spárovat a zaúčtovat eurovou úhradu nebo ji stornovat. ([§ 105.8.8.5](#105885-ostatni-pohledavky-a-zavazky)) |
+| Pokladna a majetek | pokladny, pokladní doklady a pokladní kniha, majetkové karty, plány odpisů, inventární karty PDF, drobný majetek, přijaté faktury na majetek bez karty - **jen čtení** |
+| Dimenze | typy a hodnoty, zisk, roční a měsíční vývoj, manažerské cash flow, rozvaha a výsledovka s filtrem dimenze, přiřazení na dokladech, výchozí dimenze a kontrola pravidel - **jen čtení**; zápis dimenzí je dostupný jen u konceptů vydaných a přijatých faktur a ostatních pohledávek a závazků |
+| Číselníky dokladů | kategorie tržeb, členění DPH, předkontace, číselné řady, brandingové profily, pravidla klasifikace nákladů, cenové hladiny, pokladny, kategorie nákladů, měrné jednotky, svátky, platné sazby DPH k datu a činnosti NACE - jen čtení |
 | Statistika | tržby, zisk, trendy, top odběratelé a dodavatelé, cash flow, platební morálka, koncentrace, riziko odchodu |
 | Všechny firmy | manažerské součty přístupných firem za přesné období, měsíční vývoj, roční predikce, cashflow, zůstatky a rizika přes `group_dashboard`; původní měny i samostatný přepočet CZK |
-| E-shop a sklad | **kompletní správa včetně zápisu** - zboží, obsah karet, ceny, dodavatelé, média, kategorie, číselníky, sklady, příjemky a výdejky, inventury (viz [§ 105.8.9](#10589-e-shop-a-sklad)) |
+| E-shop a sklad | **čtení i zápis** - zboží, obsah karet, ceny, dodavatelé, média, kategorie, číselníky, sklady, příjemky a výdejky, inventury (viz [§ 105.8.9](#10589-e-shop-a-sklad)) |
 | Objednávky u dodavatele | **čtení i zápis** - založení, odeslání, potvrzení, uzavření, storno, příjemka z objednávky a hromadné objednání podle návrhu doplnění zásob ([§ 105.8.9](#10589-e-shop-a-sklad)) |
-| Mzdy | čtení zaměstnanců, pracovních podmínek a výsledků; změna sjednané mzdy, mzdové vstupy, přesčasy a absence; řízení mzdového běhu, platby, podání a dokumenty jsou zakázané |
+| Mzdy | čtení zaměstnanců, pracovních podmínek, mzdových běhů a výsledků po zaměstnancích; změna sjednané mzdy, mzdové vstupy, přesčasy a absence; řízení mzdového běhu, platby, podání a dokumenty jsou zakázané |
+| SVJ | **jen čtení** - osobní saldo pohledávek a kreditů, karta jednotky a historie úhrad |
+| Neziskové organizace | **jen čtení** - podklady a potvrzené daňové posouzení, podklady k darům a členské přehledy |
 | Hledání | globální vyhledávání napříč odběrateli a doklady |
 
-V režimu jen pro čtení (`MYUCTO_READ_ONLY=1`, [§ 105.8.4](#10584-nastaveni))
-server nezveřejňuje nástroje, které mění data. Každé použití nástroje dále omezují
-aktuální práva uživatele. Přesný počet vypíše server při startu do `stderr`
+Režim jen pro čtení (`MYUCTO_READ_ONLY=1`, [§ 105.8.4](#10584-nastaveni))
+skrývá nástroje pro zápis. Také ověření DIČ ve VIES a vyhledání zveřejněných
+účtů plátce DPH vyžadují rozsah Čtení a zápis. Každé použití nástroje
+dále omezují aktuální práva uživatele. Přesný počet vypíše server při startu do `stderr`
 ([§ 105.8.3](#10583-zprovozneni), krok 4).
 
 #### Dotazy podle dimenzí
@@ -267,11 +377,20 @@ Pak se ho můžete zeptat například:
 - „Ukaž rozvahu a výsledovku k 30. červnu pro projekt Stavba A.“
 - „Jaké je cash flow tohoto projektu za první pololetí?“
 - „Sečti zisk této globální dimenze přes všechny firmy skupiny, ke kterým mám přístup.“
+- „Kolik DPH připadá za říjen na jednotlivá střediska a sedí součet na přiznání?“
+- „Z jakých dokladů se skládá DPH střediska Výroba za 3. čtvrtletí?“
 
 Filtr `dimension_value_id` používá ID hodnoty z přehledu dimenzí. Standardně
 zahrnuje i podřízené hodnoty; `dimension_descendants=false` vybere pouze přesnou
 hodnotu. Filtr podporují rozvaha, obě výsledovky, výkazy po účtech, obratovka,
-hlavní kniha, účetní deník a dimenzní cash flow.
+hlavní kniha, účetní deník a dimenzní cash flow. Záznamní evidence DPH
+(`vat_ledger`) s filtrem vrátí jen díl dokladů připadající na hodnotu, a to jen
+pro hodnoty jednoho typu.
+
+`vat_by_dimension` rozdělí DPH za zdaňovací období po hodnotách zvoleného typu
+dimenze a řádku bez dimenze. Odpověď obsahuje i kontrolu, že součet sedí na
+evidenci DPH a přiznání, a porovnání s obratem účtu 343 po dimenzích. Pravidla
+popisuje [kapitola Kniha DPH](42_Kniha_DPH.md#4295-dimenze-v-evidenci-dph).
 
 `dimension_profit` a `dimension_analytics` s `scope=group` sčítají globální
 typ dimenze přes dostupné firmy jeho skupiny. U `dimension_cash_flow` je pro
@@ -285,11 +404,11 @@ nepřiřazený rozdíl a kontrolu shody. Úhrada bez dimenze proto není vydáv�
 peněžní pohyb konkrétního projektu.
 
 > [!WARNING]
-> **Do účetnictví a daní asistent nezapisuje.** Zaúčtovat doklad, uzavřít období,
-> zaevidovat opravu podle § 46 / § 74b ani odeslat podání na EPO nemůže. Je to
-> agenda s daňovou odpovědností, kde chyba znamená opravné podání - dělá ji člověk
-> v aplikaci. Zákaz vynucuje server, ne jen MCP: i token s právem zápisu dostane
-> na takovou operaci `403 token_write_forbidden` (viz [§ 103.9.7](103_API.md#10397-scopes)).
+> **Přímé účetní operace vyžadují zvláštní schválení.** Lokální MCP s platným
+> tokenem s již povoleným **Plným zápisem** podporuje vybrané potvrzované operace
+> v deníku, bance a u ostatních pohledávek a závazků. Uzavření období, evidence
+> oprav podle § 46 / § 74b a odeslání podání na EPO zůstávají v aplikaci.
+> Podrobnosti jsou v [§ 105.8.16](#105816-potvrzene-ucetni-zapisy-v-lokalnim-mcp).
 >
 > Výjimkou jsou **koncepty ostatních pohledávek a závazků** a **analytické účty
 > účtové osnovy** ([§ 105.8.8.5](#105885-ostatni-pohledavky-a-zavazky)). Koncept
@@ -297,11 +416,18 @@ peněžní pohyb konkrétního projektu.
 > analytiky nic nezaúčtuje.
 >
 > **U mezd asistent pracuje jen s personálními údaji a připravovanými vstupy.**
-> Může změnit sjednanou mzdu od zadaného data, zadat přesčas, absenci nebo odměnu.
+> Může změnit sjednanou měsíční mzdu od zadaného data, zadat přesčas, absenci nebo odměnu.
 > Starší mzdová období přitom zachovají původní sjednanou částku. Nemůže spustit
 > výpočet, schválení docházky, absence nebo mzdového běhu, zaúčtování, přípravu
 > plateb, uzavření, podání ani mzdové dokumenty. Nová absence zůstane ve stavu
 > k posouzení a schválí ji člověk v aplikaci.
+
+Nástroj `get_payroll_person` zobrazí také způsob odměňování, sjednanou
+hodinovou sazbu a její podklad ve verzích podmínek. `change_payroll_salary`
+mění měsíční částku; u hodinového vztahu vrátí chybu s odkazem na úpravu
+podmínek v aplikaci. `create_payroll_person` zůstává zkratkou pro založení
+osoby s dosavadním zadáním měsíční částky. Sjednanou hodinovou sazbu
+nastavíte na kartě vztahu a nelze ji zaměňovat za pravděpodobný výdělek.
 
 ### 105.8.3 Zprovoznění
 
@@ -462,8 +588,14 @@ aplikace a `node.exe` musí této identitě umožnit čtení a spuštění.
 
 Server odešle celý katalog dostupný pro schválený rozsah přístupu v jedné
 odpovědi. Asistent může v konkrétní konverzaci nabídnout jen nástroje relevantní
-pro aktuální úkol. Katalog se zatím nefiltruje podle jednotlivých práv role.
-Nástroj mimo její oprávnění se může zobrazit, ale API jeho volání odmítne.
+pro aktuální úkol. U interních rolí mimo správce firmy server nabídne jen
+nástroje, jejichž všechny API operace vaše role smí aspoň v jedné z vašich
+firem; počítá se i role přidělená pro konkrétní firmu. Například přehled
+pohledávek a závazků podle stáří (`aging_receivables`, `aging_payables`)
+vyžaduje čtení přehledu firem, bez něj asistent použije seznam neuhrazených
+vydaných nebo přijatých faktur. Skrytý nástroj vrátí při přímém volání chybu
+oprávnění. Superadmin a správce firmy dostávají celý katalog. Práva ke konkrétní
+firmě API ověřuje při každém volání.
 
 Pro online připojení **nevytváříte ani nekopírujete API token** a na svém zařízení
 neinstalujete Node ani soubor `.mjs`. Každé volání ověřuje aktuální členství ve
@@ -520,6 +652,7 @@ Lokální server `.mjs` se konfiguruje proměnnými prostředí:
 | `MYUCTO_API_TOKEN` | - | **Povinné.** Token `mi_pat_…`. |
 | `MYUCTO_SUPPLIER_ID` | - | Firma, se kterou pracovat. Jen u tokenů nevázaných na jednu firmu. |
 | `MYUCTO_READ_ONLY` | `0` | `1` = zápisové nástroje se asistentovi vůbec nenabídnou. |
+| `MYUCTO_ENABLE_ACCOUNTING_WRITES` | `0` | `1` = nabídne tři potvrzované účetní operace, pokud už token má plný zápis a připojení má určenou firmu. Podmínky jsou v [§ 105.8.16](#105816-potvrzene-ucetni-zapisy-v-lokalnim-mcp). |
 | `MYUCTO_MAX_RPS` | `8` | Nejvýš tolik požadavků za sekundu. |
 | `MYUCTO_MAX_CONCURRENT` | `3` | Nejvýš tolik souběžných volání. |
 | `MYUCTO_TIMEOUT_MS` | `30000` | Timeout jednoho požadavku. |
@@ -565,6 +698,16 @@ Podrobnosti v [§ 105.8.7.4](#105874-uprava-konceptu-faktury).
 - „Pošli upomínky ke všem fakturám, které jsou víc než 30 dní po splatnosti.“
 
 Podrobnosti v [§ 105.8.7.5](#105875-dalsi-prace-s-vydanymi-fakturami).
+
+**Banka a doklady**
+
+- „Které příchozí platby z října ještě nejsou spárované? Ke každé navrhni fakturu.“
+- „Spáruj platbu 24 200 Kč od ACME s fakturami 2026041 a 2026042.“ *(token čtení a zápis)*
+- „U plateb kartou bez dokladu vyžádej od klienta účtenky.“ *(token čtení a zápis)*
+- „Co čeká ve frontě k zaúčtování a proč se to nezaúčtovalo samo?“
+- „Ukaž mi doklady změněné po podání DPH za 3. čtvrtletí.“
+
+Podrobnosti v [§ 105.8.8.7](#105887-banka-a-parovani-plateb).
 
 **Pravidelná fakturace** *(token čtení a zápis)*
 
@@ -634,6 +777,7 @@ Podrobnosti v [§ 105.8.8.6](#105886-soubory-a-prilohy).
 - „Ukaž obratovou předvahu za letošní období.“
 - „Jak se zaúčtovala faktura číslo 2026001?“
 - „Co visí v saldu - komu jsme nespárovali platby?“
+- „Z jakých dvojic se skládá zápis 1234 a účtujeme jednoduchým zápisem?“
 
 **Ostatní pohledávky a závazky** *(zápis jen s tokenem čtení a zápis)*
 
@@ -751,27 +895,42 @@ Koncept, který asistent připravil, nemusíte opravovat ručně v editoru. Sta�
 
 | Nástroj | Co dělá |
 |---|---|
-| `update_invoice` | změní hlavičku: data, splatnost, měnu, jazyk, způsob úhrady, poznámky, zakázku, slevu, variabilní symbol |
+| `update_invoice` | změní hlavičku: odběratele, data, splatnost, měnu a kurz, jazyk, způsob úhrady a pokladnu, číselnou řadu, cenovou hladinu, brandingový profil, zjednodušený doklad, zaokrouhlení, kategorii tržby, kód DPH, poznámky, zakázku, slevu, variabilní symbol |
 | `add_invoice_item` | přidá položku na konec nebo na zvolené místo; s `kind: "text"` přidá textový řádek jen s popisem |
-| `update_invoice_item` | změní jednu položku (text, množství, jednotku, cenu, sazbu DPH, časové rozlišení); u textového řádku jen text |
+| `update_invoice_item` | změní jednu položku (text, množství, jednotku, cenu, sazbu DPH, časové rozlišení, účet, protiúčet, předkontaci, kód členění DPH); u textového řádku jen text |
 | `remove_invoice_item` | odebere jednu položku, jen s potvrzením ([§ 105.8.9.4](#105894-potvrzovani-nevratnych-kroku)) |
+| `set_invoice_dimensions` | nastaví dimenze (středisko, zakázku) hlavičce nebo položkám konceptu |
+
+Pokud má [faktura na nulu](15_Faktura_editor.md#nulova-faktura) vzniknout záměrně, potvrďte
+asistentovi částku i případný výdej ze skladu. Až potom použije `issue_invoice` s parametrem
+`confirm_zero_invoice: true`. Bez něj zůstane doklad konceptem. U faktury plně kryté
+navázanou zálohou se toto potvrzení nevyžaduje.
+
+Čísla a kódy k těmto polím asistent vezme z číselníků: `list_invoice_number_series`,
+`list_revenue_categories`,
+`list_vat_classifications`, `list_posting_rules`, `list_branding_profiles`,
+`list_price_levels` a `list_cash_registers`.
 
 Platí přitom:
 
 - **Mění se jen to, co řeknete.** Ostatní pole hlavičky i ostatní položky zůstanou,
-  včetně údajů, které v rozhovoru nevidíte: časové rozlišení, vazba na sklad
-  a majetek, nastavení OSS a pořadí položek.
+  včetně údajů, které v rozhovoru nevidíte: účet, protiúčet a předkontace položky,
+  časové rozlišení, vazba na sklad, majetek a výkaz práce, nastavení OSS, pořadí
+  položek a jejich dimenze (po vložení nebo odebrání řádku zůstanou u svých položek).
 - Položku určíte pořadím, jak ji vidíte na dokladu („druhá položka“), nebo jejím
   ID. Řádek se slevou z celé faktury se nepočítá, ten dopočítává aplikace sama.
 - **Sazbu DPH si asistent nevymýšlí.** U nové položky se na ni zeptá, u upravované
-  ji nechá, dokud ji výslovně nezměníte. Po změně sazby, data zdanitelného plnění
-  nebo přenesené daňové povinnosti si aplikace zařazení položek pro přiznání
-  k DPH a OSS odvodí znovu.
+  ji nechá, dokud ji výslovně nezměníte. Po změně sazby, odběratele, data
+  zdanitelného plnění nebo přenesené daňové povinnosti si aplikace zařazení
+  položek i hlavičky pro přiznání k DPH a OSS odvodí znovu. Kód členění DPH
+  (např. 1m u prodeje majetku) zadá asistent jen na výslovný pokyn.
+- Pokladnu lze vybrat jen u platby v hotovosti. Zjednodušený daňový doklad nemusí
+  mít odběratele.
 - Doklad se dohledá stejně jako u výkazu práce ([§ 105.8.7.2](#105872-ktery-doklad-se-pouzije)):
   má-li odběratel víc konceptů, asistent je vypíše a nechá vás vybrat.
 - Součty a DPH spočítá aplikace; asistent vrátí upravený doklad.
 - **Upravit jde jen koncept.** Vystavenou fakturu asistent odmítne změnit,
-  ta se opravuje dobropisem nebo stornem v aplikaci.
+  ta se opravuje dobropisem nebo stornem (`cancel_invoice`).
 - Jedinou položku dokladu odebrat nejde, doklad musí nějakou mít. Textové řádky se
   mezi položky nepočítají ([§ 15.9.3](15_Faktura_editor.md#1593-polozky)).
 
@@ -785,11 +944,20 @@ Kromě konceptu umí asistent s vydanými doklady totéž, co detail faktury v a
 | Nástroj | Co dělá |
 |---|---|
 | `delete_invoice_draft` | smaže koncept; vystavený doklad odmítne |
-| `cancel_invoice` | interní storno, nebo koncept dobropisu se zápornými položkami |
-| `uncancel_invoice` | zruší interní storno omylem stornované faktury nebo zálohy |
+| `cancel_invoice` | interní storno nezaúčtovaného dokladu, nebo koncept dobropisu se zápornými položkami |
+| `uncancel_invoice` | zruší interní storno omylem stornované faktury nebo zálohy, která nebyla zaúčtovaná |
+| `get_invoice_credit_note_offset`, `set_invoice_credit_note_offset` | zápočet dobropisu s opravovanou fakturou, v podvojném účetnictví i s jinou otevřenou fakturou téhož partnera k datu dohody (`target_invoice_id`, `offset_on`, jen s potvrzením), nebo jeho zrušení |
+| `prefill_invoice_refund_order`, `create_invoice_refund_order` | vratka přeplatku nebo dobropisu odběrateli jako příkaz k úhradě (do banky nic neodesílá) |
+| `preview_work_report_billing`, `transfer_work_report_billing` | cenová rekapitulace výkazu práce a její přenos do položek konceptu |
+| `set_invoice_project` | zařadí i vystavenou fakturu k zakázce |
+| `set_invoice_tags` | nastaví interní štítky i vystavené nebo zaúčtované faktury |
+| `set_invoice_texts` | změní popis faktury nebo interní poznámku i u vystavené nebo zaúčtované faktury (nikam se netisknou) |
+| `get_invoice_posting` | zápis zaúčtované faktury v deníku, u nezaúčtované náhled kontace (i přijaté faktury) |
 | `clone_invoice` | založí koncept jako kopii dokladu |
 | `create_final_invoice_from_proforma` | ze zaplacené zálohy založí koncept finální faktury s odečtenou zálohou |
-| `list_invoice_advance_drawdown_candidates`, `apply_invoice_advance_drawdown`, `remove_invoice_advance_drawdown` | postupné čerpání jedné zálohy víc fakturami (milníky): na koncept faktury odečte zadanou část zálohy, nebo odpočet odebere |
+| `list_invoice_advance_drawdown_candidates`, `apply_invoice_advance_drawdown`, `remove_invoice_advance_drawdown` | čerpání záloh na konceptu faktury: faktura odečte jednu nebo víc záloh (každou zvlášť částkou s DPH, bez DPH, nebo procentem plnění faktury) a jednu zálohu může čerpat víc faktur (milníky); odebrat jde jednu zálohu (`proforma_id`), nebo všechny |
+| `get_invoice_advance_drawdown_suggestions`, `apply_invoice_advance_drawdown_full` | návrh záloh podle variabilního symbolu a odečtení vybraných záloh celých na konceptu i vystavené faktuře (vyúčtování smí skončit přeplatkem) |
+| `preview_invoice_advance_drawdown_by_vs`, `apply_invoice_advance_drawdown_by_vs` | hromadné odečtení záloh podle VS u víc faktur: náhled a zápis po potvrzení |
 | `list_invoice_advance_candidates`, `list_proforma_final_candidates`, `link_invoice_advance`, `unlink_invoice_advance` | ruční propojení faktury se zálohou a jeho zrušení |
 | `preview_invoice_penalty`, `create_invoice_penalty` | výpočet úroku z prodlení a koncept penalizační faktury |
 | `add_invoice_payment`, `delete_invoice_payment`, `unmark_invoice_paid` | evidence částečné i celé úhrady, smazání úhrady, vrácení stavu zaplaceno |
@@ -821,7 +989,12 @@ Platí přitom:
 - Platby z bankovního výpisu se párují v bance. Ručně se evidují hotovost,
   zápočet nebo platba, kterou banka nespárovala.
 - Upomínka i poděkování za platbu jsou e-maily odběrateli, posílají se jen na váš pokyn.
-- Zaúčtování dokladu asistent neumí, to zůstává v aplikaci.
+- **Dobropis vzniká vždy k vystavenému dokladu.** Bez vazby na opravovanou fakturu
+  ho asistent nezaloží; nejjednodušší je dobropis ze storna původní faktury.
+- **Zaúčtování dokladu asistent neumí, to zůstává v aplikaci.** Proto neprovede ani
+  interní storno a zrušení storna zaúčtované faktury: stornovalo by nebo mazalo zápis
+  v účetním deníku. Dobropis k zaúčtované faktuře založit umí. Automatické zaúčtování
+  při vystavení, které má firma zapnuté, proběhne stejně jako v aplikaci.
 
 #### 105.8.7.6 Pravidelná fakturace
 
@@ -862,9 +1035,21 @@ něj nic nezaúčtuje ani neopraví.
 #### 105.8.8.2 Dokumenty
 
 MCP umí dokumenty vypsat, hledat v názvu, popisu i vytěženém textu, přečíst
-omezený úsek textu, upravit název, popis a tagy a připojit dokument k odběrateli,
-dokladu nebo zakázce. Dlouhý text se vrací po částech nejvýše 50 000 znaků.
-Platí stejná firemní a osobní oprávnění jako v aplikaci.
+omezený úsek textu, upravit název, popis a tagy, přesunout dokument do složky
+a připojit ho k odběrateli, dokladu nebo zakázce. Dlouhý text se vrací po částech
+nejvýše 50 000 znaků. Platí stejná firemní a osobní oprávnění jako v aplikaci.
+
+Asistent zná strom složek a umí založit novou složku, takže dokument nahraje nebo
+přesune rovnou na správné místo. Vypíše také tagy používané ve firmě, aby nevznikaly
+duplicitní tagy s jiným zápisem, a soubory dokumentu (hlavní soubor a přílohy).
+Při připojování dokumentu najde cílový doklad, klienta nebo zakázku podle čísla
+či názvu. Složky, dokumenty ani koš nemaže.
+
+Chybějící doklad si asistent umí od klienta vyžádat: založí požadavek na doklad,
+který klient uvidí v portálu, nejlépe přímo k bankovnímu pohybu bez dokladu
+(popis, částka a datum se předvyplní z platby). Požadavek umí také uzavřít, když
+doklad přišel jinou cestou, nebo vrátit klientovi k doplnění. Požadavek tím
+neposílá e-mailem a nic nemaže.
 
 Soubor umí asistent do Dokumentů i nahrát a originál stáhnout, postup a limity
 popisuje [§ 105.8.8.6](#105886-soubory-a-prilohy). Pro práci s obsahem dokumentu je
@@ -891,19 +1076,22 @@ smazat.
 
 | Nástroj | Co dělá |
 |---|---|
-| `create_purchase_invoice` | založí koncept: dodavatel, číslo dokladu dodavatele, data, měna, druh dokladu, odpočet DPH, kategorie nákladu, zakázka, položky |
+| `create_purchase_invoice` | založí koncept: dodavatel, číslo dokladu dodavatele, data, měna, druh dokladu, odpočet DPH, kategorie nákladu, zakázka, číselná řada, pokladna, zaokrouhlení, účet k úhradě, položky (i s nákladovým účtem, protiúčtem a předkontací) |
 | `update_purchase_invoice` | změní hlavičku konceptu, ostatní pole i položky zůstanou |
 | `add_purchase_invoice_item`, `update_purchase_invoice_item`, `remove_purchase_invoice_item` | přidá, změní nebo odebere jednu položku konceptu |
+| `set_purchase_invoice_dimensions` | nastaví dimenze hlavičce nebo položkám konceptu |
+| `set_purchase_invoice_vat_treatment` | opraví nárok na odpočet a členění DPH přijatého, ještě nezaúčtovaného dokladu |
+| `get_purchase_credit_note_offset`, `set_purchase_credit_note_offset` | zápočet přijatého dobropisu s fakturou, v podvojném účetnictví i s jinou otevřenou fakturou téhož dodavatele k datu dohody (`target_invoice_id`, `offset_on`, jen s potvrzením), nebo jeho zrušení |
 | `delete_purchase_invoice` | smaže koncept |
 | `receive_purchase_invoice` | přijme doklad; také zruší označení úhrady nebo obnoví stornovaný doklad |
 | `mark_purchase_invoice_paid` | zaeviduje úhradu, která nepřišla z výpisu ani z pokladny |
-| `cancel_purchase_invoice` | stornuje doklad |
-| `set_purchase_invoice_document_kind`, `set_purchase_invoice_project`, `set_purchase_invoice_expense_kinds` | změní druh dokladu, zakázku nebo druh nákladu po položkách |
+| `cancel_purchase_invoice` | stornuje nezaúčtovaný doklad |
+| `set_purchase_invoice_document_kind`, `set_purchase_invoice_project`, `set_purchase_invoice_expense_kinds` | změní druh dokladu, zakázku, nebo druh nákladu, nákladový účet a členění DPH po položkách |
 | `set_purchase_invoice_exchange_rate` | nastaví ruční kurz konceptu v cizí měně |
 | `list_purchase_advance_candidates`, `link_purchase_advance`, `unlink_purchase_advance` | spáruje konečnou fakturu se zálohou, nebo vazbu zruší |
 | `get_purchase_invoice_payment`, `set_purchase_invoice_payment_account`, `verify_purchase_payment_account` | platební údaje, změna účtu dodavatele a jeho ověření v registru plátců DPH |
 | `list_purchase_payment_candidates`, `create_purchase_payment_order`, `list_purchase_payment_orders`, `delete_purchase_payment_order` | příprava a přehled příkazů k úhradě |
-| `get_purchase_invoice_activity`, `list_expense_categories` | historie dokladu a číselník kategorií nákladů |
+| `get_purchase_invoice_activity`, `list_expense_categories`, `list_purchase_number_series`, `list_expense_rules` | historie dokladu, kategorie nákladů, číselné řady a pravidla klasifikace nákladů |
 
 Platí přitom:
 
@@ -915,20 +1103,26 @@ Platí přitom:
   Ruční kurz zadává asistent jen na výslovný pokyn.
 - **Mění se jen to, co řeknete.** Při úpravě hlavičky i položek zůstanou ostatní
   údaje beze změny, včetně těch, které v rozhovoru nevidíte: druh nákladu,
-  nákladový účet, časové rozlišení, vazba na sklad a pořadí položek.
+  nákladový účet, protiúčet a předkontace řádku, časové rozlišení, vazba na sklad,
+  pořadí položek a jejich dimenze.
 - Po změně dodavatele nebo přenesené daňové povinnosti si aplikace zařazení
   položek pro přiznání k DPH odvodí znovu. Změna data zařazení nemění.
 - Doklad s ruční rekapitulací DPH podle dokladu upravujte v aplikaci; asistent
   jeho položky nemění, protože by rekapitulace přestala sedět.
-- **Upravit jde jen koncept.** Přijatý doklad opravuje účetní v aplikaci.
-- **Přijetí může doklad rovnou zaúčtovat.** Má-li firma zapnuté automatické
-  účtování přijatých faktur, aplikace doklad při přijetí zaúčtuje; u úhrady
-  hotově z pokladny založí výdajový pokladní doklad. Asistent to před přijetím
-  řekne a čeká na potvrzení.
-- **Zaúčtovat doklad asistent neumí.** Ruční zaúčtování je účetní úkon a přes
-  token nejde. U zaúčtovaného dokladu proto odmítne i změnu druhu dokladu,
-  druhu nákladu, kurzu a spárování se zálohou, protože by se doklad rozešel
-  s deníkem. Zakázku přiřadit jde, je to jen analytický údaj.
+- **Upravit jde jen koncept.** Přijatý doklad opravuje účetní v aplikaci. Výjimkou
+  je klasifikace položek (druh nákladu, účet, členění DPH) a oprava nároku na odpočet,
+  které jdou i u přijatého dokladu, dokud není zaúčtovaný. Před přijetím ukáže
+  `get_invoice_posting`, jak se doklad zaúčtuje.
+- **Přijetí přes asistenta doklad nezaúčtuje.** Má-li firma zapnuté automatické
+  účtování přijatých faktur, při přijetí přes MCP se zaúčtování odloží a doklad
+  zaúčtujete v aplikaci (fronta nezaúčtovaných dokladů, hromadné zaúčtování). U úhrady
+  hotově z pokladny vznikne výdajový pokladní doklad. Asistent přijetí provede až
+  po potvrzení.
+- **Zaúčtovat doklad asistent neumí.** Ruční zaúčtování není
+  v katalogu MCP a běžný token je nepovoluje. U zaúčtovaného dokladu proto odmítne i změnu druhu dokladu,
+  druhu nákladu, kurzu, nároku na odpočet, spárování se zálohou a storno, protože
+  by se doklad rozešel s deníkem nebo by se měnil zápis. Zakázku přiřadit jde, je to
+  jen analytický údaj.
 - Zálohová faktura se zakládá jako druh „záloha“, daňový doklad k zaplacené
   záloze jako „daňový doklad k záloze“. Konečnou fakturu se zálohou spáruje
   `link_purchase_advance`; náklad se pak nepočítá dvakrát.
@@ -942,25 +1136,40 @@ s oprávněním čtení a zápis.
 #### 105.8.8.5 Ostatní pohledávky a závazky
 
 Nájem, půjčka nebo úvěr, leasing, kauce, pojistné a poplatky se evidují jako
-ostatní pohledávky a závazky (viz [kapitola 52](52_Ucetni_denik.md)). Asistent
-je umí číst i připravit, ale **jen jako koncept**. Koncept nemá zápis v deníku;
-potvrdí a zaúčtuje ho účetní v aplikaci, kde vidí kontext a krok potvrzuje.
+ostatní pohledávky a závazky (viz [§ 52.14.14](52_Ucetni_denik.md) a [§ 50.10.4](50_Pruvodce_ucetniho.md)). Asistent
+je umí číst i připravit jako **koncept**. Koncept potvrdí a zaúčtuje účetní
+v aplikaci. Nástroje pro potvrzené operace se zůstatkem nebo EUR úhradou vyžadují
+token `system_write`.
 
 | Co | Nástroje |
 |---|---|
-| Čtení | `list_other_items`, `get_other_item`, `list_other_item_allocations`, `other_item_payment_candidates`, `list_other_item_schedules`, `get_other_item_schedule`, `get_other_item_installments` |
+| Čtení | `list_other_items`, `get_other_item`, `list_other_item_kinds`, `list_other_item_allocations`, `other_item_payment_candidates`, `list_other_item_schedules`, `get_other_item_schedule`, `get_other_item_installments` |
 | Koncept | `create_other_item`, `update_other_item`, `delete_other_item` |
 | Splátkový kalendář | `set_other_item_installments`, `clear_other_item_installments` |
-| Opakování | `create_other_item_schedule`, `set_other_item_schedule_status` |
+| Úhrada v Kč | `allocate_other_item_payment` (po potvrzení uživatele) |
+| EUR plán z Dokumentů | `import_other_item_loan_plan`, `get_other_item_loan_plan` |
+| Převzetí zůstatku a úhrada v EUR | `adopt_other_item_ledger_balance`, `match_other_item_euro_payment`, `reverse_other_item_euro_payment` (token `system_write`, `confirm: true`) |
+| Opakování | `create_other_item_schedule`, `set_other_item_schedule_status`, `set_other_item_schedule_title` (šablona názvu budoucích položek; ne u opakování s automatickým účtováním) |
 | Analytické účty | `chart_of_accounts` (čtení), `create_analytic_account`, `update_analytic_account` |
 | Smlouva a další dokumenty | `upload_document` nebo `link_document` s typem `other_item`, `list_entity_documents`, `unlink_document` |
 | Dimenze (středisko, projekt) | `list_dimensions`, `get_document_dimensions` (typ `other-items`), `set_other_item_dimensions` |
 
 **Koncept.** Kontaci zadáte buď jedním protiúčtem, nebo několika protiřádky,
-jejichž součet musí přesně odpovídat částce dokladu. Agenda je jen v Kč. Při
+jejichž součet musí přesně odpovídat částce dokladu v Kč. U dokladu v EUR
+zadejte původní částku a případný doložený kurz. Při
 úpravě asistent načte současný stav a pošle celý doklad, takže nezadaná pole se
 nezmění. Jediný protiřádek se při změně částky přepočte, u více protiřádků se
-asistent zeptá na nové rozdělení. Upravit a smazat lze jen koncept.
+asistent zeptá na nové rozdělení. Upravit a smazat lze jen koncept. Koncept může
+nést i účet protistrany (`counterparty_account`, český účet `číslo/kód banky`
+nebo IBAN), podle kterého aplikace nabízí úhrady k přiřazení.
+
+**Účetní profily.** `list_other_item_kinds` vrací u druhů účetní profil
+(`posting_profiles`: vznik, úhrada z banky a z pokladny) a u vestavěných druhů
+nezávazný návrh kontace. Prázdný účet položky a protiúčet konceptu doplní při
+zaúčtování profil druhu. `get_other_item` ukazuje v `posting_rules`, co se
+zaúčtuje a odkud kontace pochází. Vlastní kontaci úhrad (`posting_overrides`)
+může asistent nastavit jen konceptu; profily druhů a kontaci potvrzené položky
+mění účetní v aplikaci ([§ 52.14.14.12](52_Ucetni_denik.md#52141412-ucetni-profily-druhu-a-vlastni-kontace)).
 
 **Smlouva u dokladu.** Analyzovaný soubor (např. PDF smlouvy o zápůjčce)
 asistent nahraje nástrojem `upload_document` a koncept založí s `document_id`,
@@ -976,9 +1185,9 @@ nástrojem `set_other_item_dimensions`, jen u konceptu. Pošle vždy celou sadu
 konceptu z opakování s automatickým účtováním se dimenze mění jen v aplikaci.
 Firma musí mít dimenze zapnuté.
 
-**Úroky.** Samostatnou evidenci úroků agenda nemá. Úrok ze zápůjčky asistent
-založí jako další koncept (např. na analytice `378.810`), případně jako
-opakování, a jistinu drží ve splátkovém kalendáři původního dokladu.
+**Úroky.** Doložený úrok a poplatek patří do příslušných složek splátky.
+U eurového úvěru bez běžného kalendáře je zadejte spolu s jistinou při
+potvrzení skutečné bankovní úhrady. Odhady patří do plánovacího rozpisu.
 
 **Splátkový kalendář** může asistent vyčíst z dokumentu, třeba z úvěrové nebo
 leasingové smlouvy či splátkového kalendáře banky, a poslat ho jako data. Před
@@ -986,13 +1195,17 @@ zápisem zkontroluje, že:
 
 - splátek je 2 až 120 a termíny jdou vzestupně, nejdříve od data vzniku dokladu,
 - částky jsou kladné a na haléře,
-- součet splátek přesně odpovídá částce dokladu,
+- součet splátek (u rozdělených splátek součet jistiny) přesně odpovídá částce dokladu,
+- jistina, úrok a poplatek rozdělené splátky dávají dohromady její částku,
 - doklad zatím nemá spárovanou úhradu.
 
-U úvěru a leasingu patří do kalendáře jen jistina; úroky a poplatky nejsou
-součástí částky dokladu. Uložení **nahradí celý dosavadní kalendář**, proto
+U úvěru a leasingu je částkou dokladu jistina. Splátku lze rozdělit na jistinu,
+úrok a poplatek (`principal_amount`, `interest_amount`, `fee_amount`), například
+podle splátkového kalendáře banky. Uložení **nahradí celý dosavadní kalendář**, proto
 asistent posílá vždy všechny splátky. Zrušení celého kalendáře vyžaduje
-potvrzení. Splátky slouží k plánu cashflow a do deníku nic nezapisují.
+potvrzení. Kalendář slouží k plánu cashflow a do deníku nic nezapisuje; úrok
+a poplatek se zaúčtují až s úhradou splátky ve webovém rozhraní
+([§ 52.14.14.13](52_Ucetni_denik.md#52141413-uvery-a-leasing-jistina-urok-a-poplatek)).
 
 **Opakování** vytvoří z dokladu pravidelnou řadu (měsíčně, čtvrtletně, ročně).
 Aplikace další doklady zakládá dopředu jako koncepty. Automatické účtování
@@ -1012,8 +1225,10 @@ nebo znovu aktivuje. Číslo účtu se změnit nedá, syntetické účty asisten
 čte a nepoužitou analytiku smažete jen v aplikaci. Funguje to u firmy
 s podvojným účetnictvím a s oprávněním zápisu do účetnictví.
 
+**Úhrada.** Nástrojem `allocate_other_item_payment` asistent přiřadí bankovní transakci nebo pokladní doklad (právě jedno z toho) k potvrzené či zaúčtované položce na zadanou částku. Kandidáty vypíše `other_item_payment_candidates`. Je to zápis, takže vyžaduje potvrzení a asistent ho bez něj neprovede. Splátku určí server sám (přesná shoda zbytku, jinak první otevřená) a stejně jako v aplikaci odmítne přeplatek, cizí měnu, platbu opačného směru i konceptu. Do deníku nic nezapíše. Odpojení úhrady zůstává v aplikaci.
+
 Přes asistenta **nejde**: potvrdit nebo zaúčtovat doklad, stornovat ho,
-přeúčtovat, spárovat nebo odpojit úhradu ani ručně vygenerovat doklady
+přeúčtovat, odpojit úhradu ani ručně vygenerovat doklady
 z opakování. Tyto kroky dělá účetní v aplikaci.
 
 #### 105.8.8.6 Soubory a přílohy
@@ -1026,10 +1241,10 @@ opravdu potřebujete. Na otázku, co je v dokumentu napsané, stačí vytěžen�
 
 | Agenda | Stažení | Nahrání a mazání |
 |---|---|---|
-| **Vydané faktury** | PDF faktury, ISDOC (jen vystavená faktura), přílohy | přidat přílohu, smazat přílohu |
-| **Přijaté faktury** | archivované PDF originálu | nahrát PDF nebo fotku dokladu, smazat PDF, založit fakturu ze souboru ISDOC |
+| **Vydané faktury** | PDF faktury, původní importované PDF, archivované verze, ISDOC a přílohy | přidat přílohu, smazat přílohu |
+| **Přijaté faktury** | archivované PDF originálu, PDF z dat, ISDOC a uložený zdrojový soubor | nahrát PDF nebo fotku dokladu, smazat PDF, založit fakturu ze souboru ISDOC |
 | **Dokumenty** | originál dokumentu i další soubory dokladu | nahrát soubor do složky, rovnou s názvem, popisem, tagy a vazbou na záznam |
-| **E-shop** | nic | nahrát obrázek nebo PDF ke kartě zboží |
+| **E-shop a sklad** | PDF skladového dokladu, objednávky a inventurního soupisu | nahrát obrázek nebo PDF ke kartě zboží |
 
 **Velikost.** Lokální server přenese soubor do 10 MB (mění se proměnnou
 `MYUCTO_MAX_FILE_MB`, [§ 105.8.4](#10584-nastaveni)), serverový MCP do 5 MB, protože
@@ -1037,6 +1252,17 @@ tam soubor putuje několika procesy aplikace. Větší soubor nástroj odmítne 
 zprávou `file_too_large`; stáhněte nebo nahrajte ho přímo v aplikaci. Platí i limity
 samotné agendy, například u přílohy faktury nejvýš 10 MB na soubor a 20 MB na
 všechny přílohy jedné faktury.
+
+**Nahrání z adresy.** Asistenti mají na vstup nástroje limit v řádu desítek kB,
+takže běžné PDF faktury (stovky kB) se do zprávy nevejde. Je-li soubor dostupný na
+veřejné adrese, asistent místo obsahu předá v parametru `content_url` jeho adresu
+a MCP server si soubor stáhne sám. Platí stejné stropy velikosti a typů jako při
+nahrání obsahu. Název souboru se bez zadání vezme z odpovědi serveru nebo z adresy.
+Kvůli bezpečnosti server stahuje jen přes `http` a `https`, odmítne adresy
+s přihlašovacími údaji, adresy a jména vnitřní sítě (localhost, privátní rozsahy,
+`.local`, `.internal`, adresy cloudových metadat), sleduje nejvýš 5 přesměrování
+a každé ověří znovu a stahování ukončí po 30 sekundách. Soubory z vnitřní sítě
+nahrajte v aplikaci, nebo je asistentovi předejte jako obsah.
 
 **Podporované typy při nahrání.**
 
@@ -1066,13 +1292,43 @@ nahrávací nástroje nenabízejí. Doklad v uzavřeném období aplikace změni
 nedovolí stejně jako v aplikaci. Smazání přílohy nebo PDF a náhrada už
 archivovaného PDF vyžadují potvrzení ([§ 105.8.9.4](#105894-potvrzovani-nevratnych-kroku)).
 
+#### 105.8.8.7 Banka a párování plateb
+
+Asistent čte bankovní výpisy a zůstatky účtů a pracuje s jednotlivými pohyby napříč
+účty: najde nespárované nebo nezaúčtované platby, dohledá platbu podle protistrany,
+VS nebo částky a k pohybu navrhne doklady. Umí i opačný směr, tedy k faktuře najít
+volné platby, a hledá sloučené úhrady, kdy jedna platba hradí víc faktur.
+
+S tokenem čtení a zápis asistent pohyb spáruje s jedním nebo více doklady, zruší
+párování, označí pohyb jako ignorovaný (například převod mezi vlastními účty),
+přijme nebo zamítne návrh párování z výpisu a z odchozí platby bez dokladu založí
+koncept přijaté faktury. Zrušení párování vyžaduje potvrzení.
+
+**Párování běžným tokenem odkládá zápis do deníku.** V aplikaci a u tokenu s
+plným zápisem může na párování rovnou navázat zaúčtování podle politiky firmy.
+Platbu spárovanou běžným tokenem pak zaúčtujete
+v aplikaci (Automat, fronta K zaúčtování) nebo ji zpracuje ranní přepočet fronty
+automatiky podle stejné politiky firmy: buď ji zaúčtuje, nebo ji nabídne
+k potvrzení. Platí to i pro přijetí návrhu párování. Čekající návrh kontace
+z doby před spárováním (např. pravidlo pro platbu bez dokladu) se při spárování
+odloží, aby ho nikdo nepotvrdil proti spárované úhradě.
+
+Pohyb se zápisem v deníku a platbu zálohy odpárujete v aplikaci. Aplikace
+slouží také ke zrušení zaúčtování pohybu, přepárování, nahrání nebo smazání
+výpisu a hromadnému vyhodnocení nezaúčtovaných pohybů v Automatu. Asistent
+může zobrazit náhled zaúčtování. Ruční zaúčtování jednotlivého pohybu a uložení
+původní částky přes lokální MCP popisuje [§ 105.8.16](#105816-potvrzene-ucetni-zapisy-v-lokalnim-mcp).
+
+Podle nastavení firmy může po spárování odejít poděkování za platbu, stejně jako
+při párování v aplikaci.
+
 ### 105.8.9 E-shop a sklad
 
 Na rozdíl od účetnictví je e-shopová a skladová agenda **obousměrná** - asistent
 umí katalog nejen číst, ale i zakládat, upravovat a mazat. Důvod je prostý:
 skladový pohyb je dohledatelný ve skladové knize a zaúčtovaný doklad jde
 stornovat protidokladem, takže se chyba dá v aplikaci napravit. Účetní dopad
-vzniká až v účetní vrstvě, která zůstává jen ke čtení.
+může navazovat podle nastavení firmy.
 
 > [!TIP]
 > Celá tahle agenda je **volitelný modul**. Když ho firma nemá zapnutý,
@@ -1085,21 +1341,29 @@ vzniká až v účetní vrstvě, která zůstává jen ke čtení.
 | **Zboží - skladová karta** | seznam, našeptávač, detail, skladová kniha (pohyby) | založit, upravit (SKU, název, MJ, sazba DPH, minimální zásoba, aktivita), smazat |
 | **Zboží - obsah pro e-shop** | karta i s kategoriemi, štítky a parametry; jazykové verze | výrobce, záruka, dodací lhůta, hmotnost, publikace, překlady, kategorie, štítky, parametry, poplatky |
 | **Ceny** | ceny po měnách, marže; individuální ceny zákazníků a ceny v cenových hladinách na kartě; nacenění řádků pro konkrétního odběratele, měnu, datum a balení | uložit cenotvorbu (přirážka / pevná cena / zaokrouhlení), vynutit přepočet |
-| **Balení a šarže** | balení karty (poměr, EAN balení, výchozí prodejní jednotka), šarže a sériová čísla s expirací a historií | - |
+| **Balení a šarže** | balení karty (poměr, EAN balení, výchozí prodejní jednotka), šarže a sériová čísla s expirací a historií | upravit balení a převodní jednotky, údaje šarží a nastavení sledování zboží |
 | **Dodavatelé zboží** | seznam s nákupní cenou a dodací lhůtou | nahradit seznam dodavatelů zboží |
 | **Nabídky dodavatelů („u dodavatele")** | přehled dvojic zboží × dodavatel napříč katalogem - nákupní cena a měna, kód u dodavatele, dodací lhůta, minimální odběr, balení a množství hlášené dodavatelem | založit a upravit nabídku (upsert podle dvojice zboží × dodavatel), odebrat nabídku |
 | **Média** | seznam obrázků a příloh | nahrání obrázku nebo PDF, popisky, pořadí, hlavní obrázek, smazání |
 | **Kategorie** | strom, detail, překlady | založit, upravit, přesunout v stromu, uložit překlady, smazat |
 | **Číselníky** | výrobci, štítky, typy poplatků, parametry i jejich hodnoty; balení, cenové hladiny i s pravidly, jazyky a prodejní měny | výrobci, štítky, typy poplatků a parametry: založit / upravit / smazat |
-| **Sklady** | seznam, detail, hodnota zásob, skladové lokace | založit, upravit, smazat |
-| **Prodejní objednávky** | seznam se stavem obchodu, platby a expedice, detail s rezervacemi, fronta objednávek čekajících na zboží | - |
-| **Cyklické inventury** | seznam, detail s řádky | - |
+| **Sklady** | seznam, detail, hodnota zásob, skladové lokace | založit a upravit sklad i lokaci, smazat sklad |
+| **Prodejní objednávky** | seznam se stavem obchodu, platby a expedice, detail s rezervacemi, fronta objednávek čekajících na zboží | založit, upravit, rezervovat zásoby, zrušit a založit koncept faktury. Evidence požadavku na vratku |
+| **Cyklické inventury** | seznam a detail s řádky | založit, zapsat množství a uzavřít s potvrzením |
 | **Zásoby** | stav, dostupnost s rezervacemi, sestava stavu, ocenění k datu | - |
 | **Množstevní pohledy** | všechny čtyři veličiny najednou (skladem, rezervováno, prodejné, na cestě), rozpad „na cestě" na konkrétní objednávky a rozpad rezervací na konkrétní faktury | - |
 | **Doplnění zásob** | návrh, co a kolik doobjednat (zboží pod minimem) | hromadně z návrhu založit objednávky seskupené po dodavatelích |
 | **Objednávky u dodavatele** | seznam se stavem a plněním (objednáno / přijato / zbývá), detail s řádky | založit koncept, upravit, odeslat, potvrdit, uzavřít zbytek, stornovat, znovu otevřít, smazat koncept, vytvořit příjemku |
-| **Příjemky, výdejky, převodky** | seznam, detail s řádky | založit koncept, upravit, zaúčtovat, stornovat, smazat koncept |
+| **Příjemky, výdejky, převodky** | seznam, detail s řádky | založit koncept, upravit, zaúčtovat, stornovat, smazat koncept; příjemka z řádků dodávky (`preview_stock_receipt_import` a `confirm_stock_receipt_import`): náhled spárování podle EAN, založení nových karet a koncept příjemky ([§ 37.4.5](37_Sklad.md#3745-prijem-dodavky-ze-souboru)) |
 | **Inventury** | seznam, detail s rozdíly | založit, spustit, zapsat napočítané množství, uzavřít |
+
+U nástroje `preview_stock_receipt_import` se volby zadávají v objektu `options` vedle `rows`.
+Chcete-li při potvrzení založit chybějící výrobce a nové hodnoty výběrových parametrů
+(například velikost XL), nastavte v něm `create_missing_manufacturers` a
+`create_missing_attribute_options` na `true`. Obě volby jsou ve výchozím stavu vypnuté.
+Pro zakládání číselníkových položek potřebujete právo zápisu do e-shopu.
+Náhled ukáže plánované změny. Teprve po jejich kontrole předejte token nástroji
+`confirm_stock_receipt_import`. Stav zásob se změní až zaúčtováním příjemky.
 
 #### 105.8.9.2 Dávkové čtení katalogu
 
@@ -1140,8 +1404,10 @@ jen pro čtení.
 > „Které cenové hladiny máme a jakou slevu dává Gold?“
 > „Má tahle karta nějaké smluvní ceny zákazníků?“
 
-Individuální ceny zákazníků, cenové hladiny, balení a číselník balení asistent
-jen čte. Nastavují se v aplikaci na kartě zboží a v číselnících e-shopu.
+V e-shopu lze přes MCP upravovat také individuální ceny zákazníků, cenové
+hladiny a jejich pravidla i číselník balení.
+Náhled cenové matice se počítá v úloze na pozadí a vyžaduje přístup pro čtení
+a zápis. Ceny se změní až po potvrzeném použití výsledku.
 
 Firmy bez skladového modulu mají místo cen na kartách **ceník služeb**.
 Asistent z něj umí vypsat položky, jejich ceny po měnách, individuální ceny
@@ -1168,11 +1434,12 @@ změna týkala:
 > Operace je nevratná. Ukaž to uživateli a teprve po jeho souhlasu zavolej
 > nástroj znovu s `confirm: true`.
 
-Funguje to tedy jako **suchý běh**: uvidíte konkrétní záznam včetně kódu a názvu,
-ne jen to, co si asistent myslí, že maže. Teprve druhé volání s potvrzením
-operaci provede. U médií a hodnot parametrů se navíc kontroluje, že záznam
-opravdu patří ke zboží (resp. parametru), které jste uvedli - překlep v čísle tak
-nesmaže fotku cizímu zboží.
+Je-li dostupný detail záznamu, náhled zobrazí jeho aktuální údaje. U hromadných
+operací uvádí počet a výpis položek. Rozsáhlý výpis může zobrazit jen prvních
+50 položek s uvedením celkového počtu. Tam, kde detail nelze načíst, náhled
+popíše zadané parametry. Teprve volání s potvrzením operaci provede.
+U médií a hodnot parametrů se navíc kontroluje, zda záznam patří k uvedenému
+zboží nebo parametru.
 
 Praktický dopad: **asistent se vás před smazáním vždycky zeptá.** Řetězec „ukliď
 nepoužívané štítky“ neproběhne jedním vrzem, ale jako výpis a dotaz.
@@ -1188,6 +1455,10 @@ načíst, do něj vložit změnu a poslat zpátky **kompletní** seznam. Když s
 jistí, řekněte si o vypsání současného stavu předem:
 
 > „Ukaž ceny toho zboží, pak k nim přidej eurovou cenu s marží 25 %.“
+
+Při úpravě skladového dokladu použijte ID stávajících řádků z detailu dokladu.
+Nástroj tak převezme vynechané hodnoty včetně zdrojových vazeb a alokací šarží
+a sériových čísel. Řádky s těmito vazbami nebo alokacemi musí v seznamu zůstat.
 
 #### 105.8.9.6 Skladové doklady mají dvě fáze
 
@@ -1274,7 +1545,7 @@ Online připojení používá přihlášení a souhlas popsané v [§ 105.8.3.5]
 - Token se ukládá jen jako **SHA-256 hash**; plaintext se zobrazí jednou.
 - **Omezte token na IP** - uniklý token je pak mimo vaši síť k ničemu.
 - **Rozsah `čtení`** stačí na drtivou většinu dotazů; zápis dávejte vědomě.
-- Bearer token má přístup **jen k veřejnému API**. Správa uživatelů, rolí,
+- Běžný bearer token má přístup **jen k veřejnému API**. Správa uživatelů, rolí,
   citlivá nastavení a podpisové profily jsou pro něj nedostupné bez ohledu
   na roli uživatele, který token vydal.
 - Token **nedávejte do souborů, které commitujete** do gitu (týká se hlavně
@@ -1333,6 +1604,55 @@ Používá současnou znalost evidence. Nepřijímá `known_at`, neinicializuje
 osnovu nebo dimenze a nemění účetnictví. Podrobnosti jsou v kapitole
 [REST API](103_API.md).
 
+### 105.8.15 Jednoduchý zápis a dvojice v deníku
+
+Firma, která účtuje jednoduchým zápisem (řádky deníku po dvojicích Účet MD /
+Účet Dal), vrací nástroje deníku navíc údaje o dvojicích. Formu zápisu měníte
+v aplikaci. Tam také stornujete nebo přeúčtujete dvojici.
+
+- `get_journal_entry` vrací kromě řádků (`pair_no`, `line_text`) pole `pairs`:
+  číslo dvojice, účet MD, účet Dal, částku, text a případný opravný zápis
+  (`reversed_by_entry_id`). Zápis bez dvojic, který nejde rozdělit, nese
+  `pair_status` se stavem (`composite_mn` = zápis M : N k ruční úpravě,
+  `ineligible` = převod nepřipadá v úvahu) a důvodem.
+- `list_journal_entries` vrací jen hlavičky zápisů; dvojice a posouzení jsou
+  až v detailu zápisu.
+- `account_statement` nese u každého pohybu jediný protiúčet dvojice
+  (`counter_account_id`, `pair_no`) a stav `pair_status`: `paired` (řádek je
+  ve dvojici), `derived` (starší zápis 1 : N rozložený na pohyby po dílech,
+  `pair_piece` je pořadí dílu) nebo `composite_mn`. Odpověď je pak označená
+  `layout: "pairs"`. Podle protiúčtu jde filtrovat (`counter_account_id`).
+- `journal_entry_form` vrací formu zápisu firmy k dnešnímu dni
+  (`composite` nebo `single`) a historii změn s datem účinnosti. Firma bez
+  historie účtuje složeným zápisem.
+
+Dvojice a jejich ovládání v aplikaci popisuje kapitola
+[Účetní deník](52_Ucetni_denik.md).
+
+### 105.8.16 Potvrzené účetní zápisy v lokálním MCP
+
+Používáte-li už pro tuto integraci token s povoleným plným zápisem (`system_write`),
+můžete pro ni v lokálním `.mjs` zapnout `MYUCTO_ENABLE_ACCOUNTING_WRITES=1`.
+Připojení musí mít určenou firmu, která je buď vázaná na token, nebo zvolená
+pomocí `MYUCTO_SUPPLIER_ID`. Běžné a online připojení tyto nástroje nenabízí.
+Stále platí oprávnění k dané agendě a účetní zámky firmy.
+
+| Nástroj | Co zobrazí před potvrzením |
+|---|---|
+| `post_bank_transaction` | Jednotlivý volný nezaúčtovaný pohyb, jeho skutečnou částku v měně účtu, přepočet do Kč a vámi zadanou dvojici MD/Dal. Bankovní stranu zadejte na účtu 221. Server při zápisu může doplnit analytiku bankovního účtu. |
+| `set_bank_transaction_original_amount` | Pohyb a původní částku a měnu před změnou i po ní. Zadává se kladná částka v měně odlišné od měny účtu, znaménko převezme server ze směru pohybu. U spárovaného pohybu může změna přepočítat úhradu a vytvořit či přepsat zaúčtování. Výsledek přepočtu uvidíte až po uložení. |
+| `create_journal_entry` | Datum, řádky `lines` nebo dvojice `pairs`, účty a kontrolní součty v Kč. Forma účtování se odvozuje od data zápisu. Jde o přímé zaúčtování nového ručního zápisu. |
+
+1. Asistent nejprve zobrazí náhled s konkrétní firmou a údaji. U ruční kontace
+   banky a zápisu do deníku jde o náhled odesílaných údajů. Účty, období a další
+   účetní podmínky ověřuje server při zápisu.
+2. Po vaší výslovné žádosti o provedení asistent opakuje stejné údaje s
+   `confirm: true` a `preview_id` z náhledu. Náhled platí deset minut v témže
+   běhu lokálního MCP a k zápisu jej lze použít jednou. Pokud se údaje změnily,
+   zkontrolujte a potvrďte nový náhled.
+3. Pokud se spojení při zápisu přeruší, nejprve zkontrolujte výsledek v aplikaci.
+   MCP zápis automaticky neopakuje.
+
 ## Čtecí nástroje služeb a financování vlastníků
 
 `list_property_service_lifecycles` a `get_property_service_lifecycle` čtou ověřené účetní případy služby. `property_service_reconciliation` porovnává native podklady s hlavním deníkem k výslovnému datu. Jejich znalost je současná a historický `known_at` se nenabízí.
@@ -1349,6 +1669,21 @@ Investiční zdroje a fondy zpřístupňují
 `list_nonprofit_capital_events`. Zobrazují nativní zaznamenané částky a
 číselné vazby bez osobních a právních textů. Zachovávají `null` a výslovné
 neúplné pending pokrytí. Nemění účetnictví a nepotvrzují finanční operace.
+
+### Kontrola zásob způsobu A
+
+Zapněte **Účetní údaje skladu v integracích** v nastavení firmy a ověřte
+oprávnění ke čtení skladu a účetnictví. Nástroj `stock_accounting_report`
+přijímá datum `date` ve tvaru RRRR-MM-DD. Pro B dostanete pouze způsob a datum.
+Pro A porovnejte hodnoty jednotlivých účtů i nevyřízená pořízení.
+`stock_accounting_history` vrátí účinnosti způsobů. S `document_id` skladového
+dokladu A zkontrolujte vazbu na deník, revize ocenění a storno. Oba nástroje
+pouze čtou data.
+
+Pro příjem změn přihlaste webhook také k události `stock_document.accounting`.
+Příjemce musí rozlišovat firmu, doklad, druh operace a revizi a zpracovat
+opakovanou zásilku jen jednou. Po výpadku porovnejte historii dokladu
+s uloženými revizemi. Zaúčtování, opravy a storna provádějte ve skladu.
 
 ## 105.9 Související kapitoly
 

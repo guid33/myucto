@@ -1,17 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { i18n } from '@/i18n'
 import { setOverdueIncludesToday } from '@/utils/invoiceOverdue'
 import { overdueDays } from '@/utils/date'
 import {
   formatCompactNumber,
+  formatDate,
   formatDateTime,
+  formatMoney,
   formatMoneyMinor,
   formatMoneyWhole,
   formatNumber,
   formatPercent,
   formatPeriod,
+  formatPeriodNumeric,
+  formatUtcDate,
   formatUtcDateTime,
   isOverdue,
+  typeLabel,
+  invoiceTypeLabel,
 } from '@/composables/useFormat'
 
 afterEach(() => {
@@ -19,6 +27,35 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllEnvs()
   i18n.global.locale.value = 'cs'
+})
+
+it('rozliší zjednodušenou fakturu a zachová typ dobropisu', () => {
+  for (const locale of ['cs', 'en'] as const) {
+    const { invoice, type } = JSON.parse(readFileSync(resolve(process.cwd(), 'src/i18n/' + locale + '.json'), 'utf8'))
+    i18n.global.mergeLocaleMessage(locale, { invoice, type })
+  }
+  expect(invoiceTypeLabel('invoice', true)).toBe('Zjednodušený daňový doklad')
+  expect(invoiceTypeLabel('invoice', false)).toBe(typeLabel('invoice'))
+  expect(invoiceTypeLabel('credit_note', true)).toBe(typeLabel('credit_note'))
+  i18n.global.locale.value = 'en'
+  expect(invoiceTypeLabel('invoice', true)).toBe('Simplified tax document')
+})
+
+describe('formatMoney', () => {
+  it.each([-0, -0.001, -0.004])('nezobrazí záporné znaménko u nuly (%s)', (value) => {
+    expect(formatMoney(value)).toBe('0,00 Kč')
+  })
+
+  it('přečte částku poslanou z API jako text', () => {
+    expect(formatMoney('237600.60')).toBe(formatMoney(237600.6))
+    expect(formatMoney('-0.00')).toBe(formatMoney(0))
+    expect(formatMoney('neni-cislo')).toBe('—')
+  })
+
+  it('zápornou částku dál zobrazí se znaménkem', () => {
+    expect(formatMoney(-0.01)).toContain('0,01')
+    expect(formatMoney(-0.01)).not.toBe('0,01 Kč')
+  })
 })
 
 describe('isOverdue', () => {
@@ -80,6 +117,15 @@ describe('locale-aware number formatting', () => {
   })
 })
 
+describe('formatPeriodNumeric', () => {
+  it('do vět s předložkou dá MM/RRRR místo měsíce v 1. pádě („od únor")', () => {
+    expect(formatPeriodNumeric('2026-02')).toBe('02/2026')
+    expect(formatPeriodNumeric('2026-11')).toBe('11/2026')
+    expect(formatPeriodNumeric('nesmysl')).toBe('nesmysl')
+    expect(formatPeriodNumeric(null)).toBe('—')
+  })
+})
+
 describe('formatPeriod', () => {
   it('píše období slovy, ne strojově', () => {
     i18n.global.locale.value = 'cs'
@@ -110,6 +156,19 @@ describe('formatUtcDateTime', () => {
   it('interpretuje databázový timestamp jako UTC okamžik', () => {
     expect(formatUtcDateTime('2026-08-26 22:06:48'))
       .toBe(formatDateTime('2026-08-26T22:06:48Z'))
+  })
+})
+
+describe('formatUtcDate', () => {
+  it('podání odeslané po české půlnoci ukáže dnem v Praze, ne dnem v UTC', () => {
+    vi.stubEnv('TZ', 'Europe/Prague')
+    i18n.global.locale.value = 'cs'
+    // 22:30 UTC v létě = 00:30 dalšího dne v Praze.
+    expect(formatUtcDate('2026-08-20 22:30:00')).toBe(formatDate('2026-08-21'))
+    // V zimě je posun hodinový: 23:30 UTC = 00:30 dalšího dne.
+    expect(formatUtcDate('2026-01-20 23:30:00')).toBe(formatDate('2026-01-21'))
+    expect(formatUtcDate('2026-01-20 22:59:59')).toBe(formatDate('2026-01-20'))
+    expect(formatUtcDate(null)).toBe('—')
   })
 })
 

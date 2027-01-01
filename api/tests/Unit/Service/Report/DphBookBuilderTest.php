@@ -383,6 +383,9 @@ final class DphBookBuilderTest extends TestCase
 
     private function createSchema(): void
     {
+        $this->pdo->exec("CREATE TABLE journal_entry_document_links (
+            supplier_id INTEGER, doc_type TEXT, doc_id INTEGER, opening_account_id INTEGER
+        )");
         $this->pdo->exec("CREATE TABLE currencies (id INTEGER PRIMARY KEY, code TEXT NOT NULL)");
         $this->pdo->exec("INSERT INTO currencies (id, code) VALUES (1, 'CZK')");
         $this->pdo->exec("CREATE TABLE countries (id INTEGER PRIMARY KEY, iso2 TEXT NOT NULL, is_eu INTEGER NOT NULL DEFAULT 0)");
@@ -421,12 +424,14 @@ final class DphBookBuilderTest extends TestCase
             id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER NOT NULL,
             purchase_invoice_id INTEGER NOT NULL, period_year INTEGER NOT NULL, period_month INTEGER NOT NULL,
             movement TEXT NOT NULL, vat_amount REAL NOT NULL, claimed_deduction_vat REAL NOT NULL,
-            unpaid_ratio REAL NOT NULL, state TEXT NOT NULL, note TEXT NULL, created_by INTEGER NULL
+            unpaid_ratio REAL NOT NULL, state TEXT NOT NULL, is_external INTEGER NOT NULL DEFAULT 0,
+            note TEXT NULL, created_by INTEGER NULL
         )");
         $this->pdo->exec("CREATE TABLE vat_s46_corrections (
             id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER NOT NULL, invoice_id INTEGER NOT NULL,
             period_year INTEGER NOT NULL, period_month INTEGER NOT NULL, movement TEXT NOT NULL,
-            vat_amount REAL NOT NULL, output_vat REAL NOT NULL
+            vat_amount REAL NOT NULL, output_vat REAL NOT NULL, legal_ground TEXT NULL,
+            corrective_doc_number TEXT NULL, delivered_on TEXT NULL
         )");
         $this->pdo->exec("CREATE TABLE vat_s43_corrections (
             id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER NOT NULL,
@@ -441,6 +446,7 @@ final class DphBookBuilderTest extends TestCase
             asset_kind TEXT NOT NULL, period_years INTEGER NULL, vat_amount REAL NOT NULL
         )");
         $this->pdo->exec("CREATE TABLE purchase_invoice_items (
+            item_kind TEXT NOT NULL DEFAULT 'standard',
             id INTEGER PRIMARY KEY, purchase_invoice_id INTEGER NOT NULL, vat_rate_snapshot REAL NOT NULL,
             description TEXT NULL, total_without_vat REAL NOT NULL, total_vat REAL NOT NULL,
             vat_classification_code TEXT NULL, is_fixed_asset INTEGER NOT NULL DEFAULT 0,

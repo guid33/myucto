@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use PDO;
 
 /**
@@ -16,6 +17,9 @@ use PDO;
  */
 final class AccountingSupplierSettingsRepository
 {
+    /** Hodnota `fx_annual_period_from`, dokud firma nezvolí období, od kterého roční kurz platí po celé účetní období. */
+    public const FX_ANNUAL_UNDECIDED = '9999-12-31';
+
     public function __construct(private readonly Connection $db) {}
 
     /**
@@ -23,7 +27,7 @@ final class AccountingSupplierSettingsRepository
      *               statutory_audit: bool, manual_doc_series: bool, fx_reversal_at_open: bool,
      *               fx_rate_mode: string, small_asset_accrual_mode: string,
      *               small_asset_accrual_pct: ?float,
-     *               net_turnover_extra_rows: array{income_statement: list<string>, income_statement_purpose: list<string>},
+     *               net_turnover_extra_rows: array{income_statement: list<string>, income_statement_purpose: list<string>, accounts?: list<string>},
      *               comparative_from_prior_year: bool, tax_authority_offset: bool,
      *               tax_authority_offset_from_year: ?int}
      */
@@ -77,7 +81,7 @@ final class AccountingSupplierSettingsRepository
      * modelu, tedy do čistého obratu nad výchozí I. + II. (účelové členění I.). Čte
      * {@see \MyInvoice\Service\Accounting\Reports\FinancialStatementService}.
      *
-     * @return array{income_statement: list<string>, income_statement_purpose: list<string>}
+     * @return array{income_statement: list<string>, income_statement_purpose: list<string>, accounts?: list<string>}
      */
     public function getNetTurnoverExtraRows(int $supplierId): array
     {
@@ -93,12 +97,12 @@ final class AccountingSupplierSettingsRepository
      * Partial upsert jen tohoto sloupce; oba seznamy prázdné = NULL (výchozí I. + II.).
      * Kódy řádků musí volající předem ověřit proti povoleným volbám.
      *
-     * @param array{income_statement?: list<string>, income_statement_purpose?: list<string>} $rows
+     * @param array{income_statement?: list<string>, income_statement_purpose?: list<string>, accounts?: list<string>} $rows
      */
     public function setNetTurnoverExtraRows(int $supplierId, array $rows): void
     {
         $clean = self::decodeTurnoverRows(json_encode($rows));
-        $stored = ($clean['income_statement'] === [] && $clean['income_statement_purpose'] === [])
+        $stored = ($clean['income_statement'] === [] && $clean['income_statement_purpose'] === [] && empty($clean['accounts']))
             ? null
             : json_encode($clean, JSON_UNESCAPED_UNICODE);
         $this->db->pdo()->prepare(
@@ -108,7 +112,7 @@ final class AccountingSupplierSettingsRepository
         )->execute([$supplierId, $stored]);
     }
 
-    /** @return array{income_statement: list<string>, income_statement_purpose: list<string>} */
+    /** @return array{income_statement: list<string>, income_statement_purpose: list<string>, accounts?: list<string>} */
     private static function decodeTurnoverRows(mixed $json): array
     {
         $out = ['income_statement' => [], 'income_statement_purpose' => []];
@@ -116,9 +120,9 @@ final class AccountingSupplierSettingsRepository
         if (!is_array($data)) {
             return $out;
         }
-        foreach (array_keys($out) as $type) {
+        foreach (['income_statement', 'income_statement_purpose', 'accounts'] as $type) {
             foreach ((array) ($data[$type] ?? []) as $code) {
-                if (is_string($code) && $code !== '' && !in_array($code, $out[$type], true)) {
+                if (is_string($code) && $code !== '' && !in_array($code, $out[$type] ?? [], true)) {
                     $out[$type][] = $code;
                 }
             }
@@ -168,7 +172,7 @@ final class AccountingSupplierSettingsRepository
             return false;
         }
 
-        return $row['tax_authority_offset_from_year'] === null || (int) $row['tax_authority_offset_from_year'] <= $fiscalYear;
+        return $row['tax_authority_offset_from_year'] === null || (int) $row['tax_authority_offset_from_year'] <= FiscalPeriodKey::year($fiscalYear);
     }
 
     /** Partial upsert jen těchto dvou sloupců. */
@@ -232,6 +236,24 @@ final class AccountingSupplierSettingsRepository
     }
 
     /**
+     * Den, od kterého roční pevný kurz platí po celé účetní období. Null = vždy, {@see FX_ANNUAL_UNDECIDED} = firma
+     * s hospodářským rokem má roční kurzy podle kalendářních let a období změny ještě nezvolila.
+     */
+    public function getFxAnnualPeriodFrom(int $supplierId): ?string
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT fx_annual_period_from FROM accounting_supplier_settings WHERE supplier_id = ?');
+        $stmt->execute([$supplierId]);
+        $v = $stmt->fetchColumn();
+        return ($v === false || $v === null) ? null : (string) $v;
+    }
+
+    public function setFxAnnualPeriodFrom(int $supplierId, string $date): void
+    {
+        $this->db->pdo()->prepare('UPDATE accounting_supplier_settings SET fx_annual_period_from = ? WHERE supplier_id = ?')
+            ->execute([$date, $supplierId]);
+    }
+
+    /**
      * F4 flagy: null = nezměnit (u INSERTu platí DB default 0/0/1) — stávající
      * volající bez flagů se chovají beze změny.
      *
@@ -264,10 +286,10 @@ final class AccountingSupplierSettingsRepository
     /**
      * B8 (audit 2026-07): měkký zámek účtování k datu. NULL = žádný zámek.
      */
-    public function getLockedUntil(int $supplierId): ?string
+    public function getLockedUntil(int $supplierId, bool $currentRead = false): ?string
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT locked_until FROM accounting_supplier_settings WHERE supplier_id = ?'
+            'SELECT locked_until FROM accounting_supplier_settings WHERE supplier_id = ?' . ($currentRead ? ' FOR UPDATE' : '')
         );
         $stmt->execute([$supplierId]);
         $v = $stmt->fetchColumn();

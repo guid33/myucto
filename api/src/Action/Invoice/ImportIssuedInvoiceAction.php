@@ -9,18 +9,22 @@ use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Http\TenantReferenceGuard;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\ClientRepository;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\Accounting\Dimension\DimensionException;
+use MyInvoice\Service\Accounting\Dimension\DimensionService;
 use MyInvoice\Service\Accounting\DocumentAutoPoster;
 use MyInvoice\Service\Accounting\DocumentLockService;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Import\ImportedIssuedDocumentPolicy;
 use MyInvoice\Service\Invoice\CreditNoteOffsetService;
 use MyInvoice\Service\Invoice\InvoiceDefaults;
+use MyInvoice\Service\Invoice\InvoiceTexts;
 use MyInvoice\Service\Invoice\SnapshotBuilder;
 use MyInvoice\Service\Invoice\VarsymbolGenerator;
 use MyInvoice\Service\IpMatcher;
@@ -30,6 +34,8 @@ use MyInvoice\Service\Migration\Shared\MigratedDocumentWriter;
 use MyInvoice\Service\Migration\Shared\MigratedIssuedDocument;
 use MyInvoice\Service\Oss\OssItemDeriver;
 use MyInvoice\Service\Oss\OssItemPlanner;
+use MyInvoice\Service\Property\Charges\Issuance\IssuanceUseGuard;
+use MyInvoice\Service\Property\Payments\Workflow\PaymentMutationContext;
 use MyInvoice\Service\Report\KontrolniHlaseniBuilder;
 use MyInvoice\Service\Report\VatClassificationDefaulter;
 use MyInvoice\Service\Stats\StatsRecomputer;
@@ -81,6 +87,7 @@ final class ImportIssuedInvoiceAction
         private readonly VatClassificationDefaulter $vatDefaulter,
         private readonly SnapshotBuilder $snapshots,
         private readonly MigratedDocumentWriter $writer,
+        private readonly DimensionService $dimensions,
         private readonly VarsymbolGenerator $varsymbol,
         private readonly StatsRecomputer $stats,
         private readonly DocumentAutoPoster $autoPoster,
@@ -109,6 +116,7 @@ final class ImportIssuedInvoiceAction
         $errors = [];
         $doc = $this->parseHeader($body, $errors);
         $items = $this->parseItems($body['items'] ?? null, $errors);
+        $headerDimensions = self::parseDimensions($body['dimensions'] ?? null, $errors);
         if ($errors !== []) {
             return Json::error($response, 'validation_failed', 'Validace selhala', 422, ['fields' => $errors]);
         }
@@ -182,6 +190,8 @@ final class ImportIssuedInvoiceAction
             return Json::error($response, 'validation_failed', 'Validace selhala', 422, ['fields' => $codeErrors]);
         }
 
+        // Součet dobropisů proti částce faktury se tu nekontroluje ({@see CreditNoteLimit}):
+        // dobropis už vystavil jiný systém a evidence ho musí převzít takový, jaký je.
         $parentId = null;
         if ($doc['invoice_type'] === 'credit_note'
             && ($doc['parent_invoice_id'] !== null || $doc['parent_varsymbol'] !== null)) {
@@ -260,8 +270,17 @@ final class ImportIssuedInvoiceAction
 
         $pdo = $this->db->pdo();
         $ownTransaction = !$pdo->inTransaction();
-        if ($ownTransaction) $pdo->beginTransaction();
+        $useSavepoint = !$ownTransaction && $headerDimensions !== [];
+        if ($ownTransaction) {
+            $pdo->beginTransaction();
+        } elseif ($useSavepoint) {
+            $pdo->exec('SAVEPOINT import_issued_invoice');
+        }
         try {
+            if ($headerDimensions !== []) {
+                (new IssuanceUseGuard($this->db))->lockContext($supplierId);
+                (new PaymentMutationContext($this->db))->acquire($supplierId);
+            }
             $id = $this->writer->insertIssued(new MigratedIssuedDocument(
                 supplierId: $supplierId,
                 invoiceType: $doc['invoice_type'],
@@ -307,18 +326,34 @@ final class ImportIssuedInvoiceAction
                     OssMigrationPolicy::DOMESTIC_COLUMNS,
                 ), $i);
             }
+            InvoiceTexts::carryDescription($this->db, $id, $doc);
+            if ($doc['internal_note'] !== null) {
+                $pdo->prepare('UPDATE invoices SET internal_note = ? WHERE id = ?')->execute([$doc['internal_note'], $id]);
+            }
+            if ($headerDimensions !== []) {
+                $this->dimensions->saveDocument($supplierId, 'invoice', $id, $headerDimensions, null);
+            }
             $this->clients->markAsCustomer($doc['client_id'], $supplierId);
-            if ($ownTransaction) $pdo->commit();
-        } catch (\PDOException $e) {
-            if ($ownTransaction && $pdo->inTransaction()) $pdo->rollBack();
+            if ($ownTransaction) {
+                $pdo->commit();
+            } elseif ($useSavepoint) {
+                $pdo->exec('RELEASE SAVEPOINT import_issued_invoice');
+            }
+        } catch (\Throwable $e) {
+            if ($ownTransaction && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            } elseif ($useSavepoint && $pdo->inTransaction() && !TransactionFailure::rollbackIfAborted($pdo, $e)) {
+                $pdo->exec('ROLLBACK TO SAVEPOINT import_issued_invoice');
+                $pdo->exec('RELEASE SAVEPOINT import_issued_invoice');
+            }
+            if ($e instanceof DimensionException) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            }
             // Souběžný import téhož čísla: předběžná kontrola výš ho nezachytila,
             // unikátní index ano. I tady vracíme id existujícího dokladu.
-            if (self::varsymbolDuplicateMessage($e, $doc['varsymbol']) !== null) {
+            if ($e instanceof \PDOException && self::varsymbolDuplicateMessage($e, $doc['varsymbol']) !== null) {
                 return $this->duplicate($response, $doc['varsymbol'], $this->existingId($supplierId, $doc['varsymbol']));
             }
-            throw $e;
-        } catch (\Throwable $e) {
-            if ($ownTransaction && $pdo->inTransaction()) $pdo->rollBack();
             throw $e;
         }
 
@@ -361,6 +396,20 @@ final class ImportIssuedInvoiceAction
         $this->stats->recomputeAfterCommit($id);
 
         return Json::ok($response, $this->repo->find($id), 201);
+    }
+
+    /** @param array<string,list<string>> $errors @return array<int,int> */
+    private static function parseDimensions(mixed $raw, array &$errors): array
+    {
+        if ($raw === null) {
+            return [];
+        }
+        if (is_array($raw) && array_all($raw, static fn (mixed $valueId, int|string $typeId): bool =>
+            is_int($typeId) && $typeId > 0 && is_int($valueId) && $valueId > 0)) {
+            return $raw;
+        }
+        $errors['dimensions'][] = 'Dimenze hlavičky musí být mapa kladných ID typů na kladná ID hodnot.';
+        return [];
     }
 
     /**
@@ -453,6 +502,20 @@ final class ImportIssuedInvoiceAction
             }
         }
         $parentVarsymbol = is_scalar($body['parent_varsymbol'] ?? null) ? trim((string) $body['parent_varsymbol']) : '';
+        // Popis faktury (#522): přehledový text, do částek ani DPH nevstupuje.
+        $description = null;
+        try {
+            $description = InvoiceTexts::description($body['invoice_description'] ?? null);
+        } catch (\InvalidArgumentException $e) {
+            $errors['invoice_description'][] = $e->getMessage();
+        }
+        // Interní poznámka (#389): vlastní popis dokladu pro dohledání, nikam se netiskne.
+        $internalNote = null;
+        try {
+            $internalNote = InvoiceTexts::internalNote($body['internal_note'] ?? null);
+        } catch (\InvalidArgumentException $e) {
+            $errors['internal_note'][] = $e->getMessage();
+        }
         if (($parentInvoiceId !== null || $parentVarsymbol !== '') && $type !== 'credit_note') {
             $errors['parent_invoice_id'][] = 'Opravovanou fakturu lze uvést jen u dobropisu.';
         }
@@ -471,6 +534,8 @@ final class ImportIssuedInvoiceAction
             'payment_variable_symbol' => $pvs,
             'note_above_items'        => self::text($body['note_above_items'] ?? null),
             'note_below_items'        => self::text($body['note_below_items'] ?? null),
+            'invoice_description'     => $description,
+            'internal_note'           => $internalNote,
             'vat_classification_code' => self::code($body['vat_classification_code'] ?? null),
             'total_without_vat'       => (float) $totals['total_without_vat'],
             'total_vat'               => (float) $totals['total_vat'],
@@ -632,6 +697,13 @@ final class ImportIssuedInvoiceAction
     {
         $standardRate = $this->taxConstants->vatRateStandard((int) substr($taxDate, 0, 4));
         $iso = trim((string) ($client['country_iso2'] ?? ''));
+        $tenantOutsideVat = InvoiceRepository::tenantSalesOutsideVat(
+            $this->db->pdo(),
+            $supplierId,
+            $taxDate,
+            (bool) $doc['reverse_charge'],
+            $iso !== '' ? $iso : null,
+        );
         foreach ($items as &$item) {
             if ($item['vat_classification_code'] !== null) {
                 continue;
@@ -642,7 +714,7 @@ final class ImportIssuedInvoiceAction
                 $iso !== '' ? $iso : null,
                 $item['unit'] !== '' ? $item['unit'] : null,
                 $standardRate,
-            );
+            ) ?? InvoiceRepository::outsideScopeCodeIf($tenantOutsideVat);
         }
         unset($item);
 

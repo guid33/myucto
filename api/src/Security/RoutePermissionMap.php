@@ -17,10 +17,15 @@ final class RoutePermissionMap
     private const PUBLIC_PATHS = [
         '/api/health', '/api/version', '/api/openapi.yaml', '/api/docs', '/api/reference', '/api/scalar',
         '/api/auth/setup-status', '/api/auth/setup-preflight', '/api/auth/setup', '/api/auth/setup-ares-lookup',
-        '/api/auth/setup-crpdph-lookup', '/api/auth/login',
+        '/api/auth/setup-crpdph-lookup', '/api/auth/login', '/api/auth/password-token',
         '/api/auth/webauthn/login/options', '/api/auth/webauthn/login/verify',
         '/api/auth/forgot', '/api/auth/reset', '/api/auth/domain-context',
         '/api/auth/domain-login/start', '/api/auth/domain-login/exchange', '/api/csrf-token',
+        // Přihlášení u poskytovatele identity: navigace prohlížeče bez session.
+        '/api/auth/oidc/entra/login', '/api/auth/oidc/entra/callback',
+        '/api/auth/oidc/google/login', '/api/auth/oidc/google/callback',
+        '/api/auth/oidc/apple/login', '/api/auth/oidc/apple/callback',
+        '/api/auth/oidc/seznam/login', '/api/auth/oidc/seznam/callback',
         // ⚠️ „Public" jen ve smyslu BEZ SESSION. Doručení licence do spravované
         // instalace volá licenční server, který se sem přihlásit nemá čím;
         // autentizace je Ed25519 podpis obálky ověřený zabudovaným veřejným
@@ -34,6 +39,7 @@ final class RoutePermissionMap
     /** @var list<string> */
     private const SELF_PATHS = [
         '/api/auth/logout', '/api/auth/me', '/api/auth/api-me', '/api/auth/change-password',
+        '/api/auth/mobile/authorize', '/api/auth/myeet/checkout', '/api/auth/myeet/renew',
         '/api/auth/totp/status', '/api/auth/totp/setup', '/api/auth/totp/enable',
         '/api/auth/webauthn/credentials',
         '/api/auth/webauthn/register/options', '/api/auth/webauthn/register/verify',
@@ -55,6 +61,9 @@ final class RoutePermissionMap
         '/api/auth/domain-login/authorize',
         '/api/mcp/settings', '/api/mcp/grants',
         '/api/auth/session/unlock/options', '/api/auth/session/unlock/verify',
+        // Vlastní propojení s poskytovatelem identity a ověření přes něj.
+        '/api/auth/oidc/identities', '/api/auth/oidc/entra/link', '/api/auth/oidc/entra/step-up',
+        '/api/auth/oidc/google/link', '/api/auth/oidc/apple/link', '/api/auth/oidc/seznam/link',
     ];
 
     /**
@@ -68,6 +77,7 @@ final class RoutePermissionMap
         ['*', '#^/api/settings/client/branding(/|$)#', 'settings.branding', AccessLevel::WRITE],
         ['*', '#^/api/settings/branding-profiles(/|$)#', 'settings.branding', AccessLevel::WRITE],
         ['*', '#^/api/settings/client/payment-qr(/|$)#', 'settings.payment_qr', AccessLevel::WRITE],
+        ['*', '#^/api/settings/client/invoice-defaults$#', 'settings.invoice_defaults', AccessLevel::WRITE],
         ['*', '#^/api/settings/client/(signing|pdf-signing)(/|$)#', 'settings.signing_profiles', AccessLevel::WRITE],
         ['GET', '#^/api/settings/domains(/|$)#', 'settings.domains', AccessLevel::READ],
         ['*', '#^/api/settings/domains(/|$)#', 'settings.domains', AccessLevel::WRITE],
@@ -79,16 +89,17 @@ final class RoutePermissionMap
         // EET 2.0 — evidence tržeb. Bez obecného fallbacku: každá routa modulu má
         // vlastní pravidlo, nová routa bez něj spadne v RoutePermissionCoverageTest.
         ['GET', '#^/api/invoices/[0-9]+/eet$#', 'eet', AccessLevel::READ],
-        ['GET', '#^/api/eet/capabilities$#', 'eet', AccessLevel::READ],
         ['GET', '#^/api/eet/settings$#', 'eet.settings', AccessLevel::READ],
         ['PUT', '#^/api/eet/settings$#', 'eet.settings', AccessLevel::WRITE],
         ['GET', '#^/api/eet/(units|devices)(/[0-9]+)?$#', 'eet.settings', AccessLevel::READ],
+        ['GET', '#^/api/eet/units/dis-import$#', 'eet.settings', AccessLevel::READ],
         ['*', '#^/api/eet/(units|devices)(/[0-9]+)?$#', 'eet.settings', AccessLevel::WRITE],
         ['GET', '#^/api/eet/certificates$#', 'eet.certificates', AccessLevel::READ],
         ['POST', '#^/api/eet/certificates(/[0-9]+/deactivate)?$#', 'eet.certificates', AccessLevel::WRITE],
         ['POST', '#^/api/eet/diagnostics$#', 'eet.settings', AccessLevel::WRITE],
         ['POST', '#^/api/eet/payments/preview$#', 'eet.accept_payment', AccessLevel::READ],
         ['POST', '#^/api/eet/payments$#', 'eet.accept_payment', AccessLevel::WRITE],
+        ['GET', '#^/api/eet/payments(/summary)?$#', 'eet', AccessLevel::READ],
         ['GET', '#^/api/eet/payments/[^/]+$#', 'eet', AccessLevel::READ],
         ['POST', '#^/api/eet/payment-intents(/[^/]+/(confirm|cancel))?$#', 'eet.accept_payment', AccessLevel::WRITE],
         ['POST', '#^/api/eet/records/[^/]+/retry$#', 'eet.correct', AccessLevel::WRITE],
@@ -101,11 +112,47 @@ final class RoutePermissionMap
 
         // Rychlá účtenka: route hlídá založení faktury; vystavení, úhradu a evidenci tržby
         // ověřuje akce (RequestAuthorization::canIssueQuickReceipt, eet.accept_payment).
-        ['POST', '#^/api/mobile/receipts$#', 'invoices.create', AccessLevel::WRITE],
+        ['POST', '#^/api/mobile/receipts(?:/[0-9]+/cancel)?$#', 'invoices.create', AccessLevel::WRITE],
+        ['*', '#^/api/stock/pos-pricing/(?:levels|quotes(?:/[a-f0-9]{32}/authorize)?)$#', 'pos.price_levels', AccessLevel::WRITE],
+        ['POST', '#^/api/pos/pricing/quotes/[a-f0-9]{32}/complete$#', 'invoices.create', AccessLevel::WRITE],
+        ['GET', '#^/api/pos/sales-report$#', 'invoices', AccessLevel::READ],
+        ['POST', '#^/api/pos/comgate/payout-preview$#', 'accounting', AccessLevel::READ],
+        ['*', '#^/api/stock/pos-weighted-barcodes(?:/(?:28|29)/[0-9]{4})?$#', 'stock.items.write', AccessLevel::WRITE],
+        ['GET', '#^/api/pos/receipts(?:/[0-9]+/returns)?$#', 'invoices', AccessLevel::READ],
+        ['POST', '#^/api/pos/receipts/[0-9]+/returns(?:/[0-9]+/complete)?$#', 'invoices.cancel', AccessLevel::WRITE],
+        ['GET', '#^/api/pos/shifts(?:/[0-9]+)?$#', 'cash', AccessLevel::READ],
+        ['POST', '#^/api/pos/shifts/(?:open|[0-9]+/movements)$#', 'cash.document.write', AccessLevel::WRITE],
+        ['POST', '#^/api/pos/shifts/[0-9]+/close$#', 'cash.close', AccessLevel::WRITE],
+
+        ['GET', '#^/api/pos/gastro(?:/orders/[0-9]+)?$#', 'pos.gastro', AccessLevel::READ],
+        ['POST', '#^/api/pos/gastro/tables$#', 'pos.gastro.manage', AccessLevel::WRITE],
+        ['GET', '#^/api/pos/gastro/guest-catalog$#', 'pos.gastro.manage', AccessLevel::WRITE],
+        ['GET', '#^/api/pos/gastro/tables/[0-9]+/guest-orders$#', 'pos.gastro', AccessLevel::READ],
+        ['POST', '#^/api/pos/gastro/tables/[0-9]+/guest-orders$#', 'pos.gastro.manage', AccessLevel::WRITE],
+        ['DELETE', '#^/api/pos/gastro/tables/[0-9]+/guest-orders$#', 'pos.gastro.manage', AccessLevel::WRITE],
+        ['POST', '#^/api/pos/gastro/guest-orders/[0-9]+/(accept|dismiss)$#', 'pos.gastro', AccessLevel::WRITE],
+        ['POST', '#^/api/pos/gastro/tables/[0-9]+/order$#', 'pos.gastro', AccessLevel::WRITE],
+        ['PUT', '#^/api/pos/gastro/orders/[0-9]+$#', 'pos.gastro', AccessLevel::WRITE],
+        ['POST', '#^/api/pos/gastro/orders/[0-9]+/(?:items|send|ready|reopen|cancel|move|merge|split)$#', 'pos.gastro', AccessLevel::WRITE],
+        ['GET', '#^/api/pos/gastro/reservations$#', 'pos.gastro', AccessLevel::READ],
+        ['POST', '#^/api/pos/gastro/reservations(?:/[0-9]+/(?:arrive|complete|cancel))?$#', 'pos.gastro', AccessLevel::WRITE],
+        ['GET', '#^/api/pos/gastro/kitchen(?:/pickup)?$#', 'pos.kitchen', AccessLevel::READ],
+        ['POST', '#^/api/pos/gastro/kitchen/[0-9]+/ready$#', 'pos.kitchen', AccessLevel::WRITE],
+        ['POST', '#^/api/pos/gastro/orders/[0-9]+/payment/(?:reserve|release|settle|recover)$#', 'pos.gastro', AccessLevel::WRITE],
+
+        ['GET', '#^/api/pos/terminal$#', 'invoices.create', AccessLevel::WRITE],
+        ['POST', '#^/api/pos/terminal/attempts(?:/[a-f0-9-]+/sync)?$#', 'invoices.create', AccessLevel::WRITE],
 
         ['GET', '#^/api/invoices/[0-9]+/stock-documents(/|$)#', 'stock', AccessLevel::READ],
         ['*', '#^/api/invoices/[0-9]+/stock-documents(/|$)#', 'stock', AccessLevel::WRITE],
+        ['GET', '#^/api/invoices/[0-9]+/source-receipts$#', 'stock', AccessLevel::READ],
         ['*', '#^/api/invoices/[0-9]+/book$#', 'accounting.journal.post', AccessLevel::WRITE],
+        // Doklad převzatý z počátečních stavů: vazba na otevírací zápis je účetní úkon.
+        ['GET', '#^/api/invoices/[0-9]+/opening-balance$#', 'invoices', AccessLevel::READ],
+        ['*', '#^/api/invoices/[0-9]+/opening-balance$#', 'accounting.journal.post', AccessLevel::WRITE],
+        // Faktura krytá ostatní pohledávkou: výběr čte ostatní položky, vazba mění zaúčtování.
+        ['GET', '#^/api/invoices/[0-9]+/other-item-candidates$#', 'other_items', AccessLevel::READ],
+        ['*', '#^/api/invoices/[0-9]+/other-item-link$#', 'accounting.journal.post', AccessLevel::WRITE],
         ['POST', '#^/api/invoices/[0-9]+/issue(-final)?$#', 'invoices.issue', AccessLevel::WRITE],
         // Import už vystaveného dokladu zakládá rovnou vystavenou fakturu: vystavení
         // hlídá mapa, založení (`invoices.create`) dohlíží akce.
@@ -114,6 +161,8 @@ final class RoutePermissionMap
         ['POST', '#^/api/invoices(/[0-9]+)?/(reminder|reminder-test)$#', 'invoices.reminder', AccessLevel::WRITE],
         ['POST', '#^/api/invoices/[0-9]+/(mark-paid|unmark-paid|payments|credit-note-offset)(/|$)#', 'invoices.mark_paid', AccessLevel::WRITE],
         ['DELETE', '#^/api/invoices/[0-9]+/(payments|credit-note-offset)(/|$)#', 'invoices.mark_paid', AccessLevel::WRITE],
+        // Splatnost pozastávky je platební podmínka pohledávky, spravuje ji, kdo eviduje úhrady.
+        ['PUT', '#^/api/invoices/[0-9]+/retention$#', 'invoices.mark_paid', AccessLevel::WRITE],
         ['POST', '#^/api/invoices/[0-9]+/(cancel|uncancel)$#', 'invoices.cancel', AccessLevel::WRITE],
         // Obnova snapshotů stran u vystaveného dokladu — sdílí oprávnění s editací
         // faktury; navíc je v akci tvrdý admin-only check (superadmin).
@@ -128,9 +177,20 @@ final class RoutePermissionMap
         ['POST', '#^/api/invoices/[0-9]+/convert-to-tax-document$#', 'invoices.delete', AccessLevel::WRITE],
         ['*', '#^/api/invoices/[0-9]+/(request-approval|request-approval-test|approval-status)$#', 'invoices.approval', AccessLevel::WRITE],
         ['POST', '#^/api/invoices$#', 'invoices.create', AccessLevel::WRITE],
+        ['GET', '#^/api/invoices/[0-9]+/tax-document-advance-candidates$#', 'invoices', AccessLevel::READ],
+        ['*', '#^/api/invoices/[0-9]+/tax-document-advance$#', 'invoices', AccessLevel::WRITE],
+        // Šablony řádků recyklačního příspěvku jen čtou kartu, zápis do dokladu nedělají.
+        ['POST', '#^/api/invoices/recycling-fee-templates$#', 'invoices', AccessLevel::READ],
         ['GET', '#^/api/invoices(/|$)#', 'invoices', AccessLevel::READ],
         ['*', '#^/api/invoices(/|$)#', 'invoices', AccessLevel::WRITE],
 
+        ['GET', '#^/api/sales-quotes(/|$)#', 'sales_quotes', AccessLevel::READ],
+        ['POST', '#^/api/sales-quotes/[0-9]+/send$#', 'sales_quotes.send', AccessLevel::WRITE],
+        ['*', '#^/api/sales-quotes(/|$)#', 'sales_quotes.write', AccessLevel::WRITE],
+
+        ['PUT', '#^/api/purchase-invoices/cash-intake/settings$#', 'settings.company.write', AccessLevel::WRITE],
+        ['POST', '#^/api/purchase-invoices/cash-intake/(preview|process)$#', 'cash.document.write', AccessLevel::WRITE],
+        ['POST', '#^/api/purchase-invoices/[0-9]+/flow-payment$#', 'purchase_invoices.payment_orders', AccessLevel::WRITE],
         ['GET', '#^/api/purchase-invoices/payment-orders(/|$)#', 'purchase_invoices.payment_orders', AccessLevel::READ],
         ['*', '#^/api/purchase-invoices/payment-orders(/|$)#', 'purchase_invoices.payment_orders', AccessLevel::WRITE],
         ['POST', '#^/api/purchase-invoices/scan-inbox$#', 'purchase_invoices.scan', AccessLevel::WRITE],
@@ -138,8 +198,8 @@ final class RoutePermissionMap
         ['POST', '#^/api/purchase-invoices/import-ai$#', 'purchase_invoices.extract', AccessLevel::WRITE],
         ['GET', '#^/api/purchase-invoices/[0-9]+/documents(/|$)#', 'documents', AccessLevel::READ],
         ['*', '#^/api/purchase-invoices/[0-9]+/documents(/|$)#', 'documents', AccessLevel::WRITE],
-        ['GET', '#^/api/purchase-invoices/[0-9]+/stock-receipts?(/|$)#', 'stock', AccessLevel::READ],
-        ['*', '#^/api/purchase-invoices/[0-9]+/stock-receipts?(/|$)#', 'stock', AccessLevel::WRITE],
+        ['GET', '#^/api/purchase-invoices/[0-9]+/(?:stock-receipts?|stock-(?:return-)?matches|stock-price-credits)(/|$)#', 'stock', AccessLevel::READ],
+        ['*', '#^/api/purchase-invoices/[0-9]+/(?:stock-receipts?|stock-(?:return-)?matches|stock-price-credits)(/|$)#', 'stock', AccessLevel::WRITE],
         ['POST', '#^/api/purchase-invoices/[0-9]+/transition$#', 'purchase_invoices.transition', AccessLevel::WRITE],
         ['POST', '#^/api/purchase-invoices/[0-9]+/vat-treatment$#', 'purchase_invoices.vat_treatment', AccessLevel::WRITE],
         ['POST', '#^/api/purchase-invoices/[0-9]+/credit-note-offset$#', 'purchase_invoices.transition', AccessLevel::WRITE],
@@ -151,13 +211,29 @@ final class RoutePermissionMap
         // vlastní schválení (hlídá PurchaseInvoiceApprovalService).
         ['POST', '#^/api/purchase-invoices/[0-9]+/approvals/(request|cancel)$#', 'purchase_invoices.transition', AccessLevel::WRITE],
         ['POST', '#^/api/purchase-invoice-approvals/[0-9]+/remind$#', 'purchase_invoices.transition', AccessLevel::WRITE],
+        ['POST', '#^/api/purchase-invoice-approvals/[0-9]+/handoff$#', 'purchase_invoices.transition', AccessLevel::WRITE],
+        ['GET', '#^/api/purchase-invoices/[0-9]+/recurring-contract$#', 'purchase_invoices', AccessLevel::READ],
+        ['POST', '#^/api/purchase-invoices/[0-9]+/recurring-contract/(policies(/[0-9]+/state)?|assignment|exception)$#', 'purchase_invoices.recurring_contracts', AccessLevel::WRITE],
+        ['GET', '#^/api/purchase-invoices/[0-9]+/workflow-recurring$#', 'purchase_invoices', AccessLevel::WRITE],
+        ['GET', '#^/api/purchase-invoice-approvals/work-queue$#', 'purchase_invoices', AccessLevel::WRITE],
         ['*', '#^/api/purchase-invoice-approvals(/|$)#', 'purchase_invoices.approve', AccessLevel::READ],
-        ['DELETE', '#^/api/purchase-invoices/[0-9]+/(link-advance|advance-suggestion|pdf)$#', 'purchase_invoices', AccessLevel::WRITE],
+        ['PUT', '#^/api/procurement/(settings|budgets)$#', 'settings.company.write', AccessLevel::WRITE],
+        ['GET', '#^/api/procurement/tasks$#', 'purchase_invoices.approve', AccessLevel::READ],
+        ['POST', '#^/api/procurement/documents/[0-9]+/decide$#', 'purchase_invoices.approve', AccessLevel::READ],
+        ['GET', '#^/api/procurement/#', 'purchase_invoices', AccessLevel::READ],
+        ['*', '#^/api/procurement/#', 'purchase_invoices', AccessLevel::WRITE],
+        ['*', '#^/api/purchase-approval-workflow/settings(/simulate|/history)?$#', 'settings.company.write', AccessLevel::WRITE],
+        // Doklad převzatý z počátečních stavů: vazba na otevírací zápis je účetní úkon.
+        ['GET', '#^/api/purchase-invoices/[0-9]+/opening-balance$#', 'purchase_invoices', AccessLevel::READ],
+        ['*', '#^/api/purchase-invoices/[0-9]+/opening-balance$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['DELETE', '#^/api/purchase-invoices/[0-9]+/(link-advance|tax-document-advance|advance-suggestion|pdf)$#', 'purchase_invoices', AccessLevel::WRITE],
         ['DELETE', '#^/api/purchase-invoices/[0-9]+(/|$)#', 'purchase_invoices.delete', AccessLevel::WRITE],
         ['POST', '#^/api/purchase-invoices$#', 'purchase_invoices.create', AccessLevel::WRITE],
         ['GET', '#^/api/purchase-invoices(/|$)#', 'purchase_invoices', AccessLevel::READ],
         ['*', '#^/api/purchase-invoices(/|$)#', 'purchase_invoices', AccessLevel::WRITE],
 
+        ['*', '#^/api/purchase-invoice-submissions/cloud-settings(?:/|$)#', 'settings.company.write', AccessLevel::WRITE],
+        ['*', '#^/api/purchase-invoice-submissions/intake/settings$#', 'settings.company.write', AccessLevel::WRITE],
         ['GET', '#^/api/purchase-invoice-submissions(/|$)#', 'documents.inbox', AccessLevel::READ],
         ['DELETE', '#^/api/purchase-invoice-submissions/[0-9]+$#', 'documents.inbox.delete', AccessLevel::WRITE],
         ['*', '#^/api/purchase-invoice-submissions(/|$)#', 'documents.inbox', AccessLevel::WRITE],
@@ -174,6 +250,7 @@ final class RoutePermissionMap
         ['GET', '#^/api/clients/[0-9]+/projects$#', 'projects', AccessLevel::READ],
         ['DELETE', '#^/api/clients/[0-9]+$#', 'clients.archive', AccessLevel::WRITE],
         ['*', '#^/api/clients/[0-9]+/(archive|unarchive|restore)$#', 'clients.archive', AccessLevel::WRITE],
+        ['POST', '#^/api/clients/[0-9]+/merge$#', 'clients.archive', AccessLevel::WRITE],
         ['GET', '#^/api/clients/[0-9]+/work-report-link(/|$)#', 'clients.public_links', AccessLevel::READ],
         ['*', '#^/api/clients/[0-9]+/work-report-link(/|$)#', 'clients.public_links', AccessLevel::WRITE],
         ['GET', '#^/api/clients(/|$)#', 'clients', AccessLevel::READ],
@@ -188,8 +265,14 @@ final class RoutePermissionMap
         ['*', '#^/api/projects(/|$)#', 'projects', AccessLevel::WRITE],
 
         ['*', '#^/api/bank-transactions/[0-9]+/match(?:-document)?(/|$)#', 'bank.match', AccessLevel::WRITE],
+        ['POST', '#^/api/bank-transactions/match-document-batch$#D', 'bank.match', AccessLevel::WRITE],
+        // Zálohy z plateb: náhled i provedení jen s právem párovat; právo založit a vystavit
+        // fakturu ověřuje akce (AdvancesFromPaymentsAction::denied).
+        ['*', '#^/api/bank-statements/[0-9]+/advances-from-payments$#D', 'bank.match', AccessLevel::WRITE],
         ['POST', '#^/api/bank-transactions/[0-9]+/unmatch$#', 'bank', AccessLevel::WRITE],
         ['POST', '#^/api/bank-transactions/[0-9]+/(ignore|unignore)$#', 'bank.ignore', AccessLevel::WRITE],
+        ['PUT', '#^/api/bank-transactions/[0-9]+/original-amount$#D', 'bank.match', AccessLevel::WRITE],
+        ['GET', '#^/api/bank-match-suggestions$#D', 'bank', AccessLevel::READ],
         ['*', '#^/api/bank-match-suggestions/[0-9]+/(accept|reject)$#', 'bank.match', AccessLevel::WRITE],
         ['POST', '#^/api/bank-transactions/[0-9]+/post$#', 'bank.post', AccessLevel::WRITE],
         ['GET', '#^/api/bank-transactions/[0-9]+/posting-preview$#', 'bank.post', AccessLevel::WRITE],
@@ -208,6 +291,7 @@ final class RoutePermissionMap
         // slouží jen k dohledání rozpracovaného podání a o oprávnění rozhoduje
         // přihlášená relace. Proto stejné právo jako zbytek fronty — odeslání
         // datové zprávy je právní úkon a nesmí ho vyvolat kdokoliv s odkazem.
+        ['*', '#^/api/submissions/isds/access(/|$)#', 'settings.signing', AccessLevel::WRITE],
         ['GET', '#^/api/submissions/(outbox|inbox|recipients|receipts|defect-notices|gateway)(/|$)#', 'settings.signing', AccessLevel::READ],
         ['*', '#^/api/submissions/(outbox|inbox|recipients|receipts|defect-notices|gateway)(/|$)#', 'settings.signing', AccessLevel::WRITE],
 
@@ -262,6 +346,8 @@ final class RoutePermissionMap
         // Hromadné doplnění pracoviště — tentýž zápis jako oprava podmínek na
         // kartě vztahu, jen pro víc vztahů. Náhled je POST se seznamem vztahů.
         ['POST', '#^/api/payroll/employments/workplace-bulk/(preview|apply)$#', 'payroll.employment.write', AccessLevel::WRITE],
+        // Hromadná úprava podmínek — tatáž oprava platné verze jako na kartě vztahu.
+        ['POST', '#^/api/payroll/employments/terms-bulk/(preview|apply)$#', 'payroll.employment.write', AccessLevel::WRITE],
         // Hromadné ukončení a archivace — tentýž přechod stavu jako na kartě vztahu.
         ['POST', '#^/api/payroll/employments/bulk-closure/(preview|apply)$#', 'payroll.employment.write', AccessLevel::WRITE],
         // Počáteční stavy kumulací: zápis je táž operace jako PUT
@@ -282,7 +368,13 @@ final class RoutePermissionMap
         ['GET', '#^/api/payroll/people/[0-9]+/pension-requests/[0-9]+/certificate$#', 'payroll', AccessLevel::READ],
         ['PUT', '#^/api/payroll/people/[0-9]+/quick-edit$#', 'payroll.person.write', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/people/[0-9]+/sensitive-reveal$#', 'payroll.person.read_sensitive', AccessLevel::READ],
+        ['POST', '#^/api/payroll/taxpayer-declarations/(preview|pdf|zip)$#', 'payroll.person.read_sensitive', AccessLevel::READ],
         ['POST', '#^/api/payroll/people/[0-9]+/employments$#', 'payroll.employment.write', AccessLevel::WRITE],
+        ['GET', '#^/api/payroll/employments/remuneration-options$#', 'payroll', AccessLevel::READ],
+        ['GET', '#^/api/payroll/agreement-templates$#', 'payroll', AccessLevel::READ],
+        ['POST', '#^/api/payroll/agreement-templates$#', 'payroll.employment.write', AccessLevel::WRITE],
+        ['PUT', '#^/api/payroll/agreement-templates/[0-9]+$#', 'payroll.employment.write', AccessLevel::WRITE],
+        ['DELETE', '#^/api/payroll/agreement-templates/[0-9]+$#', 'payroll.employment.write', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/jmhz/employment-evidence-options$#', 'payroll', AccessLevel::READ],
         ['GET', '#^/api/payroll/jmhz/municipalities$#', 'payroll', AccessLevel::READ],
         ['GET', '#^/api/payroll/jmhz/identities/[0-9]+$#', 'payroll', AccessLevel::READ],
@@ -297,27 +389,44 @@ final class RoutePermissionMap
         // na kartu, smí vidět, že agendy existují); citlivější agendy uvnitř si
         // PayrollEmploymentAgendaSummaryAction filtruje po jedné vlastním právem.
         ['GET', '#^/api/payroll/employments/[0-9]+/agenda-summary$#', 'payroll', AccessLevel::READ],
-        ['*', '#^/api/payroll/employments/[0-9]+/(terms|transitions/[a-z_]+|checklist/[a-z0-9_]+|start-confirmation)$#', 'payroll.employment.write', AccessLevel::WRITE],
+        ['*', '#^/api/payroll/employments/[0-9]+/(terms|transitions/[a-z_]+|checklist/[a-z0-9_]+|start-confirmation|actual-start)$#', 'payroll.employment.write', AccessLevel::WRITE],
         // Odložený příjem (JMHZ scénář 8): čtení jako karta vztahu, zápis jako
         // podmínky vztahu.
         ['GET', '#^/api/payroll/employments/[0-9]+/deferred-income$#', 'payroll', AccessLevel::READ],
         ['*', '#^/api/payroll/employments/[0-9]+/deferred-income/[0-9]{4}-[0-9]{2}$#', 'payroll.employment.write', AccessLevel::WRITE],
         // Totéž právo jako založení vztahu (POST /people/{id}/employments výše).
         ['DELETE', '#^/api/payroll/employments/[0-9]+$#', 'payroll.employment.write', AccessLevel::WRITE],
+        // Oprava druhu vztahu je oprava jeho založení, proto totéž právo.
+        ['PATCH', '#^/api/payroll/employments/[0-9]+/relation-type$#', 'payroll.employment.write', AccessLevel::WRITE],
+        // Společník u výkonu funkce mění zaúčtování odměny, ne založení vztahu,
+        // ale je to údaj vztahu, proto totéž právo.
+        ['PATCH', '#^/api/payroll/employments/[0-9]+/statutory-partner$#', 'payroll.employment.write', AccessLevel::WRITE],
+        // Sloučení je oprava založení dvou vztahů a končí smazáním jednoho z nich.
+        ['POST', '#^/api/payroll/employments/[0-9]+/merge-into$#', 'payroll.employment.write', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/time/month$#', 'payroll', AccessLevel::READ],
         ['GET', '#^/api/payroll/time/history$#', 'payroll', AccessLevel::READ],
+        ['GET', '#^/api/payroll/time/calendars/[0-9]+/draft$#', 'payroll.time.write', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/time/absences/(batch-approval(?:/preview)?|sickness-window-carried/batch)$#', 'payroll.time.write', AccessLevel::WRITE],
         ['*', '#^/api/payroll/time/calendars/[0-9]+$#', 'payroll.time.write', AccessLevel::WRITE],
         ['*', '#^/api/payroll/time/(shifts|entries(?:/batch)?|imports(?:/preview)?)$#', 'payroll.time.write', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/time/months/[0-9]{4}-[0-9]{2}/unpublish-shifts$#', 'payroll.time.write', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/time/months/[0-9]{4}-[0-9]{2}/approve$#', 'payroll.approve', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/time/months/[0-9]{4}-[0-9]{2}/manual-summary$#', 'payroll.time.write', AccessLevel::WRITE],
+        ['*', '#^/api/payroll/time/months/[0-9]{4}-[0-9]{2}/imported-hours/[0-9]+/convert$#', 'payroll.time.write', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/time/months/[0-9]{4}-[0-9]{2}/work-source$#', 'payroll.time.write', AccessLevel::WRITE],
+        // Ruší i mzdové vstupy z importu; akce navíc vyžaduje payroll.inputs.write.
+        ['POST', '#^/api/payroll/time/months/[0-9]{4}-[0-9]{2}/switch-to-entries$#', 'payroll.time.write', AccessLevel::WRITE],
         // Hromadné schválení měsíců z dávky importu docházky — totéž právo jako
         // schválení měsíce po jednom. Musí stát před obecným `/payroll/time(/|$)`.
         ['POST', '#^/api/payroll/time/imports/attendance/[0-9]+/apply$#', 'payroll.approve', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/time/imports/attendance/[0-9]+/adopt-hourly-agreement-hours$#', 'payroll.time.write', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/time/months/[0-9]{4}-[0-9]{2}/reopen$#', 'payroll.reopen', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/year-close/[0-9]{4}$#', 'payroll', AccessLevel::READ],
         ['POST', '#^/api/payroll/year-close/[0-9]{4}/close$#', 'payroll.approve', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/year-close/[0-9]{4}/reopen$#', 'payroll.reopen', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/reports/annual/[0-9]{4}$#', 'payroll.reports', AccessLevel::READ],
         ['GET', '#^/api/payroll/reports/dimension-costs/[0-9]{4}$#', 'payroll.reports', AccessLevel::READ],
+        ['GET', '#^/api/payroll/reports/posting-detail(?:/export\.(?:xlsx|csv))?$#', 'payroll.reports', AccessLevel::READ],
         // Kontrola přepočtu proti mzdám převzatým z původního systému — čtení
         // mzdových dat osob, tedy stejné právo jako ostatní mzdové sestavy.
         ['GET', '#^/api/payroll/reports/migration-reconciliation/[0-9]{4}$#', 'payroll.reports', AccessLevel::READ],
@@ -329,6 +438,7 @@ final class RoutePermissionMap
         ['GET', '#^/api/payroll/takeover-wages/[0-9]{4}/people/[0-9]+$#', 'payroll.reports', AccessLevel::READ],
         ['GET', '#^/api/payroll/takeover-wages/[0-9]{4}/check$#', 'payroll.reports', AccessLevel::READ],
         ['GET', '#^/api/payroll/takeover-wages/[0-9]{4}/manual/[0-9]+$#', 'payroll.reports', AccessLevel::READ],
+        ['GET', '#^/api/payroll/takeover-wages/[0-9]{4}/manual/[0-9]+/filed-forms$#', 'payroll.reports', AccessLevel::READ],
         ['PUT', '#^/api/payroll/takeover-wages/[0-9]{4}/manual/[0-9]+$#', 'payroll.employment.write', AccessLevel::WRITE],
         // Žádosti o daňový bonus (§ 35d odst. 5 a 9). Náhled je mzdová sestava;
         // stažení XML navíc prochází `reports.export` kontrolou v Action, protože
@@ -345,6 +455,7 @@ final class RoutePermissionMap
         ['POST', '#^/api/payroll/settings/accident-insurance-rates$#', 'payroll.settings', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/settings/accident-insurance-rate-schedule$#', 'payroll.settings', AccessLevel::READ],
         ['GET', '#^/api/payroll/runs$#', 'payroll', AccessLevel::READ],
+        ['GET', '#^/api/payroll/month-guide$#', 'payroll', AccessLevel::READ],
         // Převzatý mzdový běh (PAM-17/PAM-18). Stavět a rušit ho smí tentýž,
         // kdo zakládá běžný běh — je to práce se vstupy roku přechodu, ne
         // výpočet ani schválení, kterým převzatý běh vůbec neprochází.
@@ -357,6 +468,10 @@ final class RoutePermissionMap
         ['GET', '#^/api/payroll/operational-reconciliation(?:/issues/[0-9]+)?$#', 'payroll', AccessLevel::READ],
         ['POST', '#^/api/payroll/operational-reconciliation/sweep$#', 'payroll', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/runs/[0-9]+$#', 'payroll', AccessLevel::READ],
+        ['GET', '#^/api/payroll/runs/[0-9]+/employment-repair$#', 'payroll.reopen', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/runs/[0-9]+/employment-repair/(release|recalculate|discard)$#', 'payroll.reopen', AccessLevel::WRITE],
+        ['GET', '#^/api/payroll/runs/[0-9]+/component-summary$#', 'payroll', AccessLevel::READ],
+        ['GET', '#^/api/payroll/runs/[0-9]+/people(/[0-9]+)?$#', 'payroll', AccessLevel::READ],
         ['POST', '#^/api/payroll/runs$#', 'payroll.inputs.write', AccessLevel::WRITE],
         ['DELETE', '#^/api/payroll/runs/[0-9]+$#', 'payroll.inputs.write', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/runs/[0-9]+/commands/calculate$#', 'payroll.calculate', AccessLevel::WRITE],
@@ -366,7 +481,13 @@ final class RoutePermissionMap
         // Obnova podkladů otevřené revize — přepočet nad novým snímkem. Akce
         // vynucuje navíc `payroll.inputs.write` (zamyká nově schválené vstupy).
         ['POST', '#^/api/payroll/runs/[0-9]+/commands/refresh_inputs$#', 'payroll.calculate', AccessLevel::WRITE],
-        ['POST', '#^/api/payroll/runs/[0-9]+/commands/(review|request_correction)$#', 'payroll.review', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/runs/[0-9]+/commands/(review|request_correction|withdraw_correction|discard_correction)$#', 'payroll.review', AccessLevel::WRITE],
+        // Změna data výplaty u běhu se snímkem je nová revize jako obnova
+        // podkladů; akce vynucuje navíc `payroll.inputs.write`.
+        ['POST', '#^/api/payroll/runs/[0-9]+/commands/change_payment_date$#', 'payroll.calculate', AccessLevel::WRITE],
+        // Vyřazení osoby z běhu má váhu výjimky u kontroly; akce vynucuje
+        // navíc `payroll.inputs.write` (nová revize zamyká vstupy).
+        ['POST', '#^/api/payroll/runs/[0-9]+/commands/(exclude_employee|include_employee)$#', 'payroll.approve', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/runs/[0-9]+/commands/approve$#', 'payroll.approve', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/runs/[0-9]+/commands/reopen$#', 'payroll.reopen', AccessLevel::WRITE],
         // Zaúčtování a platební příkazy běhu nesmí spadnout pod catch-all
@@ -407,7 +528,7 @@ final class RoutePermissionMap
         ['POST', '#^/api/payroll/payments/liabilities/[0-9]+/settlement-signal$#', 'payroll.payments', AccessLevel::WRITE],
         ['DELETE', '#^/api/payroll/payments/liabilities/[0-9]+/settlement-signal$#', 'payroll.payments', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/payments/batches/[0-9]+/exports$#', 'payroll.payments', AccessLevel::WRITE],
-        ['POST', '#^/api/payroll/payments/batches/[0-9]+/(discard|reschedule)$#', 'payroll.payments', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/payments/batches/[0-9]+/(discard|reschedule|cash-payout)$#', 'payroll.payments', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/payments/exports/[0-9]+/download-grants$#', 'payroll.payments', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/payments/exports/download$#', 'payroll.payments', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/revisions/[0-9]+/payments/(?:liabilities|net-wage-liabilities)$#', 'payroll.payments', AccessLevel::WRITE],
@@ -446,6 +567,7 @@ final class RoutePermissionMap
         ['GET', '#^/api/payroll/submissions/jmhz-deferrals$#', 'payroll.submissions', AccessLevel::READ],
         ['POST', '#^/api/payroll/submissions/jmhz-deferrals$#', 'payroll.submissions', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/submissions/jmhz-deferrals/[0-9]+/(?:revoke|complete)$#', 'payroll.submissions', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/submissions/jmhz-deferrals/(?:bulk|carry-over|complete-all)$#', 'payroll.submissions', AccessLevel::WRITE],
         // Evidenční list důchodového pojištění je podání jako každé jiné:
         // náhled READ, příprava WRITE. Odeslání tudy nevede.
         ['GET', '#^/api/payroll/submissions/eldp$#', 'payroll.submissions', AccessLevel::READ],
@@ -506,6 +628,7 @@ final class RoutePermissionMap
         ['*', '#^/api/payroll/submissions/signing-profile$#', 'payroll.submissions', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/submissions/jmhz-transport$#', 'payroll.submissions', AccessLevel::READ],
         ['GET', '#^/api/payroll/submissions/jmhz-transport/[0-9]+$#', 'payroll.submissions', AccessLevel::READ],
+        ['GET', '#^/api/payroll/submissions/jmhz-transport/[0-9]+/protocol$#', 'payroll.submissions', AccessLevel::READ],
         ['POST', '#^/api/payroll/submissions/jmhz-transport/[0-9]+/close$#', 'payroll.submissions', AccessLevel::WRITE],
         // Znovu ověření uloženého protokolu má stejné právo jako „Zjistit
         // stav" (GET výše): obojí vede k `remote_status` jen přes ověřený podpis.
@@ -523,6 +646,9 @@ final class RoutePermissionMap
         ['POST', '#^/api/payroll/submissions/jmhz-protocol-import$#', 'payroll.submissions', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/submissions/jmhz-external$#', 'payroll.submissions', AccessLevel::READ],
         ['DELETE', '#^/api/payroll/submissions/jmhz-external/[0-9]+$#', 'payroll.submissions', AccessLevel::WRITE],
+        ['GET', '#^/api/payroll/submissions/jmhz-external-roots$#', 'payroll.submissions', AccessLevel::READ],
+        ['GET', '#^/api/payroll/submissions/jmhz-external-roots/candidates$#', 'payroll.submissions', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/submissions/jmhz-external-roots$#', 'payroll.submissions', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/submissions/[0-9]+$#', 'payroll.submissions', AccessLevel::READ],
         ['POST', '#^/api/payroll/submissions/[0-9]+/artifacts/[0-9]+/download-grant$#', 'payroll.submissions', AccessLevel::READ],
         ['GET', '#^/api/payroll/submissions/[0-9]+/artifacts/[0-9]+/download$#', 'payroll.submissions', AccessLevel::READ],
@@ -590,7 +716,7 @@ final class RoutePermissionMap
         // Zrušení schválené cesty bere zpět schválení — proto stejné právo jako
         // schválit a vyúčtovat. Smazání KONCEPTU spadá pod `payroll.inputs.write`
         // v catch-all pravidle níž: kdo cestu založil, musí umět svůj překlep uklidit.
-        ['POST', '#^/api/payroll/travel/trips/[0-9]+/(approve|materialize|cancel)$#', 'payroll.approve', AccessLevel::WRITE],
+        ['POST', '#^/api/payroll/travel/trips/[0-9]+/(approve|materialize|cancel|move-period)$#', 'payroll.approve', AccessLevel::WRITE],
         ['*', '#^/api/payroll/travel(?:/.*)?$#', 'payroll.inputs.write', AccessLevel::WRITE],
         // Evidence tržeb pro osvobozené spropitné (§ 6 odst. 9 písm. g) ZDP).
         // Strop se zmrazuje do schválených vstupů a mění daň i pojistné, proto
@@ -607,6 +733,7 @@ final class RoutePermissionMap
         // Export je jen jiná podoba výpisu, proto stejné právo; musí předejít
         // catch-all níž, který by na něj chtěl zápis vstupů.
         ['GET', '#^/api/payroll/inputs/export\.(?:xlsx|pdf)$#', 'payroll', AccessLevel::READ],
+        ['POST', '#^/api/payroll/inputs/reverse-meal-batch$#', 'payroll.approve', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/inputs/approve-batch$#', 'payroll.approve', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/inputs/[0-9]+/approve$#', 'payroll.approve', AccessLevel::WRITE],
         ['*', '#^/api/payroll/inputs(?:/.*)?$#', 'payroll.inputs.write', AccessLevel::WRITE],
@@ -618,18 +745,22 @@ final class RoutePermissionMap
         // Import registrací zakládá osoby a vztahy a zapisuje jejich identifikátory
         // od ČSSZ — stejné právo jako ruční založení osoby.
         ['POST', '#^/api/payroll/imports/registrations/(preview|apply)$#', 'payroll.person.write', AccessLevel::WRITE],
+        // Seznam uložených hlášení je část téhož náhledu importu.
+        ['GET', '#^/api/payroll/imports/registrations/stored-reports$#', 'payroll.person.write', AccessLevel::WRITE],
         // Založení chybějících osob z podkladů je personální zápis, ne mzdový vstup.
         ['POST', '#^/api/payroll/imports/attendance/persons$#', 'payroll.person.write', AccessLevel::WRITE],
         // Profily mapování sloupců jsou nastavení firmy; číst je smí každý, kdo importuje.
         ['POST', '#^/api/payroll/imports/attendance/profiles(?:/import|/sample|/[0-9]+/copy)?$#', 'payroll.settings', AccessLevel::WRITE],
         ['DELETE', '#^/api/payroll/imports/attendance/profiles/[0-9]+$#', 'payroll.settings', AccessLevel::WRITE],
         // Šablona XLSX Vzoru MyÚčto je bez dat firmy; stáhne si ji každý, kdo importuje.
+        ['GET', '#^/api/payroll/imports/attendance/batches/[0-9]+/report\.xlsx$#', 'payroll.inputs.write', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/imports/attendance/(batches(?:/[0-9]+)?|profiles(?:/[0-9]+/export)?|template)$#', 'payroll.inputs.write', AccessLevel::READ],
         ['POST', '#^/api/payroll/imports/attendance/(preview|apply)$#', 'payroll.inputs.write', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/settings/activation$#', 'payroll.settings', AccessLevel::READ],
         ['*', '#^/api/payroll/settings/activation$#', 'payroll.settings', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/settings/account-options$#', 'payroll.settings', AccessLevel::READ],
         ['GET', '#^/api/payroll/settings/employer$#', 'payroll.settings', AccessLevel::READ],
+        ['GET', '#^/api/payroll/onboarding-defaults$#', 'payroll', AccessLevel::READ],
         ['*', '#^/api/payroll/settings/employer$#', 'payroll.settings', AccessLevel::WRITE],
         // Jen příznaky „je co převzatého": rozhodnout o viditelnosti záložky musí
         // i ten, kdo nesmí otevřít sestavu za ní, proto základní právo modulu.
@@ -649,6 +780,8 @@ final class RoutePermissionMap
         ['PUT', '#^/api/payroll/employments/[0-9]+/termination$#', 'payroll.employment.write', AccessLevel::WRITE],
         ['POST', '#^/api/payroll/employments/[0-9]+/termination/(leave-settlement|leave-settlement/reverse|severance-input|survivors|death-tax-assessment)$#', 'payroll.employment.write', AccessLevel::WRITE],
         ['DELETE', '#^/api/payroll/employments/[0-9]+/termination/survivors/[0-9]+$#', 'payroll.employment.write', AccessLevel::WRITE],
+        ['GET', '#^/api/payroll/employments/[0-9]+/hourly-evidence$#', 'payroll', AccessLevel::READ],
+        ['POST', '#^/api/payroll/employments/[0-9]+/hourly-evidence$#', 'payroll.time.write', AccessLevel::WRITE],
         ['GET', '#^/api/payroll/employments/[0-9]+/surcharge-policies$#', 'payroll.employment.write', AccessLevel::READ],
         ['POST', '#^/api/payroll/employments/[0-9]+/surcharge-policies$#', 'payroll.employment.write', AccessLevel::WRITE],
         ['PUT', '#^/api/payroll/employments/[0-9]+/surcharge-policies/[0-9]+$#', 'payroll.employment.write', AccessLevel::WRITE],
@@ -667,6 +800,9 @@ final class RoutePermissionMap
         ['GET', '#^/api/accounting/(bank-rule-templates|auto-posting-policy)(/|$)#', 'bank.rules', AccessLevel::READ],
         ['*', '#^/api/accounting/(bank-rule-templates|auto-posting-policy)(/|$)#', 'bank.rules', AccessLevel::WRITE],
         ['POST', '#^/api/automation/wizard/apply$#', 'bank.rules', AccessLevel::WRITE],
+        ['POST', '#^/api/automation/recommendations/apply$#', 'bank.rules', AccessLevel::WRITE],
+        ['POST', '#^/api/automation/recommendations/(dismiss|restore)$#', 'accounting', AccessLevel::WRITE],
+        ['POST', '#^/api/automation/safe-auto/[0-9]+/enable$#', 'bank.rules', AccessLevel::WRITE],
         ['GET', '#^/api/automation(/|$)#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/automation/recommendations/refresh$#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/automation/recommendations/job$#', 'accounting', AccessLevel::READ],
@@ -694,6 +830,15 @@ final class RoutePermissionMap
         // Odznak a potvrzení jednoho dokladu visí pod cestou dokladu a řídí se jeho oprávněním.
         ['GET', '#^/api/attachment-checks(/|$)#', 'documents', AccessLevel::READ],
         ['*', '#^/api/attachment-checks(/|$)#', 'documents.upload', AccessLevel::WRITE],
+        ['DELETE', '#^/api/document-messages/[0-9]+$#', 'documents.messages.delete', AccessLevel::WRITE],
+        ['GET', '#^/api/document-messages(/|$)#', 'documents.messages', AccessLevel::READ],
+        ['POST', '#^/api/document-messages/[0-9]+/read$#', 'documents.messages', AccessLevel::READ],
+        ['POST', '#^/api/document-messages(/|$)#', 'documents.messages', AccessLevel::WRITE],
+        ['PUT', '#^/api/document-collections/settings$#', 'documents.requests', AccessLevel::WRITE],
+        ['POST', '#^/api/document-collections/[0-9]+/review$#', 'documents.requests', AccessLevel::WRITE],
+        ['POST', '#^/api/document-collections/[0-9]+/(submit|items/[0-9]+/upload)$#', 'documents.submit', AccessLevel::WRITE],
+        ['PUT', '#^/api/document-collections/[0-9]+/items/[0-9]+$#', 'documents.submit', AccessLevel::WRITE],
+        ['DELETE', '#^/api/document-collections/[0-9]+/items/[0-9]+/uploads/[0-9]+$#', 'documents.submit', AccessLevel::WRITE],
         ['GET', '#^/api/document-requests(/|$)#', 'documents.requests', AccessLevel::READ],
         ['*', '#^/api/document-requests(/|$)#', 'documents.requests', AccessLevel::WRITE],
         // AI shrnutí a vytěžení mění jen metadata dokumentu (ne soubor) → obecné `documents` WRITE.
@@ -714,8 +859,9 @@ final class RoutePermissionMap
         ['GET', '#^/api/(documents|document-folders)(/|$)#', 'documents', AccessLevel::READ],
         ['*', '#^/api/(documents|document-folders)(/|$)#', 'documents', AccessLevel::WRITE],
 
-        // AI asistent nic nezapisuje (zaúčtování jde přes /journal s vlastním právem) → stačí čtení.
-        ['GET', '#^/api/accounting/ai-assistant/status$#', 'accounting', AccessLevel::READ],
+        ['GET', '#^/api/accounting/ai-assistant/(status|manual|progress/[a-f0-9-]+)$#', 'accounting', AccessLevel::READ],
+        ['GET', '#^/api/accounting/ai-assistant/messages/[0-9]+/proposals/(journal_entry|internal_document|other_item)/[0-9]+$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/ai-assistant/messages/[0-9]+/proposals/(journal_entry|internal_document|other_item)/[0-9]+$#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/ai-assistant/ask$#', 'accounting', AccessLevel::READ],
         // Historie dotazů je osobní (jen autor), nemění účetní data → také čtení.
         ['GET', '#^/api/accounting/ai-assistant/conversations(/[0-9]+)?$#', 'accounting', AccessLevel::READ],
@@ -759,22 +905,52 @@ final class RoutePermissionMap
         ['GET', '#^/api/accounting/nonprofit-capital$#', 'accounting', AccessLevel::READ],
         ['GET', '#^/api/accounting/periods/[0-9]+/nonprofit-capital/choices$#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/nonprofit-capital/(preview|confirm)$#', 'accounting.periods.close', AccessLevel::WRITE],
-        ['GET', '#^/api/accounting/nonprofit-funding$#', 'accounting', AccessLevel::READ],
+        // Balíček podkladů k vyúčtování: spuštění, zrušení i smazání vlastní úlohy je čtení účetnictví
+        // jako soupiska dokladů; přístup k souborům a k cizím úlohám hlídá akce.
+        ['*', '#^/api/accounting/reports/journal/document-package/(start|jobs/[0-9]+(/cancel)?)$#', 'accounting', AccessLevel::READ],
+        // Balíček ze zdroje financování jen čte evidenci; pravidlo musí být před zápisem do funding-work.
+        ['POST', '#^/api/accounting/(nonprofit-funding|periods/[0-9]+/funding-work/sources/[0-9]+)/document-package/start$#', 'accounting', AccessLevel::READ],
+        ['GET', '#^/api/accounting/nonprofit-funding(/document-list)?$#', 'accounting', AccessLevel::READ],
         ['GET', '#^/api/accounting/periods/[0-9]+/nonprofit-funding/choices$#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-funding/(preview|confirm)$#', 'accounting.periods.close', AccessLevel::WRITE],
+        ['GET', '#^/api/accounting/periods/[0-9]+/funding-work(/.*)?$#', 'accounting', AccessLevel::READ],
+        ['*', '#^/api/accounting/periods/[0-9]+/funding-work/.+$#', 'accounting', AccessLevel::WRITE],
         ['GET', '#^/api/accounting/periods/[0-9]+/nonprofit-legal-profile$#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-legal-profile/confirm$#', 'accounting.periods.close', AccessLevel::WRITE],
         ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-legal-profile/readiness$#', 'accounting', AccessLevel::READ],
         ['GET', '#^/api/accounting/nonprofit-dppo/acceptance$#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/nonprofit-dppo/acceptance/(accept|revoke)$#', 'accounting.periods.close', AccessLevel::WRITE],
-        ['GET', '#^/api/accounting/(?:nonprofit-membership/(?:members(?:/[0-9]+)?|claims/[0-9]+)|periods/[0-9]+/nonprofit-membership/reconciliation)$#', 'accounting', AccessLevel::READ],
-        ['POST', '#^/api/accounting/nonprofit-membership/(?:members(?:/[0-9]+/revisions)?|charges/(?:preview|confirm))$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['GET', '#^/api/accounting/(?:nonprofit-membership/(?:titles|rates(?:/[0-9]+)?|members(?:/[0-9]+)?|claims/[0-9]+)|periods/[0-9]+/nonprofit-membership/reconciliation)$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/nonprofit-membership/(?:members(?:/[0-9]+/revisions(?:/[0-9]+/void)?)?|charges/(?:preview|confirm))$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['PUT', '#^/api/accounting/nonprofit-membership/members/[0-9]+$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['DELETE', '#^/api/accounting/nonprofit-membership/members/[0-9]+$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['GET', '#^/api/accounting/nonprofit-membership/erasure(?:/assessment|/[0-9]+)?$#', 'accounting.membership_erasure', AccessLevel::READ],
+        ['POST', '#^/api/accounting/nonprofit-membership/erasure(?:/[0-9]+/(?:approve|revoke|reject|execute))?$#', 'accounting.membership_erasure', AccessLevel::WRITE],
+        ['POST', '#^/api/accounting/nonprofit-membership/rates$#', 'accounting.templates', AccessLevel::WRITE],
+        ['PUT', '#^/api/accounting/nonprofit-membership/rates/[0-9]+$#', 'accounting.templates', AccessLevel::WRITE],
+        ['POST', '#^/api/accounting/nonprofit-membership/members/selection-check$#', 'accounting', AccessLevel::READ],
+        ['GET', '#^/api/accounting/nonprofit-membership/members/export$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/nonprofit-membership/members/import$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['PUT', '#^/api/accounting/nonprofit-membership/members/[0-9]+/contact$#', 'clients', AccessLevel::WRITE],
+        ['POST', '#^/api/accounting/nonprofit-membership/reminders/preview$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/nonprofit-membership/reminders/send$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['GET', '#^/api/accounting/nonprofit-membership/reminder-settings$#', 'accounting', AccessLevel::READ],
+        ['PUT', '#^/api/accounting/nonprofit-membership/reminder-settings$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['GET', '#^/api/accounting/nonprofit-membership/bank-candidates$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/nonprofit-membership/bank-match$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['GET', '#^/api/accounting/nonprofit-membership/batches(/[0-9]+)?$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/nonprofit-membership/batches(/[0-9]+/(prepare|confirm|cancel|renew-preview))?$#', 'accounting.journal.post', AccessLevel::WRITE],
         ['GET', '#^/api/accounting/nonprofit-tax-savings$#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/nonprofit-tax-savings/sources/[0-9]+/(preview|events/[0-9]+/reverse-preview)$#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/nonprofit-tax-savings/sources/[0-9]+/(confirm|events/[0-9]+/reverse-confirm)$#', 'accounting.periods.close', AccessLevel::WRITE],
+        // Hromadné členění podkladů J6 mění dimenze řádků deníku jako úprava zápisu: zápis do účetnictví.
+        ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-tax/source-classification(/preview)?$#', 'accounting', AccessLevel::WRITE],
         ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-tax/preview$#', 'accounting', AccessLevel::READ],
+        // Ověření šablony skupiny jen čte (tělo nese šablonu a dávku řádků); zápis rozhodnutí jde přes PATCH decisions.
+        ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-tax/drafts/[0-9]+/source-groups/check$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-tax/(period-records/cancel|drafts/[0-9]+/(period-records/(save|apply)(-plan)?|period-funding/((pool|link)/(save|apply)|take)(-plan)?))$#', 'accounting.periods.close', AccessLevel::WRITE],
         ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-tax/(confirm|withdraw)$#', 'accounting.periods.close', AccessLevel::WRITE],
-        ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-tax/(draft|drafts/[0-9]+/(reset|preview|confirm))$#', 'accounting.periods.close', AccessLevel::WRITE],
+        ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-tax/(draft|drafts/[0-9]+/(reset|legal-profile|preview|confirm|restore-preview|restore|proposals/resolve))$#', 'accounting.periods.close', AccessLevel::WRITE],
         ['POST', '#^/api/accounting/periods/[0-9]+/nonprofit-tax/assessments/[0-9]+/(withdraw|convert)$#', 'accounting.periods.close', AccessLevel::WRITE],
         ['PATCH', '#^/api/accounting/periods/[0-9]+/nonprofit-tax/drafts/[0-9]+/(decisions|activities|funding-pools|funding-links|funding-pools/(revenue|expense)/[^/]+/members)$#', 'accounting.periods.close', AccessLevel::WRITE],
         ['GET', '#^/api/accounting/periods/[0-9]+/nonprofit-tax(/|$)#', 'accounting', AccessLevel::READ],
@@ -785,8 +961,12 @@ final class RoutePermissionMap
         ['POST', '#^/api/accounting/periods/[0-9]+/closing/asset-reserve/(preview|correction-preview)$#', 'accounting', AccessLevel::READ],
         ['GET', '#^/api/accounting/periods(/|$)#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/periods/[0-9]+/closing/fx-preview$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/periods/[0-9]+/closing/partner-share-preview$#', 'accounting', AccessLevel::READ],
         ['*', '#^/api/accounting/periods/[0-9]+/(closing|close|open-next|revert)(/|$)#', 'accounting.periods.close', AccessLevel::WRITE],
         ['*', '#^/api/accounting/periods(/|$)#', 'accounting.periods.manage', AccessLevel::WRITE],
+        // Náhled zápisu v editoru faktury nic nezapíše (uložení se odvolá). Čtení účetnictví
+        // stačí, právo uložit doklad ověřuje akce stejně jako uložení samo.
+        ['POST', '#^/api/accounting/journal/draft-posting-preview/(invoices|purchase-invoices)$#', 'accounting', AccessLevel::READ],
         ['*', '#^/api/accounting/journal/(post|transfer)|^/api/accounting/journal/post-(invoice|purchase)/#', 'accounting.journal.post', AccessLevel::WRITE],
         // Přeúčtování dokladu je zápis do deníku, ne editace zápisu — TOTÉŽ právo jako
         // zaúčtování výš. Bez explicitního pravidla by spadlo na obecné
@@ -797,9 +977,31 @@ final class RoutePermissionMap
         // obecné `/api/accounting` níž: je to zápis do deníku, ne čtení nastavení.
         ['GET', '#^/api/accounting/posting-backfill(/|$)#', 'accounting', AccessLevel::READ],
         ['*', '#^/api/accounting/posting-backfill(/|$)#', 'accounting.journal.post', AccessLevel::WRITE],
+        // Hromadné přeúčtování: čtení stavu a náhledu jako účetnictví, spuštění jako
+        // zaúčtování. Že jde o správce firmy, ověřuje akce přes
+        // RequestAuthorization::canRebookAccounts(). Počet odpovídajících zápisů je POST
+        // jen kvůli tělu filtru, nic nezapisuje.
+        ['GET', '#^/api/accounting/journal-rebook(/|$)#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/journal-rebook/count$#', 'accounting', AccessLevel::READ],
+        ['*', '#^/api/accounting/journal-rebook(/|$)#', 'accounting.journal.post', AccessLevel::WRITE],
+        // Bankovní pohyby podle filtru: totéž rozdělení, vlastní právo
+        // `accounting.journal.bulk_repost` ověřuje akce přes canBulkRepost(). Párování navíc
+        // ověřuje `bank.match` akce i jednotlivé párování, které hromadný krok volá.
+        ['GET', '#^/api/accounting/bank-bulk(/|$)#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/bank-bulk/count$#', 'accounting', AccessLevel::READ],
+        ['*', '#^/api/accounting/bank-bulk(/|$)#', 'accounting.journal.post', AccessLevel::WRITE],
+        // Hromadné akce v seznamech: čtení stavu a výsledku jako ostatní účetnictví. Spuštění,
+        // vrácení a zrušení ověřuje akce přes RequestAuthorization::canBulkChange() (právo
+        // `accounting.bulk_changes`), u přeúčtování účtu canRebookAccounts(), a každý záznam
+        // pak právy úpravy jednoho záznamu (smazat fakturu, zápis v deníku, dimenze…).
+        ['GET', '#^/api/accounting/bulk-actions(/|$)#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/bulk-actions/(start|[0-9]+/(rollback|cancel))$#', 'accounting', AccessLevel::READ],
+        // Převod starších zápisů na dvojice fyzicky dělí řádky deníku → právo účtovat.
+        ['GET', '#^/api/accounting/pair-conversion(/|$)#', 'accounting', AccessLevel::READ],
+        ['*', '#^/api/accounting/pair-conversion(/|$)#', 'accounting.journal.post', AccessLevel::WRITE],
         ['GET', '#^/api/accounting/setup-assistant(/|$)#', 'accounting', AccessLevel::READ],
         ['PUT', '#^/api/accounting/setup-assistant/runs/[0-9]+/proposals/[0-9]+$#', 'accounting.templates', AccessLevel::WRITE],
-        ['POST', '#^/api/accounting/setup-assistant/(analysis|runs/[0-9]+/approve)$#', 'accounting.templates', AccessLevel::WRITE],
+        ['POST', '#^/api/accounting/setup-assistant/(analysis|runs/[0-9]+/(approve|approval-preview|reject))$#', 'accounting.templates', AccessLevel::WRITE],
         ['POST', '#^/api/accounting/setup-assistant/jobs/[0-9]+/cancel$#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/setup-assistant/(bundles/[0-9]+/reclassification|jobs/[0-9]+/rollback)$#', 'accounting.journal.post', AccessLevel::WRITE],
         ['DELETE', '#^/api/accounting/setup-assistant/jobs/[0-9]+/snapshot$#', 'accounting.journal.post', AccessLevel::WRITE],
@@ -837,13 +1039,38 @@ final class RoutePermissionMap
         ['*', '#^/api/accounting/saldo-settlements(/|$)#', 'accounting.journal.write', AccessLevel::WRITE],
         ['GET', '#^/api/accounting/journal(/|$)#', 'accounting', AccessLevel::READ],
         ['*', '#^/api/accounting/journal(/|$)#', 'accounting.journal.write', AccessLevel::WRITE],
+        // Agenda Časové rozlišení: čtení a náhledy, správa položek a vazeb, zaúčtování
+        // (rozpuštění, ukončení a jejich storno) jako zápis do deníku. Akce ověří navíc
+        // `accounting.accruals.write` ({@see RequestAuthorization::canPostAccruals()}).
+        ['GET', '#^/api/accounting/accruals(/|$)#', 'accounting.accruals', AccessLevel::READ],
+        ['POST', '#^/api/accounting/accruals/plan-preview$#', 'accounting.accruals', AccessLevel::READ],
+        ['POST', '#^/api/accounting/accruals/closing/[0-9]+/post$#', 'accounting.periods.close', AccessLevel::WRITE],
+        ['POST', '#^/api/accounting/accruals/[0-9]+/(?:schedule/[0-9]+/(?:post|unpost)|terminate|cancel-termination)$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['*', '#^/api/accounting/accruals(/|$)#', 'accounting.accruals.write', AccessLevel::WRITE],
         ['GET', '#^/api/accounting/other-items(/|$)#', 'other_items', AccessLevel::READ],
+        // Smazání zaúčtované položky maže i její zápis v deníku (akce ověří navíc `other_items`).
+        ['DELETE', '#^/api/accounting/other-items/[0-9]+/posted$#', 'accounting.journal.post', AccessLevel::WRITE],
         ['*', '#^/api/accounting/other-items(/|$)#', 'other_items', AccessLevel::WRITE],
-        // Interní doklady: práva ručního zápisu deníku. Zaúčtování, storno a hlavička nad
-        // existujícím zápisem jsou zápis do deníku, koncept jen jeho příprava.
+        // Zaúčtování mezd z PAMICY: náhled čte, načtení zakládá a účtuje interní doklad
+        // a ostatní závazky (akce ověří navíc `accounting.journal.write` a `other_items`).
+        ['POST', '#^/api/accounting/payroll-posting-imports/preview$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/payroll-posting-imports/apply$#', 'accounting.journal.post', AccessLevel::WRITE],
+        // Přiřazení zkratek předkontací čte jen jeho editor, proto stejné právo jako uložení.
+        ['GET', '#^/api/accounting/payroll-posting-imports/code-map$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['PUT', '#^/api/accounting/payroll-posting-imports/code-map$#', 'accounting.journal.post', AccessLevel::WRITE],
+        // Interní doklady: práva ručního zápisu deníku. Zaúčtování, storno, smazání
+        // zaúčtovaného dokladu i se zápisem a hlavička nad existujícím zápisem jsou zápis
+        // do deníku, koncept jen jeho příprava.
         ['GET', '#^/api/accounting/internal-documents(/|$)#', 'accounting', AccessLevel::READ],
         ['POST', '#^/api/accounting/internal-documents/(?:[0-9]+/(?:post|reverse)|from-entry/[0-9]+)$#', 'accounting.journal.post', AccessLevel::WRITE],
+        ['DELETE', '#^/api/accounting/internal-documents/[0-9]+/posted$#', 'accounting.journal.post', AccessLevel::WRITE],
         ['*', '#^/api/accounting/internal-documents(/|$)#', 'accounting.journal.write', AccessLevel::WRITE],
+        // Kontrola dat po převodu: přehled, detail a náhled opravy čtou, oprava zapisuje.
+        // Roli pro opravu (správce firmy nebo zápis do účetnictví) ověřuje akce přes
+        // RequestAuthorization::canFixMigrationData().
+        ['GET', '#^/api/accounting/migration-checks(/[a-z0-9_]+)?$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/migration-checks/[a-z0-9_]+/preview$#', 'accounting', AccessLevel::READ],
+        ['POST', '#^/api/accounting/migration-checks/[a-z0-9_]+/fix$#', 'accounting', AccessLevel::WRITE],
         ['GET', '#^/api/accounting(?:$|/(?!cash-|assets|bank-posting-))#', 'accounting', AccessLevel::READ],
         ['*', '#^/api/accounting(?:$|/(?!cash-|assets|bank-posting-))#', 'accounting', AccessLevel::WRITE],
 
@@ -859,13 +1086,22 @@ final class RoutePermissionMap
         // (nic neukládá/neúčtuje) → jen READ, ne module-fallback WRITE níže. Na této
         // úrovni závisí demo brána; začne-li endpoint data ukládat, musí být WRITE.
         ['POST', '#^/api/tax-return/.*/reconcile$#', 'reports', AccessLevel::READ],
+        ['POST', '#^/api/reports/submissions/check-xml$#', 'reports', AccessLevel::READ],
         // Náhled převzetí podaného přiznání nic neukládá (READ); samotné převzetí
         // (…/filed-import) zapisuje vstupy a evidenci ztrát a padá na WRITE níže.
         ['POST', '#^/api/tax-return/.*/filed-import/preview$#', 'reports', AccessLevel::READ],
         ['GET', '#^/api/reports/submissions/settings$#', 'reports.submit', AccessLevel::WRITE],
         ['GET', '#^/api/reports/submissions/[0-9]+/artifacts/[0-9]+/download$#', 'reports.export', AccessLevel::READ],
+        ['GET', '#^/api/reports/submissions/[0-9]+/pdf$#', 'reports.export', AccessLevel::READ],
+        // Náhled vyrovnání DPH k zápisu podání mimo MyÚčto čte deník a patří k zápisu podání.
+        ['GET', '#^/api/reports/submissions/external/preview$#', 'reports.submit', AccessLevel::WRITE],
         ['GET', '#^/api/reports/submissions(/|$)#', 'reports', AccessLevel::READ],
         ['*', '#^/api/reports/submissions(/|$)#', 'reports.submit', AccessLevel::WRITE],
+        // Plánovaný export do Pohody: čtení a „spustit teď“ patří k exportům (stejné právo jako ruční export
+        // na stránce Export), změna nastavení a příjemce = kam odchází účetní data, tedy správa firmy.
+        ['PUT', '#^/api/reports/pohoda-schedule$#', 'settings.company.write', AccessLevel::WRITE],
+        ['GET', '#^/api/reports/pohoda-schedule(/|$)#', 'utilities.export', AccessLevel::READ],
+        ['*', '#^/api/reports/pohoda-schedule(/|$)#', 'utilities.export', AccessLevel::WRITE],
         ['GET', '#^/api/reports/monthly-export(/|$)#', 'reports.export', AccessLevel::READ],
         ['*', '#^/api/reports/monthly-export(/|$)#', 'reports.export', AccessLevel::WRITE],
         ['GET', '#^/api/reports/closing-package(/|$)#', 'reports.export', AccessLevel::READ],
@@ -876,6 +1112,7 @@ final class RoutePermissionMap
         // modulový fallback `reports`.
         ['GET', '#^/api/tax/foreign-income/catalog$#', 'reports', AccessLevel::READ],
         ['POST', '#^/api/tax/foreign-income/[a-z0-9]+/xml$#', 'reports.export', AccessLevel::WRITE],
+        ['POST', '#^/api/tax/eet-off/projection$#', 'reports', AccessLevel::READ],
         ['GET', '#^/api/(reports|tax-return)(/|$).*(xml|export|pdf|download)#', 'reports.export', AccessLevel::READ],
         ['GET', '#^/api/(reports|tax-return|tax)(/|$)#', 'reports', AccessLevel::READ],
         ['*', '#^/api/(reports|tax-return|tax)(/|$)#', 'reports', AccessLevel::WRITE],
@@ -895,13 +1132,19 @@ final class RoutePermissionMap
         ['*', '#^/api/accounting/assets/[0-9]+/(dispose|sale)$#', 'assets.dispose', AccessLevel::WRITE],
         ['*', '#^/api/accounting/assets(/|$)#', 'assets.write', AccessLevel::WRITE],
 
+        ['POST', '#^/api/stock/(?:acquisition-cases|reports/cutoff/evidence)(/|$)#', 'accounting.journal.post', AccessLevel::WRITE],
         ['GET', '#^/api/stock(/|$)#', 'stock', AccessLevel::READ],
+        ['POST', '#^/api/stock/opening-reviews$#', 'accounting.journal.post', AccessLevel::WRITE],
         ['POST', '#^/api/stock/reports/valuation-jobs$#', 'stock', AccessLevel::READ],
+        ['POST', '#^/api/stock/reports/value-trend-jobs$#', 'stock', AccessLevel::READ],
+        ['POST', '#^/api/stock/reports/value-trend-jobs/[0-9]+/cancel$#', 'stock', AccessLevel::READ],
         ['POST', '#^/api/stock/intrastat/(preview|export)$#', 'stock', AccessLevel::READ],
         // Objednávky dodavatelům. MUSÍ být před `^/api/stock/.*/close$` — jinak by
         // „zavřít nedodaný zbytek objednávky" spadlo pod skladovou uzávěrku
         // (`stock.close`), což je úplně jiné oprávnění — i před catch-all `^/api/stock`.
         ['*', '#^/api/stock/sales-orders(/|$)#', 'stock.orders.write', AccessLevel::WRITE],
+        ['POST', '#^/api/stock/purchase-orders/[0-9]+/approval/(approve|reject)$#', 'stock.orders.approve', AccessLevel::WRITE],
+        ['POST', '#^/api/stock/purchase-orders/[0-9]+/review-tasks/[0-9]+/resolve$#', 'stock', AccessLevel::READ],
         ['*', '#^/api/stock/purchase-orders(/|$)#', 'stock.orders.write', AccessLevel::WRITE],
         ['POST', '#^/api/stock/items/[0-9]+/neighbors$#', 'stock', AccessLevel::READ],
         // Nacenění řádků dokladu (balení, zákaznické ceny) jen čte — potřebuje ho
@@ -913,10 +1156,14 @@ final class RoutePermissionMap
         ['*', '#^/api/stock/assemblies(/|$)#', 'stock.documents.write', AccessLevel::WRITE],
         ['*', '#^/api/stock/fulfillment(/|$)#', 'stock.fulfillment.write', AccessLevel::WRITE],
         ['*', '#^/api/stock/item-templates(/|$)#', 'stock.items.write', AccessLevel::WRITE],
+        ['POST', '#^/api/stock/items/[0-9]+/serial-assignments$#', 'stock.documents.write', AccessLevel::WRITE],
         ['*', '#^/api/stock/items(/|$)#', 'stock.items.write', AccessLevel::WRITE],
         ['*', '#^/api/stock/sets(/|$)#', 'stock.items.write', AccessLevel::WRITE],
+        ['*', '#^/api/stock/receipt-import(/|$)#', 'stock.documents.write', AccessLevel::WRITE],
         ['*', '#^/api/stock/opening-import(/|$)#', 'stock.documents.write', AccessLevel::WRITE],
         ['*', '#^/api/stock/history-import(/|$)#', 'stock.documents.write', AccessLevel::WRITE],
+        ['GET', '#^/api/stock/accounting-analytics$#', 'stock', AccessLevel::READ],
+        ['PUT', '#^/api/stock/accounting-analytics$#', 'stock', AccessLevel::WRITE],
         ['*', '#^/api/stock/documents(/|$)#', 'stock.documents.write', AccessLevel::WRITE],
         ['*', '#^/api/stock/.*/close$#', 'stock.close', AccessLevel::WRITE],
         ['*', '#^/api/stock/takes(/|$)#', 'stock.take', AccessLevel::WRITE],
@@ -999,6 +1246,8 @@ final class RoutePermissionMap
 
         ['GET', '#^/api/dashboard(/|$)#', 'dashboard', AccessLevel::READ],
         ['GET', '#^/api/(portfolio|crm)(/|$)#', 'dashboard.portfolio', AccessLevel::READ],
+        ['PUT', '#^/api/portfolio/agendas/[0-9]+/[a-z_]+/(rule|period)$#', 'dashboard.portfolio', AccessLevel::READ],
+        ['POST', '#^/api/portfolio/agendas/auto-setup$#', 'dashboard.portfolio', AccessLevel::READ],
         ['*', '#^/api/(portfolio|crm)(/|$)#', 'dashboard.portfolio', AccessLevel::WRITE],
         ['GET', '#^/api/(codebooks|expense-categories|revenue-categories|vat-classifications)(/|$)#', 'settings.company', AccessLevel::READ],
         ['*', '#^/api/(codebooks|expense-categories|revenue-categories|vat-classifications)(/|$)#', 'settings.company.write', AccessLevel::WRITE],
@@ -1006,13 +1255,18 @@ final class RoutePermissionMap
         // akce podmiňuje `settings.company` READ k aktuální firmě (SettingsAction::getSupplierById).
         ['GET', '#^/api/(suppliers|search|slug|locate)(/|$)#', 'profile', AccessLevel::READ],
         ['GET', '#^/api/branding-profiles$#', 'profile', AccessLevel::READ],
+        ['GET', '#^/api/user/(filters|preferences|favorites)(/|$)#', 'profile', AccessLevel::READ],
         ['*', '#^/api/user/(filters|preferences|favorites)(/|$)#', 'profile', AccessLevel::WRITE],
-        ['GET', '#^/api/portal/purchase-invoice-submissions(/|$)#', 'documents.submit', AccessLevel::READ],
+        ['*', '#^/api/portal/purchase-invoice-submissions/cloud-settings(?:/|$)#', 'documents.submit', AccessLevel::WRITE],
+        ['GET', '#^/api/portal/purchase-invoice-submissions(/|$)#', 'documents.submit', AccessLevel::WRITE],
         ['POST', '#^/api/portal/purchase-invoice-submissions(/|$)#', 'documents.submit', AccessLevel::WRITE],
         ['DELETE', '#^/api/portal/purchase-invoice-submissions/[0-9]+$#', 'documents.submit', AccessLevel::WRITE],
         ['GET', '#^/api/portal/document-requests$#', 'documents.submit', AccessLevel::READ],
         ['POST', '#^/api/portal/document-requests/[0-9]+/upload$#', 'documents.submit', AccessLevel::WRITE],
         ['GET', '#^/api/portal(/|$)#', 'profile', AccessLevel::READ],
+        ['GET', '#^/api/work-report-billing-templates(/|$)#', 'price_list', AccessLevel::READ],
+        ['*', '#^/api/work-report-billing-templates(/|$)#', 'price_list', AccessLevel::WRITE],
+        ['POST', '#^/api/work-report-billing-preview$#', 'invoices', AccessLevel::READ],
         ['GET', '#^/api/(work-reports)(/|$)#', 'projects', AccessLevel::READ],
         ['*', '#^/api/(work-reports)(/|$)#', 'projects', AccessLevel::WRITE],
     ];
@@ -1039,6 +1293,7 @@ final class RoutePermissionMap
         ['*', '#^/api/admin/bank-rule-templates(/|$)#', 'bank.rules', AccessLevel::WRITE],
         // Import dokladů (Pohoda XML / ISDOC, iDoklad, Fakturoid) — ImportAction,
         // Start{Idoklad,Fakturoid}ImportAction, ImportJobStatus/Cancel/DeleteImportJobAction.
+        ['*', '#^/api/admin/webhooks(?:/|$)#', 'settings.company.write', AccessLevel::WRITE],
         ['POST',   '#^/api/admin/import$#', 'utilities.import', AccessLevel::WRITE],
         // Tatáž dávka na pozadí (StartFileImportAction) — stejné oprávnění jako
         // synchronní cesta, liší se jen tím, kdo import odbaví.
@@ -1094,6 +1349,32 @@ final class RoutePermissionMap
     public function match(string $method, string $path): ?RoutePermission
     {
         $method = strtoupper($method);
+        if (in_array($method, ['GET', 'HEAD', 'POST'], true) && preg_match('#^/api/purchase-invoices/[0-9]+/workflow-discussion$#D', $path)) {
+            return new RoutePermission(self::PERMISSION, 'purchase_invoices.approve', AccessLevel::READ, ['purchase_invoices']);
+        }
+        if (in_array($method, ['GET', 'HEAD'], true) && $path === '/api/procurement/settings') {
+            return new RoutePermission(self::PERMISSION, 'purchase_invoices', AccessLevel::READ, ['purchase_invoices.approve', 'settings.company.write']);
+        }
+        if (in_array($method, ['GET', 'HEAD'], true) && preg_match('#^/api/procurement/documents/[0-9]+$#D', $path)) {
+            return new RoutePermission(self::PERMISSION, 'purchase_invoices', AccessLevel::READ, ['purchase_invoices.approve']);
+        }
+        if (in_array($method, ['GET', 'HEAD'], true) && $path === '/api/purchase-invoice-approvals/count') {
+            return new RoutePermission(self::PERMISSION, 'purchase_invoices.approve', AccessLevel::READ, ['purchase_invoices']);
+        }
+        if (in_array($method, ['GET', 'HEAD'], true) && $path === '/api/eet/capabilities') {
+            return new RoutePermission(self::PERMISSION, 'eet', AccessLevel::READ, ['pos.gastro', 'pos.kitchen']);
+        }
+        // I čtecí POST widgetů i osobní UI preference musí vyřešit efektivní roli aktivní firmy.
+        // READ u osobní preference nepovoluje obchodní zápis; demo hlídá middleware.
+        if ((in_array($method, ['GET', 'HEAD'], true) && $path === '/api/dashboard-widgets/catalog')
+            || ($method === 'POST' && $path === '/api/dashboard-widgets/query')
+            || (in_array($method, ['GET', 'HEAD', 'PUT', 'DELETE'], true)
+                && preg_match('#^/api/user/dashboard-layouts/(home|portal)$#D', $path) === 1)) {
+            return new RoutePermission(self::PERMISSION, 'profile', AccessLevel::READ, ['dashboard']);
+        }
+        if (in_array($method, ['GET', 'HEAD'], true) && preg_match('#^/api/document-collections(?:/[0-9]+)?$#D', $path) === 1) {
+            return new RoutePermission(self::PERMISSION, 'documents.requests', AccessLevel::READ, ['documents.submit']);
+        }
         if (InstanceAdminRoutePolicy::isTechnicalEndpoint($method, $path)) {
             return new RoutePermission(self::INSTANCE_ADMIN);
         }
@@ -1117,10 +1398,18 @@ final class RoutePermissionMap
         if (in_array($path, self::SELF_PATHS, true)) {
             return new RoutePermission(self::SELF_SERVICE);
         }
+        if (in_array($method, ['GET', 'HEAD', 'PUT'], true) && $path === '/api/user/preferences/notifications.company_messages_email') {
+            return new RoutePermission(self::SELF_SERVICE);
+        }
+        if (in_array($method, ['GET', 'HEAD'], true) && preg_match('#^/api/locate/company_message_topic/[0-9]+$#D', $path) === 1) {
+            return new RoutePermission(self::SELF_SERVICE);
+        }
         // Správa vlastních přístupových klíčů (přejmenování, smazání, zkušební ověření)
         // je self-service — vazba na přihlášeného uživatele se kontroluje až v akci
         // podle ID klíče.
-        if (preg_match('#^/api/auth/webauthn/credentials/[0-9]+(/test/(options|verify))?$#', $path) === 1) {
+        if (preg_match('#^/api/auth/webauthn/credentials/[0-9]+(/test/(options|verify))?$#', $path) === 1
+            || preg_match('#^/api/auth/oidc/identities/[0-9]+$#D', $path) === 1
+        ) {
             return new RoutePermission(self::SELF_SERVICE);
         }
         if ($path === '/api/auth/setup-sample') {
@@ -1143,27 +1432,34 @@ final class RoutePermissionMap
             return new RoutePermission(self::SELF_SERVICE);
         }
         // Licencování a aktivace (E4) — admin only.
-        if (str_starts_with($path, '/api/license/')) {
+        if (str_starts_with($path, '/api/license/') || $path === '/api/license-usage') {
             return new RoutePermission(self::SUPERADMIN);
         }
         // Výběr položky v dokladu nesmí vyžadovat správu ceníku. Celý seznam
         // zákaznických výjimek ale patří výhradně ke čtení ceníku.
         if (preg_match('#^/api/price-list-items(/|$)#', $path) === 1) {
             $read = in_array($method, ['GET', 'HEAD'], true);
-            $picker = $read && preg_match('#^/api/price-list-items(?:/[0-9]+(?:/(?:prices|resolve))?)?$#D', $path) === 1;
+            $picker = $read && preg_match('#^/api/price-list-items(?:/(?:pos-picker|pos-categories|[0-9]+(?:/(?:prices|resolve))?))?$#D', $path) === 1;
             return new RoutePermission(self::PERMISSION, 'price_list', $read ? AccessLevel::READ : AccessLevel::WRITE,
                 $picker ? ['invoices', 'recurring'] : []);
+        }
+        if (in_array($method, ['GET', 'HEAD'], true) && $path === '/api/work-report-billing-templates') {
+            return new RoutePermission(self::PERMISSION, 'price_list', AccessLevel::READ, ['invoices', 'projects']);
         }
         if ($method === 'GET' && preg_match('#^/api/codebooks/(currencies|units|vat-rates)$#D', $path) === 1) {
             return new RoutePermission(self::PERMISSION, 'settings.company', AccessLevel::READ,
                 $path === '/api/codebooks/currencies' ? ['price_list', 'stock', 'projects'] : ['price_list', 'stock']);
+        }
+        if ($method === 'GET' && $path === '/api/settings/nace-codes') {
+            return new RoutePermission(self::PERMISSION, 'settings.company', AccessLevel::READ, ['eet.settings']);
         }
         // Náhled převzetí do nové firmy patří k zakládání firmy, proto stejná brána.
         if (($method === 'POST' && $path === '/api/suppliers')
             || ($method === 'GET' && $path === '/api/suppliers/carry-over')) {
             return new RoutePermission(self::ADMIN_PLUS);
         }
-        if ($method !== 'GET' && preg_match('#^/api/suppliers(/[0-9]+)?$#', $path) === 1) {
+        if (($method !== 'GET' && preg_match('#^/api/suppliers(/[0-9]+)?$#', $path) === 1)
+            || ($method === 'GET' && preg_match('#^/api/suppliers/[0-9]+/delete-preview$#D', $path) === 1)) {
             return new RoutePermission(self::SUPERADMIN);
         }
         // Klientský archiv je úzká alternativa k internímu čtení výkazů.
@@ -1176,7 +1472,7 @@ final class RoutePermissionMap
                 }
                 $key = $path === '/api/reports/submissions/settings'
                     ? 'reports.submit'
-                    : (preg_match('#/(?:xml|download)$#D', $path) === 1 ? 'reports.export' : 'reports');
+                    : (preg_match('#/(?:xml|pdf|download)$#D', $path) === 1 ? 'reports.export' : 'reports');
                 return new RoutePermission(self::PERMISSION, $key, AccessLevel::READ,
                     $path === '/api/reports/submissions/settings'
                         ? ['reports.submissions', 'reports.submissions.manage']

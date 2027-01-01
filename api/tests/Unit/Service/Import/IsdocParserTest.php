@@ -92,6 +92,24 @@ XML;
         self::assertSame(21.0, $inv['items'][0]['vat_rate']);
     }
 
+    public function testIsdocDistinguishesTextFromZeroQuantityWithAnAmount(): void
+    {
+        $xml = str_replace('</InvoiceLines>', '
+            <InvoiceLine>
+                <InvoicedQuantity>0</InvoicedQuantity><UnitPrice>0</UnitPrice><LineExtensionAmount>0</LineExtensionAmount>
+                <Item><Description>Nadpis oddílu</Description></Item>
+            </InvoiceLine>
+            <InvoiceLine>
+                <InvoicedQuantity>0</InvoicedQuantity><UnitPrice>100</UnitPrice><LineExtensionAmount>100</LineExtensionAmount>
+                <Item><Description>Služba</Description></Item><ClassifiedTaxCategory><Percent>21</Percent></ClassifiedTaxCategory>
+            </InvoiceLine>
+        </InvoiceLines>', $this->minimalIsdoc());
+        $items = $this->parser->parse($xml)['invoices'][0]['items'];
+        self::assertSame('text', $items[1]['item_kind']);
+        self::assertSame('Nadpis oddílu', $items[1]['description']);
+        self::assertArrayNotHasKey('item_kind', $items[2]);
+    }
+
     public function testLegacyLineKeepsEffectiveUnitPriceTolerance(): void
     {
         $xml = str_replace(
@@ -353,6 +371,37 @@ XML;
         self::assertSame('2605002', $inv['payment']['variable_symbol']);
     }
 
+    /**
+     * Platební údaje a jednotka z cizího ISDOC delší než sloupce `purchase_invoices.payment_*`
+     * a `*_items.unit` nesmí shodit zápis dokladu (MariaDB 1406). Identifikátory se
+     * nezkracují (zahodí se), jednotka se zkrátí.
+     */
+    public function testOverlongPaymentDetailsAndUnitFitColumns(): void
+    {
+        $xml = str_replace(
+            [
+                '<PaymentDueDate>2026-05-15</PaymentDueDate>',
+                'unitCode="hod"',
+            ],
+            [
+                '<PaymentDueDate>2026-05-15</PaymentDueDate>'
+                    . '<ID>' . str_repeat('1', 40) . '</ID><BankCode>01000000000</BankCode>'
+                    . '<IBAN>CZ65 0800 0000 1920 0014 5399 0000 0000 0000</IBAN><BIC>GIBACZPXXXXX</BIC>'
+                    . '<VariableSymbol>B12345678901234567890123</VariableSymbol>',
+                'unitCode="balení po dvanácti kusech"',
+            ],
+            $this->minimalIsdoc(),
+        );
+        $inv = $this->parser->parse($xml)['invoices'][0];
+
+        self::assertNull($inv['payment']['variable_symbol'], 'reference platby není variabilní symbol');
+        self::assertNull($inv['payment']['account_number']);
+        self::assertNull($inv['payment']['bank_code']);
+        self::assertNull($inv['payment']['iban']);
+        self::assertNull($inv['payment']['bic']);
+        self::assertSame('balení po dvanácti…', $inv['items'][0]['unit']);
+    }
+
     public function testRejectsDoctypeBecauseOfXxe(): void
     {
         $xml = <<<'XML'
@@ -465,6 +514,56 @@ XML;
         );
         $result = $this->parser->parse($xml);
         self::assertSame(0.0, $result['invoices'][0]['items'][0]['vat_rate']);
+    }
+
+    public function testNonTaxFlagContradictedByDeclaredVatImportsAsTaxDocument(): void
+    {
+        // mPOHODA (1. pololetí 2026): VATApplicable=false na dokladu i řádcích, přitom
+        // Percent 21, LineExtensionTaxAmount i TaxTotal vyplněné. Platí částky.
+        $xml = str_replace(
+            [
+                '<LocalCurrencyCode>CZK</LocalCurrencyCode>',
+                '<Percent>21</Percent>',
+                '</InvoiceLines>',
+            ],
+            [
+                '<VATApplicable>false</VATApplicable><LocalCurrencyCode>CZK</LocalCurrencyCode>',
+                '<Percent>21</Percent><VATCalculationMethod>0</VATCalculationMethod><VATApplicable>false</VATApplicable>',
+                '</InvoiceLines><TaxTotal><TaxSubTotal><TaxableAmount>15000</TaxableAmount><TaxAmount>3150</TaxAmount>'
+                    . '<TaxCategory><Percent>21</Percent><VATApplicable>false</VATApplicable></TaxCategory></TaxSubTotal>'
+                    . '<TaxAmount>3150</TaxAmount></TaxTotal>',
+            ],
+            $this->minimalIsdoc()
+        );
+        $xml = str_replace('<UnitPrice>1500</UnitPrice>', '<LineExtensionAmount>15000</LineExtensionAmount>'
+            . '<LineExtensionTaxAmount>3150</LineExtensionTaxAmount><UnitPrice>1500</UnitPrice>', $xml);
+
+        $inv = $this->parser->parse($xml)['invoices'][0];
+
+        self::assertSame(21.0, $inv['items'][0]['vat_rate']);
+        self::assertSame('percent_flag_contradicted', $inv['items'][0]['vat_rate_source']);
+        self::assertSame(['21.00' => ['base' => 15000.0, 'vat' => 3150.0]], $inv['vat_recap']);
+        self::assertCount(1, $inv['file_issues']);
+        self::assertStringContainsString('nedaňový', $inv['file_issues'][0]);
+    }
+
+    public function testNonTaxDocumentWithZeroTaxTotalStaysNonTax(): void
+    {
+        // Skutečný nedaňový doklad (neplátce) může mít TaxTotal s nulou → zůstává 0 %.
+        $xml = str_replace(
+            ['<LocalCurrencyCode>CZK</LocalCurrencyCode>', '</InvoiceLines>'],
+            [
+                '<VATApplicable>false</VATApplicable><LocalCurrencyCode>CZK</LocalCurrencyCode>',
+                '</InvoiceLines><TaxTotal><TaxAmount>0</TaxAmount></TaxTotal>',
+            ],
+            $this->minimalIsdoc()
+        );
+
+        $inv = $this->parser->parse($xml)['invoices'][0];
+
+        self::assertSame(0.0, $inv['items'][0]['vat_rate']);
+        self::assertSame('non_tax_document', $inv['items'][0]['vat_rate_source']);
+        self::assertSame([], $inv['file_issues']);
     }
 
     // ─── Round-trip se schema-validním ISDOC 6.0.2 (od v3.6.2) ──────────────

@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\JournalEntryRepository;
 use MyInvoice\Service\Accounting\DocumentPostingGroup;
+use MyInvoice\Service\Accounting\FxSettlementPosting;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
 use PDO;
@@ -27,6 +28,7 @@ final class GoPayMovementPoster
         private readonly Connection $db,
         private readonly PostingService $posting,
         private readonly JournalEntryRepository $journal,
+        private readonly FxSettlementPosting $settlementPosting,
     ) {}
 
     /**
@@ -216,8 +218,9 @@ final class GoPayMovementPoster
     }
 
     /**
-     * Zápisy GoPay pohybů jde smazat jen v otevřeném a nezamčeném období a jen
-     * bez storna. Sdílí mazání vyúčtování i mazání úhrady s čekajícím pohybem.
+     * Zápisy GoPay pohybů jde smazat jen v otevřeném a nezamčeném období, jen
+     * bez storna a bez okruhu párování nebo rozpadu saldokonta. Sdílí mazání
+     * vyúčtování i mazání úhrady s čekajícím pohybem.
      *
      * @param list<int> $entryIds
      */
@@ -268,6 +271,17 @@ final class GoPayMovementPoster
                 );
             }
         }
+        // Stejně jako mazání v deníku: okruh párování a rozpad saldokonta by smazání odneslo kaskádou.
+        $paired = (new \MyInvoice\Service\Accounting\JournalPairingUseGuard($this->db))->pairedEntry($supplierId, $entryIds);
+        if ($paired !== null) {
+            $block = \MyInvoice\Service\Accounting\JournalPairingUseGuard::block($paired);
+            throw new GoPayException($block['code'], $subject . ': ' . $block['message'], 409,
+                ['entry_id' => $paired['entry_id'], 'pairing_id' => $paired['pairing_id'], 'account_id' => $paired['account_id']]);
+        }
+        if ((new \MyInvoice\Service\Accounting\JournalSettlementUseGuard($this->db))->allocatedEntry($supplierId, $entryIds) !== null) {
+            $block = \MyInvoice\Service\Accounting\JournalSettlementUseGuard::block();
+            throw new GoPayException($block['code'], $subject . ': ' . $block['message'], 409);
+        }
     }
 
     /** @param list<int> $ids @return array<int,array<string,mixed>> */
@@ -300,9 +314,13 @@ final class GoPayMovementPoster
         $this->assertPaymentNotPostedElsewhere($supplierId, (int) $match['payment_id'], (int) $movement['id']);
         $links['invoice_id'] = (int) $match['invoice_id'];
         $links['invoice_payment_id'] = (int) $match['payment_id'];
+        $receivable = $this->settlementPosting->saldoAccountOrFallback($supplierId, 'invoice', (int) $match['invoice_id'], $receivable);
         $reference = trim((string) ($movement['order_id'] ?? '')) !== ''
             ? (string) $movement['order_id'] : (string) $movement['payment_session_id'];
-        return [$gopay, $receivable, 'GoPay úhrada faktury ' . (string) $match['varsymbol'] . ' (' . $reference . ')'];
+        $description = (new \MyInvoice\Service\Accounting\JournalDescriptionBuilder($this->db))
+            ->forGoPayMovement($supplierId, (int) $match['invoice_id'], $reference)
+            ?? 'GoPay úhrada faktury ' . (string) $match['varsymbol'] . ' (' . $reference . ')';
+        return [$gopay, $receivable, $description];
     }
 
     /**
@@ -331,7 +349,11 @@ final class GoPayMovementPoster
     {
         $match = $this->matchCreditNote($supplierId, $movement);
         $links['credit_note_id'] = (int) $match['id'];
-        return [$receivable, $gopay, 'GoPay vratka k dobropisu ' . (string) $match['varsymbol'] . ' (' . (string) $movement['order_id'] . ')'];
+        $receivable = $this->settlementPosting->saldoAccountOrFallback($supplierId, 'invoice', (int) $match['id'], $receivable);
+        $description = (new \MyInvoice\Service\Accounting\JournalDescriptionBuilder($this->db))
+            ->forGoPayMovement($supplierId, (int) $match['id'], (string) $movement['order_id'], storno: true)
+            ?? 'GoPay vratka k dobropisu ' . (string) $match['varsymbol'] . ' (' . (string) $movement['order_id'] . ')';
+        return [$receivable, $gopay, $description];
     }
 
     /** @param array<string,mixed> $movement @return array<string,mixed> */

@@ -6,25 +6,73 @@ namespace MyInvoice\Service\Accounting\Closing;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\{DimensionAssignmentRepository, JournalEntryRepository};
+use MyInvoice\Service\Tax\Nonprofit\Snapshot\J6SourceRules;
 use PDO;
 
 final class DeferredTax504Repository
 {
     public function __construct(private readonly Connection $db, private readonly JournalEntryRepository $journal, private readonly bool $currentRead = true) {}
 
-    public static function sourceHash(Connection $db, int $supplierId, int $periodId, bool $currentRead = false): string
+    /**
+     * Otisk podkladů odložené daně ukládaný k rozhodnutí: obsah zdrojových řádků období
+     * ({@see DeferredTax504SourceContent}), ne jejich id. `$rules` = verze pravidel J6, null podle revize období.
+     */
+    public static function sourceHash(Connection $db, int $supplierId, int $periodId, bool $currentRead = false, ?string $rules = null): string
     {
+        return self::sourceHashes($db, $supplierId, $periodId, $currentRead, $rules)['content'];
+    }
+
+    /**
+     * Původní otisk nad id řádků (otisk podkladů posouzení neziskovky, resp. stránkovaného
+     * zdroje J6). Nové otisky se jím nepočítají, slouží jen k ověření rozhodnutí uložených dřív.
+     */
+    public static function legacySourceHash(Connection $db, int $supplierId, int $periodId, bool $currentRead = false): string
+    {
+        return self::sourceHashes($db, $supplierId, $periodId, $currentRead)['legacy'];
+    }
+
+    /**
+     * Odpovídá uložený otisk aktuálním podkladům? Rozhodnutí z doby před obsahovým otiskem nese původní otisk. Rozhodnutí
+     * uložené bez potvrzené revize J6 nese otisk podle tehdy nejnovějších pravidel čtečky: bez změny podkladů platí dál
+     * i po nové verzi, stejně jako potvrzená revize. Verze před {@see J6SourceRules::CANCELLED_ALLOCATIONS} se nezkoušejí:
+     * jejich rozhodnutí zastarala už zavedením nové verze a podle {@see J6SourceRules::BASE} mají v otevřeném období zastarat.
+     */
+    public static function sourceHashMatches(Connection $db, mixed $stored, int $supplierId, int $periodId, bool $currentRead = false): bool
+    {
+        if (!is_string($stored)) return false;
+        $hashes = self::sourceHashes($db, $supplierId, $periodId, $currentRead);
+        if (hash_equals($hashes['content'], $stored) || hash_equals($hashes['legacy'], $stored)) return true;
+        if ($hashes['rules'] !== J6SourceRules::LATEST) return false;
+        foreach (array_reverse(J6SourceRules::VERSIONS) as $rules) {
+            if ($rules === J6SourceRules::LATEST || !J6SourceRules::cancelledAllocations($rules)) continue;
+            $hashes = self::sourceHashes($db, $supplierId, $periodId, $currentRead, $rules);
+            if (hash_equals($hashes['content'], $stored) || hash_equals($hashes['legacy'], $stored)) return true;
+        }
+        return false;
+    }
+
+    /** @return array{content:string, legacy:string, rules:string} */
+    private static function sourceHashes(Connection $db, int $supplierId, int $periodId, bool $currentRead, ?string $rules = null): array
+    {
+        $content = new DeferredTax504SourceContent();
         if (\MyInvoice\Service\Tax\Nonprofit\NonprofitDppoAssessmentSource::pagedHistory($db, $supplierId, $periodId, $currentRead)) {
-            // Nad stránkovanou historií J6 doloží podklady období otisk stránkovaného zdroje.
+            // Nad stránkovanou historií J6 doloží podklady období stránkovaný zdroj.
             $container = \MyInvoice\Bootstrap::buildContainer();
             $container->set(Connection::class, $db);
-            return $container->get(\MyInvoice\Service\Tax\Nonprofit\Authoritative\J6CurrentProviderFactory::class)
-                ->fingerprint($supplierId, $periodId, $currentRead)->inputHash;
+            $factory = $container->get(\MyInvoice\Service\Tax\Nonprofit\Authoritative\J6CurrentProviderFactory::class);
+            // Podklady se sestaví podle pravidel čtečky aktuální revize J6 období (J6SourceRules).
+            $rules ??= $factory->rules((new \MyInvoice\Repository\NonprofitTaxAssessmentRepository($db))->latest($supplierId, $periodId, $currentRead), $currentRead);
+            $fingerprint = $factory->fingerprint($supplierId, $periodId, $currentRead, $content->add(...), $rules);
+            return ['content' => $content->finish($fingerprint->header->data), 'legacy' => $fingerprint->inputHash, 'rules' => $rules];
         }
         $frameworks = new \MyInvoice\Service\Accounting\AccountingFrameworkService($db, new \MyInvoice\Repository\AccountingFrameworkRepository($db));
         $sources = new \MyInvoice\Repository\NonprofitTaxSourceRepository($db, $frameworks,
             new \MyInvoice\Repository\JointAllocationReadRepository($db), new \MyInvoice\Repository\NonprofitTaxAssessmentRepository($db));
-        return $sources->snapshot($supplierId, $periodId, $currentRead)['input_hash'];
+        $latest = (new \MyInvoice\Repository\NonprofitTaxAssessmentRepository($db))->latest($supplierId, $periodId, $currentRead);
+        $rules ??= $sources->revisionRules($latest, $currentRead);
+        $snapshot = $sources->snapshot($supplierId, $periodId, $currentRead, $rules);
+        $content->add($snapshot['sources'], $snapshot['findings']);
+        return ['content' => $content->finish(DeferredTax504SourceContent::snapshotHeader($snapshot)), 'legacy' => $snapshot['input_hash'], 'rules' => $rules];
     }
 
     public function hasApplicableDecision(int $supplierId, string $asOf): bool
@@ -102,7 +150,7 @@ final class DeferredTax504Repository
         foreach ($effectiveAssessment['closing']['cells'] ?? [] as $key => $cell) $expected[$key] = $cell['balance_cents'];
         ksort($actual); ksort($expected);
         return ['method' => $method, 'balances' => $balances, 'decisions' => $decisions,
-            'effective_period_id' => $effectivePeriodId, 'effective_body' => $effectiveBody, 'effective_assessment' => $effectiveAssessment, 'assessment_current' => $actual === $expected && ($effectivePeriodId === null || (is_string($effectiveSourceHash) && hash_equals($effectiveSourceHash, self::sourceHash($this->db, $supplierId, $effectivePeriodId, $this->currentRead)))),
+            'effective_period_id' => $effectivePeriodId, 'effective_body' => $effectiveBody, 'effective_assessment' => $effectiveAssessment, 'assessment_current' => $actual === $expected && ($effectivePeriodId === null || self::sourceHashMatches($this->db, $effectiveSourceHash, $supplierId, $effectivePeriodId, $this->currentRead)),
             'source_line_ids' => array_map('intval', array_keys($known)), 'rows' => $rows];
     }
 

@@ -8,9 +8,13 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\EpoDirectSubmissionRepository;
 use MyInvoice\Repository\TaxSubmissionEpoRepository;
 use MyInvoice\Repository\TaxSubmissionRepository;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Report\TaxSubmissionArchiver;
 use MyInvoice\Service\Report\TaxSubmissionFilename;
+use MyInvoice\Service\Report\VatAnnualFilingGuard;
+use MyInvoice\Service\Tax\Return\IncomeTaxSubmissionGate;
+use MyInvoice\Service\Xml\SafeXmlLoader;
 
 final class EpoDirectSubmissionService
 {
@@ -233,6 +237,14 @@ final class EpoDirectSubmissionService
         $pdo = $this->db->pdo();
         $pdo->beginTransaction();
         try {
+            // Mezi kontrolou výš a zabráním pokusu mohl někdo přiznání znovu otevřít. První čtení transakce
+            // musí zamykat, jinak by kontrola viděla starý stav.
+            if (IncomeTaxSubmissionGate::covers((string) $submission['form_code'])) {
+                $this->epo->lockSubmission($submissionId, $supplierId);
+                (new IncomeTaxSubmissionGate($this->db))->assertStillCurrent($supplierId, $submission, 'epo');
+                // Zpráva se mohla zařadit až po kontrole výš a odesílací brána z ní může právě vkládat koncept.
+                $this->assertNoIsdsDispatch($submissionId, $supplierId);
+            }
             $superseded = $supersedeHandoff
                 ? $this->direct->cancelOpenAssistedAttempts($submissionId, $supplierId, $environment)
                 : [];
@@ -249,7 +261,9 @@ final class EpoDirectSubmissionService
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
-            throw $e;
+            throw $e instanceof \MyInvoice\Service\Tax\Return\TaxReturnException
+                ? new EpoSubmissionException($e->errorCode, $e->getMessage(), $e->httpStatus)
+                : (EpoSubmissionException::busy($e, (string) $submission['form_code']) ?? $e);
         }
         if (!$claimed) {
             throw new EpoSubmissionException(
@@ -306,6 +320,9 @@ final class EpoDirectSubmissionService
                     'epo_environment' => $environment,
                 ],
             );
+            if (!(new VatAnnualFilingGuard($this->submissions))->isCurrent($supplierId, $submission)) {
+                throw new EpoSubmissionException(VatAnnualFilingGuard::ERROR_CODE, VatAnnualFilingGuard::ERROR_MESSAGE, 409);
+            }
         } catch (EpoSubmissionException $e) {
             $this->fail($attemptId, $supplierId, $submissionId, $userId, $e);
             throw $e;
@@ -1216,8 +1233,8 @@ final class EpoDirectSubmissionService
         int $attemptId,
         string $note,
     ): array {
-        $note = trim($note);
-        if (mb_strlen($note) < 10) {
+        $note = mb_trim($note);
+        if ($note === '') {
             throw new EpoSubmissionException(
                 'resolution_note_required',
                 'Popište, jak jste ověřili, že podání nebylo přijato.',
@@ -1647,9 +1664,12 @@ final class EpoDirectSubmissionService
         $formCode = (string) $submission['form_code'];
         if (!$allowSubmitted) {
             try {
-                (new \MyInvoice\Service\Tax\Return\AccountingDecreeService($this->db))->assertDppoSubmissionSupported($supplierId, $submission, true);
-            } catch (\MyInvoice\Service\Tax\Return\TaxReturnException $e) {
+                (new IncomeTaxSubmissionGate($this->db))->assertReady($supplierId, $submission);
+                (new VatAnnualFilingGuard($this->submissions))->assertCurrent($supplierId, $submission);
+            } catch (\MyInvoice\Service\Tax\Return\TaxReturnException|PostingException $e) {
                 throw new EpoSubmissionException($e->errorCode, $e->getMessage(), $e->httpStatus);
+            } catch (\PDOException $e) {
+                throw EpoSubmissionException::busy($e, $formCode) ?? $e;
             }
         }
         if (in_array($formCode, self::MOSS_OSS_FORMS, true)) {
@@ -1694,22 +1714,13 @@ final class EpoDirectSubmissionService
         ) {
             throw new EpoSubmissionException(
                 'already_submitted',
-                'Tento XML snapshot už byl podán.',
+                IncomeTaxSubmissionGate::alreadyMarkedMessage((string) $submission['form_code'], 'Tento XML snapshot už byl podán.'),
                 409,
             );
         }
         // Neúčinný test `test=1` nic nepodává, takže ho fronta datové schránky neblokuje.
-        if (
-            !$allowSubmitted
-            && !$epoTest
-            && $this->epo->activeIsdsDispatch($submissionId, $supplierId) !== null
-        ) {
-            throw new EpoSubmissionException(
-                'isds_dispatch_active',
-                'Tento snapshot je zařazený k odeslání datovou schránkou nebo jí už odešel.'
-                    . ' Jedno podání se posílá jen jednou cestou — zprávu ve frontě nejdřív zrušte.',
-                409,
-            );
+        if (!$allowSubmitted && !$epoTest) {
+            $this->assertNoIsdsDispatch($submissionId, $supplierId);
         }
         if ((string) $submission['validation_status'] !== 'passed') {
             throw new EpoSubmissionException(
@@ -1728,6 +1739,18 @@ final class EpoDirectSubmissionService
             );
         }
         return $submission;
+    }
+
+    private function assertNoIsdsDispatch(int $submissionId, int $supplierId): void
+    {
+        if ($this->epo->activeIsdsDispatch($submissionId, $supplierId) !== null) {
+            throw new EpoSubmissionException(
+                'isds_dispatch_active',
+                'Tento snapshot je zařazený k odeslání datovou schránkou nebo jí už odešel.'
+                    . ' Jedno podání se posílá jen jednou cestou — zprávu ve frontě nejdřív zrušte.',
+                409,
+            );
+        }
     }
 
     private function fail(
@@ -1817,12 +1840,7 @@ final class EpoDirectSubmissionService
 
     private function loadXml(string $xml): ?\DOMDocument
     {
-        libxml_use_internal_errors(true);
-        $dom = new \DOMDocument();
-        $ok = $dom->loadXML($xml, LIBXML_NONET | LIBXML_NOBLANKS);
-        libxml_clear_errors();
-        libxml_use_internal_errors(false);
-        return $ok ? $dom : null;
+        return SafeXmlLoader::tryLoad($xml);
     }
 
     private function decryptBinaryPayload(

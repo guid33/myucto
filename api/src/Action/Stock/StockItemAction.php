@@ -6,8 +6,10 @@ namespace MyInvoice\Action\Stock;
 
 use MyInvoice\Action\Accounting\AccountingActionSupport;
 use MyInvoice\Http\Json;
+use MyInvoice\Http\PosCatalogQuery;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\StockItemRepository;
+use MyInvoice\Repository\StockCategoryRepository;
 use MyInvoice\Repository\StockLevelRepository;
 use MyInvoice\Repository\StockItemCustomerPriceRepository;
 use MyInvoice\Repository\StockPackagingUnitRepository;
@@ -21,8 +23,12 @@ use MyInvoice\Service\Accounting\Product\ProductPostingDefaults;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Eshop\Pricing\EffectivePriceResolver;
 use MyInvoice\Service\Eshop\CatalogFilter;
+use MyInvoice\Service\Eshop\EshopException;
+use MyInvoice\Service\Eshop\ProductCardService;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Pdf\StockItemMovementsPdfRenderer;
+use MyInvoice\Service\Stock\PosWeightedBarcodes;
 use MyInvoice\Service\Stock\StockReportXlsxExporter;
 use MyInvoice\Service\Stock\StockValuation;
 use MyInvoice\Service\Stock\StockItemLifecycleService;
@@ -30,6 +36,7 @@ use MyInvoice\Service\Stock\StockItemDuplicationService;
 use MyInvoice\Service\Stock\StockItemIntrastatValidator;
 use MyInvoice\Service\Stock\StockException;
 use MyInvoice\Service\Stock\StockItemTemplateService;
+use MyInvoice\Service\Stock\StockSalePrice;
 use MyInvoice\Support\Pagination;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -38,6 +45,7 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  * Skladové karty (Epic SKLAD).
  *
  *   GET    /api/stock/items/search                 — našeptávač (autocomplete)
+ *   GET    /api/stock/items/scan                   — přesné dohledání kódu ze čtečky (?code=)
  *   GET    /api/stock/items                        — seznam, stránkovaný (filtry: type, active, q, only_below_min)
  *   POST   /api/stock/items                        — nová karta
  *   GET    /api/stock/items/{id}                   — detail
@@ -51,6 +59,9 @@ final class StockItemAction
 {
     use AccountingActionSupport;
     use GuardsStockEnabled;
+
+    /** E-shop parametry z formuláře nové karty, které při založení ukládá {@see ProductCardService::updateForEditor()}. */
+    private const CREATE_ESHOP_FIELDS = ['manufacturer_id', 'warranty_months', 'delivery_days', 'weight_g', 'pricing_base', 'export_eshop'];
 
     public function __construct(
         private readonly Connection $db,
@@ -68,6 +79,9 @@ final class StockItemAction
         private readonly StockTrackingRepository $tracking,
         private readonly StockPackagingUnitRepository $packagingUnits,
         private readonly StockItemCustomerPriceRepository $customerPrices,
+        private readonly ProductCardService $productCards,
+        private readonly PosWeightedBarcodes $weightedBarcodes,
+        private readonly StockCategoryRepository $stockCategories,
     ) {}
 
     /**
@@ -166,13 +180,88 @@ final class StockItemAction
         $term = trim((string) ($q['q'] ?? ''));
         $rows = $this->items->search($supplierId, $term, $limit);
         $warehouseId = !empty($q['warehouse_id']) ? (int) $q['warehouse_id'] : null;
+        return $this->searchResponse($request, $response, $supplierId, $term, $rows, $warehouseId);
+    }
+
+    public function posPicker(Request $request, Response $response): Response
+    {
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->guardStockEnabled($this->db, $supplierId, $response, $err)) return $err;
+        $q = $request->getQueryParams();
+        $categoryId = !isset($q['category']) ? null : filter_var($q['category'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($categoryId === false) {
+            return Json::error($response, 'validation_failed', 'Neplatná kategorie pokladního katalogu.', 400);
+        }
+        try {
+            $term = PosCatalogQuery::searchTerm($q['q'] ?? '');
+            $itemIds = PosCatalogQuery::itemIds($q['ids'] ?? null);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 400);
+        }
+        if ($categoryId !== null) {
+            $category = $this->stockCategories->find($supplierId, $categoryId);
+            if ($category === null || $category['archived']) return Json::ok($response, []);
+        }
+        $rows = $this->items->search($supplierId, $term, PosCatalogQuery::LIMIT, $categoryId, $itemIds, true);
+        return $this->searchResponse($request, $response, $supplierId, $term, $rows, null);
+    }
+
+    public function posCategories(Request $request, Response $response): Response
+    {
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->guardStockEnabled($this->db, $supplierId, $response, $err)) return $err;
+        $rows = $this->stockCategories->listForSupplier($supplierId);
+        $names = array_column($rows, 'name', 'id');
+        $data = [];
+        foreach ($rows as $row) {
+            if ($row['archived']) continue;
+            $parents = array_values(array_filter(explode('/', trim($row['path'], '/'))));
+            $labels = array_map(static fn (string $id): ?string => $names[(int) $id] ?? null, $parents);
+            $data[] = ['id' => (string) $row['id'], 'name' => implode(' / ', array_filter($labels)) ?: $row['name']];
+        }
+        return Json::ok($response, $data);
+    }
+
+    private function searchResponse(Request $request, Response $response, int $supplierId, string $term, array $rows, ?int $warehouseId): Response
+    {
         $rows = $this->withSearchMatch(
             $supplierId,
             $this->withPackaging($supplierId, $this->withEffectivePrice($supplierId, $rows), $term),
             $term,
         );
         $rows = $this->withStockLevel($supplierId, $rows, $warehouseId);
-        return Json::ok($response, array_map(fn (array $row): array => $this->visibleItem($request, $row), $rows));
+        return Json::ok($response, array_map(fn (array $row): array => $this->visibleItem($request, $row), $this->withSetFlag($supplierId, $rows)));
+    }
+
+    /**
+     * Kód načtený čtečkou (EAN karty, EAN balení nebo kód karty) - jen přesné shody,
+     * ve stejném tvaru jako našeptávač; `matched_unit` = balení, jehož EAN se načetl.
+     */
+    public function scan(Request $request, Response $response): Response
+    {
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->guardStockEnabled($this->db, $supplierId, $response, $err)) {
+            return $err;
+        }
+        $q = $request->getQueryParams();
+        $code = mb_substr(trim((string) ($q['code'] ?? '')), 0, 100);
+        if ($code === '') {
+            return Json::error($response, 'stock_scan_code_required', 'Chybí načtený kód.', 422);
+        }
+        $rows = $this->items->scanMatches($supplierId, $code);
+        if ($rows === [] && ($q['pos_weighted'] ?? null) === '1' && RequestAuthorization::canUsePosSession($request)
+            && !RequestAuthorization::isClientType($request)) {
+            try {
+                $weighted = $this->weightedBarcodes->match($supplierId, $code);
+                $rows = $weighted === null ? [] : [$weighted];
+            } catch (StockException $error) {
+                return Json::error($response, $error->errorCode, $error->getMessage(), $error->httpStatus);
+            }
+        }
+        $warehouseId = !empty($q['warehouse_id']) ? (int) $q['warehouse_id'] : null;
+        $rows = $this->withPackaging($supplierId, $this->withEffectivePrice($supplierId, $rows), $code);
+        $rows = $this->withStockLevel($supplierId, $rows, $warehouseId);
+        return Json::ok($response, array_map(fn (array $row): array => $this->visibleItem($request, $row), $this->withSetFlag($supplierId, $rows)));
     }
 
     /**
@@ -279,10 +368,17 @@ final class StockItemAction
         if (RequestAuthorization::isClientType($request) && ClientStockItemPolicy::forbiddenFields($body) !== []) {
             return Json::error($response, 'forbidden_fields', 'Klientská role může měnit pouze provozní údaje skladové karty.', 403);
         }
+        // E-shop parametry z formuláře nové karty zapisuje editor produktu, proto se stejným právem.
+        $eshop = array_intersect_key($body, array_flip(self::CREATE_ESHOP_FIELDS));
+        if ($eshop !== [] && !$this->requirePermission($request, $response, 'eshop.write', AccessLevel::WRITE, $err)) {
+            return $err;
+        }
         [$data, $validationErr] = $this->validate($response, $body);
         if ($validationErr !== null) {
             return $validationErr;
         }
+        // Volba Skladová položka z formuláře nové karty; hotové kartě ji mění editor produktu.
+        $data['is_stocked'] = (bool) ($body['is_stocked'] ?? true);
         if ($this->items->findBySku($supplierId, $data['sku']) !== null) {
             return Json::error($response, 'sku_taken', 'Skladová karta s tímto SKU už existuje.', 409);
         }
@@ -294,9 +390,33 @@ final class StockItemAction
         if ($eetKindErr !== null) {
             return $eetKindErr;
         }
-        $id = $this->items->insert($supplierId, $data);
-        if (!RequestAuthorization::isClientType($request)) $this->items->updatePostingAccounts($supplierId, $id, $accounts);
-        if ($eetKind !== null) $this->items->updateEetItemKind($supplierId, $id, $eetKind);
+        $pdo = $this->db->pdo();
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $id = $this->items->insert($supplierId, $data);
+            if ($eshop !== []) {
+                $base = $this->items->find($supplierId, $id) ?? throw new \LogicException('Nová skladová karta chybí.');
+                $this->productCards->updateForEditor($supplierId, $id, $base, $eshop);
+            }
+            if (!RequestAuthorization::isClientType($request)) $this->items->updatePostingAccounts($supplierId, $id, $accounts);
+            if ($eetKind !== null) $this->items->updateEetItemKind($supplierId, $id, $eetKind);
+            if ($ownTx) {
+                $pdo->commit();
+            }
+        } catch (EshopException $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->details);
+        } catch (\Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
         $this->log($request, 'stock.item_created', $id, ['sku' => $data['sku']]);
         return Json::ok($response, $this->visibleItem($request, $this->items->find($supplierId, $id)), 201);
     }
@@ -333,6 +453,11 @@ final class StockItemAction
             if ($stmt->fetchColumn() !== false) {
                 return Json::error($response, 'tracking_mode_in_use', 'Režim sledování nelze změnit po prvním pohybu šarže nebo sériového čísla.', 409);
             }
+            $stmt = $this->db->pdo()->prepare('SELECT 1 FROM stock_location_movements WHERE supplier_id = ? AND stock_item_id = ? LIMIT 1');
+            $stmt->execute([$supplierId, $id]);
+            if ($stmt->fetchColumn() !== false) {
+                return Json::error($response, 'tracking_mode_in_use', 'Režim sledování nelze změnit po prvním pohybu karty na skladové lokaci.', 409);
+            }
             // Výběr kusů na rozpracované faktuře (2016) by po změně režimu nešel uložit ani vydat.
             if ($this->db->hasColumn('invoice_items', 'tracking_json')) {
                 $stmt = $this->db->pdo()->prepare(
@@ -362,6 +487,10 @@ final class StockItemAction
         }
         $expectedVersion = RequestAuthorization::isClientType($request) ? (int) ($body['row_version'] ?? 0) : null;
         if (!$this->items->update($supplierId, $id, $data, $expectedVersion)) {
+            if ($data['item_type'] !== $existing['item_type'] && $this->items->isAccountingTypeLocked($supplierId, $id)) {
+                return Json::error($response, 'stock_accounting_item_type_locked',
+                    'Druh zásoby nelze změnit po jejím zachycení ve skladové evidenci způsobu A.', 409);
+            }
             return Json::error($response, 'version_conflict', 'Skladová karta se změnila; načtěte ji znovu.', 409);
         }
         if (!RequestAuthorization::isClientType($request)) $this->items->updatePostingAccounts($supplierId, $id, $accounts);
@@ -565,12 +694,34 @@ final class StockItemAction
             'to'           => $to,
         ], static fn ($v): bool => $v !== null);
 
-        // Počáteční bilance = součet qty_signed VŠECH řádků PŘED touto stránkou
-        // (stejné filtry) jedním SUM v DB; dřív se řádky načítaly přes ledgerForItem,
-        // jehož strop 500 řádků bilanci od sedmé stránky tiše uřízl.
-        $openingT = StockValuation::qtyToT($this->levels->ledgerQtyBefore($supplierId, $itemId, $baseOpts, $offset));
-
-        $rows = $this->withDocumentAccess($request, $this->levels->ledgerForItem($supplierId, $itemId, $baseOpts + ['limit' => $limit, 'offset' => $offset]));
+        $order = $q['order'] ?? 'asc';
+        if (!in_array($order, ['asc', 'desc'], true)) {
+            return Json::error($response, 'validation_failed', 'Řazení pohybů musí být asc nebo desc.', 400);
+        }
+        if ($order === 'desc') {
+            // Nejnovější nahoře: stránka se čte po indexu od konce a počáteční stav
+            // před jejím nejstarším řádkem = součet celé knihy ve filtru − novější
+            // řádky před stránkou − řádky stránky. Celá kniha se neřadí.
+            $totals = $this->levels->ledgerTotals($supplierId, $itemId, $baseOpts);
+            $pageOpts = $baseOpts + ['order' => 'desc', 'transfer_in' => $totals['transfer_in'] > 0];
+            $rows = $offset >= $totals['count'] ? [] : $this->withDocumentAccess($request, $this->levels->ledgerForItem(
+                $supplierId, $itemId, $pageOpts + ['limit' => $limit, 'offset' => $offset],
+            ));
+            $newerT = StockValuation::qtyToT($this->levels->ledgerQtyBefore($supplierId, $itemId, $pageOpts, min($offset, $totals['count'])));
+            $openingT = StockValuation::qtyToT($totals['qty']) - $newerT;
+            foreach ($rows as $r) {
+                $openingT -= StockValuation::qtyToT((string) $r['qty_signed']);
+            }
+            $rows = array_reverse($rows);
+        } else {
+            // Počáteční bilance = součet qty_signed VŠECH řádků PŘED touto stránkou
+            // (stejné filtry) jedním SUM v DB; dřív se řádky načítaly přes ledgerForItem,
+            // jehož strop 500 řádků bilanci od sedmé stránky tiše uřízl.
+            $openingT = StockValuation::qtyToT($this->levels->ledgerQtyBefore($supplierId, $itemId, $baseOpts, $offset));
+            $rows = $this->withDocumentAccess($request, $this->levels->ledgerForItem(
+                $supplierId, $itemId, $baseOpts + ['limit' => $limit, 'offset' => $offset],
+            ));
+        }
         $runningT = $openingT;
         foreach ($rows as &$r) {
             $runningT += StockValuation::qtyToT((string) $r['qty_signed']);
@@ -579,7 +730,7 @@ final class StockItemAction
         unset($r);
 
         return Json::ok($response, [
-            'items'           => $rows,
+            'items'           => $order === 'desc' ? array_reverse($rows) : $rows,
             'opening_balance' => StockValuation::tToDecimal($openingT),
             'limit'           => $limit,
             'offset'          => $offset,
@@ -768,6 +919,13 @@ final class StockItemAction
             return [[], Json::error($response, 'validation_failed', $e->getMessage(), 400)];
         }
 
+        $salePrice = $body['sale_price_without_vat'] ?? null;
+        if ($salePrice !== null && $salePrice !== ''
+            && (!is_numeric($salePrice) || preg_match('/^-?\d{1,10}(?:\.\d+)?$/D', trim((string) $salePrice)) !== 1
+                || !UnitPricePrecision::isWithinPrecision($salePrice))) {
+            return [[], Json::error($response, 'validation_failed', 'Prodejní cena musí být číslo s nejvýše šesti desetinnými místy.', 400)];
+        }
+
         $data = [
             'sku'                    => $sku,
             'name'                   => $name,
@@ -791,6 +949,11 @@ final class StockItemAction
                 ? (trim((string) $body['note']) !== '' ? trim((string) $body['note']) : null)
                 : ($existing['note'] ?? null),
         ];
+        try {
+            $data = StockSalePrice::apply($this->db, $data, $body);
+        } catch (\InvalidArgumentException $e) {
+            return [[], Json::error($response, 'validation_failed', $e->getMessage(), 400)];
+        }
         return [$data, null];
     }
 

@@ -14,7 +14,7 @@
 <!-- cols: 30 40 30 -->
 | Kdy | Co udělat | Kde v aplikaci |
 |---|---|---|
-| do 10 pracovních dnů po skončení cesty | Zaměstnanec předloží doklady, vy zapíšete den předložení | `Mzdy → Cestovní náhrady`, pole **Doklady předloženy dne** |
+| do 10 pracovních dnů po skončení cesty | Zaměstnanec předloží doklady, vy zapíšete den předložení | `Mzdy → Docházka a směny → Cestovní náhrady`, pole **Doklady předloženy dne** |
 | do 10 pracovních dnů od předložení | Cestu vyúčtovat (schválit) | tlačítko **Schválit vyúčtování** |
 | před mzdovým během | Promítnout vyúčtování do mzdy | tlačítko **Promítnout do mzdy** |
 
@@ -32,7 +32,7 @@
 
 ## 78.3 Krok za krokem: vyúčtování pracovní cesty
 
-1. Otevřete `Mzdy → Cestovní náhrady` a nahoře zvolte **Období vyúčtování**.
+1. Otevřete `Mzdy → Docházka a směny → Cestovní náhrady` a nahoře zvolte **Období vyúčtování**.
 2. Klikněte na **Nová pracovní cesta**.
 3. Vyberte **Zaměstnanec** a **Pracovní vztah**.
 4. Vyplňte **Odjezd** a **Návrat** v místním čase, **Dopravní prostředek**,
@@ -61,8 +61,8 @@ promítnutí uvádí, kolik vstupů vzniklo. Panel **Zákonné termíny** už lh
 cesty neukazuje.
 
 > [!TIP]
-> Opakované promítnutí nevytvoří duplicitu, takže ho můžete bez obav
-> spustit znovu (například když účetní období ještě nebylo otevřené).
+> Opakovaný požadavek na promítnutí nevytvoří duplicitní mzdové vstupy.
+> Nejde však o způsob opravy již schváleného vyúčtování.
 
 ## 78.4 Když něco nejde
 
@@ -70,10 +70,13 @@ cesty neukazuje.
 | Co vidíte | Proč | Co udělat |
 |---|---|---|
 | *„Vyúčtování vyžaduje ruční posouzení a nelze ho schválit“* | Sazba stravného je nižší než zákonné minimum, chybí účinná sazba, nebo jde o zahraniční cestu | Opravte sazbu, nebo cestu vyúčtujte mimo aplikaci. |
+| *„Mzdy za … jsou uzavřené“* při promítnutí | Mzdový běh za období vyúčtování je už schválený | V otevřeném okně zvolte měsíc, jehož mzdy ještě nejsou schválené, a klikněte na **Přesunout**. Patří-li náhrada do původního měsíce nebo vztah mezitím skončil, vyžádejte opravu mzdového běhu. |
+| *„Pracovní cesta už je promítnutá do mzdy …“* | Z cesty vznikly mzdové vstupy, nejde ji smazat, zrušit ani přesunout | Rozdíl zadejte novým mzdovým vstupem v otevřeném měsíci (viz [§ 78.5.2](#7852-stavy-cesty)). |
 | *„Zadaný čas odjezdu nebo příjezdu v této časové zóně neexistuje“* | Zvolená hodina při přechodu na letní čas neexistuje | Zvolte jiný čas. |
-| Do mzdy šel celý nárok, i když zaměstnanec dostal zálohu z pokladny | Záloha není u cesty zapsaná | Doplňte **Poskytnutá záloha (Kč)** a vyúčtování znovu promítněte. |
+| Do mzdy šel celý nárok, i když zaměstnanec dostal zálohu z pokladny | Záloha nebyla správně zapsaná před schválením | Ověřte vyúčtování a zálohu. Schválenou cestu nelze přepsat a opakované promítnutí chybějící odečet nepřidá; rozdíl vypořádejte opravnou revizí mzdy a doložte účetně. |
 | *„Záloha převýšila nárok. Zaměstnanec vrací do pokladny …“* | Záloha byla vyšší než nárok | Přeplatek se ze mzdy nesráží; přijměte ho pokladním dokladem. |
-| *„Nezdaněnou část se nepodařilo zaúčtovat …“* | Účetní období je zavřené | Promítněte vyúčtování znovu, až bude období otevřené. |
+| *„Nezdaněnou část se nepodařilo zaúčtovat …“* | Účetní období je zavřené | Prověřte vzniklé mzdové vstupy i deník a opravte účtování v přípustném období. Stav Promítnutá do mzdy již nenabízí nové promítnutí z webového seznamu. |
+| *„Nezdaněnou část se nepodařilo zaúčtovat: … Po opravě nastavení ji zaúčtujte ručním zápisem v deníku.“* | Zaúčtování odmítlo něco jiného než období, typicky chybí povinná dimenze (u vyhlášky 504/2002 Sb. činnost na nákladu 512) | Doplňte vztahu mzdovou dimenzi navázanou na dimenzi firmy, nebo nastavte pravidlo dimenze s výchozí hodnotou ([§ 114](114_Dimenze.md)). Pak nezdaněnou část zaúčtujte ručním zápisem v deníku. |
 | *„Nemáte oprávnění měnit pracovní cesty“* | Chybí oprávnění pro mzdové vstupy | Požádejte správce o oprávnění. |
 | Účtenka je ve vyúčtování dvakrát | Duplicitně vložená položka | Smažte ji u položky tlačítkem **Smazat**. |
 | Stravné je vyšší, než má být | Chybí zápis poskytnutých jídel | Doplňte **Bezplatná jídla**. |
@@ -97,6 +100,12 @@ Nárok se počítá z účinné vyhlášky k rozhodnému dni:
   hmoty z průměrné ceny podle vyhlášky, nebo z doložené ceny;
 - doložené ubytování a nutné vedlejší výdaje.
 
+Od **1. ledna 2027** činí podle vyhlášky č. 301/2026 Sb. stravné v těchto
+třech pásmech 162 až 192 Kč, 245 až 296 Kč a 385 až 460 Kč. Základní náhrada
+za kilometr činí u osobního auta 6 Kč a u jednostopého vozidla 1,60 Kč.
+Bez doložené ceny aplikace použije za litr benzinu 95 částku 39,70 Kč, benzinu
+98 částku 43,30 Kč a nafty 44,90 Kč. U elektřiny počítá s 6,50 Kč za kWh.
+
 Náhled ukazuje rozpad po dnech i po položkách a rozdělí výsledek na část
 **do zákonného limitu**, která není předmětem daně, pojistného ani
 exekučních srážek, a na **nadlimitní část**, která do mzdy vstupuje jako
@@ -112,7 +121,22 @@ mohou obsahovat osobní údaje, ukládejte je bezpečně.
 
 Cesta je **Rozpracovaná**, **Schválená**, **Promítnutá do mzdy** nebo
 **Zrušená**. Rozpracovaný výpočet není účetním dokladem ani příkazem
-k úhradě. Schválením se cesta vyúčtuje; schválená cesta už termín nemá.
+k úhradě. **Upravovat lze jen rozpracovanou cestu.** Schválením se cesta
+vyúčtuje a její podklady se již nepřepisují; schválená cesta už termín nemá.
+
+Dokud schválená cesta není promítnutá do mzdy, může uživatel s právem schvalovat:
+
+- **Přesunout do jiného měsíce**, jehož mzdy ještě nejsou schválené. Výpočet
+  náhrad se nemění, řídí se dny cesty.
+- **Zrušit cestu**, která se nekonala. Zůstane v evidenci jako zrušená
+  a zrušení nejde vrátit.
+
+Cestu **promítnutou do mzdy** už neuvolníte. Rozdíl opravte novým mzdovým
+vstupem v měsíci, jehož mzdy ještě nejsou schválené
+([Mzdové složky a vstupy](91_Mzdove_slozky_a_vstupy.md)). Doplatek zadejte
+kladnou částkou na složku **Cestovní náhrada do zákonného limitu** nebo
+**Nadlimitní cestovní náhrada**, přeplatek nezdaněné náhrady zápornou částkou
+na složku **Cestovní náhrada do zákonného limitu**.
 
 ### 78.5.3 Promítnutí do mzdy a lhůty
 
@@ -158,7 +182,9 @@ zaměstnancem (335):
   D 335,
 - při vypořádání **pokladnou** zaúčtuje vyúčtování nezdaněnou část MD 512 /
   D 335 a pokladní doklad doplatku (MD 335 / D 211) nebo vrácení přeplatku
-  (MD 211 / D 335) pohledávku vyrovná.
+  (MD 211 / D 335) pohledávku vyrovná. Náklad 512 dostane dimenze firmy, na které
+  ukazují mzdové dimenze pracovního vztahu platné v den schválení, zbytek doplní
+  výchozí hodnoty pravidel dimenzí.
 
 Účty lze změnit v
 [Nastavení mezd](90_Nastaveni_mezd.md#90146-predkontace-pro-zvlastni-mzdove-situace).

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Import;
 
 use MyInvoice\Service\Invoice\InvoiceRounding;
+use MyInvoice\Support\PaymentMethods;
 use PDO;
 
 /**
@@ -48,6 +49,9 @@ final class ImportedIssuedDocumentPolicy
     /** Povolený rozdíl součtu řádků proti dokladu v měně dokladu (haléřové zaokrouhlení). */
     public const TOTAL_TOLERANCE = 1.00;
 
+    /** Pod touto částkou je k úhradě nula (haléřová tolerance). */
+    public const CENT_TOLERANCE = 0.005;
+
     private const CENT = 0.005;
 
     /**
@@ -58,12 +62,14 @@ final class ImportedIssuedDocumentPolicy
      *
      * @param array<string,mixed> $inv        rozparsovaný doklad (výstup IsdocParser / PohodaXmlParser)
      * @param float               $linesTotal součet řádků s DPH po přepočtu dokladu
+     * @param bool                $advancesDrawn zdaněné zálohy ze souboru už doklad čerpá odpočtovými
+     *                                       řádky ({@see ImportedAdvancePairing}), součet řádků je po odpočtu
      * @return array{review:list<string>, notes:list<string>}
      */
-    public static function assess(array $inv, float $linesTotal): array
+    public static function assess(array $inv, float $linesTotal, bool $advancesDrawn = false): array
     {
         $advance = self::advanceDeduction($inv);
-        if ($advance !== null && $advance['vat'] > self::CENT) {
+        if (!$advancesDrawn && $advance !== null && $advance['vat'] > self::CENT) {
             return ['review' => [sprintf(
                 'Doklad odečítá zdaněnou zálohu %s (z toho DPH %s). Odpočet snižuje i daň, kterou už '
                     . 'přiznal daňový doklad k záloze, takže by se úplata zdanila podruhé. Doklad jsme '
@@ -121,7 +127,7 @@ final class ImportedIssuedDocumentPolicy
         // Porovnává se se součtem PO zaokrouhlení, které import převezme ({@see self::payableRounding()}).
         $payable = self::payable($inv);
         if ($type !== 'tax_document' && $payable !== null) {
-            $diff = abs(round(abs($linesTotal + self::payableRounding($inv, $linesTotal)) - abs($payable), 2));
+            $diff = abs(round(abs($linesTotal + self::payableRounding($inv, $linesTotal, $advancesDrawn)) - abs($payable), 2));
             if ($diff > self::TOTAL_TOLERANCE) {
                 $review[] = sprintf(
                     'Součet řádků dokladu %s se liší od částky k úhradě %s o %s. Doklad jsme uložili '
@@ -136,7 +142,7 @@ final class ImportedIssuedDocumentPolicy
             }
         }
 
-        $rounding = self::payableRounding($inv, $linesTotal);
+        $rounding = self::payableRounding($inv, $linesTotal, $advancesDrawn);
         if ($rounding !== 0.0) {
             $notes[] = sprintf(
                 'Převzali jsme zaokrouhlení dokladu %s, k úhradě je %s.',
@@ -157,14 +163,16 @@ final class ImportedIssuedDocumentPolicy
      * uvedené částky k úhradě proti součtu řádků. Převezme se jen rozdíl pod jednu jednotku
      * měny: větší rozdíl není zaokrouhlení a hlídá ho {@see self::assess()}. Dopočet se
      * nedělá u dokladu s odpočtem záloh (rozdíl je odpočet, ne zaokrouhlení) a jen u faktury
-     * a dobropisu, tedy u týchž druhů, které zaokrouhluje {@see InvoiceRounding}.
+     * a dobropisu, tedy u týchž druhů, které zaokrouhluje {@see InvoiceRounding}. Výjimkou jsou
+     * zálohy, které už doklad čerpá odpočtovými řádky (`$advancesDrawn`): součet řádků je
+     * pak po odpočtu a rozdíl proti částce k úhradě je zase jen zaokrouhlení.
      *
      * Zaokrouhlení mění jen částku k úhradě, do základu ani DPH nevstupuje: výkazy sumují
      * řádky dokladu.
      *
      * @param array<string,mixed> $inv
      */
-    public static function payableRounding(array $inv, float $linesTotal): float
+    public static function payableRounding(array $inv, float $linesTotal, bool $advancesDrawn = false): float
     {
         $monetary = $inv['monetary'] ?? null;
         $type = (string) ($inv['invoice_type'] ?? 'invoice');
@@ -180,7 +188,7 @@ final class ImportedIssuedDocumentPolicy
             $rounding = round($explicit * self::fileSign($inv) * $ourSign, 2);
         } else {
             $payable = self::payable($inv);
-            if ($payable === null || self::hasDeposits($inv)) {
+            if ($payable === null || (!$advancesDrawn && self::hasDeposits($inv))) {
                 return 0.0;
             }
             $rounding = round((abs($payable) - abs($linesTotal)) * $ourSign, 2);
@@ -200,9 +208,9 @@ final class ImportedIssuedDocumentPolicy
      *
      * @param array<string,mixed> $inv
      */
-    public static function applyPayableRounding(PDO $pdo, int $invoiceId, array $inv, float $linesTotal): float
+    public static function applyPayableRounding(PDO $pdo, int $invoiceId, array $inv, float $linesTotal, bool $advancesDrawn = false): float
     {
-        $rounding = self::payableRounding($inv, $linesTotal);
+        $rounding = self::payableRounding($inv, $linesTotal, $advancesDrawn);
         if ($rounding === 0.0) {
             return 0.0;
         }
@@ -216,17 +224,19 @@ final class ImportedIssuedDocumentPolicy
         if (!is_array($row) || abs((float) $row['rounding']) >= self::CENT) {
             return 0.0;
         }
+        // Kartu zaokrouhlí jen `whole_czk_card`, ostatní úhrady dál `whole_czk`.
+        $mode = PaymentMethods::isCard($row['payment_method']) ? 'whole_czk_card' : 'whole_czk';
         $wholeCzk = InvoiceRounding::adjustment(
             $linesTotal - (float) $row['advance_paid_amount'],
-            'whole_czk',
+            $mode,
             (string) $row['currency'],
             (string) $row['payment_method'],
             (string) $row['invoice_type'],
         );
+        $setMode = abs($wholeCzk - $rounding) < self::CENT;
         $pdo->prepare(
-            'UPDATE invoices SET rounding = ?, total_with_vat = ?' . (abs($wholeCzk - $rounding) < self::CENT ? ", rounding_mode = 'whole_czk'" : '')
-                . ' WHERE id = ?'
-        )->execute([$rounding, round($linesTotal + $rounding, 2), $invoiceId]);
+            'UPDATE invoices SET rounding = ?, total_with_vat = ?' . ($setMode ? ', rounding_mode = ?' : '') . ' WHERE id = ?'
+        )->execute([$rounding, round($linesTotal + $rounding, 2), ...($setMode ? [$mode] : []), $invoiceId]);
 
         return $rounding;
     }

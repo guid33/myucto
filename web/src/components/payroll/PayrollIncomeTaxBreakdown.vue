@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { separateTaxKey } from '@/utils/separateTaxBase'
 import type {
   PayrollIncomeTaxRelationshipResult,
   PayrollIncomeTaxResult,
   PayrollRunResultPerson,
 } from '@/api/payroll'
 import PayrollPersonPicker from '@/components/payroll/PayrollPersonPicker.vue'
+import { formatDate } from '@/composables/useFormat'
 
 const props = withDefaults(defineProps<{
   people: PayrollRunResultPerson[]
@@ -123,6 +125,13 @@ function percentage(decimal: string): string {
     : decimal
 }
 
+/** Popisky daně podle § 6 odst. 4 se řídí zdaňovacím obdobím výsledku. */
+function taxKey(key: string): string {
+  return /\.(withholding|mixed|withholding_tax|withholding_groups_title)$/.test(key)
+    ? separateTaxKey(key, tax.value?.calculation_date)
+    : key
+}
+
 function regime(): 'advance' | 'withholding' | 'mixed' | 'manual_review' {
   if (manualReview.value) return 'manual_review'
   const hasAdvance = tax.value?.advance_tax !== null
@@ -136,7 +145,7 @@ function relationshipKind(kind: PayrollIncomeTaxRelationshipResult['kind']): str
 }
 
 function relationshipRegime(value: PayrollIncomeTaxRelationshipResult['regime']): string {
-  return t(`payroll.runs.tax.regime.${value === 'manual-review' ? 'manual_review' : value}`)
+  return t(taxKey(`payroll.runs.tax.regime.${value === 'manual-review' ? 'manual_review' : value}`))
 }
 
 /*
@@ -237,10 +246,10 @@ function unavailableAdvanceLabel(): string {
           <p class="text-xs font-medium uppercase tracking-wide text-neutral-500">
             {{ t('payroll.runs.tax.calculation_date') }}
           </p>
-          <p class="mt-1 text-sm font-medium text-neutral-900">{{ tax.calculation_date }}</p>
+          <p class="mt-1 text-sm font-medium text-neutral-900">{{ formatDate(tax.calculation_date) }}</p>
         </div>
         <span class="rounded-full bg-payroll-50 px-3 py-1 text-sm font-medium text-payroll-700">
-          {{ t(`payroll.runs.tax.regime.${regime()}`) }}
+          {{ t(taxKey(`payroll.runs.tax.regime.${regime()}`)) }}
         </span>
       </div>
 
@@ -268,7 +277,7 @@ function unavailableAdvanceLabel(): string {
           </dd>
         </div>
         <div class="rounded-lg bg-neutral-50 p-3">
-          <dt class="text-xs text-neutral-500">{{ t('payroll.runs.tax.withholding_tax') }}</dt>
+          <dt class="text-xs text-neutral-500">{{ t(taxKey('payroll.runs.tax.withholding_tax')) }}</dt>
           <dd class="mt-1 font-semibold text-neutral-900">
             {{ manualReview && !tax.withholding_groups.length
               ? t('payroll.runs.tax.not_calculated')
@@ -423,7 +432,7 @@ function unavailableAdvanceLabel(): string {
       </section>
 
       <section v-if="tax.withholding_groups.length" class="rounded-lg border border-neutral-200 p-4">
-        <h4 class="font-medium text-neutral-900">{{ t('payroll.runs.tax.withholding_groups_title') }}</h4>
+        <h4 class="font-medium text-neutral-900">{{ t(taxKey('payroll.runs.tax.withholding_groups_title')) }}</h4>
         <div class="mt-3 grid gap-3 sm:grid-cols-2">
           <article
             v-for="group in tax.withholding_groups"
@@ -443,7 +452,7 @@ function unavailableAdvanceLabel(): string {
                 <dd class="font-medium tabular-nums">{{ percentage(group.rate_step.rate.decimal) }}</dd>
               </div>
               <div class="flex justify-between gap-3">
-                <dt class="text-neutral-500">{{ t('payroll.runs.tax.withholding_tax') }}</dt>
+                <dt class="text-neutral-500">{{ t(taxKey('payroll.runs.tax.withholding_tax')) }}</dt>
                 <dd class="font-medium tabular-nums">{{ money(group.tax_minor_units) }}</dd>
               </div>
             </dl>

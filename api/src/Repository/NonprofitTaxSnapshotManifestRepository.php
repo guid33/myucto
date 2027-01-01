@@ -118,11 +118,28 @@ final class NonprofitTaxSnapshotManifestRepository
 
     public function verify(int $supplierId, int $manifestId, bool $currentRead = false): SnapshotManifestReference
     {
+        return $this->verified($supplierId, $manifestId, $currentRead)[0];
+    }
+
+    /**
+     * Obsahový otisk ({@see NonprofitTaxSnapshotHasher::contentInput()}) uložených podkladů. Manifest uložený před ním
+     * (#397) nese původní otisk nad kořenem stránek, který posune i zápis mimo posouzení; obsah tak jde porovnat
+     * s dnešními podklady i u něj.
+     */
+    public function contentInputHash(int $supplierId, int $manifestId, bool $currentRead = false): string
+    {
+        return $this->verified($supplierId, $manifestId, $currentRead)[1];
+    }
+
+    /** @return array{0:SnapshotManifestReference, 1:string} ověřený manifest a obsahový otisk jeho podkladů */
+    private function verified(int $supplierId, int $manifestId, bool $currentRead): array
+    {
         $manifest = $this->manifest($supplierId, $manifestId, $currentRead);
         $header = new SnapshotHeaderV2($manifest['header']);
         $headerHash = $this->hasher->header($header);
         if (!hash_equals($manifest['header_hash'], $headerHash)) throw new \UnexpectedValueException('Snapshot header hash mismatch.');
         $root = $this->hasher->startRoot();
+        $content = $this->hasher->startContent();
         $ordinal = 0;
         $rows = 0;
         $findings = 0;
@@ -142,6 +159,7 @@ final class NonprofitTaxSnapshotManifestRepository
                     throw new \UnexpectedValueException('Snapshot chunk metadata mismatch.');
                 }
                 $this->hasher->updateRoot($root, $descriptor);
+                $this->hasher->updateContent($content, $payload['rows'], $payload['findings']);
                 $rows += $descriptor['row_count'];
                 $findings += $descriptor['finding_count'];
                 ++$ordinal;
@@ -149,12 +167,15 @@ final class NonprofitTaxSnapshotManifestRepository
             if (count($page) < self::VERIFY_CHUNK_BATCH) break;
         }
         $rootHash = $this->hasher->finishRoot($root, $ordinal);
-        $inputHash = $this->hasher->input($header, $headerHash, $rootHash, $rows, $findings, $ordinal);
+        $inputHash = $this->hasher->contentInput($header, $headerHash, $this->hasher->finishContent($content), $rows, $findings);
+        // Manifest uložený před obsahovým otiskem (#397) nese původní otisk nad kořenem stránek.
+        $inputMatches = hash_equals($manifest['input_hash'], $inputHash)
+            || hash_equals($manifest['input_hash'], $this->hasher->input($header, $headerHash, $rootHash, $rows, $findings, $ordinal));
         if ($ordinal !== $manifest['chunk_count'] || $rows !== $manifest['row_count'] || $findings !== $manifest['finding_count']
-            || !hash_equals($manifest['root_hash'], $rootHash) || !hash_equals($manifest['input_hash'], $inputHash)) {
+            || !hash_equals($manifest['root_hash'], $rootHash) || !$inputMatches) {
             throw new \UnexpectedValueException('Snapshot manifest totals or hashes do not match.');
         }
-        return $this->reference($manifest);
+        return [$this->reference($manifest), $inputHash];
     }
 
     /** @param list<array{0:int,1:int,2:int,3:int,4:string}> $batch */

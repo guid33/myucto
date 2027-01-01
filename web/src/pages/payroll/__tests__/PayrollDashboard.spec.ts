@@ -5,7 +5,10 @@ const m = vi.hoisted(() => ({
   capabilities: vi.fn(),
   runs: vi.fn(),
   payrollSetupCheck: vi.fn(),
+  setActivation: vi.fn(),
   isSuperadmin: { value: false },
+  canConfigure: { value: true },
+  query: {} as Record<string, string>,
 }))
 
 vi.mock('@/api/payroll', () => ({
@@ -13,15 +16,21 @@ vi.mock('@/api/payroll', () => ({
     capabilities: m.capabilities,
     runs: m.runs,
     payrollSetupCheck: m.payrollSetupCheck,
+    setActivation: m.setActivation,
   },
 }))
 
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
-    canWrite: () => true,
+    canWrite: (permission: string) => permission !== 'payroll.settings' || m.canConfigure.value,
     canRead: () => true,
     get isSuperadmin() { return m.isSuperadmin.value },
   }),
+}))
+
+vi.mock('vue-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-router')>()),
+  useRoute: () => ({ name: 'payroll-dashboard', query: m.query }),
 }))
 
 vi.mock('@/composables/useToast', () => ({
@@ -50,7 +59,7 @@ const routerLinkStub = {
 
 const actionBarStub = {
   props: ['actions'],
-  template: '<div data-test="action-bar"><span v-for="a in actions" :key="a.key" :data-action="a.key" v-show="a.show === undefined || a.show">{{ a.label }}</span></div>',
+  template: '<div data-test="action-bar"><span v-for="a in actions" :key="a.key" :data-action="a.key" v-show="a.show === undefined || a.show" @click="a.run && a.run()">{{ a.label }}</span></div>',
 }
 
 function mountDashboard() {
@@ -83,7 +92,10 @@ function mountDashboard() {
 
 describe('PayrollDashboard monthly workspace', () => {
   beforeEach(() => {
+    vi.clearAllMocks()
     m.isSuperadmin.value = false
+    m.canConfigure.value = true
+    m.query = {}
     m.capabilities.mockResolvedValue({
       state: {
         supplier_id: 1,
@@ -127,13 +139,14 @@ describe('PayrollDashboard monthly workspace', () => {
     await flushPromises()
 
     const workspace = wrapper.get('[data-test="monthly-workspace"]')
-    const destinations = workspace.findAll('a').map(link => link.attributes('data-to'))
+    const destinations = workspace.findAll('a').map(link => JSON.parse(link.attributes('data-to')!))
+    const guide = JSON.parse(wrapper.get('header [data-test="monthly-workspace-guide"]').attributes('data-to')!)
 
-    expect(destinations).toContain('{"name":"payroll-quick-inputs"}')
-    expect(destinations).toContain('{"name":"payroll-runs"}')
-    expect(destinations).toContain('{"name":"payroll-people"}')
-    expect(destinations).toContain('{"name":"payroll-payments"}')
-    expect(destinations).toContain('{"name":"payroll-documents"}')
+    expect(guide).toEqual({ name: 'payroll-month-guide', query: { period: expect.stringMatching(/^\d{4}-\d{2}$/) } })
+    expect(destinations).toContainEqual({ name: 'payroll-people' })
+    for (const name of ['payroll-quick-inputs', 'payroll-runs', 'payroll-payments', 'payroll-documents']) {
+      expect(destinations).toContainEqual({ name, query: guide.query })
+    }
     // Matice podporovaných scénářů nese interní identifikátory epiců a verzi
     // support matrix. Zaměstnavateli neříká nic a budí dojem nehotového
     // produktu — proto ji vidí jen superadmin.
@@ -203,6 +216,28 @@ describe('PayrollDashboard monthly workspace', () => {
     }
   })
 
+  it('neptá se na nastavení měsíce před začátkem mezd', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2026, 11, 30, 9, 0))
+    const base = await m.capabilities()
+    m.capabilities.mockResolvedValue({ ...base, state: { ...base.state, start_period: '2026-12' } })
+    mountDashboard()
+    await flushPromises()
+    vi.useRealTimers()
+
+    expect(m.payrollSetupCheck).toHaveBeenCalledWith('2026-12-01')
+    expect(m.runs).toHaveBeenCalledWith('2026-12')
+  })
+
+  it('zůstává na rozpracovaném měsíci, který zná server', async () => {
+    const base = await m.capabilities()
+    m.capabilities.mockResolvedValue({ ...base, periods: { first_open: '2026-02', last_processed: '2026-01' } })
+    mountDashboard()
+    await flushPromises()
+
+    expect(m.payrollSetupCheck).toHaveBeenCalledWith('2026-02-01')
+  })
+
   it('v lednu nabídne roční panely za uplynulý rok', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(2027, 0, 10, 9, 0))
@@ -242,7 +277,88 @@ describe('PayrollDashboard monthly workspace', () => {
     expect(fresh.find('[data-test="guide-stub"]').exists()).toBe(true)
   })
 
-  it('reports the payroll run state of the current month', async () => {
+  it('během nastavení dovolí změnit první mzdové období i bez signálu z nového API', async () => {
+    const base = await m.capabilities()
+    const active = mountDashboard()
+    await flushPromises()
+    expect(active.get<HTMLElement>('[data-action="change-start"]').element.style.display).toBe('none')
+
+    m.capabilities.mockResolvedValue({ ...base, state: { ...base.state, status: 'setup', start_period: '2026-11' } })
+    m.setActivation.mockResolvedValue({ ...base.state, status: 'setup', start_period: '2026-10', row_version: 2 })
+    const setup = mountDashboard()
+    await flushPromises()
+    expect(setup.find('[data-test="change-start"]').exists()).toBe(false)
+    await setup.get('[data-action="change-start"]').trigger('click')
+    expect(setup.get<HTMLInputElement>('[data-test="change-start-period"]').element.value).toBe('2026-11')
+    await setup.get('[data-test="change-start-period"]').setValue('2026-10')
+    await setup.get('[data-test="change-start-save"]').trigger('click')
+    await flushPromises()
+
+    expect(m.setActivation).toHaveBeenCalledWith({ enabled: true, start_period: '2026-10', row_version: 1 })
+    expect(setup.find('[data-test="change-start"]').exists()).toBe(false)
+  })
+
+  it('u aktivních mezd s povoleným posunem přijme jen dřívější měsíc', async () => {
+    const base = await m.capabilities()
+    const state = { ...base.state, start_period: '2026-12' }
+    m.capabilities.mockResolvedValue({
+      ...base, state, onboarding: { has_settled_payroll: false, can_move_start_earlier: true },
+    })
+    m.setActivation.mockResolvedValue({ ...state, start_period: '2026-11', row_version: 2 })
+    const wrapper = mountDashboard()
+    await flushPromises()
+
+    const action = wrapper.get<HTMLElement>('[data-action="change-start"]')
+    expect(action.element.style.display).not.toBe('none')
+    expect(wrapper.get<HTMLElement>('[data-action="disable-setup"]').element.style.display).toBe('none')
+    await action.trigger('click')
+
+    const period = wrapper.get<HTMLInputElement>('[data-test="change-start-period"]')
+    const save = wrapper.get<HTMLButtonElement>('[data-test="change-start-save"]')
+    expect(period.attributes('max')).toBe('2026-11')
+    expect(period.element.value).toBe('2026-11')
+    await period.setValue('2027-01')
+    expect(save.element.disabled).toBe(true)
+    await save.trigger('click')
+    expect(m.setActivation).not.toHaveBeenCalled()
+
+    await period.setValue('2026-11')
+    await save.trigger('click')
+    await flushPromises()
+    expect(m.setActivation).toHaveBeenCalledExactlyOnceWith({ enabled: true, start_period: '2026-11', row_version: 1 })
+    expect(wrapper.find('[data-test="change-start"]').exists()).toBe(false)
+  })
+
+  it('z odkazu z průvodce předvyplní měsíc jen pokud lze období měnit', async () => {
+    const base = await m.capabilities()
+    const state = { ...base.state, start_period: '2026-12' }
+    m.query = { change_start: '2026-10' }
+    m.capabilities.mockResolvedValue({
+      ...base, state, onboarding: { has_settled_payroll: false, can_move_start_earlier: true },
+    })
+    const allowed = mountDashboard()
+    await flushPromises()
+    expect(allowed.get<HTMLInputElement>('[data-test="change-start-period"]').element.value).toBe('2026-10')
+
+    m.capabilities.mockResolvedValue({
+      ...base, state, onboarding: { has_settled_payroll: false, can_move_start_earlier: false },
+    })
+    const blocked = mountDashboard()
+    await flushPromises()
+    expect(blocked.get<HTMLElement>('[data-action="change-start"]').element.style.display).toBe('none')
+    expect(blocked.find('[data-test="change-start"]').exists()).toBe(false)
+
+    m.capabilities.mockResolvedValue({
+      ...base, state, onboarding: { has_settled_payroll: false, can_move_start_earlier: true },
+    })
+    m.canConfigure.value = false
+    const withoutPermission = mountDashboard()
+    await flushPromises()
+    expect(withoutPermission.get<HTMLElement>('[data-action="change-start"]').element.style.display).toBe('none')
+    expect(withoutPermission.find('[data-test="change-start"]').exists()).toBe(false)
+  })
+
+  it('reports mixed run states across the current month', async () => {
     m.runs.mockResolvedValue([
       { id: 1, status: 'draft' },
       { id: 2, status: 'calculated' },
@@ -250,9 +366,8 @@ describe('PayrollDashboard monthly workspace', () => {
     const wrapper = mountDashboard()
     await flushPromises()
 
-    // Poslední běh období je ten aktuální — starší revize nesmí přebít stav.
     expect(wrapper.get('[data-test="run-status"]').text())
-      .toBe('payroll.dashboard.month.run_status')
+      .toBe('payroll.dashboard.month.runs_mixed')
   })
 
   it('falls back to "no run" when the period has none', async () => {
@@ -374,6 +489,7 @@ describe('PayrollDashboard monthly workspace', () => {
 
     expect(wrapper.find('[data-test="monthly-workspace"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="setup-blockers"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="run-status"]').text()).toBe('payroll.dashboard.month.run_unknown')
   })
 
   it('staví hlídač zákonných termínů nad provozní přehled i nad dlaždice měsíce', async () => {
@@ -383,11 +499,12 @@ describe('PayrollDashboard monthly workspace', () => {
     const html = wrapper.html()
     const deadlines = html.indexOf('deadlines-panel-stub')
     const health = html.indexOf('operational-health-panel-stub')
-    const workspace = html.indexOf('monthly-workspace')
+    const workspace = html.indexOf('data-test="monthly-workspace"')
     expect(deadlines).toBeGreaterThan(-1)
     // Zmeskana lhuta je jedina vec na strance, kterou uz nejde napravit pozdeji.
     expect(deadlines).toBeLessThan(health)
     expect(deadlines).toBeLessThan(workspace)
+    expect(workspace).toBeLessThan(health)
   })
 
 })

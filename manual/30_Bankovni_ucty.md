@@ -62,6 +62,8 @@ Sekce **Měny + bankovní účty** je čistý seznam účtů firmy. Účet zde n
 > [!TIP]
 > Slovenský účet můžete zadat slovenským IBANem, se správným kódem banky a měnou EUR.
 
+U zahraničního účtu zadejte do **Kód banky** národní kód banky, například britský sort code `60-84-64` (nejvýše 10 znaků). Faktura ho vytiskne na samostatném řádku („Sort code: 60-84-64“) vedle čísla účtu, takže z něj zaplatí i odběratel domácím převodem. Necháte-li pole prázdné, vezme faktura sort code z britského IBANu. Výpisy, párování a QR platba pracují jen s českým kódem banky, u zahraničního účtu proto rozhoduje IBAN.
+
 ## 30.4 Krok za krokem: analytika 221 a dokladová řada
 
 Jen pro podvojné účetnictví. Každý bankovní účet má vlastní analytiku syntetického účtu 221 (221.100, 221.200 …), která se přidělí automaticky.
@@ -70,7 +72,8 @@ Jen pro podvojné účetnictví. Každý bankovní účet má vlastní analytiku
 2. U každého účtu zkontrolujte **Název**, **Druh** (běžný účet, spořicí účet, termínovaný vklad), **Analytika**, **Dokladová řada** a **Aktivní**. Účet kreditní karty (231) se tu nenastavuje, spravuje ho stránka Kreditní karty.
 3. Potřebujete-li účet namapovat na konkrétní analytiku, kterou už v osnově používáte (například termínovaný vklad na 221.100), přepište číslo za tečkou (1 až 6 číslic). Vedle se ukáže výsledný účet.
 4. Chcete-li změnit dokladovou řadu zápisů (například `BCR`), přepište ji. Smí obsahovat písmena A-Z a číslice, nejvýše 10 znaků, a jedna řada patří vždy jen jednomu účtu.
-5. Klikněte na **Uložit**.
+5. Máte-li zapnuté [dimenze](114_Dimenze.md), můžete účtu nastavit **Výchozí dimenze**: ve sloupci klikněte na **Upravit** a pro každý typ vyberte nejvýše jednu hodnotu. Dostane je řádek banky pohybů na účtu, které hodnotu typu nemají samy ani z hrazených dokladů, a u pohybů bez dokladu (úroky, srážková daň, poplatky) i jejich protiúčet (viz [§ 114.11.5](114_Dimenze.md#114115-vychozi-dimenze)).
+6. Klikněte na **Uložit**.
 
 **Jak poznáte, že je hotovo:** Zobrazí se hláška „Bankovní účty byly uloženy.“ a u každého účtu je vidět jeho analytika (například `221.200`). Po změně řady aplikace ukáže počet přečíslovaných bankovních zápisů v otevřených obdobích.
 
@@ -83,7 +86,7 @@ Přímé napojení stahuje pohyby z banky samo. Podrobnosti pro každou banku (c
 
 1. Otevřete `Peníze → Bankovní účty`, záložku **Měny a účty**. Pod seznamem účtů je sekce **Přímé napojení na banku**.
 2. U účtu klikněte na **Napojení banky** a vyberte banku.
-3. Vyplňte údaje podle banky (například **API token** u Fio a MONETA, **Číslo smlouvy ČSOB CEB** a certifikát u ČSOB, **Client ID aplikace** a certifikát u Raiffeisenbank). Účet musí mít zapnuté **Aktivní účet**.
+3. Vyplňte údaje podle banky (například **API token** u Fio a MONETA, **Číslo smlouvy ČSOB CEB** a certifikát u ČSOB, certifikát u Raiffeisenbank). Účet musí mít zapnuté **Aktivní účet**.
 4. Klikněte na **Ověřit a uložit**. U bank s OAuth (Česká spořitelna, KB+) pokračujte do banky tlačítkem a udělte souhlas, pak se aplikace sama vrátí na záložku **Měny a účty**.
 5. Klikněte na **Načíst pohyby**. Prázdné pole **Od data** navazuje na předchozí načítání. Pro ruční načtení vyplňte obě data, nejvýše 31 dní včetně krajních dnů.
 
@@ -113,9 +116,9 @@ Přímé předání příkazu bance je určené pro tuzemské příkazy v CZK. P
 Aby se avíza načítala, potřebujete IMAP účet, mapování na bankovní účet a parser.
 
 1. Otevřete záložku **Bankovní avíza a PDF z e-mailu** a rozbalte nastavení.
-2. V části **Vaše nastavení pro načítání bankovních avíz a PDF z e-mailů** klikněte na **Nový IMAP účet**. Vyplňte **Název**, **Host**, **Port**, **Šifrování**, **Uživatel**, **Heslo** a **Složka** (nebo klikněte na **Procházet** a vyberte ze serveru).
+2. V části **Vaše nastavení pro načítání bankovních avíz a PDF z e-mailů** klikněte na **Nový IMAP účet** a vyplňte **Název**. Pro Exchange Online zvolte **Microsoft 365 (OAuth 2.0)**. Připojuje se přes aplikaci, kterou si zaregistrujete ve svém Microsoft Entra; správce organizace jí v Exchange Online povolí přístup ke schránce. Formulář to připomene a odkáže na [návod pro Microsoft Entra, Exchange a MyÚčto](96_Nastaveni.md#9671-pripojeni-schranky-microsoft-365-pres-imap). U schránky s přihlášením heslem vyplňte **Host**, **Port**, **Šifrování**, **Uživatel** a **Heslo**. Klikněte na **Procházet** a vyberte **Složku**.
 3. Zapněte **Povolit zpracování bankovních avíz z tohoto účtu** a **Načítat bankovní avíza**. Zkontrolujte **Vyžadovat ověření autenticity (DKIM/DMARC)** a vyplňte **Důvěryhodný authserv-id** (viz [§ 30.11.9](#30119-overeni-autenticity-e-mailu-dkimdmarc)).
-4. Klikněte na **Test**, pak na **Uložit IMAP účet**.
+4. Klikněte na **Uložit IMAP účet**, potom u účtu v seznamu na **Test**.
 5. V části **Mapování bankovních avíz** u každého bankovního účtu vyberte **IMAP účet**, **Parser** (nebo nechte **Automatický výběr**) a **Toleranci**. Klikněte na **Uložit mapování**.
 6. Klikněte na **Spustit scan**.
 
@@ -209,6 +212,7 @@ V tabulce u každého účtu nastavíte:
 | **Druh** | Běžný účet / spořicí účet / termínovaný vklad |
 | **Analytika** | Číslo za tečkou - vedle se hned ukáže výsledný účet (např. `221.200`) |
 | **Dokladová řada** | Řada, pod kterou se bankovní zápisy účtu číslují v deníku (např. `BCR`) |
+| **Výchozí dimenze** | Jen se zapnutými dimenzemi. Hodnoty, které zaúčtování doplní řádku banky a u pohybu bez dokladu i protiúčtu, když je řádek nemá z pohybu, hrazeného dokladu ani pravidla dimenzí |
 | **Aktivní** | Neaktivní účet se do kontací nenabízí, ale své číslo si drží |
 
 Číslo můžete **přepsat**, typicky když už některý účet v rozvrhu vedete pod konkrétní analytikou a chcete na ni bankovní účet **namapovat** (například termínovaný vklad na 221.100). Analytiku, kterou už používá jiný účet, systém odmítne, a jednou přidělenou analytiku **nelze zrušit**, jde ji jen změnit na jiné číslo. Analytika, na které už leží účetní zápisy, se sama nikdy nepřidělí, aby nový účet nezdědil cizí zůstatek.
@@ -248,7 +252,7 @@ Měsíční GPC při jednoznačné shodě použije již načtený pohyb z API. Z
 
 Shoda vyžaduje stejnou firmu, vlastní účet, banku, měnu, den a částku se znaménkem. Kontrolují se dostupné symboly a protiúčet. Automatické spojení rozpozná společnou bankovní referenci, shodný protiúčet s neprázdným variabilním symbolem nebo shodný dostatečně podrobný popis platby. U popisu se ignorují mezery a interpunkce; rozpozná se také zpráva doplněná názvem před oddělovačem. Každá platba musí mít jediný protějšek. Tyto shody automaticky zpracuje i cron a uloží jejich vazbu pro další načítání bez zásahu uživatele. Samotná shoda částky a dne nestačí, protože může jít o další skutečnou platbu.
 
-Při nedostatku dalších údajů načítání nabídne jednoznačné dvojice ke kontrole (**Potvrzení shod bankovních pohybů**, tlačítko **Potvrdit shody (počet) a načíst znovu**). Porovnejte datum, částku, popisy a dostupné platební údaje s původním výpisem. Potvrďte je pouze tehdy, když jde o stejné platby. Potvrzení připojí nový výpis k existujícím pohybům a další překrývající se načítání už tyto vazby pozná. Při zrušení se nový výpis neuloží. Automatické načítání samo slabé shody nepotvrzuje; vyřešte je ručním načtením se stejným rozsahem nebo s prázdným datem **Od data**. Pokud nelze odlišit několik stejných plateb, import se zastaví bez možnosti hromadného potvrzení a pohyby je potřeba jednotlivě prověřit. Již zaúčtované pohyby se tím nemění. Historické duplicity vytvořené staršími importy se automaticky nemažou.
+Nahrané GPC pozná pohyb sám i bez reference a variabilního symbolu, pokud je v GPC i v načtených pohybech jediný pohyb téhož dne a částky se stejným protiúčtem. Při nedostatku dalších údajů načítání nabídne jednoznačné dvojice ke kontrole (**Potvrzení shod bankovních pohybů**, tlačítko **Potvrdit shody (počet) a načíst znovu**). Porovnejte datum, částku, popisy a dostupné platební údaje s původním výpisem. Potvrďte je pouze tehdy, když jde o stejné platby. Potvrzení připojí nový výpis k existujícím pohybům a další překrývající se načítání už tyto vazby pozná. Při zrušení se nový výpis neuloží. Automatické načítání samo slabé shody nepotvrzuje; vyřešte je ručním načtením se stejným rozsahem nebo s prázdným datem **Od data**. Pokud nelze odlišit několik stejných plateb, import se zastaví bez možnosti hromadného potvrzení a pohyby je potřeba jednotlivě prověřit. Již zaúčtované pohyby se tím nemění. Historické duplicity vytvořené staršími importy se automaticky nemažou.
 
 Selhání načítání aktivního účtu se zobrazí také v přehledu **Akce pro tebe** uživateli s oprávněním spravovat bankovní účty. Upozornění rozliší nejednoznačné shody od ostatních chyb a otevře nastavení konkrétního účtu. Po úspěšném načtení samo zmizí.
 
@@ -264,13 +268,34 @@ Načítání pohybů podporuje Fio ČR (kód **2010**) i Fio SR (kód **8330**) 
 
 #### 30.11.5.1 ČSOB (0300)
 
-ČSOB používá službu CEB Business Connector. V CEB aktivujte službu, získejte komunikační certifikát a povolte mu požadovaná oprávnění ke smlouvě. V MyÚčtu vyplňte **Číslo smlouvy ČSOB CEB**, vyberte certifikát `.p12` nebo `.pfx` a zadejte jeho heslo, pokud je chráněný. Účet musí mít zapnuté **Aktivní účet**. Ověření kontroluje certifikát a přístup ke smlouvě, nikoli existenci pohybů. Připojit lze i nový účet bez výpisů. Samotný přístup ke smlouvě nepotvrzuje bankovní oprávnění ke konkrétnímu účtu; číslo účtu a měna se kontrolují při importu každého výpisu nebo avíza. Prázdný seznam nevytváří žádný umělý výpis.
+1. **Stáhněte nástroj ČSOB Business Connector pro tvorbu certifikátu do účetního programu.** Najdete ho v části **Dokumenty a software ke stažení** na [stránce ČSOB Business Connector](https://www.csob.cz/firmy/prehled-on-line-kanalu-a-aplikaci/business-connector). V nástroji vytvořte žádost, nahrajte ji do ČSOB CEB a vydaný certifikát spárujte a vyexportujte s privátním klíčem. Podrobný postup uvádí [návod ČSOB k Business Connectoru](https://www.csob.cz/firmy/jaknato/business-connector).
+2. **Povolte služby v ČSOB CEB.** V **Nastavení → Business Connector** ověřte, že je komunikační certifikát zaregistrovaný, a v části **Účty** povolte stahování výpisů a avíz pro konkrétní účet na dané smlouvě. V **Účty → Výpisy a avíza → Nastavení** zapněte vytváření denních výpisů **GPC** a průběžných avíz **BBF**. Pokud chcete z MyÚčta posílat platební příkazy, povolte v nastavení Business Connectoru také odesílání platebních dávek pro daný účet.
+3. **Připojte účet v MyÚčtu.** Vyplňte **Číslo smlouvy ČSOB CEB**, vyberte certifikát `.p12` nebo `.pfx` a zadejte jeho heslo, pokud je jím chráněný. Účet musí mít zapnuté **Aktivní účet**.
 
-Datum při načítání určuje vytvoření souboru v bance. V CEB povolte vytváření a stahování výpisů ve formátu GPC a průběžných avíz ve formátu BBF. Oba formáty načítá tlačítko **Načíst výpisy a avíza** i pravidelná synchronizace. Avíza doplňují pohyby a průběžný zůstatek, denní výpis je následně potvrdí. Předané platební příkazy je nutné zkontrolovat a autorizovat v bankovnictví.
+Ověření kontroluje certifikát a přístup ke smlouvě. Připojit lze i nový účet bez výpisů. Oprávnění ke konkrétnímu účtu nastavujete v CEB. MyÚčto ověřuje číslo účtu a měnu při importu každého výpisu nebo avíza. Prázdný seznam nevytváří žádný umělý výpis.
+
+Datum při načítání určuje vytvoření souboru v bance. Oba formáty načítá tlačítko **Načíst výpisy a avíza** i pravidelná synchronizace. Avíza doplňují pohyby a průběžný zůstatek, denní výpis je následně potvrdí. Předané platební příkazy je nutné zkontrolovat a autorizovat v bankovnictví.
+
+Business Connector zpřístupní jen soubory vytvořené po aktivaci služby, starší pohyby nahrajte jednorázově ručně jako výpisy GPC z CEB. Denní výpis vzniká obvykle následující ráno a jen za den, kdy byl na účtu pohyb.
+
+Napojení u účtu hlásí dvě upozornění, která synchronizaci nezastaví a napravují se nastavením v CEB:
+
+- **Soubory v nepodporovaném formátu.** Banka pro smlouvu vytváří výpisy nebo avíza v jiném formátu než GPC a BBF (například MT940 nebo PDF) a pro účet nepřišlo nic čitelného. Upozornění uvádí nalezené formáty. Soubor jiného formátu může patřit i jinému účtu smlouvy, proto jde jen o upozornění. Pokud se pohyby účtu nenačítají, nastavte v CEB výpisy ve formátu GPC a avíza ve formátu BBF.
+- **Žádný soubor od připojení.** Od připojení uplynulo aspoň pět pracovních dní a banka pro účet nevytvořila žádný výpis ani avízo. Pokud na účtu byly pohyby, zkontrolujte v CEB formáty i oprávnění certifikátu k účtu. Jakmile banka první soubor dodá, upozornění zmizí.
+
+Štítek napojení v přehledu bankovních účtů je při upozornění žlutý.
+
+Při neočekávaném formátu odpovědi ČSOB zkuste znovu načíst výpisy a avíza. Pokud se chyba opakuje, předejte správci čas pokusu.
 
 #### 30.11.5.2 Česká spořitelna (0800)
 
-Česká spořitelna používá Premium Accounts API v3 pro pohyby a Premium Payments API v1 pro odesílání platebních příkazů. Na [Erste Developer Portal](https://developers.erstegroup.com) vytvořte aplikaci, přidejte Premium Accounts API, pro odesílání příkazů také Premium Payments API, a OAuth2 Authorization Code. V jejím nastavení zaregistrujte přesnou návratovou adresu z formuláře MyÚčta (**Návratová adresa pro registraci aplikace**). Produkční přístup musí být schválený a služba aktivovaná u banky. Zadejte produkční **WEB-API-key**, **OAuth Client ID** a **OAuth Client Secret** a pokračujte do banky k udělení souhlasu (**Udělit nebo obnovit souhlas v bance**). MyÚčto vybere pouze účet se shodným číslem a měnou, další účty připojte samostatně. Přístupové údaje jsou šifrované, přístup se automaticky obnovuje refresh tokenem. Po vypršení nebo odvolání souhlasu připojení zopakujte. Správce má vypnout logování citlivých parametrů návratu z banky; samotné upozornění připojení neblokuje.
+Česká spořitelna používá Premium Accounts API v3 pro pohyby a Premium Payments API v1 pro odesílání platebních příkazů. Na [Erste Developer Portal](https://developers.erstegroup.com) vytvořte aplikaci, přidejte Premium Accounts API, pro odesílání příkazů také Premium Payments API, a OAuth2 Authorization Code. V jejím nastavení zaregistrujte přesnou návratovou adresu z formuláře MyÚčta (**Návratová adresa pro registraci aplikace**). Produkční přístup musí být schválený a služba aktivovaná u banky. Zadejte produkční **WEB-API-key**, **OAuth Client ID** a **OAuth Client Secret** a pokračujte do banky k udělení souhlasu (**Udělit nebo obnovit souhlas v bance**). MyÚčto připojí účet se shodným číslem a měnou. Banka si při každém připojení vyžádá nové přihlášení. Máte-li v George Business víc pracovních prostorů (firem), vyberte prostor firmy, jejíž účet právě připojujete. Souhlas udělený za jinou firmu MyÚčto odmítne a u účtu vysvětlí proč. Přístupové údaje jsou šifrované, přístup se automaticky obnovuje refresh tokenem. Po vypršení nebo odvolání souhlasu připojení zopakujte. Správce má vypnout logování citlivých parametrů návratu z banky; samotné upozornění připojení neblokuje.
+
+**Klíče provozovatele.** Má-li správce instalace u ČS registrovanou vlastní aplikaci, může její klíče nastavit pro celou instalaci v `bank_connectors.csas.platform` (`api_key`, `client_id`, `client_secret` a `redirect_uri`). Formulář pak klíče ani návratovou adresu nezobrazuje, firma jen zvolí, zda povolit odesílání příkazů, a udělí souhlas v George Business. Klíče se nikde v aplikaci nezobrazují. Banka vrací přihlášení na společnou adresu provozovatele, například `https://myucto.cz/oauth/csas/callback`. Ta podle adresy instance uvedené v parametru `state` předá návrat zpět do MyÚčta, a to jen instancím ze svého seznamu povolených adres. Neúplná konfigurace klíčů je chyba, aplikace se nevrací k zadávání vlastních klíčů. Účty připojené dříve vlastními klíči firmy fungují dál beze změny.
+
+**Hosting MyÚčto.cz a spravované instalace.** Na instalaci, kterou provozujeme (`*.myucto.online` a velké instalace, které spravujeme), je Česká spořitelna připravená bez jakéhokoli nastavení. Firma klíče nezadává, jen udělí souhlas v George Business. Výměnu a obnovu přístupu zajišťuje server MyÚčto.cz, pohyby i příkazy si instalace s bankou vyměňuje přímo. Vlastní instalace (Docker, vlastní server) tuto službu nemá a používá klíče firmy nebo klíče provozovatele.
+
+**Účty více firem jedním souhlasem.** Spravujete-li v George Business účty několika firem a banka v souhlasu jedné firmy vrací i účty ostatních firem z této instalace, MyÚčto je napojí přes tento souhlas samo. Firma, jejíž souhlas účet napojil jako první, se pro něj stává nosnou. Ostatní firmy tak nic nepřipojují a pohyby se jim načítají automaticky do jejich vlastních bankovních výpisů. Banka se volá jedním tokenem: přístup se obnovuje jednou a seznam účtů se načítá jednou za běh. Převzaté napojení má stejný rozsah jako souhlas nosné firmy. Zahrnuje-li souhlas odesílání plateb a banka účet pro platby označí, odesílá firma z účtu platební příkazy stejně jako s vlastním souhlasem. Podepisuje je v George ten, kdo souhlas udělil. Připojí-li firma účet vlastním souhlasem, ten převzaté napojení jejích účtů nahradí. Účet, který má firma připojený vlastním souhlasem nebo který uživatel odpojil, se nepřebírá. Odpojí-li nosná firma svůj účet, převzaté účty se přestanou načítat, dokud je nepokryje jiný připojený souhlas nebo dokud je firma nepřipojí sama. Propojení probíhá při připojení účtu a v pravidelném běhu bankovních spojení. Hned ho lze spustit příkazem `php api/bin/bank-link-sibling-accounts.php --apply` (bez `--apply` jen vypíše, co by propojil). Správce instalace může sdílení vypnout volbou `bank_connectors.csas.shared_consent` na `false`, nebo ho omezit na souhlas jedné firmy: `'shared_consent' => ['supplier_id' => ID firmy]`.
 
 Pro testování nastavte v `cfg.php` volbu `bank_connectors.csas.sandbox` na `true`:
 
@@ -282,15 +307,19 @@ Pro testování nastavte v `cfg.php` volbu `bank_connectors.csas.sandbox` na `tr
 
 Výchozí hodnota je `false` (produkce). Přepínač společně mění adresy Accounts API, Payments API, OAuth přihlášení a obnovování tokenů. Sandbox je v nastavení účtu výrazně označený (**Sandbox České spořitelny: testovací data**) a vyžaduje sandboxový WEB-API-key, Client ID a Client Secret. V registraci aplikace připojte Accounts API v3 (a pro příkazy Payments API v1) a nastavte scope `siblings.accounts` (a `siblings.payments`). Sandbox vrací i u plateb statická data a jeho stránka podpisu se do aplikace nevrací. Použijte uvedenou callback adresu a samostatnou testovací firmu s číslem účtu ze sandboxu. Sandbox vrací statická data, ne pohyby vašeho skutečného účtu. Po změně prostředí připojte účet znovu: uložený token z jiného prostředí se nikdy neodešle do banky. Starší uložené přístupy bez označení prostředí se považují za produkční.
 
+**Další účty firmy ze stejného souhlasu.** Souhlas v George pokrývá všechny účty, které v něm povolíte, nejen ten, ze kterého připojení zahájíte. Po připojení proto MyÚčto propojí i další aktivní účty firmy s kódem banky 0800, které banka v souhlasu vrací se shodným číslem účtu a měnou (typicky EUR účet vedle CZK). Účet, který má vlastní připojení jiným souhlasem, zůstává beze změny. Při opětovném udělení souhlasu se převezmou i účty, které patřily k předchozímu souhlasu. Každý účet má v MyÚčtu vlastní napojení a lze ho samostatně pozastavit nebo odpojit. Obnovu přístupu sdílí všechny účty souhlasu a seznam účtů se při automatickém načítání stahuje jednou za souhlas, aby se zbytečně nezvyšoval počet volání API banky. Chybí-li účet v souhlasu, přidejte ho v George a souhlas udělte znovu. Účty připojené dříve propojí správce serveru příkazem `php api/bin/bank-link-sibling-accounts.php` (bez `--apply` jen vypíše, co by propojil).
+
+Pokud byl účet dříve doplňován ručně nahranými výpisy (GPC), první automatické načtení se může zastavit s výzvou k potvrzení shod: banka tytéž pohyby v API popisuje jinak a aplikace je bez potvrzení nespojí. Klikněte u účtu na **Načíst pohyby** a shody potvrďte. Po zapnutí napojení už výpisy tohoto účtu ručně nenahrávejte.
+
 Konektor načítá zaúčtované pohyby (`BOOK`) jako `bank_api` do společné evidence výpisů a automatického načítání. Informační položky (`INFO`) se neúčtují. Prázdný účet lze připojit. Identita účtu se ověřuje podle IBANu, nikoli podle proměnlivého systémového ID. Načítání má bezpečnostní limit 10 000 pohybů; při jeho překročení zvolte kratší interval. Zůstatek se z pohybů neodhaduje. Notifikace a originální soubory výpisů tento konektor nepodporuje.
 
 **Odesílání platebních příkazů.** Souhlas v bance se žádá i pro zakládání plateb (`siblings.payments`), jen když zapnete volbu **Povolit odesílání platebních příkazů**. Volba je ve výchozím stavu vypnutá a připojení pak slouží jen ke čtení. Napojení ukazuje, zda je odesílání pro účet povolené. Připojení, které vzniklo jen pro čtení, pohyby načítá dál. Chcete-li z něj odesílat příkazy, zvolte **Udělit nebo obnovit souhlas v bance** se zapnutou volbou odesílání; nový souhlas jen nahradí uložený přístup a čtení výpisů nepřeruší. Banka musí účet označit jako vhodný pro platby přes Premium API a váš uživatel potřebuje dispoziční právo k zadávání plateb (George: **Platby**, George Business: **Zadávat platební příkazy**). U dávky v George se spolupodpisem je potřeba právo podepisovat hromadné platby. Banka účtuje za každý účet připojený k Premium API poplatek podle svého ceníku.
 
-Odesílat lze jen tuzemské platby v CZK na český účet, nejvýše 400 položek v jednom příkazu. Banka dávku jen připraví k podpisu. Podepíšete ji tlačítkem **Podepsat v George**, které vás přesměruje do banky a po podpisu zpět do MyÚčta. Bez podpisu se žádná platba neprovede a nepodepsaná dávka po 30 dnech propadne. Pravidla odeslání a stavy jsou v [§ 30.11.6](#30116-odeslani-prikazu-do-banky-pravidla).
+Odesílat lze jen tuzemské platby v CZK na český účet, nejvýše 400 položek v jednom příkazu. Banka příkaz jen připraví k podpisu. Podepíšete ho tlačítkem **Podepsat v George**, které vás přesměruje do banky a po podpisu zpět do MyÚčta. V George (i George Business) se platby založené přes API objeví až po zahájení podpisu tímto tlačítkem. Bez podpisu se žádná platba neprovede a nepodepsaný příkaz po 30 dnech propadne. Pravidla odeslání a stavy jsou v [§ 30.11.6](#30116-odeslani-prikazu-do-banky-pravidla).
 
 #### 30.11.5.3 Raiffeisenbank (5500)
 
-Raiffeisenbank používá Premium API. Nejdříve kontaktujte bankéře, který ověří dostupnost pro daný účet a nastaví službu i oprávnění **import hromadných plateb a stažení výpisů**. Služba může být zpoplatněna. Viz [postup RB](https://www.rb.cz/podnikatele/ucty-a-platebni-styk/prime-bankovnictvi/premium-api) a [návod k certifikátu](https://www.rb.cz/attachments/podnikatele/vytvoreni-certifikatu-premium-api-rbcz.pdf). Pokud generování certifikátu v bankovnictví chybí, ověřte aktivaci a oprávnění s bankéřem. Samotná registrace aplikace nedává přístup k bankovnímu účtu. V portálu [developers.rb.cz](https://developers.rb.cz/premium/documentation/01rbczpremiumapi) zaregistrujte aplikaci a získejte Client ID. V nastavení internetového bankovnictví vytvořte certifikát pro Premium API, povolte přístup k účtu a stáhněte soubor `.p12`. V napojení zadejte **Client ID aplikace**, certifikát a jeho heslo. Ověření kontroluje číslo účtu včetně předčíslí a aktivní měnovou složku. Certifikát i heslo se ukládají šifrovaně; soukromý klíč se při komunikaci předává pouze v paměti.
+Raiffeisenbank používá Premium API. Nejdříve kontaktujte bankéře, který ověří dostupnost pro daný účet a nastaví službu i oprávnění **import hromadných plateb a stažení výpisů**. Služba může být zpoplatněna. Viz [postup RB](https://www.rb.cz/podnikatele/ucty-a-platebni-styk/prime-bankovnictvi/premium-api) a [návod k certifikátu](https://www.rb.cz/attachments/podnikatele/vytvoreni-certifikatu-premium-api-rbcz.pdf). Pokud generování certifikátu v bankovnictví chybí, ověřte aktivaci a oprávnění s bankéřem. V nastavení internetového bankovnictví vytvořte certifikát pro Premium API, povolte přístup k účtu a stáhněte soubor `.p12`. V napojení nahrajte certifikát a zadejte jeho heslo. Aplikaci u RB registrovat nemusíte: MyÚčto volá Premium API jako svou vlastní aplikaci a k vašim účtům se dostane jen s vaším certifikátem. Pole **Vlastní Client ID aplikace** vyplňte, jen pokud chcete volat přes aplikaci, kterou jste si zaregistrovali sami na [developers.rb.cz](https://developers.rb.cz/premium/documentation/01rbczpremiumapi). Její název musí být bez diakritiky, jinak RB odmítá platební dávky. Ověření kontroluje číslo účtu včetně předčíslí a aktivní měnovou složku. Certifikát i heslo se ukládají šifrovaně; soukromý klíč se při komunikaci předává pouze v paměti.
 
 RB poskytuje pohyby nejvýše 90 dní zpětně. Aplikace načte všechny stránky požadovaného období; původní odpověď lze stáhnout jako JSON (**Stáhnout původní API data (JSON)**). Tento přehled pohybů neobsahuje konečný zůstatek výpisu. Certifikát je potřeba pravidelně odblokovat v bankovnictví. Při zachování přístupu nechte všechna pole prázdná; při výměně zadejte znovu všechny přístupové údaje.
 
@@ -319,6 +348,12 @@ Správce musí předem nastavit veřejnou HTTPS adresu aplikace (`app.url`), ser
 Aplikace na riziko logování upozorňuje, ale připojení kvůli němu neblokuje. Žádný potvrzovací příznak pro logování není vyžadován. Upozornění samo nastavení logů nemění; doporučujeme citlivé parametry nelogovat nebo anonymizovat.
 
 U účtu otevřete napojení KB+, vyplňte požadované údaje a zvolte **Pokračovat do KB+**. Na stránkách banky dokončete registraci a udělte souhlas s přístupem ke správnému účtu. Bankovní návrat zpracuje server a vrátí vás do záložky **Měny a účty**; žádné kódy ani návratové URL ručně nekopírujte. Připojení je dokončené až po ověření účtu a měny bankou. Pokud už má firma aplikaci zaregistrovanou, znovu nezadáváte API klíče ani certifikát a pokračujete rovnou udělením přístupu k dalšímu účtu. Při přerušení použijte **Obnovit stav připojení**. Nové ověření zneplatní předchozí nedokončený odkaz; vypršelý postup je nutné zahájit znovu.
+
+**Všechny účty z jednoho souhlasu.** Souhlas v KB+ platí pro všechny účty, které v něm povolíte. Po připojení prvního účtu MyÚčto napojí i ostatní aktivní účty KB se stejným číslem a měnou, které souhlas pokrývá: další účty firmy a účty dalších firem, ve kterých smí uživatel, který souhlas udělil, spravovat bankovní účty. Firma se 40 účty tak potřebuje jednu registraci a jeden souhlas. Účet připojený vlastním souhlasem i účet, který jste odpojili, zůstávají beze změny. Obnovu přístupu sdílí všechny takto napojené účty.
+
+**Hosting MyÚčto.cz a spravované instalace.** Na instalaci, kterou provozujeme (`*.myucto.online` a velké instalace, které spravujeme), je KB+ připravená bez klíčů a certifikátu. MyÚčto se u KB registruje jako svá vlastní aplikace, vy jen zvolíte variantu, případně hromadné platby, v KB+ schválíte registraci a udělíte souhlas. Certifikát a registrační klíč aplikace zůstávají na serveru MyÚčto.cz, pohyby i příkazy si instalace s KB vyměňuje přímo.
+
+Při hlášce **Registrační služba KB+ je dočasně nedostupná** se přihlášení do banky ještě neotevřelo. Zkuste připojení později tlačítkem **Pokračovat do KB+**. Pokud se chyba opakuje, pošlete správci přesný čas pokusu a adresu instalace. Správce spravované instalace může chybu u KB dohledat podle korelačního identifikátoru v logu služby.
 
 #### 30.11.5.5 Banka CREDITAS (2250)
 
@@ -360,11 +395,12 @@ Stav zahájeného importu znamená pouze převzetí dávky ke zpracování, niko
 
 #### 30.11.6.1 Česká spořitelna: zakládání plateb, podpis a stav
 
-Česká spořitelna nepřijímá soubor. Aplikace založí každou platbu příkazu zvlášť a pak je seskupí do jedné dávky k podpisu. API banky nemá ochranu proti dvojímu odeslání, proto aplikace každou platbu zapíše do evidence dřív, než ji bance pošle, a k tomu uloží identifikátor, který banka vrátí.
+Česká spořitelna nepřijímá soubor. Aplikace založí každou platbu příkazu zvlášť a pak je seskupí do jedné dávky k podpisu. Příkaz s jedinou platbou se do dávky neseskupuje a podepisuje se přímo tato platba. API banky nemá ochranu proti dvojímu odeslání, proto aplikace každou platbu zapíše do evidence dřív, než ji bance pošle, a k tomu uloží identifikátor, který banka vrátí. Částky se bance posílají přesně na haléře (číslo s nejvýše dvěma desetinnými místy).
 
 | Stav u příkazu | Co znamená | Co udělat |
 |---|---|---|
-| Čeká na podpis | Banka připravila dávku k podpisu | Klikněte na **Podepsat v George** a dávku podepište. |
+| Čeká na podpis | Banka příkaz přijala a připravila k podpisu | Klikněte na **Podepsat v George** a příkaz podepište. |
+| Odmítnuto | Banka odmítla platbu nebo dávku; žádná platba se neprovede | Podle důvodu banky u příkazu a u jednotlivých plateb opravte příkaz a připravte nový. |
 | Podepsáno | Dávka je podepsaná, banka platby zpracovává | Nic, stav se ověřuje automaticky. |
 | Provedeno | Banka provedla všechny platby | Úhrady faktur potvrdí výpis. |
 | Část plateb odmítnuta | Některé platby banka odmítla | Ověřte je v bankovnictví a nezaplacené doklady uhraďte novým příkazem. |
@@ -374,9 +410,10 @@ Stav zahájeného importu znamená pouze převzetí dávky ke zpracování, niko
 
 - **Pokračování po přerušení** založí jen platby, které banka podle evidence ještě nemá, a dokončí dávku. Už založené platby se znovu neposílají. Pokračuje se jen přes stejné napojení a jen u nezměněného příkazu. Když pokračování narazí na přechodnou překážku (na účtu právě běží načítání výpisů, bezpečnostní odstup mezi požadavky), aplikace ji ohlásí a odeslání zůstane připravené k dalšímu pokusu.
 - **Shodné platby** (stejný účet příjemce, částka i symboly) aplikace odmítne dřív, než cokoli založí, a vypíše čísla řádků. Banka by takovou dávku odmítla až po založení plateb. Sloučte je do jedné platby, nebo je odlište například specifickým symbolem.
+- **Odmítnutí bankou.** Když banka některou platbu odmítne, aplikace pošle i zbývající platby, aby u každé ukázala odpověď banky, ale dávku k podpisu nezaloží. U příkazu se zobrazí důvod banky (text hlášky, kód chyby a pole platby, např. `WRONG_DECIMAL_PLACES`, pole `amount.instructedAmount.value`) a seznam plateb: odmítnuté s důvodem a přijaté s identifikátorem banky. Přijaté platby zůstanou bez podpisu, neprovedou se a po 30 dnech propadnou. Stejně skončí příkaz, jehož dávku banka odmítla. Tentýž příkaz nelze odeslat znovu; po opravě připravte nový.
 - **Nejasný výsledek** nastane, když spojení vypadne v okamžiku, kdy banka platbu nebo dávku zakládala. Takovou položku aplikace znovu neposílá a odeslání zastaví k ruční kontrole. U příkazu se pak zobrazí seznam plateb, které banka založila nebo mohla založit (částka, účet, VS a identifikátor banky). Zkontrolujte je v George a nepotřebné zrušte dřív, než připravíte nový příkaz. Nepodepsané platby se neprovedou a po 30 dnech propadnou.
 - **Archivace a zahození.** API České spořitelny založené platby zrušit neumí. Než archivujete příkaz nebo zahodíte mzdovou dávku, zrušte platby a dávku čekající na podpis v George ručně. Archivovaný příkaz ani zahozenou dávku už aplikace nepodepíše, nedokončí ani se na ně nedotazuje.
-- **Podpis** probíhá vždy v bance. Tlačítko **Podepsat v George** lze použít znovu, když podpis vyprší nebo ho nedokončíte; podepisuje se stále stejná dávka, žádné nové platby nevznikají.
+- **Podpis** probíhá vždy v bance a zahajuje ho aplikace tlačítkem **Podepsat v George**; dokud ho nezahájíte, platby v George nenajdete. Tlačítko lze použít znovu, když podpis vyprší nebo ho nedokončíte; podepisuje se stále stejná dávka nebo platba, žádné nové platby nevznikají.
 - **Stav** banka nehlásí sama. Aplikace se dotáže po návratu z podpisu, na tlačítko **Ověřit stav v bance** a automaticky v cronu bankovních napojení: během podpisu zhruba po minutě, u podepsané dávky před splatností dvakrát denně, kolem splatnosti po 2 hodinách a později jednou denně. Banka stav celé dávky nevrací, ptá se proto na jednotlivé platby, jen dokud nemají konečný stav, a jeden běh cronu má omezený počet dotazů. Banka stav plateb drží 34 dní, potom se dotazy zastaví.
 - Podpis a ověření stavu vyžadují stejná oprávnění jako odeslání (zápis k bankovním účtům a platebním příkazům, u mezd k mzdovým platbám) a přihlášení v aplikaci; přes API token je dokončit nelze.
 
@@ -403,8 +440,10 @@ Každá firma může mít více IMAP účtů, typicky jeden pro každou banku.
 | Pole | Význam |
 |---|---|
 | **Název** | Popisek v UI, např. „RB avíza“ |
-| **Host**, **Port**, **Šifrování** | Připojení k IMAP serveru |
-| **Uživatel**, **Heslo** | Přístup ke schránce; heslo se ukládá šifrovaně |
+| **Přihlášení k IMAP** | **Heslo** nebo **Microsoft 365 (OAuth 2.0)** podle poskytovatele schránky |
+| **Host**, **Port**, **Šifrování** | Připojení k IMAP serveru v režimu **Heslo** |
+| **Uživatel**, **Heslo** | Přístup ke schránce v režimu **Heslo**. Heslo se ukládá šifrovaně a při úpravě účtu ho zachováte prázdným polem. Při změně serveru, portu, šifrování nebo uživatele je nutné heslo zadat znovu, a to i pro **Procházet**. |
+| **Tenant ID**, **Client ID**, **Client Secret**, **Adresa schránky** | Přístup přes Microsoft 365, viz [nastavení v Microsoft Entra a Exchange](96_Nastaveni.md#9671-pripojeni-schranky-microsoft-365-pres-imap) |
 | **Složka** | IMAP složka, např. `INBOX` nebo `INBOX.Banka` |
 | **Procházet** | Ověří připojení a nabídne složky ze serveru |
 | **Max. zpráv na běh** | Kolik nejnovějších e-mailů cron načte při jednom běhu |
@@ -422,7 +461,7 @@ Každá firma může mít více IMAP účtů, typicky jeden pro každou banku.
 
 Pokud do schránky chodí avíza **přeposlaná** (například z firemní schránky na sběrnou adresu), zapněte **Přijímat přeposlaná (FW) avíza**. U přímého avíza se banka pozná podle odesílatele, ale přeposláním se odesílatelem stáváte vy, proto se pak banka hledá i z těla e-mailu. Volitelně omezte **E-mail přeposílatele**, ať se zpracují jen avíza od vaší adresy.
 
-Polling zprávy standardně **neoznačuje jako přečtené**. Systém si úspěšně zpracované e-maily pamatuje v databázi podle `Message-ID` / UID / fallback hashe, takže funguje i s účtem, kde aplikace nemůže zprávy přesouvat nebo označovat. Pokud má účet zápis povolený, můžete zvolit doplňkovou akci po úspěchu: neměnit zprávu, přidat flag, přesunout do jiné složky nebo označit jako přečtené.
+Polling zprávy standardně **neoznačuje jako přečtené**. Systém si úspěšně zpracované e-maily pamatuje v databázi podle `Message-ID` / UID / fallback hashe, takže funguje i s účtem, kde aplikace nemůže zprávy přesouvat nebo označovat. Zprávu větší než 32 MB nestahuje: zapamatuje si ji podle UID v rámci UIDVALIDITY složky a podle `Message-ID` a přeskakuje ji bez chyby načtení. Ruční **Spustit scan** u nových takových zpráv ukáže upozornění s počtem. Pod tabulkou IMAP účtů je uvidíte v seznamu **Příliš velké zprávy**, kde je po ručním zpracování skryjete ([§ 23.11.26](23_Prijate_faktury.md#231126-doklady-z-e-mailu)). Pokud má účet zápis povolený, můžete zvolit doplňkovou akci po úspěchu: neměnit zprávu, přidat flag, přesunout do jiné složky nebo označit jako přečtené.
 
 Chcete-li označit i dosud **nespárovaná avíza**, zapněte **Po načtení avíza označit jako přečtené**. U avíz tato volba nezávisí na akci **Po úspěchu**, která se provádí při spárování během načtení. Označení se provede před případným přesunem zprávy. Zprávy odmítnuté kontrolou autenticity, nerozpoznaná avíza a avíza bez mapování účtu tato volba neoznačí; nevztahuje se ani na samotný import PDF příloh. Chyba označení zůstane uvedená u zpracované zprávy a uložená platba se tím nezruší. Volba platí pro nově zpracovávaná avíza; dříve evidované zprávy se znovu neoznačují a neúspěšné označení se automaticky neopakuje.
 
@@ -437,6 +476,8 @@ Hlavičku `Authentication-Results` si umí do těla zprávy vložit kdokoli. Dů
 ### 30.11.10 Načítání PDF faktur z příloh
 
 Do schránky, kam chodí bankovní avíza, obvykle posílají faktury i dodavatelé. Přepínač **Načítat PDF faktury z příloh** proto u daného IMAP účtu zapne druhou, nezávislou větev zpracování: u každé nové zprávy se projdou PDF přílohy a ty, které projdou rozpoznáním, se založí jako podání ve frontě [Nákup → Příchozí doklady](23_Prijate_faktury.md).
+
+Jak načítání funguje a kolik dokladů z e-mailu přišlo, ukazuje stránka `Nákup → Doklady z e-mailu` ([§ 23.11.26](23_Prijate_faktury.md#231126-doklady-z-e-mailu)).
 
 Příloha projde, jen když splní **obě** podmínky:
 
@@ -473,7 +514,7 @@ Přepínač **Načítat PDF výpisy z příloh** u IMAP účtu zapne třetí vě
 
 Aby se výpis naimportoval, musí splnit obě podmínky:
 
-1. **Je to výpis banky, kterou umíme přečíst** - Komerční banka, ČSOB, Česká spořitelna, MONETA Money Bank, Raiffeisenbank, Banka CREDITAS. Rozhoduje textová vrstva PDF, ne název souboru.
+1. **Je to výpis banky, kterou umíme přečíst** - Komerční banka, ČSOB, Česká spořitelna, MONETA Money Bank, Raiffeisenbank, Banka CREDITAS, Revolut Business. Rozhoduje textová vrstva PDF, ne název souboru.
 2. **Je k účtu vaší firmy** - číslo účtu z hlavičky výpisu musí sedět na právě jeden bankovní účet firmy (záložka *Měny a účty*). U víceměnového účtu se sdíleným číslem rozhoduje ještě měna výpisu.
 
 Cizí výpis se tím nikdy nestane vaším dokladem: kdyby vám někdo poslal do schránky výpis jiné firmy, skončí jako *Výpis k cizímu účtu* a nic nezaloží.
@@ -544,16 +585,23 @@ Whitelist může obsahovat víc položek oddělených mezerou, čárkou nebo st�
 
 Doménový tvar použijte u bank, které rozesílají avíza z několika adres. Odesílatel je ale jen první filtr, skutečnou ochranu dělá **Vyžadovat ověření autenticity** u IMAP účtu a povinné mapování cílového účtu avíza na váš bankovní účet.
 
-Povinná vytěžená pole: `variable_symbol`, `amount`, `currency`, `posted_at`, `recipient_account`. Volitelná pole:
+Povinná vytěžená pole: `amount`, `currency`, `posted_at`, `recipient_account`. Volitelná pole:
 
+- `direction` (směr platby, viz níže)
+- `variable_symbol` (avízo bez něj se zaeviduje, jen se nespáruje podle VS)
 - `counterparty_account`
 - `counterparty_name`
 - `constant_symbol`
 - `message`
 - `bank_ref`
 - `balance` (disponibilní zůstatek účtu z avíza - zobrazí se v detailu měsíčního avízo-výpisu a promítne se do přehledu **Stavy na účtech**)
+- `original_amount` a `original_currency` (částka a měna nákupu u platby kartou v cizí měně; `amount` a `currency` pak nesou částku v měně účtu)
 
-Regex parser používá první zachycenou skupinu nebo pojmenovanou skupinu se stejným názvem jako pole. Pro částku umí formáty typu `+1.234,56`, datum například `01. 06. 2026 10:15`.
+Pohyb se na účtu eviduje vždy v měně účtu. Avízo o platbě kartou v cizí měně, které uvádí jen částku nákupu (například 18,00 EUR na korunovém účtu), pohyb nezaloží: banka v tu chvíli částku jen blokuje a korunovou částku určí až při zúčtování svým kurzem. Zpráva skončí ve stavu **match_failed** s vysvětlením a pohyb doplní bankovní výpis (GPC/ABO, CAMT nebo API). Uvádí-li avízo i částku v měně účtu, zachyťte ji do `amount` a `currency` a cizí částku do `original_amount` a `original_currency`; pohyb pak nese obě. Měnu účtu přebírá pohyb jen u avíz, která měnu vůbec neuvádějí.
+
+Regex parser používá první zachycenou skupinu nebo pojmenovanou skupinu se stejným názvem jako pole. Pro částku umí formáty typu `+1.234,56` i mezery mezi tisíci, datum například `01. 06. 2026 10:15`.
+
+Částka se bere se znaménkem z avíza. Avízo bez znaménka určí směr polem `direction`: výdej znamená zachycený text obsahující například `odchozí`, `odešla`, `výdaj`, `debet`, `odepsáno` nebo `platba kartou`, jakýkoli jiný text příjem. U avíza, které je vždy výdejem, stačí vzor zachytit slovo z jeho věty, například `(?<value>platbu\s+kartou)`. Když vzor v avízu nic nenajde, zůstane znaménko z částky.
 
 ### 30.11.13 Příklad regex provideru pro Raiffeisenbank
 
@@ -630,6 +678,12 @@ Sekce **Zpracované e-maily** je debug přehled:
 - použitý provider,
 - vytěžené platební údaje,
 - navázanou transakci nebo fakturu.
+
+Tlačítko **Náhled** v řádku otevře odesílatele, předmět, datum a začátek těla
+zprávy jako prostý text. Formátování odstavců zůstane čitelné. Náhled nenačítá
+obrázky, přílohy ani vzdálený obsah a odkazy se zobrazují jako text. U starších
+záznamů bez uloženého těla a u schránek rozdělujících zprávy mezi firmy se
+otevřou pouze hlavičky.
 
 Hlavní stav se průběžně odvozuje z aktuálního párování transakce. Pokud byla platba úspěšně spárovaná, případná chyba následného přesunu nebo označení e-mailu v IMAP už nezobrazuje párování jako neúspěšné; původní post-processing chyba zůstane viditelná jako upozornění.
 

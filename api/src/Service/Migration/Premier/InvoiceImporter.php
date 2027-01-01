@@ -7,10 +7,13 @@ namespace MyInvoice\Service\Migration\Premier;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\PremierImportRepository;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Migration\OssMigrationPolicy;
 use MyInvoice\Service\Migration\Pohoda\PartnerImporter as PohodaPartners;
+use MyInvoice\Service\Migration\Shared\BankSymbols;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyDecision;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyTakeover;
+use MyInvoice\Service\Migration\Shared\MigratedClientCountry;
 use MyInvoice\Service\Migration\Shared\MigratedDocumentItem;
 use MyInvoice\Service\Migration\Shared\MigratedDocumentWriter;
 use MyInvoice\Service\Migration\Shared\MigratedIssuedDocument;
@@ -60,6 +63,8 @@ final class InvoiceImporter
 
     private readonly ForeignCurrencyTakeover $foreignCurrency;
 
+    private readonly MigratedClientCountry $clientCountry;
+
     /** @var array<string,\PDOStatement> */
     private array $stmts = [];
 
@@ -74,6 +79,7 @@ final class InvoiceImporter
     ) {
         $this->rates = new MigrationVatRateLookup($db);
         $this->foreignCurrency = new ForeignCurrencyTakeover($db);
+        $this->clientCountry = new MigratedClientCountry($db);
     }
 
     public function importIssued(PremierContext $ctx, PremierDocuments $documents): void
@@ -209,7 +215,8 @@ final class InvoiceImporter
                     $reasons[] = "kód DPH „{$code}“ (plnění bez daně) u položky s daní";
                     continue;
                 }
-                $items[$i]['target_code'] = $class['code'];
+                // Ř. 26 u tuzemského odběratele je § 71i, ne služba mimo tuzemsko.
+                $items[$i]['target_code'] = $this->clientCountry->saleCode($class['code'], $ctx->supplierId, $clientId);
                 continue;
             }
             $reduced = $this->isReduced($ctx->vat, $code, (float) $item['rate']);
@@ -238,9 +245,20 @@ final class InvoiceImporter
         $status = $review ? 'draft' : ($doc['settled'] ? 'paid' : 'sent');
         $booked = !$review && $type !== 'proforma' && $doc['booked'];
         $codes = array_values(array_unique(array_filter(array_column($items, 'target_code'))));
-        $vs = preg_replace('/\D/', '', $doc['variable_symbol']) ?? '';
+        // Číslice VS nejvýš na 10 míst (nadbytečné vodicí nuly pryč): delší symbol se nezkracuje,
+        // není to VS a do sloupce by se nevešel.
+        $vs = BankSymbols::digitsSymbol($doc['variable_symbol'], VariableSymbolNormalizer::MAX_LENGTH) ?? '';
         $reverse = VatReturnLineClassifier::isDomesticReverseSale($codes);
-        [$fx, $items, $amounts] = $this->takeOverCurrency($ctx, $doc, $items, ForeignCurrencyTakeover::paymentBlock((float) ($doc['advance_deducted'] ?? 0.0), (float) $doc['paid'], (float) $doc['total'] - (float) ($doc['advance_deducted'] ?? 0.0)));
+        $advance = (float) ($doc['advance_deducted'] ?? 0.0);
+        $amounts = ['items' => $items, 'base' => (float) $doc['base'], 'vat' => (float) $doc['vat'],
+            'total' => (float) $doc['total'], 'rounding' => (float) $doc['rounding'], 'advance' => $advance, 'paid' => (float) $doc['paid']];
+        $rate = (float) $doc['factor'] !== 1.0 ? (float) $doc['factor'] : 0.0;
+        $fx = $this->foreignCurrency->decideIssued($ctx->supplierId, (string) $doc['currency'], $rate, 1.0, $amounts,
+            blocked: ForeignCurrencyTakeover::paymentBlock($advance, (float) $doc['paid'], (float) $doc['total'] - $advance));
+        if ($fx->inForeignCurrency()) {
+            $amounts['paid'] = ForeignCurrencyTakeover::paidInForeignCurrency((float) $doc['paid'], $amounts['total']);
+        }
+        $items = $amounts['items'];
         try {
             $id = $this->writer->insertIssued(new MigratedIssuedDocument(
                 supplierId: $ctx->supplierId,
@@ -264,7 +282,7 @@ final class InvoiceImporter
                 rounding: $amounts['rounding'],
                 status: $status,
                 createdBy: $ctx->userOrNull(),
-                paymentVariableSymbol: $vs !== '' && strlen(ltrim($vs, '0')) <= VariableSymbolNormalizer::MAX_LENGTH && $vs !== VariableSymbolNormalizer::forPayment((string) $number['number']) ? $vs : null,
+                paymentVariableSymbol: $vs !== '' && $vs !== VariableSymbolNormalizer::forPayment((string) $number['number']) ? $vs : null,
                 advancePaidAmount: $fx->inForeignCurrency() ? 0.0 : (float) ($doc['advance_deducted'] ?? 0.0),
                 paidTotal: $amounts['paid'],
                 paidAt: $doc['settled'] ? ($doc['paid_at'] ?? $doc['issue']) : null,
@@ -272,6 +290,7 @@ final class InvoiceImporter
                 bookedBy: $booked ? $ctx->userOrNull() : null,
                 vatClassificationCode: count($codes) === 1 ? $codes[0] : null,
                 paymentMethod: self::paymentMethod($doc['payment_form']),
+                czkSnapshot: $amounts['snapshot'] ?? [],
             ));
         } catch (\PDOException $e) {
             if ((string) $e->getCode() !== '23000') {
@@ -287,6 +306,8 @@ final class InvoiceImporter
                 $item['rate_id'], $item['rate'], $item['base'], $item['vat'], round($item['base'] + $item['vat'], 2),
                 $item['target_code'],
                 $item['oss'],
+                importTaxBaseCzk: $item['home_base'] ?? null,
+                importTaxVatCzk: $item['home_vat'] ?? null,
             );
         }
         $this->writer->insertIssuedItems($id, $rows);
@@ -430,7 +451,9 @@ final class InvoiceImporter
         $codes = array_values(array_unique(array_filter(array_column($items, 'target_code'),
             static fn (?string $c): bool => $c !== null && $c !== VatReturnLineClassifier::PURCHASE_OUTSIDE_SCOPE_CODE)));
         [$accountNo, $bankCode] = self::bankAccount($doc['account_no']);
-        $vs = preg_replace('/\D/', '', $doc['variable_symbol']) ?? '';
+        // Číslice VS nejvýš na 10 míst (nadbytečné vodicí nuly pryč): delší symbol se nezkracuje,
+        // není to VS a do sloupce by se nevešel.
+        $vs = BankSymbols::digitsSymbol($doc['variable_symbol'], VariableSymbolNormalizer::MAX_LENGTH) ?? '';
         // Přijatý doklad úhradu v částce nevede (jen stav), částečná úhrada ho proto neblokuje.
         [$fx, $items, $amounts] = $this->takeOverCurrency($ctx, $doc, $items, abs((float) ($doc['advance_deducted'] ?? 0.0)) >= 0.005 ? ForeignCurrencyTakeover::paymentBlock((float) $doc['advance_deducted'], 0.0, 0.0) : ForeignCurrencyTakeover::purchaseBlock($reverse, $deduction));
         try {
@@ -462,7 +485,7 @@ final class InvoiceImporter
                 noteBelowItems: self::note($label, $reasons, $doc, $fx),
                 createdBy: $ctx->userId,
                 advancePaidAmount: $fx->inForeignCurrency() ? 0.0 : (float) ($doc['advance_deducted'] ?? 0.0),
-                paymentVariableSymbol: $vs !== '' && strlen(ltrim($vs, '0')) <= VariableSymbolNormalizer::MAX_LENGTH && ltrim($vs, '0') !== '' ? $vs : null,
+                paymentVariableSymbol: $vs !== '' ? $vs : null,
                 paymentConstantSymbol: preg_match('/^\d{1,4}$/', $doc['constant_symbol']) === 1 ? $doc['constant_symbol'] : null,
                 paymentAccountNumber: $accountNo,
                 paymentBankCode: $bankCode,
@@ -566,7 +589,7 @@ final class InvoiceImporter
             $rateId = $this->rateId((float) $item['rate'], $taxDate);
             if ($rateId === null) {
                 $ctx->protocol->difference($step, 'unknown_vat_rate', sprintf(
-                    'Doklad %s: sazba DPH %s %% není v číselníku sazeb, nepřevzat. Založte ji v Nastavení → Číselníky → DPH sazby a převod zopakujte.',
+                    'Doklad %s: sazba DPH %s %% není v číselníku sazeb, nepřevzat. Založte ji v Systém → Sazby a číselníky → Sazby DPH a převod zopakujte.',
                     $label, rtrim(rtrim(number_format((float) $item['rate'], 2, ',', ''), '0'), ',')
                 ), ['document_no' => $label, 'rate' => $item['rate']]);
                 return false;
@@ -625,7 +648,9 @@ final class InvoiceImporter
     private function reportChanged(PremierContext $ctx, string $step, string $table, int $id, string $label, float $total): void
     {
         // Doklad převzatý v cizí měně se porovná v Kč přepočtený kurzem dokladu.
-        $stmt = $this->stmt('changed_' . $table, 'SELECT ' . ForeignCurrencyTakeover::homeAmountSql('total_with_vat', 'exchange_rate') . " FROM {$table} WHERE id = ? AND supplier_id = ?");
+        $home = ForeignCurrencyTakeover::homeAmountSql('d.total_with_vat', 'd.exchange_rate');
+        $storedSql = $table === 'invoices' ? IssuedCzkAmounts::grossSql('d', $home) : $home;
+        $stmt = $this->stmt('changed_' . $table, "SELECT {$storedSql} FROM {$table} d WHERE id = ? AND supplier_id = ?");
         $stmt->execute([$id, $ctx->supplierId]);
         $stored = $stmt->fetchColumn();
         if ($stored === false || abs((float) $stored - $total) < 0.005) {
@@ -683,10 +708,10 @@ final class InvoiceImporter
     private static function bankAccount(string $value): array
     {
         $value = str_replace(' ', '', $value);
-        if (preg_match('/^([0-9-]{1,40})\/(\d{4})$/', $value, $m) === 1) {
+        if (preg_match('/^([0-9-]{1,34})\/(\d{4})$/', $value, $m) === 1) {
             return [$m[1], $m[2]];
         }
-        return [$value !== '' ? mb_substr($value, 0, 34) : null, null];
+        return [MigratedPurchaseDocument::paymentIdentifier($value, MigratedPurchaseDocument::PAYMENT_ACCOUNT_LENGTH), null];
     }
 
     private function stmt(string $key, string $sql): \PDOStatement

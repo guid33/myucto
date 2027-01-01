@@ -2,10 +2,13 @@
 
 > Návod, jak zaplatit více přijatých faktur najednou: vybrané faktury
 > vyexportujete do souboru pro internetové bankovnictví nebo je pošlete rovnou
-> do banky. Platí i pro vratky peněz odběratelům a daně finančnímu úřadu. Pro každého, kdo v bance
+> do banky. Platí i pro vratky peněz odběratelům, daně finančnímu úřadu a ostatní
+> závazky (úvěry, nájemné, leasing). Pro každého, kdo v bance
 > zadává hromadné platby.
 
 ## 26.1 Kdy to potřebujete
+
+Při zapnutém [Flow dokladů](127_Flow_dokladu.md#12712-prijeti-zauctovani-a-uhrada) může příprava převodu čekat na uvolnění faktury a export příkazu na schválení druhým člověkem.
 
 - Blíží se splatnost několika přijatých faktur a nechcete je v bance zadávat po jedné.
 - Platíte zahraničním dodavatelům v EUR a potřebujete soubor SEPA.
@@ -50,10 +53,14 @@
    - **Jen označit** - faktury se označí jako předané k úhradě, soubor se nevytvoří.
    - **Export CSV** - přehled plateb ke stažení.
    - **Export PDF** - tištěný přehled příkazu.
+   - **PDF s QR platbami** - u tuzemského příkazu v Kč má každá způsobilá platba vlastní kód.
+     U ostatních zůstanou platební údaje a důvod, proč kód chybí.
+     Načtením kódu v mobilním bankovnictví vyplníte účet příjemce, částku, datum a uložené platební symboly.
    - **Export ABO (KPC)** - soubor pro banku, jen pro CZK.
    - **Export SEPA (pain.001)** - soubor pro banku, jen pro EUR.
 6. Soubor se stáhne. Nahrajte ho v internetovém bankovnictví do importu hromadných
    příkazů (ABO) nebo SEPA příkazů a platbu tam autorizujte.
+   Pokud stažení selže, aplikace zobrazí číslo uloženého příkazu a nabídne běžné PDF ze stejné dávky.
 
 **Jak poznáte, že je hotovo:** u faktur se objeví štítek **Zařazeno k úhradě** (v seznamu
 přijatých faktur **Předáno k úhradě**) a příkaz je v části **Historie příkazů** dole
@@ -80,6 +87,21 @@ párování výpisů, jinak hrozí dvojí evidence.
 (bezpečné), **nezveřejněný** (zvažte ověření u dodavatele) nebo **nespolehlivý plátce**
 (riziko ručení za DPH).
 
+Při přípravě příkazu aplikace znovu ověří nespolehlivost a zveřejnění účtu.
+U rizikových dokladů se otevře dialog **Rizikové platby** s číslem dokladu,
+účtem a částkou. U každého dokladu zvolte postup a potvrďte. Dokud volby nepotvrdíte,
+příkaz se nevytvoří. Potvrzení se uloží k příkazu.
+Při zobrazení samostatného QR kódu si aplikace u rizikového dokladu také vyžádá
+potvrzení. Pokud už k dokladu existuje dělený příkaz, použijte jeho položky z historie.
+Ručení za DPH dodavatele (§ 109) se týká jen příjemce, který je k DUZP faktury (bez DUZP
+k datu vystavení) plátcem DPH. Firma, která k tomu datu plátcem není, potvrzení rizika
+nedostává a volba rozdělení podle § 109a se jí nenabízí.
+
+Volba **Rozdělit podle § 109a** zobrazí částku pro dodavatele a DPH pro finanční
+úřad dodavatele. Tato volba je dostupná u plně neuhrazené tuzemské faktury s DPH v Kč,
+se známým finančním úřadem, DIČ obou stran a DUZP. V příkazu jsou dvě položky. Po provedení
+obou plateb spárujte oba bankovní pohyby s fakturou podle skutečných částek.
+
 > [!TIP]
 > Ověřování účtu je prevencí ručení za nezaplacenou DPH dodavatele (§ 109 zákona o DPH).
 > U nových dodavatelů ho doporučujeme provést před první platbou.
@@ -87,7 +109,8 @@ párování výpisů, jinak hrozí dvojí evidence.
 ## 26.5 Krok za krokem: odeslat příkaz přímo do banky
 
 Funguje u aktivně propojeného účtu Fio ČR (2010), ČSOB (0300), Raiffeisenbank (5500),
-Banky CREDITAS (2250), MONETA Money Bank (0600) nebo KB+ (0100, jen varianta Plus
+Banky CREDITAS (2250), MONETA Money Bank (0600), České spořitelny (0800, se souhlasem
+pro platby) nebo KB+ (0100, jen varianta Plus
 se souhlasem pro hromadné platby), a to pro tuzemský příkaz v CZK. Napojení Fio SR
 (8330) slouží jen k načítání pohybů, ne k přímému odesílání EUR příkazů.
 
@@ -98,6 +121,8 @@ se souhlasem pro hromadné platby), a to pro tuzemský příkaz v CZK. Napojení
 4. V internetovém bankovnictví dávku zkontrolujte a autorizujte.
    - CREDITAS: `Transakce → Zadané → Hromadné`.
    - MONETA: sekce **Zprávy a oznámení** (dávka k podpisu).
+   - Česká spořitelna: podpis v MyÚčtu nebo přechod do George podle nastavení
+     propojení, viz [§ 30.11.5.2](30_Bankovni_ucty.md#301152-ceska-sporitelna-0800).
 
 **Jak poznáte, že je hotovo:** banka dávku přijala a čeká na vaši autorizaci. Odeslání
 samo úhradu nepotvrzuje a zahájený import dávky ještě nepotvrzuje přijetí jednotlivých plateb.
@@ -251,7 +276,7 @@ ruční označení úhrady, nebo volba **Označit při exportu faktury rovnou ja
 
 Dole na stránce je **Historie příkazů**: každá vytvořená dávka s datem, účtem plátce,
 počtem položek, součtem a příznakem **Zaplaceno**. Příkaz můžete **stáhnout
-znovu** (CSV, PDF, ABO, SEPA). Díky uloženému snapshotu je opětovné stažení
+znovu** (CSV, PDF, PDF s QR platbami pro tuzemské příkazy v Kč, ABO, SEPA). Díky uloženému snapshotu je opětovné stažení
 totožné s původním, nezávisle na pozdějších změnách faktur.
 
 ### 26.8.9 Omezení a tipy
@@ -320,15 +345,47 @@ Tabulka **Daně finančnímu úřadu** nabízí daně firmy, které se platí fi
 
 - **účet** je předčíslí podle druhu daně (705 DPH, 7704 daň z příjmů právnických osob,
   721 fyzických osob) a číslo finančního úřadu. U DPH se úřad bere z podaného přiznání,
-  u záloh z **kódu finančního úřadu** v nastavení firmy. Bez něj záloha vybrat nejde,
+  u záloh z **finančního úřadu** vybraného v nastavení firmy. Bez něj záloha vybrat nejde,
 - **variabilní symbol** je DIČ bez předpony CZ,
 - **částka** je daň k úhradě, u částečně uhrazené DPH zbývající část.
 
 Daně se platí jen z účtu v **CZK** a jdou do stejné dávky jako faktury a vratky,
-včetně ABO a odeslání do banky. Volba **Jen označit** se na daně nevztahuje, daň
+včetně ABO a odeslání do banky. Volbou **PDF s QR platbami** získáte samostatný kód
+pro každou způsobilou platbu přiznání nebo zálohy. Volba **Jen označit** se na daně nevztahuje, daň
 zařadí jen skutečný příkaz. Zařazená daň nese štítek **Zařazeno k úhradě**, zaplacená
 je až po spárování odchozí platby z výpisu. Daň ze závislé činnosti, srážková daň
 a pojistné se platí mzdovými dávkami v **Mzdy → Platby**, ne tady.
+
+### 26.8.12 Ostatní závazky
+
+Tabulka **Ostatní závazky** nabízí závazky z [Ostatních pohledávek a závazků](50_Pruvodce_ucetniho.md#50104-ostatni-pohledavky-a-zavazky)
+(úvěry, nájemné, leasing, vlastní druhy), které jsou **potvrzené nebo zaúčtované**,
+vedené v **CZK** a mají zbytek k úhradě. Koncepty, pohledávky a závazky v cizí měně
+se nenabízejí.
+
+- Závazek se **splátkovým kalendářem** nabízí nejbližší otevřenou splátku, která ještě
+  není v žádném příkazu. Řádek nese štítek **Splátka 2/12**, splatnost splátky a částku
+  rovnou jejímu zbytku. Po zařazení splátky do příkazu se nabídne další splátka.
+- Závazek **bez kalendáře** nabízí celý zbytek (štítek **Celý zbytek**) se splatností
+  položky.
+- **Účet příjemce** je účet protistrany z položky, **variabilní symbol** číslice z jejího
+  VS a zpráva pro příjemce číslo dokladu, název a pořadí splátky. Ručně se nic nezadává,
+  účet nebo VS opravíte v detailu položky tlačítkem **Upravit** u příslušného pole, i u potvrzené
+  nebo zaúčtované položky a bez přeúčtování.
+- Závazek **bez účtu protistrany** je v tabulce, ale vybrat nejde (**Chybí účet
+  protistrany**). Účet doplníte v detailu položky a stránku obnovíte.
+
+Ostatní závazky se platí jen z účtu v **CZK** a jdou do stejné dávky jako faktury,
+vratky a daně, včetně ABO, CSV, PDF a odeslání do banky. Zařazená splátka nebo zbytek
+nese štítek **Zařazeno k úhradě** a podruhé vybrat nejde, filtr ho skryje (**Skrýt už zařazené k úhradě**). Smazáním příkazu nebo jeho archivací po zrušení v bance se splátka zase uvolní.
+
+Zařazení do příkazu závazek **neoznačí jako uhrazený**. Volba **Jen označit** ani
+**Označit při exportu faktury rovnou jako zaplacené** se na ostatní závazky
+nevztahuje. Úhradu zapíše až spárování odchozí platby z bankovního výpisu, ručně
+v dialogu **Spárovat** u pohybu nebo v detailu položky (VS a účet protistrany
+z příkazu párování usnadní). Do banky přes konektor jde příkaz jen tehdy, když
+splátka nebo zbytek pořád pokryje částku v příkazu. Jinak ho aplikace odmítne, aby
+splátka uhrazená mezitím jinou platbou neodešla podruhé.
 
 ## 26.9 Související kapitoly
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import WorkspaceTeleport from '@/components/workspace/WorkspaceTeleport.vue'
+import StockItemLink from '@/components/stock/StockItemLink.vue'
 
 /** `badge` = krátký stav vpravo (např. „skladem 12 ks"); `badgeTone: 'warning'` = nula, karta se nevydá. */
 type Option = { value: number; label: string; secondary?: string; badge?: string; badgeTone?: 'neutral' | 'warning' }
@@ -21,9 +22,11 @@ const props = withDefaults(defineProps<{
   availabilityText?: string | null
   availabilityInsufficient?: boolean
   placeholder?: string
+  ariaLabel?: string
   /** true → textarea (resize), false → jednořádkový input. */
   multiline?: boolean
   rows?: number
+  autoGrow?: boolean
   /** Hodnota data-row-input pro fokus posledního řádku (useRowFocus). */
   rowInputMarker?: string
   /** Chybový rámeček. */
@@ -32,6 +35,11 @@ const props = withDefaults(defineProps<{
   noResultsLabel?: string
   keepFreeTextLabel?: string
   unlinkLabel?: string
+  /** Našeptávač dříve použitých popisů (volba firmy). Vypnutý = pole beze změny. */
+  textSuggest?: boolean
+  /** Dříve použité popisy dodané rodičem k aktuálnímu textu (remote). */
+  textSuggestions?: string[]
+  textSuggestionsLabel?: string
 }>(), {
   stockEnabled: false,
   options: () => [],
@@ -48,12 +56,19 @@ const props = withDefaults(defineProps<{
   noResultsLabel: 'Žádné výsledky',
   keepFreeTextLabel: 'Ponechat jako volný text',
   unlinkLabel: 'Odpojit skladovou kartu',
+  textSuggest: false,
+  textSuggestions: () => [],
+  textSuggestionsLabel: 'Dříve použité popisy',
 })
 
 const emit = defineEmits<{
   'update:description': [value: string]
   'search': [query: string]
   'select': [value: number | null]
+  /** Text pro našeptávač popisů (s prodlevou, nejméně dva znaky). */
+  'suggest': [query: string]
+  /** Uživatel otevřel kartu v nové záložce, po návratu může být jiná. */
+  'open-item': []
 }>()
 
 const root = ref<HTMLDivElement | null>(null)
@@ -81,11 +96,16 @@ function updateMenuPosition() {
     menuStyle.top = `${Math.round(r.bottom + 4)}px`
   }
 }
-watch(open, (o) => {
+watch(open, (o, _, onCleanup) => {
   if (o) {
     nextTick(updateMenuPosition)
     window.addEventListener('scroll', updateMenuPosition, true)
     window.addEventListener('resize', updateMenuPosition)
+    if (props.autoGrow && control.value && typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(updateMenuPosition)
+      observer.observe(control.value)
+      onCleanup(() => observer.disconnect())
+    }
   } else {
     window.removeEventListener('scroll', updateMenuPosition, true)
     window.removeEventListener('resize', updateMenuPosition)
@@ -93,6 +113,14 @@ watch(open, (o) => {
 })
 
 const linked = computed(() => props.stockEnabled && props.stockItemId != null)
+/** Nabídka: skladové karty (beze změny indexů), za nimi dříve použité popisy. */
+const textEntries = computed(() => props.textSuggest
+  ? props.textSuggestions.filter(text => text !== props.description).slice(0, 8)
+  : [])
+const entryCount = computed(() => (props.stockEnabled ? props.options.length : 0) + textEntries.value.length)
+const menuVisible = computed(() => open.value && (props.stockEnabled || textEntries.value.length > 0))
+/** Popis z nabídky bere Enter jen po výběru šipkou, jinak Enter dál zalamuje řádek. */
+const navigated = ref(false)
 /** Kompaktní kód do chipu — z labelu „SKU — název" vezme jen SKU. */
 const chipCode = computed(() => {
   const label = props.selectedOption?.label ?? (props.stockItemId != null ? `#${props.stockItemId}` : '')
@@ -104,6 +132,12 @@ function emitSearchDebounced(q: string) {
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = setTimeout(() => emit('search', q), 250)
 }
+let suggestTimer: ReturnType<typeof setTimeout> | null = null
+function emitSuggestDebounced(q: string) {
+  if (suggestTimer) clearTimeout(suggestTimer)
+  if (q.length < 2) return
+  suggestTimer = setTimeout(() => emit('suggest', q), 300)
+}
 
 function onInput(e: Event) {
   const val = (e.target as HTMLTextAreaElement | HTMLInputElement).value
@@ -112,6 +146,12 @@ function onInput(e: Event) {
     open.value = true
     highlightIdx.value = 0
     emitSearchDebounced(val.trim())
+  }
+  if (props.textSuggest) {
+    open.value = true
+    navigated.value = false
+    if (!props.stockEnabled) highlightIdx.value = -1
+    emitSuggestDebounced(val.trim())
   }
 }
 
@@ -135,21 +175,32 @@ function unlink() {
   nextTick(() => control.value?.focus())
 }
 
+function selectText(text: string) {
+  emit('update:description', text)
+  open.value = false
+  nextTick(() => control.value?.focus())
+}
+
 function keepFreeText() {
   open.value = false
   control.value?.focus()
 }
 
 function onKey(e: KeyboardEvent) {
-  if (!props.stockEnabled) return
-  const opts = props.options
+  if (!props.stockEnabled && !props.textSuggest) return
+  const opts = props.stockEnabled ? props.options : []
   if (e.key === 'ArrowDown') {
+    // Bez nabídky popisů a bez skladu šipka posouvá kurzor v textu jako dřív.
+    if (!props.stockEnabled && textEntries.value.length === 0) return
     e.preventDefault()
     open.value = true
-    highlightIdx.value = Math.min(highlightIdx.value + 1, opts.length - 1)
+    navigated.value = true
+    highlightIdx.value = Math.min(highlightIdx.value + 1, entryCount.value - 1)
     scrollHighlightIntoView()
   } else if (e.key === 'ArrowUp') {
+    if (!props.stockEnabled && !menuVisible.value) return
     e.preventDefault()
+    navigated.value = true
     highlightIdx.value = Math.max(highlightIdx.value - 1, 0)
     scrollHighlightIntoView()
   } else if (e.key === 'Enter') {
@@ -158,6 +209,12 @@ function onKey(e: KeyboardEvent) {
     if (open.value && opts[highlightIdx.value]) {
       e.preventDefault()
       selectOption(opts[highlightIdx.value])
+      return
+    }
+    const text = textEntries.value[highlightIdx.value - opts.length]
+    if (menuVisible.value && navigated.value && text !== undefined) {
+      e.preventDefault()
+      selectText(text)
     }
   } else if (e.key === 'Escape') {
     if (open.value) {
@@ -188,12 +245,14 @@ onUnmounted(() => {
   window.removeEventListener('scroll', updateMenuPosition, true)
   window.removeEventListener('resize', updateMenuPosition)
   if (searchTimer) clearTimeout(searchTimer)
+  if (suggestTimer) clearTimeout(suggestTimer)
 })
 
 const controlClass = computed(() => [
   'w-full px-2 py-1.5 border rounded text-sm outline-none',
   'focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500',
   props.multiline ? 'resize-y min-h-[36px]' : 'h-9',
+  props.multiline && props.autoGrow ? 'block max-h-40 [field-sizing:content]' : '',
   props.invalid ? 'border-danger-500/60' : 'border-neutral-300',
 ])
 </script>
@@ -204,7 +263,7 @@ const controlClass = computed(() => [
     <div v-if="linked" class="mb-1 flex items-center gap-1 flex-wrap">
       <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-primary-200 bg-primary-50 text-primary-700 text-xs max-w-full">
         <span class="opacity-70">🔖</span>
-        <span class="font-medium truncate">{{ chipCode }}</span>
+        <span class="font-medium truncate"><StockItemLink :item-id="stockItemId" new-tab @open="emit('open-item')">{{ chipCode }}</StockItemLink></span>
         <span v-if="availabilityText" class="whitespace-nowrap" :class="availabilityInsufficient ? 'text-warning-600' : 'text-primary-600/70'">· {{ availabilityText }}</span>
         <button type="button" @click="unlink" :aria-label="unlinkLabel" :title="unlinkLabel"
           class="cursor-pointer ml-0.5 -mr-0.5 w-4 h-4 inline-flex items-center justify-center rounded hover:bg-primary-100 text-primary-500 hover:text-primary-700 leading-none">✕</button>
@@ -219,6 +278,7 @@ const controlClass = computed(() => [
       :rows="rows"
       :data-row-input="rowInputMarker"
       :placeholder="placeholder"
+      :aria-label="ariaLabel"
       autocomplete="off"
       :class="controlClass"
       @input="onInput"
@@ -232,6 +292,7 @@ const controlClass = computed(() => [
       :value="description"
       :data-row-input="rowInputMarker"
       :placeholder="placeholder"
+      :aria-label="ariaLabel"
       autocomplete="off"
       role="combobox"
       :aria-expanded="open"
@@ -244,14 +305,14 @@ const controlClass = computed(() => [
     <!-- Nabídka skladových karet — teleport do body, aby ji neořízl overflow tabulky -->
     <WorkspaceTeleport>
     <div
-      v-if="stockEnabled && open"
+      v-if="menuVisible"
       ref="listbox"
       role="listbox"
       :style="menuStyle"
       class="bg-surface border border-neutral-200 rounded-md shadow-lg max-h-72 overflow-y-auto"
     >
-      <div v-if="loading" class="px-3 py-2 text-sm text-neutral-400">{{ loadingLabel }}</div>
-      <template v-else>
+      <div v-if="stockEnabled && loading" class="px-3 py-2 text-sm text-neutral-400">{{ loadingLabel }}</div>
+      <template v-else-if="stockEnabled">
         <button
           v-for="(o, i) in options"
           :key="o.value"
@@ -277,6 +338,24 @@ const controlClass = computed(() => [
           <div v-if="o.secondary" class="text-xs text-neutral-500 truncate">{{ o.secondary }}</div>
         </button>
         <div v-if="options.length === 0" class="px-3 py-2 text-sm text-neutral-400">{{ noResultsLabel }}</div>
+        <template v-if="textEntries.length > 0">
+          <div class="px-3 pt-2 pb-1 text-xs font-medium text-neutral-500 border-t border-neutral-100">{{ textSuggestionsLabel }}</div>
+          <button
+            v-for="(text, j) in textEntries"
+            :key="`text-${j}`"
+            :data-idx="options.length + j"
+            role="option"
+            :aria-selected="false"
+            type="button"
+            data-test="description-suggestion"
+            @mousedown.prevent
+            @click="selectText(text)"
+            @mouseenter="highlightIdx = options.length + j; navigated = true"
+            :class="['cursor-pointer w-full text-left px-3 py-2 text-sm text-neutral-900', options.length + j === highlightIdx ? 'bg-primary-50' : 'hover:bg-neutral-50']"
+          >
+            <div class="line-clamp-2 whitespace-pre-line">{{ text }}</div>
+          </button>
+        </template>
         <button
           type="button"
           @mousedown.prevent
@@ -284,6 +363,24 @@ const controlClass = computed(() => [
           class="cursor-pointer w-full text-left px-3 py-2 text-xs text-neutral-500 border-t border-neutral-100 hover:bg-neutral-50 flex items-center gap-1.5"
         >
           <span class="opacity-60">⌨</span> {{ keepFreeTextLabel }}
+        </button>
+      </template>
+      <template v-else>
+        <div class="px-3 pt-2 pb-1 text-xs font-medium text-neutral-500">{{ textSuggestionsLabel }}</div>
+        <button
+          v-for="(text, j) in textEntries"
+          :key="`text-${j}`"
+          :data-idx="j"
+          role="option"
+          :aria-selected="false"
+          type="button"
+          data-test="description-suggestion"
+          @mousedown.prevent
+          @click="selectText(text)"
+          @mouseenter="highlightIdx = j; navigated = true"
+          :class="['cursor-pointer w-full text-left px-3 py-2 text-sm text-neutral-900', j === highlightIdx ? 'bg-primary-50' : 'hover:bg-neutral-50']"
+        >
+          <div class="line-clamp-2 whitespace-pre-line">{{ text }}</div>
         </button>
       </template>
     </div>

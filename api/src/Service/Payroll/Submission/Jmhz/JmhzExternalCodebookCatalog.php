@@ -21,13 +21,22 @@ final class JmhzExternalCodebookCatalog
     public const AUGUST_2026_OVERLAY_KEY =
         'jmhz-external-codebooks-cisob-511-2025-through-2026-08-31_czemalfa-2026-08-13-v1';
     public const AUGUST_2026_MANIFEST_SHA256 =
-        '8987287842a5ac9667e9fe1997f0cb8decc96c1967743e3de55e8e21567d64da';
+        '4f974e3de74e82dfeb381b37c884d15668a7bd4f9b91281f5d765bb79627a432';
     public const DEFAULT_OVERLAY_KEY =
         'jmhz-external-codebooks-cisob-145-2026_czemalfa-2026-08-26-v1';
     public const DEFAULT_MANIFEST_SHA256 =
-        '933e3a31be700d9acc3f79ef449691cf8eef61c489c298249d40b7778c5cc976';
+        'e6ade447d3fbde4c7b8854a843d1d4caa3bd031dbd309e8ef028cfa84879d780';
 
-    /** @var array<string,array{manifest_sha256:string,directory:string,snapshot_date:string,effective_from:string,effective_to:?string,verified_through:string,selectable:bool}> */
+    public const JANUARY_2027_OVERLAY_KEY =
+        'jmhz-external-codebooks-cisob-145-2026_czemalfa-2027-01-01-v1';
+    public const JANUARY_2027_MANIFEST_SHA256 =
+        'b05f98079feb2b6594243b48c10099ca2adb8f1b8a978ac2d26fa074c1a9c40e';
+    public const FEBRUARY_2027_OVERLAY_KEY =
+        'jmhz-external-codebooks-cisob-145-2026_czemalfa-2027-02-01-v1';
+    public const FEBRUARY_2027_MANIFEST_SHA256 =
+        'b20c57f162d58ab63ad3247aaf241bd1b1e1fc2681ba08a2050fcf7144c443f3';
+
+    /** @var array<string,array{manifest_sha256:string,directory:string,source_directory?:string,snapshot_date:string,effective_from:string,effective_to:?string,verified_through:string,selectable:bool}> */
     private const PACKAGES = [
         self::HISTORICAL_OVERLAY_KEY => [
             'manifest_sha256' => self::HISTORICAL_MANIFEST_SHA256,
@@ -54,6 +63,26 @@ final class JmhzExternalCodebookCatalog
             'effective_from' => '2026-09-01',
             'effective_to' => '2026-12-31',
             'verified_through' => '2026-12-31',
+            'selectable' => true,
+        ],
+        self::JANUARY_2027_OVERLAY_KEY => [
+            'manifest_sha256' => self::JANUARY_2027_MANIFEST_SHA256,
+            'directory' => 'external-codebooks-2027-01-01',
+            'source_directory' => 'external-codebooks-2026-09-01',
+            'snapshot_date' => '2027-01-01',
+            'effective_from' => '2027-01-01',
+            'effective_to' => '2027-01-31',
+            'verified_through' => '2027-01-31',
+            'selectable' => true,
+        ],
+        self::FEBRUARY_2027_OVERLAY_KEY => [
+            'manifest_sha256' => self::FEBRUARY_2027_MANIFEST_SHA256,
+            'directory' => 'external-codebooks-2027-02-01',
+            'source_directory' => 'external-codebooks-2026-09-01',
+            'snapshot_date' => '2027-02-01',
+            'effective_from' => '2027-02-01',
+            'effective_to' => '2027-08-31',
+            'verified_through' => '2027-08-31',
             'selectable' => true,
         ],
     ];
@@ -112,22 +141,41 @@ final class JmhzExternalCodebookCatalog
         return $entry !== null && $this->entryCovers($entry, $validOn) ? $entry : null;
     }
 
-    /** @return array<string,mixed> */
-    public function requireMunicipality(string $code, string $name, string $validOn): array
+    /**
+     * Obec podle kódu s plnou chybou (nepokryté období, neznámý kód). Název
+     * se neporovnává — na to je {@see requireMunicipality()}.
+     *
+     * @return array<string,mixed>
+     */
+    public function requireMunicipalityCode(string $code, string $validOn): array
     {
         $package = $this->packageForDate($validOn);
         $this->assertCovered($package['manifest'], 'obce', $validOn);
         $entry = $this->codebookEntries($package, 'obce')[$code] ?? null;
         if ($entry === null || !$this->entryCovers($entry, $validOn)) {
-            throw new JmhzCodebookValueException("Kód obce {$code} není v připnutém číselníku CISOB platný.");
+            throw new JmhzCodebookValueException("Kód obce {$code} není v předepsaném číselníku CISOB platný.");
         }
-        if (!hash_equals($entry['label'], $name)) {
+
+        return $entry;
+    }
+
+    /** @return array<string,mixed> */
+    public function requireMunicipality(string $code, string $name, string $validOn): array
+    {
+        $entry = $this->requireMunicipalityCode($code, $validOn);
+        if (!self::municipalityNameMatches($code, $entry['label'], $name)) {
             throw new JmhzCodebookValueException(
-                "Název obce neodpovídá připnutému číselníku CISOB pro kód {$code}.",
+                "Název obce neodpovídá předepsanému číselníku CISOB pro kód {$code}.",
             );
         }
 
         return $entry;
+    }
+
+    private static function municipalityNameMatches(string $code, string $official, string $name): bool
+    {
+        return $name === $official
+            || ($code === '554782' && $official === 'Hlavní město Praha' && $name === 'Praha');
     }
 
     /** @return array<string,mixed> */
@@ -137,7 +185,7 @@ final class JmhzExternalCodebookCatalog
         $this->assertCovered($package['manifest'], 'stat', $validOn);
         $entry = $this->codebookEntries($package, 'stat')[$code] ?? null;
         if ($entry === null || !$this->entryCovers($entry, $validOn)) {
-            throw new JmhzCodebookValueException("Kód státu {$code} není v připnutém číselníku CZEMALFA platný.");
+            throw new JmhzCodebookValueException("Kód státu {$code} není v předepsaném číselníku CZEMALFA platný.");
         }
 
         return $entry;
@@ -312,13 +360,75 @@ final class JmhzExternalCodebookCatalog
         }
     }
 
+    /**
+     * Věta pro účetní, proč pracoviště za měsíc neprošlo CISOB: neplatný kód
+     * obce, nebo místo výkonu práce jiné než úřední název. `null` = příčinu
+     * neznáme konkrétně (chybí kód, číselník měsíc nepokrývá) a stačí obecné
+     * vysvětlení nálezu `jmhz_workplace_codebooks_unverified`.
+     */
+    public function workplaceMismatchMessage(
+        ?string $municipalityCode,
+        ?string $workPlace,
+        string $periodStart,
+        ?string $countryCode = null,
+    ): ?string {
+        $periodEnd = (new \DateTimeImmutable($periodStart))->modify('last day of this month')->format('Y-m-d');
+        if ($municipalityCode === null || $municipalityCode === ''
+            || !$this->coversDate($periodStart) || !$this->coversDate($periodEnd)
+        ) {
+            return null;
+        }
+        $official = $this->findMunicipality($municipalityCode, $periodStart)['label'] ?? null;
+        if (!is_string($official)) {
+            return sprintf(
+                'Kód obce pracoviště %s není v číselníku CISOB platný pro vykazovaný měsíc. '
+                    . 'Na kartě pracovního vztahu vyberte obec našeptávačem znovu, uložte a obnovte podklady mzdového běhu.',
+                $municipalityCode,
+            );
+        }
+        if ($workPlace !== null && !self::municipalityNameMatches($municipalityCode, $official, $workPlace)) {
+            return sprintf(
+                'Místo výkonu práce „%s" neodpovídá úřednímu názvu obce „%s" (kód %s) v číselníku CISOB. '
+                    . 'Na kartě pracovního vztahu ho opravte na „%s", uložte a obnovte podklady mzdového běhu.',
+                $workPlace,
+                $official,
+                $municipalityCode,
+                $official,
+            );
+        }
+        /*
+         * Obec, název i stát dnes za celý měsíc platí, a přesto snímek běhu
+         * nese „neověřeno": běh se spočítal dřív, než aplikace číselník pro
+         * období měla (typicky leden po vyhlášení číselníku na nový rok).
+         * Oprava na kartě nic nezmění, potřeba je nový snímek běhu.
+         */
+        if ($countryCode !== null
+            && $this->workplaceProvenanceForPeriod(
+                $municipalityCode,
+                $workPlace ?? $official,
+                $countryCode,
+                null,
+                null,
+                $periodStart,
+                $periodEnd,
+            ) !== null
+        ) {
+            return 'Obec i stát pracoviště v číselníku za celý měsíc platí, ale mzdový běh se spočítal dřív, '
+                . 'než aplikace číselník pro toto období měla. Údaje pracoviště neměňte: otevřete Mzdy → Mzdové '
+                . 'běhy, u běhu za tento měsíc zvolte „Vyžádat opravu" a „Otevřít opravu", spočítejte a schvalte ho znovu (částky '
+                . 'se nezmění) a hlášení připravte znovu.';
+        }
+
+        return null;
+    }
+
     /** @param array{manifest_sha256:string,payload:array<string,mixed>} $manifest */
     public static function validateManifest(array $manifest, bool $requirePinnedHash = false): void
     {
         $payload = $manifest['payload'] ?? null;
         $declaredHash = $manifest['manifest_sha256'] ?? null;
         if (!is_array($payload) || !is_string($declaredHash)) {
-            throw new \UnexpectedValueException('Manifest externích číselníků JMHZ nemá očekávanou strukturu.');
+            throw new \UnexpectedValueException('Soupis externích číselníků JMHZ nemá očekávanou strukturu.');
         }
         $overlayKey = $payload['overlay_key'] ?? null;
         $descriptor = is_string($overlayKey) ? (self::PACKAGES[$overlayKey] ?? null) : null;
@@ -327,7 +437,7 @@ final class JmhzExternalCodebookCatalog
             || ($requirePinnedHash && ($descriptor === null
                 || !hash_equals($descriptor['manifest_sha256'], $actualHash)))
         ) {
-            throw new \UnexpectedValueException('Manifest externích číselníků JMHZ nemá připnutý SHA-256.');
+            throw new \UnexpectedValueException('Soupis externích číselníků JMHZ nemá předepsaný SHA-256.');
         }
         if ($descriptor === null
             || ($payload['schema_version'] ?? null) !== 'jmhz-external-codebook-overlay.v1'
@@ -335,14 +445,16 @@ final class JmhzExternalCodebookCatalog
             || ($payload['parser_version'] ?? null) !== 1
             || ($payload['usage_policy'] ?? null) !== 'authoritative_validation_only'
         ) {
-            throw new \UnexpectedValueException('Manifest externích číselníků JMHZ má neznámou identitu.');
+            throw new \UnexpectedValueException('Soupis externích číselníků JMHZ má neznámou identitu.');
         }
         $base = $payload['base_spec'] ?? null;
+        $version = JmhzSpecVersion::forPeriodStart($descriptor['effective_from']);
+        $spec = (new JmhzSpecPackageCatalog())->requirePin($version);
         if (!is_array($base)
-            || ($base['package_key'] ?? null) !== JmhzSpecPackageCatalog::DEFAULT_PACKAGE_KEY
-            || ($base['manifest_sha256'] ?? null) !== JmhzSpecPackageCatalog::DEFAULT_MANIFEST_SHA256
+            || ($base['package_key'] ?? null) !== $spec['package_key']
+            || ($base['manifest_sha256'] ?? null) !== $spec['manifest_sha256']
         ) {
-            throw new \UnexpectedValueException('Manifest externích číselníků JMHZ má neplatný základ.');
+            throw new \UnexpectedValueException('Soupis externích číselníků JMHZ má neplatný základ.');
         }
         $codebooks = self::list($payload['codebooks'] ?? null, 'codebooks');
         $actualCounts = ['codebooks' => count($codebooks), 'municipalities' => 0, 'countries' => 0, 'entries' => 0];
@@ -417,24 +529,25 @@ final class JmhzExternalCodebookCatalog
         $manifestPath = $directory . DIRECTORY_SEPARATOR . 'manifest.json';
         $json = is_file($manifestPath) ? file_get_contents($manifestPath) : false;
         if ($json === false) {
-            throw new JmhzCodebookUnavailableException('Manifest externích číselníků JMHZ nelze načíst.');
+            throw new JmhzCodebookUnavailableException('Soupis externích číselníků JMHZ nelze načíst.');
         }
         $decoded = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
         if (!is_array($decoded) || !is_string($decoded['manifest_sha256'] ?? null)
             || !is_array($decoded['payload'] ?? null)
         ) {
-            throw new \UnexpectedValueException('Manifest externích číselníků JMHZ nemá očekávanou strukturu.');
+            throw new \UnexpectedValueException('Soupis externích číselníků JMHZ nemá očekávanou strukturu.');
         }
         self::validateManifest($decoded, true);
         if (!hash_equals($descriptor['manifest_sha256'], $decoded['manifest_sha256'])) {
-            throw new \UnexpectedValueException('Manifest externích číselníků JMHZ neodpovídá registru.');
+            throw new \UnexpectedValueException('Soupis externích číselníků JMHZ neodpovídá registru.');
         }
         $base = $decoded['payload']['base_spec'];
         $spec = $this->specPackages->load($base['package_key'], $base['manifest_sha256']);
         if (!hash_equals($base['manifest_sha256'], $spec['manifest_sha256'])) {
             throw new \UnexpectedValueException('Overlay externích číselníků neodpovídá základní specifikaci JMHZ.');
         }
-        $this->verifySources($directory, $decoded['payload']);
+        $sources = $root . DIRECTORY_SEPARATOR . ($descriptor['source_directory'] ?? $descriptor['directory']);
+        $this->verifySources($sources, $decoded['payload']);
         $entries = [];
         foreach ($decoded['payload']['codebooks'] as $codebook) {
             $key = $codebook['codebook_key'];
@@ -443,6 +556,69 @@ final class JmhzExternalCodebookCatalog
             }
         }
         return $this->loaded[$overlayKey] = ['manifest' => $decoded, 'entries' => $entries];
+    }
+
+    /**
+     * Má aplikace pro CELÝ měsíc připnutý číselník obcí a států vůbec?
+     *
+     * Rozlišuje dvě příčiny neověřeného pracoviště, které účetní řeší úplně
+     * jinak: „kód obce či státu u vztahu chybí nebo v číselníku neplatí"
+     * (opraví ho na kartě vztahu, hromadné doplnění pomůže) a „číselník pro
+     * období ještě nevyšel" (pro období od 01/2027 do vyhlášení vyhlášky
+     * podle zákona o rozpočtovém určení daní a aktualizace aplikace se nedá
+     * udělat nic). Rozhoduje jen o připnutých balících, nečte soubory, takže
+     * se na ni smí ptát i místo, které katalog jako závislost nemá.
+     */
+    public static function publishedForPeriod(string $periodStart, string $periodEnd): bool
+    {
+        if (!self::date($periodStart) || !self::date($periodEnd) || $periodEnd < $periodStart) {
+            return false;
+        }
+        foreach ([$periodStart, $periodEnd] as $validOn) {
+            $covered = false;
+            foreach (self::PACKAGES as $descriptor) {
+                if ($descriptor['selectable']
+                    && $validOn >= $descriptor['effective_from']
+                    && ($descriptor['effective_to'] === null || $validOn <= $descriptor['effective_to'])
+                    && $validOn <= $descriptor['verified_through']
+                ) {
+                    $covered = true;
+                    break;
+                }
+            }
+            if (!$covered) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Věta pro účetní, když se pracoviště má ověřit za měsíc, pro který
+     * číselník v aplikaci ještě není ({@see publishedForPeriod()}).
+     */
+    public static function unpublishedPeriodMessage(string $periodStart): string
+    {
+        return sprintf(
+            'Číselník obcí a států pro období %s není v aplikaci dostupný, pracoviště proto za tento měsíc '
+                . 'nejde ověřit ani hromadně doplnit (týká se i správně vyplněné obce). Údaje pracoviště '
+                . 'neměňte. Po aktualizaci číselníku spusťte ověření znovu.',
+            substr($periodStart, 5, 2) . '/' . substr($periodStart, 0, 4),
+        );
+    }
+
+    /** Poslední den, do kterého připnuté číselníky obcí a států sahají. */
+    public static function publishedThrough(): string
+    {
+        $through = '0000-00-00';
+        foreach (self::PACKAGES as $descriptor) {
+            if ($descriptor['selectable'] && $descriptor['verified_through'] > $through) {
+                $through = $descriptor['verified_through'];
+            }
+        }
+
+        return $through;
     }
 
     /**
@@ -497,7 +673,7 @@ final class JmhzExternalCodebookCatalog
             if (!is_string($hash) || !hash_equals(self::string($source, 'sha256'), $hash)
                 || ($source['byte_length'] ?? null) !== filesize($path)
             ) {
-                throw new \UnexpectedValueException("Zdroj externího číselníku {$filename} neodpovídá manifestu.");
+                throw new \UnexpectedValueException("Zdroj externího číselníku {$filename} neodpovídá soupisu.");
             }
         }
     }

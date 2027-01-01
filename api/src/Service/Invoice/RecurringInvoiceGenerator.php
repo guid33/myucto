@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Invoice;
 
+use MyInvoice\Service\Integration\InvoiceWebhookEvents;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ClientRepository;
 use MyInvoice\Repository\InvoiceRepository;
@@ -71,6 +72,9 @@ final class RecurringInvoiceGenerator
         private readonly OssItemDeriver $ossDeriver,
         private readonly ClientRepository $clients,
         private readonly InvoicePaymentService $payments,
+        private readonly InvoiceIssueTaxGate $taxGate,
+        private readonly RecyclingFeeLines $recyclingFees,
+        private readonly \MyInvoice\Service\Bank\IssuedBankRematch $bankRematch,
     ) {}
 
     /**
@@ -491,6 +495,9 @@ final class RecurringInvoiceGenerator
         $noteBelow = $template['note_below_items'] !== null && $template['note_below_items'] !== ''
             ? DescriptionPlaceholders::apply((string) $template['note_below_items'], $placeholderRef, $lang)
             : ($template['note_below_items'] ?? null);
+        // Popis faktury (#522): placeholdery období vůči stejnému datu jako popisy položek,
+        // do faktury jde vyhodnocený text. Šablona bez popisu nic nezapisuje.
+        $invoiceDescription = InvoiceTexts::descriptionFromTemplate($template['invoice_description'] ?? null, $placeholderRef, $lang);
 
         $pdo->beginTransaction();
         try {
@@ -539,6 +546,7 @@ final class RecurringInvoiceGenerator
                 $userId,
             ]);
             $newId = (int) $pdo->lastInsertId();
+            InvoiceTexts::carryDescription($this->db, $newId, ['invoice_description' => $invoiceDescription]);
 
             // Description sync — M/YYYY v popisu se synchronizuje k DUZP (tax_date)
             // pokud existuje, jinak k issue_date (proforma). Flag increment_month_in_descriptions
@@ -608,7 +616,25 @@ final class RecurringInvoiceGenerator
                     'revenue_account_code'   => $this->recurringRevenueAccount((int) $template['supplier_id'], $item),
                 ] + $ossColumns;
             }
+            // Recyklační příspěvek se počítá při každém vystavení z aktuální sazby karty
+            // a kurzu (šablona řádky příspěvků nenese). Nové řádky jdou na konec, ať
+            // dimenze položek šablony (vázané na pořadí) zůstanou na svých řádcích.
+            $items = $this->recyclingFees->complete((int) $template['supplier_id'], $items, [
+                'currency'           => $this->invoices->currencyCode($template['currency_id'] ?? null),
+                'rate_date'          => $taxDate ?? $issueDate,
+                'language'           => $lang,
+                'prices_include_vat' => !empty($template['prices_include_vat']),
+                'reverse_charge'     => !empty($template['reverse_charge']),
+                'append'             => true,
+            ])['items'];
             $this->invoices->replaceItems($newId, $items);
+            // Snímek při vzniku konceptu. Pozdější vystavení převezme štítky samotného konceptu.
+            $pdo->prepare(
+                'INSERT INTO invoice_tags (entity_id, tag_id)
+                 SELECT ?, m.tag_id FROM recurring_template_tags m
+                 JOIN entity_tags t ON t.id = m.tag_id
+                 WHERE t.supplier_id = ? AND m.entity_id = ?'
+            )->execute([$newId, $template['supplier_id'], $template['id']]);
             // Dimenze šablony (hlavička i položky, F1) — položky faktury leží ve stejném
             // pořadí jako položky šablony, sleva z hlavičky až za nimi.
             (new \MyInvoice\Repository\DimensionAssignmentRepository($this->db))->copyDocument(
@@ -716,21 +742,14 @@ final class RecurringInvoiceGenerator
             return $items;
         }
 
-        $rate = $pdo->prepare(
-            'SELECT id FROM vat_rates
-              WHERE rate_percent = 0 AND is_reverse_charge = 0
-                AND valid_from <= ? AND (valid_to IS NULL OR valid_to >= ?)
-              ORDER BY valid_from DESC LIMIT 1'
-        );
-        $rate->execute([$referenceDate, $referenceDate]);
-        $zeroId = $rate->fetchColumn();
-        if ($zeroId === false) {
+        $zeroId = \MyInvoice\Service\Vat\VatStatusService::exemptRateIdAt($pdo, $referenceDate);
+        if ($zeroId === null) {
             // Žádná platná 0% sazba k datu — nech sazby být, guard případně chybu nahlásí.
             return $items;
         }
 
         foreach ($items as &$item) {
-            $item['vat_rate_id'] = (int) $zeroId;
+            $item['vat_rate_id'] = $zeroId;
             // Uložená klasifikace se sazbou padá taky. Kód jako '1' (tuzemské plnění
             // v základní sazbě) na coercnutém 0% řádku by tvrdil daň, kterou neplátce
             // nepřiznává — a oprava #30 přiřazení kódu neplátci a identifikované osobě
@@ -752,6 +771,10 @@ final class RecurringInvoiceGenerator
         $invoice = $this->invoices->find($invoiceId);
         if ($invoice === null) {
             throw new \RuntimeException("Invoice #$invoiceId not found after generation");
+        }
+        if (($rejected = $this->taxGate->simplifiedOnlyClientRejection($invoice)
+            ?? $this->taxGate->simplifiedInvoiceRejection($invoice)) !== null) {
+            throw new \DomainException($rejected['message']);
         }
 
         $supplierId = (int) $invoice['supplier_id'];
@@ -786,22 +809,19 @@ final class RecurringInvoiceGenerator
         if ($ownTransaction) $pdo->exec('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
         if ($ownTransaction) $pdo->beginTransaction();
         $varsymbol = null;
+        $usedSeriesId = null;
         try {
             // Číslo se čerpá ve stejné transakci jako vystavení: když vystavení zablokuje
             // sklad, rollback vrátí do řady i číslo (dřív v ní zůstala díra).
-            $varsymbol = $this->varsymbol->next(
-                $supplierId,
-                VarsymbolGenerator::seriesTypeFor($invoice),
-                $issueDate,
-                (int) $invoice['client_id'],
-                (int) ($invoice['revenue_category_id'] ?? 0),
-            );
+            [$varsymbol, $usedSeriesId] = $this->varsymbol->nextForInvoice($supplierId, $invoice, $issueDate);
             $issueParams[0] = $varsymbol;
             $issue = $pdo->prepare($issueSql);
             $issue->execute($issueParams);
             if ($issue->rowCount() === 0) {
                 throw new \RuntimeException('Faktura byla mezitím změněna.');
             }
+            $this->varsymbol->recordSeries($invoiceId, $invoice, $usedSeriesId);
+            InvoiceWebhookEvents::publish($pdo, $invoiceId, InvoiceWebhookEvents::ISSUED);
             // I dříve otevřený koncept může mít platby; PDF/statistiky obnoví stávající tok po commitu.
             $this->payments->recompute($invoiceId, refreshOutputs: false);
             InvoiceIssuer::record($pdo, $invoiceId, $issuerId);
@@ -827,6 +847,7 @@ final class RecurringInvoiceGenerator
                     $issueDate,
                     (int) $invoice['client_id'],
                     (int) ($invoice['revenue_category_id'] ?? 0),
+                    $usedSeriesId,
                 );
             }
             throw $e;
@@ -843,6 +864,7 @@ final class RecurringInvoiceGenerator
         // cronem ze šablony musí být zaúčtovaná stejně jako ta vystavená z UI. Chybu
         // DocumentAutoPoster jen zaloguje, generaci nesmí shodit.
         $this->autoPoster->maybeAutoPost($supplierId, 'invoice', $invoiceId, $userId, $ip, $ua);
+        $this->bankRematch->afterIssued($supplierId, [$invoiceId], $userId);
         // Cache statistik až za zaúčtováním; její chyba vystavení neshodí.
         $this->stats->recomputeAfterCommit($invoiceId);
 

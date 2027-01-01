@@ -71,6 +71,41 @@ final class PayrollRunGarnishmentOrderTest extends TestCase
         );
     }
 
+    public function testMonthlyTaxBonusAndAnnualSettlementArePaidOutsideWageGarnishment(): void
+    {
+        $base = $this->baseResult(0);
+        $statutory = &$base['people'][0]['statutory'];
+        $statutory['net_pay']['tax_bonus_minor_units'] = 126_700;
+        $statutory['net_pay']['annual_settlement_minor_units'] = 250_000;
+        $statutory['net_pay']['net_before_deductions_minor_units'] = 3_126_700;
+        $statutory['net_pay']['net_payable_minor_units'] = 3_376_700;
+        $statutory['net_payable_minor_units'] = 3_376_700;
+        unset($statutory);
+
+        foreach ([false, true] as $insolvency) {
+            $person = $this->processor()->calculate($this->snapshot(insolvency: $insolvency), $base)['people'][0];
+            $income = $person['enforcement']['input']['income'];
+            self::assertSame(3_000_000, $income['garnishable_minor_units']);
+            self::assertSame(126_700, $income['excluded_minor_units']);
+            self::assertContains('tax_bonus', array_column($income['trace'], 'kind'));
+            $withheld = $insolvency ? 1_059_800 : 529_900;
+            self::assertSame($withheld, $person['enforcement']['result']['total_withheld_minor_units']);
+            self::assertSame(3_376_700 - $withheld, $person['payable_after_enforcement_minor']);
+        }
+    }
+
+    public function testMonthlyTaxBonusDoesNotIncreaseVoluntaryDeductionCapacity(): void
+    {
+        $capacities = $this->processor()->voluntaryDeductionCapacities(
+            $this->snapshot(100_000),
+            $this->baseResult(null),
+            [self::EMPLOYEE_ID => 3_126_700],
+            [self::EMPLOYEE_ID => ['tax_bonus_minor_units' => 126_700]],
+        );
+
+        self::assertSame([self::EMPLOYEE_ID => 424_900], $capacities);
+    }
+
     public function testVoluntaryCapacityIsWhatEnforcementLeftInTheGeneralPool(): void
     {
         $capacities = $this->processor()->voluntaryDeductionCapacities(
@@ -91,9 +126,10 @@ final class PayrollRunGarnishmentOrderTest extends TestCase
         );
 
         // Exekuce spotřebuje z první třetiny jen 1 000 Kč — tolik zbývalo
-        // dlužníkovi doplatit. Paušál plátce mzdy se z té tisícovky ukrojí,
-        // srážku nezvyšuje, takže dohodě zůstane 529 900 − 100 000.
-        self::assertSame([self::EMPLOYEE_ID => 429_900], $capacities);
+        // dlužníkovi doplatit — a paušál plátce mzdy 50 Kč, který hradí
+        // povinný (§ 270 odst. 2 o. s. ř.) a který se z první třetiny
+        // uspokojuje před ostatními. Dohodě zůstane 529 900 − 105 000.
+        self::assertSame([self::EMPLOYEE_ID => 424_900], $capacities);
     }
 
     public function testInsolvencyLeavesNoCapacityForVoluntaryAgreements(): void
@@ -142,9 +178,9 @@ final class PayrollRunGarnishmentOrderTest extends TestCase
         ));
 
         self::assertSame(self::NET_BEFORE_DEDUCTIONS, $net->netBeforeDeductionsMinorUnits);
-        self::assertSame(429_900, $net->deductedMinorUnits);
-        self::assertSame(70_100, $net->deductions[0]->unappliedMinorUnits);
-        self::assertSame(2_570_100, $net->netPayableMinorUnits);
+        self::assertSame(424_900, $net->deductedMinorUnits);
+        self::assertSame(75_100, $net->deductions[0]->unappliedMinorUnits);
+        self::assertSame(2_575_100, $net->netPayableMinorUnits);
 
         $base['statutory'] = ['status' => 'calculated'];
         $base['people'][0]['statutory'] = [
@@ -159,10 +195,12 @@ final class PayrollRunGarnishmentOrderTest extends TestCase
             self::NET_BEFORE_DEDUCTIONS,
             $person['enforcement']['input']['income']['garnishable_minor_units'],
         );
-        // Oprávněnému dojde 950 Kč, plátci mzdy 50 Kč — a zaměstnanci se
-        // srazí přesně těch 1 000 Kč, které ještě dlužil.
+        // Oprávněnému dojde celých 1 000 Kč, které povinný ještě dlužil,
+        // plátci mzdy 50 Kč náhrady, kterou hradí povinný (§ 270 odst. 2
+        // o. s. ř.): srazí se 1 050 Kč. Exekuce s dohodou dohromady berou
+        // právě třetinu 5 299 Kč jako dřív.
         self::assertSame(
-            95_000,
+            100_000,
             $person['enforcement']['result']['allocations'][0]['total_minor_units'],
         );
         self::assertSame(
@@ -170,12 +208,12 @@ final class PayrollRunGarnishmentOrderTest extends TestCase
             $person['enforcement']['result']['employer_flat_fee_minor_units'],
         );
         self::assertSame(
-            100_000,
+            105_000,
             $person['enforcement']['result']['total_withheld_minor_units'],
         );
         self::assertSame(2_470_100, $person['payable_after_enforcement_minor']);
         self::assertSame(
-            $net->netPayableMinorUnits - 100_000,
+            $net->netPayableMinorUnits - 105_000,
             $person['payable_after_enforcement_minor'],
         );
     }

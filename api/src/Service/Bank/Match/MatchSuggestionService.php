@@ -6,10 +6,12 @@ namespace MyInvoice\Service\Bank\Match;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Bank\BankNoticeLifecycle;
 use MyInvoice\Service\Bank\BankTransactionContext;
 use MyInvoice\Service\Bank\AccountNumberNormalizer;
 use MyInvoice\Service\Invoice\InvoicePaymentService;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Payroll\Payment\PayrollBankEvidenceGuard;
 use PDO;
 
@@ -36,6 +38,7 @@ final class MatchSuggestionService
         // Návrh mohl vzniknout dřív, než pohyb spotřebovaly mzdy — `match_status`
         // zůstane 'unmatched', takže samotný zámek níž to nezachytí.
         private readonly ?PayrollBankEvidenceGuard $payrollEvidence = null,
+        private readonly ?MatchSuggestionRevalidator $revalidator = null,
     ) {}
 
     /** @param array<string,mixed> $matchResult @return array<string,mixed> */
@@ -150,19 +153,36 @@ final class MatchSuggestionService
     /** @return list<array<string,mixed>> */
     public function listForStatement(int $statementId, int $supplierId): array
     {
+        return $this->listForStatements([$statementId], $supplierId);
+    }
+
+    /**
+     * Čekající návrhy pro pohyby několika výpisů jedním dotazem (stránka „Všechny
+     * pohyby" zobrazuje pohyby napříč výpisy). Vlastnictví výpisů ověřuje volající.
+     *
+     * @param list<int> $statementIds
+     * @return list<array<string,mixed>>
+     */
+    public function listForStatements(array $statementIds, int $supplierId): array
+    {
+        $statementIds = array_values(array_unique(array_filter($statementIds, static fn (int $id): bool => $id > 0)));
+        if ($statementIds === [] || $supplierId <= 0) {
+            return [];
+        }
         $stmt = $this->db->pdo()->prepare(
             "SELECT s.id, s.bank_transaction_id, s.kind, s.reason, s.candidates_json,
-                    s.top_score, s.margin, s.deterministic_core, s.status, s.created_at
+                    s.top_score, s.margin, s.deterministic_core, s.status, s.created_at,
+                    bt.amount AS tx_amount, COALESCE(NULLIF(bt.currency, ''), bs.currency) AS tx_currency
                FROM bank_match_suggestions s
                JOIN bank_transactions bt ON bt.id = s.bank_transaction_id
                JOIN bank_statements bs ON bs.id = bt.statement_id
-              WHERE " . \MyInvoice\Service\Bank\StatementTransactionScope::sql($statementId) . " AND s.supplier_id = ? AND s.status = 'pending'
+              WHERE " . \MyInvoice\Service\Bank\StatementTransactionScope::sqlForStatements($statementIds) . " AND s.supplier_id = ? AND s.status = 'pending'
                 AND " . BankNoticeLifecycle::activeSql('bt') . "
                 AND " . \MyInvoice\Repository\BankStatementOwnershipResolver::sqlForColumn('s.supplier_id') . "
               ORDER BY s.created_at, s.id"
         );
         $stmt->execute([$supplierId]);
-        return array_map(static function (array $row): array {
+        $suggestions = array_map(static function (array $row): array {
             return [
                 'id' => (int) $row['id'], 'bank_transaction_id' => (int) $row['bank_transaction_id'],
                 'kind' => (string) $row['kind'], 'reason' => (string) $row['reason'],
@@ -171,8 +191,14 @@ final class MatchSuggestionService
                 'deterministic_core' => (bool) $row['deterministic_core'], 'status' => (string) $row['status'],
                 'candidates' => json_decode((string) $row['candidates_json'], true, 512, JSON_THROW_ON_ERROR),
                 'created_at' => (string) $row['created_at'],
+                '_tx_amount' => (float) $row['tx_amount'],
+                '_tx_currency' => (string) ($row['tx_currency'] ?? ''),
             ];
         }, $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+        // Kandidáty mezitím uhrazené jinak (jiný pohyb, ruční úhrada) vyřadí přepočet proti
+        // aktuálnímu stavu dokladů; uložený návrh by jinak nabízel i zaplacené faktury.
+        $revalidator = $this->revalidator ?? new MatchSuggestionRevalidator($this->db, $this->scorer);
+        return $revalidator->revalidate($supplierId, $suggestions);
     }
 
     /** @return array<string,mixed> */
@@ -223,17 +249,44 @@ final class MatchSuggestionService
             $fee = isset($candidate['fee_amount']) && $candidate['fee_amount'] !== null ? (float) $candidate['fee_amount'] : null;
             $feePct = $fee !== null && (float) ($candidate['display']['amount'] ?? 0) > 0
                 ? $fee / (float) $candidate['display']['amount'] : null;
-            $this->recordTargets($supplierId, $tx, $result, true, $feePct, $userId);
+            // Účet zpracovatele plateb nepatří odběratelům, jejichž faktury výplata uhradila.
+            if (!in_array('payout', (array) ($candidate['flags'] ?? []), true)) {
+                $this->recordTargets($supplierId, $tx, $result, true, $feePct, $userId);
+            }
             if ($fee !== null) $this->createFeePostingSuggestion($supplierId, (int) $suggestion['bank_transaction_id'], $fee);
             $pdo->commit();
             $result['bank_transaction_id'] = (int) $suggestion['bank_transaction_id'];
             return $result;
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
-            if ($e instanceof \MyInvoice\Service\Accounting\PostingException && $e->errorCode === 'property_payment_source_immutable') {
+            if ($e instanceof PostingException
+                && in_array($e->errorCode, ['property_payment_source_immutable', 'nonprofit_membership_payment_in_use'], true)) {
                 throw new MatchSuggestionException($e->errorCode, $e->getMessage(), $e->httpStatus);
             }
             throw $e;
+        }
+    }
+
+    /**
+     * Přijatou fakturu mohl od vytvoření návrhu uhradit jiný pohyb. Stejně vysoké platby
+     * (předplatné, reklama) navrhují tutéž fakturu a bez kontroly by ji uhradily opakovaně,
+     * zatímco ostatní faktury by zůstaly neuhrazené. Doklad drží zámek volajícího, takže
+     * souběžné potvrzení druhé platby počká na první.
+     *
+     * @param array<string,mixed> $tx
+     * @param array<string,mixed> $candidate
+     */
+    private function assertPurchaseOpen(int $supplierId, array $tx, array $candidate): void
+    {
+        $revalidator = $this->revalidator ?? new MatchSuggestionRevalidator($this->db, $this->scorer);
+        $open = $revalidator->revalidate($supplierId, [[
+            'candidates' => [$candidate],
+            '_tx_amount' => (float) $tx['amount'],
+            '_tx_currency' => (string) $tx['currency'],
+        ]]);
+        if ($open === []) {
+            throw new MatchSuggestionException('candidate_stale',
+                'Fakturu mezitím uhradila jiná platba. Načtěte návrhy znovu a vyberte jinou fakturu.', 409);
         }
     }
 
@@ -331,6 +384,7 @@ final class MatchSuggestionService
             $dup = $this->db->pdo()->prepare('SELECT id FROM payment_matches WHERE bank_transaction_id = ? AND purchase_invoice_id = ?');
             $dup->execute([(int) $tx['id'], $id]);
             if ($dup->fetchColumn() === false) {
+                $this->assertPurchaseOpen($supplierId, $tx, $candidate);
                 try {
                     \MyInvoice\Service\Bank\PurchasePaymentMatchWriter::record(
                         $this->db->pdo(),
@@ -365,7 +419,7 @@ final class MatchSuggestionService
         $placeholders = implode(',', array_fill(0, count($invoiceIds), '?'));
         $stmt = $this->db->pdo()->prepare(
             "SELECT i.id, i.client_id, i.invoice_type, i.status, i.amount_to_pay, i.paid_total,
-                    i.exchange_rate, cur.code AS currency
+                    i.exchange_rate, i.import_amount_to_pay_czk, cur.code AS currency
                FROM invoices i JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ? AND i.id IN ($placeholders)
                 AND i.status IN ('issued','sent','reminded','paid')
@@ -392,7 +446,9 @@ final class MatchSuggestionService
                 ? round((float) $candidate['fee_amount'], 2) : null;
             $expected = round(abs((float) $tx['amount']) + ($fee ?? 0.0), 2);
             $matchTolerance = $fee === null ? 1.0 : 0.01;
-            if (count($clientIds) !== 1 || abs($currentSum - $storedSum) > 0.01 || abs($currentSum - $expected) > $matchTolerance) {
+            // Výplata z terminálu, brány nebo dobírek hradí faktury různých odběratelů.
+            $payout = $manual && in_array('payout', (array) ($candidate['flags'] ?? []), true);
+            if ((count($clientIds) !== 1 && !$payout) || abs($currentSum - $storedSum) > 0.01 || abs($currentSum - $expected) > $matchTolerance) {
                 throw new MatchSuggestionException('candidate_stale', 'Zůstatky faktur se změnily; načtěte nové návrhy.', 409);
             }
         }
@@ -405,9 +461,23 @@ final class MatchSuggestionService
             if ($dup->fetchColumn() !== false) continue;
             $remaining = round((float) $row['amount_to_pay'] - (float) $row['paid_total'], 2);
             if ($remaining <= 0.0) throw new MatchSuggestionException('already_reviewed', 'Faktura už nemá neuhrazený zůstatek.', 409);
-            $paymentAmount = $type === 'invoice'
-                ? $this->transactionAmountInInvoiceCurrency($tx, $row, $remaining)
-                : $remaining;
+            $singleFee = $type === 'invoice' && $manual && isset($candidate['fee_amount']) && $candidate['fee_amount'] !== null
+                ? round((float) $candidate['fee_amount'], 2) : null;
+            if ($singleFee !== null) {
+                // Platba od brány o stržený poplatek nižší: faktura se uhradí celá a rozdíl
+                // zaúčtuje návrh 568 (stejně jako u více faktur). Jen dokud zůstatek faktury
+                // pořád odpovídá platbě + poplatku a obojí je v korunách.
+                $expectedGross = round(abs((float) $tx['amount']) + $singleFee, 2);
+                if (strtoupper((string) $row['currency']) !== 'CZK' || strtoupper((string) $tx['currency']) !== 'CZK'
+                    || abs($remaining - $expectedGross) > 0.01) {
+                    throw new MatchSuggestionException('candidate_stale', 'Zůstatek faktury se změnil; načtěte nové návrhy.', 409);
+                }
+            }
+            $paymentAmount = match (true) {
+                $singleFee !== null => $remaining,
+                $type === 'invoice' => $this->transactionAmountInInvoiceCurrency($tx, $row, $remaining),
+                default => $remaining,
+            };
             $recorded = $this->payments->recordPayment($invoiceId, $paymentAmount, $postedAt, [
                 'source' => 'bank', 'bank_transaction_id' => (int) $tx['id'],
                 'variable_symbol' => $tx['variable_symbol'] ?? null, 'bank_reference' => $tx['bank_ref'] ?? null,
@@ -595,8 +665,9 @@ final class MatchSuggestionService
         $txCurrency = strtoupper((string) $tx['currency']);
         $invoiceCurrency = strtoupper((string) $invoice['currency']);
         if ($txCurrency === $invoiceCurrency) return round(abs((float) $tx['amount']), 2);
-        if ($txCurrency === 'CZK' && (float) $invoice['exchange_rate'] > 0) {
-            return round(abs((float) $tx['amount']) / (float) $invoice['exchange_rate'], 2);
+        $rate = IssuedCzkAmounts::settlementRate($invoice);
+        if ($txCurrency === 'CZK' && $rate > 0) {
+            return round(abs((float) $tx['amount']) / $rate, 2);
         }
         return $fallback;
     }

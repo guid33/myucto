@@ -4,9 +4,14 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Invoice;
 
+use MyInvoice\Http\IsoDate;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
+use MyInvoice\Service\Accounting\DocumentLockService;
+use MyInvoice\Service\Accounting\FxSettlementPosting;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Pdf\InvoicePdfRenderer;
+use MyInvoice\Service\PurchaseInvoice\AdvanceCoveredPaidStatus;
 use MyInvoice\Service\Stats\StatsRecomputer;
 use MyInvoice\Support\Sql\PurchaseSettledExpr;
 use PDO;
@@ -23,11 +28,19 @@ use PDO;
  *     `paid` a faktura také, když ji zápočet s dřívějšími úhradami pokryje celou.
  *
  * Zápočet se dělá jen v PLNÉ výši dobropisu a jen tehdy, když ho zbytek faktury pokryje.
- * Dobropis k už zaplacené faktuře se vrací penězi jako dosud.
+ * Dobropis k už zaplacené faktuře se vrací penězi, nebo se v podvojném účetnictví podle
+ * dohody o zápočtu započte proti JINÉ otevřené faktuře téhož partnera (cílová faktura,
+ * `credit_note_offsets.invoice_id`) k datu účinnosti dohody (`offset_on`). Vazba dobropisu
+ * na opravovanou fakturu zůstává beze změny, mění se jen to, co dobropis vyrovná. V PÚ
+ * se ani tak nic neúčtuje: dobropis i cílová faktura visí na saldokontu téhož partnera
+ * (311/321), takže stačí je spárovat; saldokonto i kontrola uzávěrky vedou skupinu přes
+ * cíl zápočtu. Daňová evidence takový zápočet odmítá: tam jde o nepeněžní úhradu jiné
+ * faktury, kterou peněžní deník zatím neumí.
  *
  * Peněžní deník zápočet nezná: dobropis jen snižuje tutéž pohledávku, žádné peníze ani
  * jiná pohledávka se nevyrovnávají. Příjem/výdaj vzniká až úhradou zbytku. DPH se
- * nemění, dobropis je v evidenci DPH sám za sebe.
+ * nemění, dobropis je v evidenci DPH sám za sebe. V podvojném účetnictví tato vazba
+ * eviduje úhradu a její rozsah. Účetní zápisy nesou vlastní předpisy faktury a dobropisu.
  */
 final class CreditNoteOffsetService
 {
@@ -39,13 +52,19 @@ final class CreditNoteOffsetService
         private readonly PurchaseInvoiceRepository $purchases,
         private readonly InvoicePdfRenderer $pdf,
         private readonly StatsRecomputer $stats,
+        private readonly DocumentLockService $locks,
+        private readonly FxSettlementPosting $settlementPosting,
     ) {}
 
     /**
      * Zápočty, kterých se doklad účastní (jako dobropis i jako faktura), a u dobropisu
-     * bez zápočtu důvod, proč ho (ne)lze započíst.
+     * bez zápočtu důvod, proč ho (ne)lze započíst s opravovanou fakturou. V podvojném
+     * účetnictví navíc otevřené faktury téhož partnera, proti kterým jde dobropis
+     * započíst podle dohody o zápočtu (`targets`, `can_choose_target`).
      *
-     * @return array{offsets: list<array<string,mixed>>, can_offset: bool, reason: ?string}
+     * @return array{offsets: list<array<string,mixed>>, can_offset: bool, reason: ?string,
+     *               can_choose_target: bool, targets: list<array<string,mixed>>,
+     *               amount: ?float, default_offset_on: ?string, default_target_id: ?int}
      */
     public function forDocument(int $supplierId, string $docType, int $docId): array
     {
@@ -80,31 +99,43 @@ final class CreditNoteOffsetService
                 $isOffsetCreditNote = true;
             }
         }
+        $targets = [];
+        $head = null;
         if (!$isOffsetCreditNote) {
+            $pdo = $this->db->pdo();
             $candidate = $docType === 'invoice'
-                ? $this->invoiceCandidate($this->db->pdo(), $supplierId, $docId, false)
-                : $this->purchaseCandidate($this->db->pdo(), $supplierId, $docId, false);
+                ? $this->invoiceCandidate($pdo, $supplierId, $docId, false)
+                : $this->purchaseCandidate($pdo, $supplierId, $docId, false);
             $reason = $candidate['reason'];
+            $head = $this->creditNoteHead($pdo, $supplierId, $docType, $docId, false);
+            if ($head['reason'] === null && !$this->isTaxEvidence($supplierId)) {
+                $targets = $this->targetCandidates($pdo, $supplierId, $docType, $head);
+            }
         }
 
         return [
-            'offsets'    => $offsets,
-            'can_offset' => !$isOffsetCreditNote && $reason === null,
-            'reason'     => $isOffsetCreditNote ? 'already_offset' : $reason,
+            'offsets'           => $offsets,
+            'can_offset'        => !$isOffsetCreditNote && $reason === null,
+            'reason'            => $isOffsetCreditNote ? 'already_offset' : $reason,
+            'can_choose_target' => $targets !== [],
+            'targets'           => $targets,
+            'amount'            => $head !== null && $head['reason'] === null ? $head['amount'] : null,
+            'default_offset_on' => $head !== null && $head['reason'] === null ? $head['issue_date'] : null,
+            'default_target_id' => $head !== null && $head['reason'] === null && $head['parent_id'] > 0 ? $head['parent_id'] : null,
         ];
     }
 
     /**
-     * Automatický zápočet při vystavení dobropisu. Jen v daňové evidenci: v podvojném
-     * účetnictví dobropis i faktura visí na saldokontu 311 každý sám za sebe a výchozí
-     * chování zůstává beze změny. Ruční „Započíst s fakturou" ({@see applyForInvoice()})
-     * jde ve všech režimech.
+     * Automatický zápočet při vystavení dobropisu. V daňové evidenci vždy; v podvojném
+     * účetnictví dobropis i faktura visí na saldokontu 311 každý sám za sebe, takže jen
+     * po zapnutí `supplier.credit_note_auto_offset` (výchozí vypnuto, migrace 2410).
+     * Ruční „Započíst s fakturou" ({@see applyForInvoice()}) jde ve všech režimech.
      *
      * @return array{offset_id: ?int, reason: ?string}
      */
     public function autoApplyForInvoice(int $supplierId, int $creditNoteId, ?int $userId): array
     {
-        if (!$this->isTaxEvidence($supplierId)) {
+        if (!$this->isTaxEvidence($supplierId) && !$this->autoOffsetEnabled($supplierId)) {
             return ['offset_id' => null, 'reason' => 'auto_offset_tax_evidence_only'];
         }
         return $this->applyForInvoice($supplierId, $creditNoteId, $userId);
@@ -128,9 +159,13 @@ final class CreditNoteOffsetService
      * Započte vystavený dobropis proti faktuře. Vrací ID zápočtu, nebo null s důvodem,
      * když zápočet nejde (nevadí — dobropis pak zůstává k vrácení penězi).
      *
+     * `$targetInvoiceId` = cílová faktura podle dohody o zápočtu (výchozí opravovaná),
+     * `$offsetOn` = datum účinnosti dohody (výchozí datum vystavení dobropisu). Zadaná
+     * hodnota se kontroluje proti uzavřenému období ({@see customReason()}).
+     *
      * @return array{offset_id: ?int, reason: ?string}
      */
-    public function applyForInvoice(int $supplierId, int $creditNoteId, ?int $userId): array
+    public function applyForInvoice(int $supplierId, int $creditNoteId, ?int $userId, ?int $targetInvoiceId = null, ?string $offsetOn = null): array
     {
         $pdo = $this->db->pdo();
         $own = !$pdo->inTransaction();
@@ -138,7 +173,7 @@ final class CreditNoteOffsetService
             $pdo->beginTransaction();
         }
         try {
-            $c = $this->invoiceCandidate($pdo, $supplierId, $creditNoteId, true);
+            $c = $this->invoiceCandidate($pdo, $supplierId, $creditNoteId, true, $targetInvoiceId, $offsetOn);
             if ($c['reason'] !== null) {
                 if ($own) {
                     $pdo->rollBack();
@@ -172,11 +207,12 @@ final class CreditNoteOffsetService
     }
 
     /**
-     * Započte přijatý dobropis proti přijaté faktuře.
+     * Započte přijatý dobropis proti přijaté faktuře (cílová faktura a datum jako
+     * {@see applyForInvoice()}).
      *
      * @return array{offset_id: ?int, reason: ?string}
      */
-    public function applyForPurchase(int $supplierId, int $creditNoteId, ?int $userId): array
+    public function applyForPurchase(int $supplierId, int $creditNoteId, ?int $userId, ?int $targetInvoiceId = null, ?string $offsetOn = null): array
     {
         $pdo = $this->db->pdo();
         $own = !$pdo->inTransaction();
@@ -184,7 +220,7 @@ final class CreditNoteOffsetService
             $pdo->beginTransaction();
         }
         try {
-            $c = $this->purchaseCandidate($pdo, $supplierId, $creditNoteId, true);
+            $c = $this->purchaseCandidate($pdo, $supplierId, $creditNoteId, true, $targetInvoiceId, $offsetOn);
             if ($c['reason'] !== null) {
                 if ($own) {
                     $pdo->rollBack();
@@ -249,9 +285,9 @@ final class CreditNoteOffsetService
                     continue;
                 }
                 $pdo->prepare('DELETE FROM credit_note_offsets WHERE id = ?')->execute([(int) $row['id']]);
-                self::reopenPurchase($pdo, $supplierId, $creditNoteId);
+                $this->reopenPurchase($pdo, $supplierId, $creditNoteId);
                 if ($this->purchaseRemaining($pdo, $invoiceId) > self::TOLERANCE) {
-                    self::reopenPurchase($pdo, $supplierId, $invoiceId);
+                    $this->reopenPurchase($pdo, $supplierId, $invoiceId);
                 }
             }
             if ($own) {
@@ -271,136 +307,297 @@ final class CreditNoteOffsetService
     }
 
     /**
-     * @return array{reason: ?string, invoice_id: int, amount: float, offset_on: string, credit_note_number: string}
+     * Zápočty dokladu, jejichž datum leží v uzavřeném nebo zamčeném období. Zrušení
+     * takového zápočtu by změnilo saldokonto uzavřeného období.
      */
-    private function invoiceCandidate(PDO $pdo, int $supplierId, int $creditNoteId, bool $lock): array
+    public function revertBlockedByPeriod(int $supplierId, string $docType, int $docId): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT DISTINCT offset_on FROM credit_note_offsets
+              WHERE supplier_id = ? AND doc_type = ? AND (invoice_id = ? OR credit_note_id = ?)'
+        );
+        $stmt->execute([$supplierId, self::docType($docType), $docId, $docId]);
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) ?: [] as $date) {
+            if ($this->periodLocked($supplierId, (string) $date)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Dobropis sám za sebe: je to dobropis (podle druhu dokladu, ne znaménka), je otevřený,
+     * nese zápornou částku k úhradě a ještě není započtený.
+     *
+     * @return array{reason: ?string, amount: float, issue_date: string, parent_id: int, partner_id: int,
+     *               currency_id: int, exchange_rate: mixed, number: string}
+     */
+    private function creditNoteHead(PDO $pdo, int $supplierId, string $docType, int $creditNoteId, bool $lock): array
     {
         $none = static fn (string $reason): array => [
-            'reason' => $reason, 'invoice_id' => 0, 'amount' => 0.0, 'offset_on' => '', 'credit_note_number' => '',
+            'reason' => $reason, 'amount' => 0.0, 'issue_date' => '', 'parent_id' => 0, 'partner_id' => 0,
+            'currency_id' => 0, 'exchange_rate' => null, 'number' => '',
         ];
-        $stmt = $pdo->prepare(
-            'SELECT invoice_type, status, amount_to_pay, parent_invoice_id, currency_id, exchange_rate, issue_date, varsymbol
-               FROM invoices WHERE id = ? AND supplier_id = ?' . ($lock ? ' FOR UPDATE' : '')
-        );
+        if ($docType === 'invoice') {
+            $stmt = $pdo->prepare(
+                'SELECT invoice_type AS kind, status, amount_to_pay, parent_invoice_id AS parent_id, client_id AS partner_id,
+                        currency_id, exchange_rate, issue_date, varsymbol AS number
+                   FROM invoices WHERE id = ? AND supplier_id = ?' . ($lock ? ' FOR UPDATE' : '')
+            );
+            $openStates = ['issued', 'sent', 'reminded'];
+        } else {
+            $stmt = $pdo->prepare(
+                'SELECT document_kind AS kind, status, amount_to_pay, parent_purchase_invoice_id AS parent_id, vendor_id AS partner_id,
+                        currency_id, exchange_rate, issue_date, vendor_invoice_number AS number
+                   FROM purchase_invoices WHERE id = ? AND supplier_id = ?' . ($lock ? ' FOR UPDATE' : '')
+            );
+            $openStates = ['received', 'booked'];
+        }
         $stmt->execute([$creditNoteId, $supplierId]);
         $cn = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($cn === false || (string) $cn['invoice_type'] !== 'credit_note') {
+        if ($cn === false || (string) $cn['kind'] !== 'credit_note') {
             return $none('not_credit_note');
         }
-        if ((int) ($cn['parent_invoice_id'] ?? 0) <= 0) {
-            return $none('no_parent');
-        }
-        if (!in_array((string) $cn['status'], ['issued', 'sent', 'reminded'], true)) {
+        if (!in_array((string) $cn['status'], $openStates, true)) {
             return $none('credit_note_not_open');
         }
         $amount = round(-(float) $cn['amount_to_pay'], 2);
         if ($amount <= 0) {
             return $none('credit_note_not_negative');
         }
-        if ($this->hasOffset($pdo, 'invoice', $creditNoteId)) {
+        if ($this->hasOffset($pdo, $docType, $creditNoteId)) {
             return $none('already_offset');
         }
-
-        $stmt = $pdo->prepare(
-            'SELECT invoice_type, status, amount_to_pay, paid_total, currency_id, exchange_rate
-               FROM invoices WHERE id = ? AND supplier_id = ?' . ($lock ? ' FOR UPDATE' : '')
-        );
-        $stmt->execute([(int) $cn['parent_invoice_id'], $supplierId]);
-        $inv = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($inv === false || (string) $inv['invoice_type'] !== 'invoice') {
-            return $none('parent_not_invoice');
+        // Dobropis s vlastní evidovanou úhradou (vratka bankou/pokladnou) už je vyřízený penězi.
+        if ($docType === 'purchase_invoice' && abs($this->purchaseSettledRaw($pdo, $creditNoteId)) > self::TOLERANCE) {
+            return $none('credit_note_not_open');
         }
-        if (!in_array((string) $inv['status'], ['issued', 'sent', 'reminded'], true)) {
-            return $none('parent_not_open');
-        }
-        if ((int) $inv['currency_id'] !== (int) $cn['currency_id']) {
-            return $none('currency_mismatch');
-        }
-        if ($this->exchangeRateMismatch($pdo, $supplierId, (int) $cn['currency_id'], $cn['exchange_rate'], $inv['exchange_rate'])) {
-            return $none('exchange_rate_mismatch');
-        }
-        $remaining = round((float) $inv['amount_to_pay'] - (float) $inv['paid_total'], 2);
-        if ($remaining < $amount - self::TOLERANCE) {
-            return $none('parent_remaining_too_low');
-        }
-
         return [
-            'reason'             => null,
-            'credit_note_id'     => $creditNoteId,
-            'invoice_id'         => (int) $cn['parent_invoice_id'],
-            'amount'             => $amount,
-            'offset_on'          => (string) $cn['issue_date'],
-            'credit_note_number' => (string) ($cn['varsymbol'] ?? ''),
+            'reason'        => null,
+            'amount'        => $amount,
+            'issue_date'    => (string) $cn['issue_date'],
+            'parent_id'     => (int) ($cn['parent_id'] ?? 0),
+            'partner_id'    => (int) ($cn['partner_id'] ?? 0),
+            'currency_id'   => (int) $cn['currency_id'],
+            'exchange_rate' => $cn['exchange_rate'],
+            'number'        => (string) ($cn['number'] ?? ''),
         ];
     }
 
     /**
      * @return array{reason: ?string, invoice_id: int, amount: float, offset_on: string, credit_note_number: string}
      */
-    private function purchaseCandidate(PDO $pdo, int $supplierId, int $creditNoteId, bool $lock): array
+    private function invoiceCandidate(PDO $pdo, int $supplierId, int $creditNoteId, bool $lock, ?int $targetId = null, ?string $offsetOn = null): array
+    {
+        return $this->candidate($pdo, $supplierId, 'invoice', $creditNoteId, $lock, $targetId, $offsetOn);
+    }
+
+    /**
+     * @return array{reason: ?string, invoice_id: int, amount: float, offset_on: string, credit_note_number: string}
+     */
+    private function purchaseCandidate(PDO $pdo, int $supplierId, int $creditNoteId, bool $lock, ?int $targetId = null, ?string $offsetOn = null): array
+    {
+        return $this->candidate($pdo, $supplierId, 'purchase_invoice', $creditNoteId, $lock, $targetId, $offsetOn);
+    }
+
+    /**
+     * Kontroly zápočtu dobropisu proti cílové faktuře, symetricky pro obě strany.
+     *
+     * Bez zadaného cíle a data platí dosavadní zápočet s opravovanou fakturou k datu
+     * vystavení dobropisu (důvody `parent_*`). Zadaný cíl jiný než opravovaná faktura
+     * (důvody `target_*`) musí patřit stejné firmě i partnerovi, mít stejnou měnu (a v PÚ
+     * kurz) i saldokontní účet a jeho zbytek musí dobropis pokrýt celý. Zadané datum
+     * nesmí předcházet žádnému z dokladů ani ležet v uzavřeném období.
+     *
+     * @return array{reason: ?string, invoice_id: int, amount: float, offset_on: string, credit_note_number: string}
+     */
+    private function candidate(PDO $pdo, int $supplierId, string $docType, int $creditNoteId, bool $lock, ?int $targetId, ?string $offsetOn): array
     {
         $none = static fn (string $reason): array => [
             'reason' => $reason, 'invoice_id' => 0, 'amount' => 0.0, 'offset_on' => '', 'credit_note_number' => '',
         ];
-        $stmt = $pdo->prepare(
-            'SELECT document_kind, status, amount_to_pay, parent_purchase_invoice_id, currency_id, exchange_rate, issue_date,
-                    vendor_invoice_number
-               FROM purchase_invoices WHERE id = ? AND supplier_id = ?' . ($lock ? ' FOR UPDATE' : '')
-        );
-        $stmt->execute([$creditNoteId, $supplierId]);
-        $cn = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($cn === false || (string) $cn['document_kind'] !== 'credit_note') {
+        $cn = $this->creditNoteHead($pdo, $supplierId, $docType, $creditNoteId, $lock);
+        $explicit = ($targetId !== null && $targetId > 0) || ($offsetOn !== null && $offsetOn !== '');
+        $targetId = $targetId !== null && $targetId > 0 ? $targetId : $cn['parent_id'];
+        if ($cn['reason'] === 'not_credit_note') {
             return $none('not_credit_note');
         }
-        if ((int) ($cn['parent_purchase_invoice_id'] ?? 0) <= 0) {
+        if ($targetId <= 0) {
             return $none('no_parent');
         }
-        if (!in_array((string) $cn['status'], ['received', 'booked'], true)) {
-            return $none('credit_note_not_open');
+        if ($cn['reason'] !== null) {
+            return $none($cn['reason']);
         }
-        $amount = round(-(float) $cn['amount_to_pay'], 2);
-        if ($amount <= 0) {
-            return $none('credit_note_not_negative');
+        $isParent = $targetId === $cn['parent_id'];
+        $who = $isParent ? 'parent' : 'target';
+        $offsetOn = $offsetOn !== null && $offsetOn !== '' ? $offsetOn : $cn['issue_date'];
+        if ($explicit) {
+            $reason = $this->customReason($supplierId, $isParent, $offsetOn, $cn['issue_date']);
+            if ($reason !== null) {
+                return $none($reason);
+            }
         }
-        if ($this->hasOffset($pdo, 'purchase_invoice', $creditNoteId)) {
-            return $none('already_offset');
-        }
-        // Dobropis s vlastní evidovanou úhradou (vratka bankou/pokladnou) už je vyřízený penězi.
-        if (abs($this->purchaseSettledRaw($pdo, $creditNoteId)) > self::TOLERANCE) {
-            return $none('credit_note_not_open');
+        if ($targetId === $creditNoteId) {
+            return $none('target_not_invoice');
         }
 
-        $parentId = (int) $cn['parent_purchase_invoice_id'];
-        $stmt = $pdo->prepare(
-            'SELECT document_kind, status, currency_id, exchange_rate
-               FROM purchase_invoices WHERE id = ? AND supplier_id = ?' . ($lock ? ' FOR UPDATE' : '')
-        );
-        $stmt->execute([$parentId, $supplierId]);
+        if ($docType === 'invoice') {
+            $stmt = $pdo->prepare(
+                'SELECT invoice_type AS kind, status, client_id AS partner_id, currency_id, exchange_rate, issue_date,
+                        amount_to_pay - paid_total AS remaining
+                   FROM invoices WHERE id = ? AND supplier_id = ?' . ($lock ? ' FOR UPDATE' : '')
+            );
+            $kinds = ['invoice'];
+            $openStates = ['issued', 'sent', 'reminded'];
+        } else {
+            $stmt = $pdo->prepare(
+                'SELECT document_kind AS kind, status, vendor_id AS partner_id, currency_id, exchange_rate, issue_date
+                   FROM purchase_invoices WHERE id = ? AND supplier_id = ?' . ($lock ? ' FOR UPDATE' : '')
+            );
+            $kinds = ['invoice', 'receipt'];
+            $openStates = ['received', 'booked'];
+        }
+        $stmt->execute([$targetId, $supplierId]);
         $inv = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($inv === false || !in_array((string) $inv['document_kind'], ['invoice', 'receipt'], true)) {
-            return $none('parent_not_invoice');
+        if ($inv === false || !in_array((string) $inv['kind'], $kinds, true)) {
+            return $none($who . '_not_invoice');
         }
-        if (!in_array((string) $inv['status'], ['received', 'booked'], true)) {
-            return $none('parent_not_open');
+        if (!in_array((string) $inv['status'], $openStates, true)) {
+            return $none($who . '_not_open');
         }
-        if ((int) $inv['currency_id'] !== (int) $cn['currency_id']) {
+        if (!$isParent && (int) $inv['partner_id'] !== $cn['partner_id']) {
+            return $none('target_partner_mismatch');
+        }
+        if ((int) $inv['currency_id'] !== $cn['currency_id']) {
             return $none('currency_mismatch');
         }
-        if ($this->exchangeRateMismatch($pdo, $supplierId, (int) $cn['currency_id'], $cn['exchange_rate'], $inv['exchange_rate'])) {
+        if ($this->exchangeRateMismatch($pdo, $supplierId, $cn['currency_id'], $cn['exchange_rate'], $inv['exchange_rate'])) {
             return $none('exchange_rate_mismatch');
         }
-        if ($this->purchaseRemaining($pdo, $parentId) < $amount - self::TOLERANCE) {
-            return $none('parent_remaining_too_low');
+        if ($explicit && $offsetOn < (string) $inv['issue_date']) {
+            return $none('offset_before_documents');
+        }
+        $remaining = $docType === 'invoice'
+            ? round((float) $inv['remaining'], 2)
+            : $this->purchaseRemaining($pdo, $targetId);
+        if ($remaining < $cn['amount'] - self::TOLERANCE) {
+            return $none($who . '_remaining_too_low');
+        }
+        if (!$isParent && $this->saldoAccountMismatch($supplierId, $docType, $creditNoteId, $targetId)) {
+            return $none('saldo_account_mismatch');
         }
 
         return [
             'reason'             => null,
             'credit_note_id'     => $creditNoteId,
-            'invoice_id'         => $parentId,
-            'amount'             => $amount,
-            'offset_on'          => (string) $cn['issue_date'],
-            'credit_note_number' => (string) ($cn['vendor_invoice_number'] ?? ''),
+            'invoice_id'         => $targetId,
+            'amount'             => $cn['amount'],
+            'offset_on'          => $offsetOn,
+            'credit_note_number' => $cn['number'],
         ];
+    }
+
+    /**
+     * Kontroly zadaného cíle nebo data zápočtu. Daňová evidence zná jen zápočet
+     * s opravovanou fakturou k datu dobropisu: jiný cíl je tam nepeněžní úhrada jiné
+     * faktury a jiné datum by posunulo příjem či výdaj v peněžním deníku.
+     */
+    private function customReason(int $supplierId, bool $isParent, string $offsetOn, string $creditNoteIssueDate): ?string
+    {
+        if (!IsoDate::isValid($offsetOn)) {
+            return 'invalid_offset_on';
+        }
+        if ((!$isParent || $offsetOn !== $creditNoteIssueDate) && $this->isTaxEvidence($supplierId)) {
+            return 'custom_offset_tax_evidence';
+        }
+        if ($offsetOn < $creditNoteIssueDate) {
+            return 'offset_before_documents';
+        }
+        if ($this->periodLocked($supplierId, $offsetOn)) {
+            return 'period_closed';
+        }
+        return null;
+    }
+
+    private function periodLocked(int $supplierId, string $date): bool
+    {
+        // Stav období se mohl v témže procesu změnit (uzávěrka), zámek se čte znovu.
+        $this->locks->reset();
+        $lock = $this->locks->forDate($supplierId, $date);
+        return $lock->inClosedPeriod || $lock->dateLocked;
+    }
+
+    /**
+     * Dobropis a cílová faktura zaúčtované na různé saldokontní účty (321001 proti 321002,
+     * ale i syntetika 321 proti analytice 321001) se bez účetního zápisu nevyrovnají: každý
+     * účet by zůstal otevřený. Nezaúčtovaný doklad účet ještě nemá a kontrolu nezastaví;
+     * pozná se podle zaúčtovaného předpisu, ne podle shody s výchozím účtem (doklad
+     * zaúčtovaný přímo na syntetiku by se jinak tvářil jako nezaúčtovaný).
+     */
+    private function saldoAccountMismatch(int $supplierId, string $docType, int $creditNoteId, int $targetId): bool
+    {
+        if ($this->isTaxEvidence($supplierId)) {
+            return false;
+        }
+        $fallback = $docType === 'invoice' ? '311' : '321';
+        try {
+            $posted = [];
+            $accounts = $this->settlementPosting->saldoAccountsOrFallback($supplierId, $docType, [$creditNoteId, $targetId], $fallback, $posted);
+        } catch (PostingException) {
+            return true;
+        }
+        if (!isset($posted[$creditNoteId], $posted[$targetId])) {
+            return false;
+        }
+        return ($accounts[$creditNoteId] ?? $fallback) !== ($accounts[$targetId] ?? $fallback);
+    }
+
+    /**
+     * Otevřené faktury partnera dobropisu ve stejné měně (a v PÚ kurzu), jejichž zbytek
+     * dobropis pokryje. Výběr cíle zápočtu v UI; zápočet je přesto znovu ověří.
+     *
+     * @param array{amount: float, parent_id: int, partner_id: int, currency_id: int, exchange_rate: mixed} $head
+     * @return list<array{id:int, number:string, issue_date:string, due_date:?string, remaining:float, is_parent:bool}>
+     */
+    private function targetCandidates(PDO $pdo, int $supplierId, string $docType, array $head): array
+    {
+        $rateFilter = '';
+        $params = [$supplierId, $head['partner_id'], $head['currency_id']];
+        $stmt = $pdo->prepare('SELECT code FROM currencies WHERE id = ?');
+        $stmt->execute([$head['currency_id']]);
+        if (strtoupper((string) $stmt->fetchColumn()) !== 'CZK') {
+            $rateFilter = ' AND ABS(COALESCE(d.exchange_rate, 0) - ?) <= 0.0000005';
+            $params[] = (float) $head['exchange_rate'];
+        }
+        if ($docType === 'invoice') {
+            $sql = "SELECT d.id, d.varsymbol AS number, d.issue_date, d.due_date, d.amount_to_pay - d.paid_total AS remaining
+                      FROM invoices d
+                     WHERE d.supplier_id = ? AND d.client_id = ? AND d.currency_id = ?
+                       AND d.invoice_type = 'invoice' AND d.status IN ('issued', 'sent', 'reminded'){$rateFilter}
+                    HAVING remaining >= ?
+                     ORDER BY d.issue_date DESC, d.id DESC
+                     LIMIT 50";
+        } else {
+            $sql = "SELECT d.id, COALESCE(NULLIF(d.vendor_invoice_number, ''), d.varsymbol) AS number, d.issue_date, d.due_date,
+                           " . PurchaseSettledExpr::remaining('d') . " AS remaining
+                      FROM purchase_invoices d
+                     WHERE d.supplier_id = ? AND d.vendor_id = ? AND d.currency_id = ?
+                       AND d.document_kind IN ('invoice', 'receipt') AND d.status IN ('received', 'booked'){$rateFilter}
+                    HAVING remaining >= ?
+                     ORDER BY d.issue_date DESC, d.id DESC
+                     LIMIT 50";
+        }
+        $params[] = $head['amount'] - self::TOLERANCE;
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
+        return array_map(static fn (array $r): array => [
+            'id'         => (int) $r['id'],
+            'number'     => (string) ($r['number'] ?? ''),
+            'issue_date' => (string) $r['issue_date'],
+            'due_date'   => $r['due_date'] !== null ? (string) $r['due_date'] : null,
+            'remaining'  => round((float) $r['remaining'], 2),
+            'is_parent'  => (int) $r['id'] === $head['parent_id'],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
     }
 
     private function hasOffset(PDO $pdo, string $docType, int $creditNoteId): bool
@@ -444,13 +641,14 @@ final class CreditNoteOffsetService
         return round((float) $stmt->fetchColumn(), 2);
     }
 
-    private static function reopenPurchase(PDO $pdo, int $supplierId, int $id): void
+    private function reopenPurchase(PDO $pdo, int $supplierId, int $id): void
     {
         $pdo->prepare(
             "UPDATE purchase_invoices
                 SET status = IF(booked_at IS NOT NULL, 'booked', 'received'), paid_at = NULL
               WHERE id = ? AND supplier_id = ? AND status = 'paid'"
         )->execute([$id, $supplierId]);
+        (new AdvanceCoveredPaidStatus($this->db))->expirePaidDecision($supplierId, $id);
     }
 
     /** @param list<int> $invoiceIds */
@@ -485,6 +683,13 @@ final class CreditNoteOffsetService
             return false;
         }
         return abs((float) $creditNoteRate - (float) $invoiceRate) > 0.0000005;
+    }
+
+    private function autoOffsetEnabled(int $supplierId): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT credit_note_auto_offset FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        return (int) $stmt->fetchColumn() === 1;
     }
 
     private function isTaxEvidence(int $supplierId): bool

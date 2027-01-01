@@ -79,12 +79,16 @@ final class J6WorkingStoreTest extends TestCase
             $store->appendPool('revenue', 'line:1', ['evidence' => 'First'], $hash);
             $store->appendPool('revenue', 'line:2', ['evidence' => 'Second'], $hash);
             $store->appendMember('revenue', 'line:1', 'line:3');
-            foreach ([['line:2', 'line:3'], ['line:9', 'line:4']] as [$anchor, $member]) {
+            $store->appendMember('revenue', 'line:2', 'line:2');
+            $store->appendMember('revenue', 'line:2', 'line:1');
+            foreach ([['line:2', 'line:3', ['line:1', 'line:2']], ['line:1', 'line:2', ['line:2', 'line:1']],
+                ['line:1', 'line:1', ['line:1', 'line:2']], ['line:9', 'line:4', null]] as [$anchor, $member, $pools]) {
                 try {
                     $store->appendMember('revenue', $anchor, $member);
                     self::fail('Expected funding member refusal.');
                 } catch (NonprofitTaxAssessmentException $failure) {
                     self::assertSame('nonprofit_tax_facts_incomplete', $failure->errorCode);
+                    self::assertSame($pools, $failure->context['pool_anchors'] ?? null);
                 }
             }
         } finally {
@@ -106,6 +110,37 @@ final class J6WorkingStoreTest extends TestCase
         } finally {
             if ($owned && $pdo->inTransaction()) $pdo->rollBack();
         }
+    }
+
+    /** Destruktor spuštěný úklidem paměti nesmí poslat SQL, jinak cizí INSERT přijde o své číslo. */
+    #[\PHPUnit\Framework\Attributes\DataProvider('stores')]
+    public function testGcOfAbandonedStoreKeepsLastInsertIdAndNextStoreDropsItsTables(string $class): void
+    {
+        $pdo = J6CalculatorFactory::connection()->pdo();
+        $before = $this->temporaryTables($pdo);
+        $enabled = gc_enabled();
+        gc_disable();
+        try {
+            $cycle = new \stdClass();
+            $cycle->self = $cycle;
+            $cycle->store = new $class($pdo);
+            unset($cycle);
+            $pdo->exec('CREATE TEMPORARY TABLE gc_insert_probe (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, value INT NOT NULL) ENGINE=InnoDB');
+            $pdo->exec('INSERT INTO gc_insert_probe (value) VALUES (1)');
+            self::assertGreaterThan(0, gc_collect_cycles());
+            self::assertSame('1', $pdo->lastInsertId());
+            $pdo->exec('DROP TEMPORARY TABLE gc_insert_probe');
+            (new J6WorkingStore($pdo))->closeAndDelete();
+            self::assertSame($before, $this->temporaryTables($pdo));
+        } finally {
+            if ($enabled) gc_enable();
+        }
+    }
+
+    public static function stores(): iterable
+    {
+        yield 'výpočet' => [J6WorkingStore::class];
+        yield 'obnova' => [\MyInvoice\Service\Tax\Nonprofit\Authoritative\J6RestoreStore::class];
     }
 
     private function temporaryTables(PDO $pdo): array

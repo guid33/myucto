@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { publicPurchaseApprovalApi, type PublicPurchaseApproval } from '@/api/purchaseApprovals'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
+import PdfFrame from '@/components/documents/PdfFrame.vue'
 
 /**
  * Veřejná stránka schválení přijatého dokladu z e-mailu (bez přihlášení, token v odkazu).
@@ -17,7 +18,7 @@ const data = ref<PublicPurchaseApproval | null>(null)
 const loading = ref(true)
 const loadError = ref('')
 
-type Mode = 'review' | 'reject_form'
+type Mode = 'review' | 'reject_form' | 'return_form'
 const mode = ref<Mode>('review')
 const comment = ref('')
 const reason = ref('')
@@ -56,18 +57,24 @@ onMounted(async () => {
   }
 })
 
-async function submit(decision: 'approve' | 'reject') {
+function openReasonForm(next: 'reject_form' | 'return_form') {
+  reason.value = ''
+  submitError.value = ''
+  mode.value = next
+}
+
+async function submit(decision: 'approve' | 'reject' | 'return') {
   if (!data.value || submitting.value) return
   submitError.value = ''
-  if (decision === 'reject' && !reason.value.trim()) {
-    submitError.value = t('purchase_approval.public.reject_reason_required')
+  if (decision !== 'approve' && !reason.value.trim()) {
+    submitError.value = t(decision === 'return' ? 'purchase_approval.workflow.return_reason_required' : 'purchase_approval.public.reject_reason_required')
     return
   }
   submitting.value = true
   try {
     data.value = await publicPurchaseApprovalApi.decide(token.value, {
       decision,
-      comment: (decision === 'reject' ? reason.value : comment.value).trim() || null,
+      comment: (decision === 'approve' ? comment.value : reason.value).trim() || null,
     })
     mode.value = 'review'
   } catch (e: any) {
@@ -92,7 +99,7 @@ async function submit(decision: 'approve' | 'reject') {
         </div>
         <div class="text-sm min-w-0">
           <div v-if="data?.company.name" class="font-semibold truncate" data-test="public-company">{{ data.company.name }}</div>
-          <div v-else class="font-semibold">My<span class="text-primary-700">Účto</span><span class="text-neutral-500">.cz</span></div>
+          <div v-else class="font-semibold">My<span class="text-primary-700">Účto</span><span class="brand-tld">.cz</span></div>
           <div class="text-xs text-neutral-500">{{ t('purchase_approval.public.page_title') }}</div>
         </div>
       </div>
@@ -125,7 +132,7 @@ async function submit(decision: 'approve' | 'reject') {
               {{ t(`purchase_approval.public.${data.status}_title`) }}
             </h1>
             <p class="text-neutral-700">{{ t(`purchase_approval.public.${data.status}_text`) }}</p>
-            <p v-if="data.comment && data.status === 'rejected'" class="text-sm text-neutral-600 mt-4 bg-neutral-50 rounded-lg p-3 text-left whitespace-pre-wrap">
+            <p v-if="data.comment && (data.status === 'rejected' || data.status === 'returned')" class="text-sm text-neutral-600 mt-4 bg-neutral-50 rounded-lg p-3 text-left whitespace-pre-wrap">
               <span class="text-neutral-500">{{ t('purchase_approval.public.stated_reason') }}:</span> {{ data.comment }}
             </p>
             <p class="text-xs text-neutral-500 mt-4">
@@ -141,6 +148,10 @@ async function submit(decision: 'approve' | 'reject') {
               <h1 class="text-xl font-semibold mb-2">{{ t('purchase_approval.public.heading') }}</h1>
               <p v-if="data.approver_name && data.dimension_value" class="text-sm text-neutral-600 mb-3">
                 {{ t('purchase_approval.public.intro', { approver: data.approver_name, center: data.dimension_value.name }) }}
+              </p>
+              <p v-if="data.workflow_step" class="mb-3 text-sm text-neutral-700">
+                {{ t('purchase_approval.workflow.step_number', { n: data.workflow_step.stage + 1 }) }}
+                · <span class="font-medium">{{ data.workflow_step.name }}</span>
               </p>
               <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-sm">
                 <div><dt class="inline text-neutral-500">{{ t('purchase_approval.public.supplier') }}: </dt><dd class="inline font-medium">{{ data.invoice.supplier_name }}</dd></div>
@@ -203,8 +214,8 @@ async function submit(decision: 'approve' | 'reject') {
                 </template>
                 <span v-else class="text-sm text-neutral-500">{{ t('purchase_approval.public.no_pdf') }}</span>
               </div>
-              <iframe v-if="showPdf && data.invoice.has_pdf" :src="`${publicPurchaseApprovalApi.pdfUrl(token)}#view=FitH`"
-                      :title="t('purchase_approval.public.pdf')" class="w-full h-[70vh] border border-neutral-200 rounded-md" />
+              <PdfFrame v-if="showPdf && data.invoice.has_pdf" :src="publicPurchaseApprovalApi.pdfUrl(token)"
+                        :title="t('purchase_approval.public.pdf')" class="block w-full h-[70vh] border border-neutral-200 rounded-md" />
             </div>
 
             <div class="bg-surface border border-neutral-200 rounded-xl p-6 shadow-sm space-y-4">
@@ -213,8 +224,10 @@ async function submit(decision: 'approve' | 'reject') {
                 <textarea v-model="comment" rows="2" maxlength="500" class="w-full px-3 py-2 border border-neutral-300 rounded-md text-sm" data-test="public-comment"></textarea>
               </div>
               <div v-else>
-                <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('purchase_approval.public.reject_reason') }} *</label>
-                <textarea v-model="reason" rows="4" maxlength="500" class="w-full px-3 py-2 border border-neutral-300 rounded-md text-sm" data-test="public-reason"></textarea>
+                <label for="public-approval-reason" class="block text-sm font-medium text-neutral-700 mb-1">
+                  {{ t(mode === 'return_form' ? 'purchase_approval.workflow.return_reason' : 'purchase_approval.public.reject_reason') }} *
+                </label>
+                <textarea id="public-approval-reason" v-model="reason" rows="4" maxlength="500" class="w-full px-3 py-2 border border-neutral-300 rounded-md text-sm" data-test="public-reason"></textarea>
               </div>
 
               <div v-if="submitError" class="rounded-md bg-danger-50 border border-danger-500/40 px-3 py-2 text-sm text-danger-500" data-test="public-error">{{ submitError }}</div>
@@ -224,9 +237,13 @@ async function submit(decision: 'approve' | 'reject') {
                   <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
                   {{ submitting ? t('purchase_approval.public.submitting') : t('purchase_approval.public.approve') }}
                 </button>
-                <button type="button" :disabled="submitting" :class="btnOutline('danger')" class="!h-11" data-test="public-reject" @click="mode = 'reject_form'">
+                <button type="button" :disabled="submitting" :class="btnOutline('danger')" class="!h-11" data-test="public-reject" @click="openReasonForm('reject_form')">
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" /></svg>
                   {{ t('purchase_approval.public.reject') }}
+                </button>
+                <button v-if="data.workflow_step" type="button" :disabled="submitting" :class="btnOutline('warning')" class="!h-11" data-test="public-return" @click="openReasonForm('return_form')">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.uturn" /></svg>
+                  {{ t('purchase_approval.workflow.return') }}
                 </button>
               </div>
               <div v-else class="flex flex-wrap justify-end gap-3">
@@ -234,9 +251,10 @@ async function submit(decision: 'approve' | 'reject') {
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.uturn" /></svg>
                   {{ t('purchase_approval.public.back') }}
                 </button>
-                <button type="button" :disabled="submitting" :class="btnFilled('danger')" data-test="public-reject-confirm" @click="submit('reject')">
-                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.x" /></svg>
-                  {{ submitting ? t('purchase_approval.public.submitting') : t('purchase_approval.public.reject_confirm') }}
+                <button type="button" :disabled="submitting" :class="btnFilled(mode === 'return_form' ? 'warning' : 'danger')" data-test="public-reject-confirm"
+                        @click="submit(mode === 'return_form' ? 'return' : 'reject')">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="mode === 'return_form' ? ICONS.uturn : ICONS.x" /></svg>
+                  {{ submitting ? t('purchase_approval.public.submitting') : t(mode === 'return_form' ? 'purchase_approval.workflow.return' : 'purchase_approval.public.reject_confirm') }}
                 </button>
               </div>
             </div>

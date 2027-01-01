@@ -121,6 +121,7 @@ V podvojném účetnictví můžete platby kartou účtovat **přes mezičlen s 
 | „Nalezen možný doklad. Potvrďte ho v detailu výpisu.“ | Podobný doklad je jen návrh | Klikněte na **Výpis** a návrh potvrďte. |
 | „Doklad k platbě zatím nenalezen.“ | Doklad ještě není přijatý | Nahrajte účtenku, nebo počkejte na doklad. |
 | Tlačítka **Bez dokladu** a **K tíži držitele** chybí | Platba není zaúčtovaná přes mezičlen, nebo nemáte oprávnění zaúčtovat bankovní pohyby | Zapněte mezičlen (viz [§ 31.7](#317-krok-za-krokem-zapnuti-uctovani-pres-meziclen)), nebo požádejte o oprávnění. |
+| **Bez dokladu** skončí hláškou „Zápis nelze zaúčtovat bez povinných systémových dimenzí …“ | Firma účtuje podle vyhlášky 504/2002 Sb. a náklad uzavření nemá činnost | Doplňte dimenzi pohybu v detailu výpisu, výchozí dimenzi bankovního účtu výpisu ([§ 30](30_Bankovni_ucty.md)), nebo pravidlo dimenze s výchozí hodnotou pro nákladový účet ([§ 114](114_Dimenze.md)). Pak uzavření zopakujte. |
 | Platba není na záložce **Platby bez dokladu** | Je to nákup kreditní kartou, nebo je platba už uzavřená | Nákupy kreditní kartou řešte v detailu kreditní karty ([Kreditní karty](112_Kreditni_karty.md)). |
 | Karta označená **Neověřená** | Import výpisu našel koncovku, kterou jste neevidovali | Doplňte název a držitele a kartu uložte, nebo klikněte na **Ověřit kartu**. |
 | Platba na analytice 378.199 Neevidované karty | Zakládání neznámých karet je vypnuté, nebo se karta nedala k datu platby určit | Založte kartu s platností k datu platby, nebo zapněte **Zakládat neznámé karty automaticky**. |
@@ -151,6 +152,8 @@ Dvě karty se stejnou koncovkou nesmí u jedné firmy platit ve stejném období
 
 Při importu výpisu se z maskovaného čísla karty (například `PK: 000000******1234`) uloží koncovka k pohybu. Funguje to pro GPC výpisy (doplňující řádky 078/079), PDF výpisy CREDITAS a KB, bankovní API a e-mailová avíza, pokud maskované číslo obsahují. Jméno obchodníka se u karetních plateb doplní do protistrany. Maskovaný IBAN nebo číslo účtu (`CZ** **** … 1234`, `******1234/0100`) se za kartu nepovažuje.
 
+U **Fio banky (2010)** může být koncovka karty ve variabilním symbolu. Při importu GPC i přes API ji MyÚčto rozpozná u odchozí platby bez protiúčtu, jejíž popis začíná „Nákup:“. U GPC doplní případné úvodní nuly koncovky. Variabilní symbol zůstane ve výpisu, ale při automatickém párování se nepoužije jako číslo faktury.
+
 V detailu výpisu se u platby kartou zobrazí koncovka, a je-li karta v evidenci, i její držitel nebo název.
 
 Pohyby importované dřív se doplní samy při aktualizaci aplikace (krok auto-backfill příkazu `php api/bin/migrate.php`). Ručně lze doplnění spustit příkazem `php api/bin/backfill-card-last4.php --apply`.
@@ -164,7 +167,8 @@ Platba kartou se páruje s přijatou fakturou nebo účtenkou podle koncovky kar
 - **Doklad bez formy úhrady kartou** (například faktura za předplatné služby s formou převod) se spáruje, když se dodavatel shoduje s obchodníkem z platby. Shoda se pozná podle významného slova názvu, i když ho obchodník píše dohromady (`ELEVENLABS.IO` a „Eleven Labs Inc."). Pozná se i podle dřívějšího ručního spárování: jakmile platbu obchodníka jednou ručně přiřadíte k dokladu dodavatele, aplikace si vazbu zapamatuje a další platby téhož obchodníka u tohoto dodavatele najde sama (například `www.cd.cz/eshop/` a „České dráhy").
 - **Doklad v cizí měně placený kartou z korunového účtu** se porovná přepočtem kurzem dokladu. Karetní schéma k němu přidává přirážku, proto platí u karty kurzová tolerance 6 % (u převodu 4 %). Rozdíl se zaúčtuje jako kurzový na 563/663.
 - **Doklad v jiné cizí měně, než je měna účtu** (dolarová služba zaplacená z eurového účtu) se spáruje podle původní částky nákupu, kterou banka u platby uvádí (CREDITAS). Závazek se odúčtuje v měně dokladu kurzem předpisu, banka v měně účtu kurzem dne úhrady a rozdíl je kurzový.
-- **Doklad jiné karty se nespáruje nikdy**, ani podle shody částky a data. Dvě stejné platby dvěma kartami téhož dne se proto nespárují křížem.
+- **Platba telefonem nebo hodinkami** tiskne na účtenku číslo zařízení, které se s koncovkou karty ve výpisu neshoduje. Doklad s koncovkou, kterou banka firmy nezná, proto párování nebrání: shoduje-li se dodavatel s obchodníkem z platby, spáruje se sám, jinak se při shodě částky a data nabídne ke kontrole. Po dvou potvrzených párováních s toutéž kartou bere aplikace toto číslo jako její druhé číslo.
+- **Doklad jiné známé karty se nespáruje nikdy**, ani podle shody částky a data. Dvě stejné platby dvěma kartami téhož dne se proto nespárují křížem.
 - Dvě stejné platby toutéž kartou k jednomu dokladu jdou ke kontrole, aplikace nehádá, která z nich to byla.
 
 K platbě, ke které aplikace našla doklad ke kontrole, AI asistent kontaci nenavrhuje. Taková platba se účtuje přes doklad.

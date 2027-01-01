@@ -7,9 +7,13 @@ namespace MyInvoice\Service\Payroll\Submission;
 use MyInvoice\Repository\Payroll\PayrollSigningProfileRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
 use MyInvoice\Service\Payroll\Deadline\PayrollDeadlineOverviewService;
+use MyInvoice\Service\Payroll\PayrollHistoricalPeriodService;
+use MyInvoice\Service\Payroll\PayrollPredecessorObligationScope;
 use MyInvoice\Service\Payroll\Submission\Eldp\EldpStatementService;
 use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPredecessorGapService;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationGate;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService;
 use MyInvoice\Service\Payroll\Submission\Ozuspoj\OzuspojSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Registration\Change\PayrollRegistrationChangeDetectionService;
@@ -103,6 +107,14 @@ final readonly class PayrollMonthlyChecklistService
         private ?JmhzPredecessorGapService $predecessorGaps = null,
         private ?PayrollAwaitingRunDutyService $awaitingRuns = null,
         private ?PayrollSigningProfileRepository $signingProfiles = null,
+        // Závora přípravy měsíčního hlášení (období neskončilo, ročník nejde
+        // sestavit). Volitelná jako ostatní rozšíření: bez ní se nic nezhasíná.
+        private ?JmhzPreparationGate $jmhzGate = null,
+        // Vypořádání povinností mimo vlastní podání (předchozí program,
+        // hromadné oznámení pojišťovně) — tatáž pravidla jako hlídač termínů.
+        private ?PayrollHistoricalPeriodService $historicalPeriods = null,
+        private ?HealthInsuranceSubmissionService $healthNotifications = null,
+        private ?PayrollObligationSubjectResolver $subjects = null,
     ) {}
 
     /**
@@ -138,20 +150,9 @@ final readonly class PayrollMonthlyChecklistService
         $transport = $this->transportAvailability->resolve($supplierId, $environment, $userId);
         $signingReady = $this->signingProfiles?->find($supplierId, $environment) !== null;
 
-        // JEDEN dotaz do evidence povinností pro OBA prameny, které z ní
-        // žijí: `submissionRows()` z něj vypíše, co existuje, a agendové
-        // povinnosti z něj vezmou DOPLNĚK. Kdyby si každý pramen sáhl pro
-        // vlastní stránku s vlastní podmínkou období, rozešly by se v tom,
-        // co pokrývají — a řádek by se buď zdvojil, nebo zmizel.
-        $registered = $this->submissions->listOverview(
-            $supplierId,
-            $environment,
-            $periodStart,
-            $periodEnd,
-            PayrollSubmissionRepository::LIST_MAX_LIMIT,
-            0,
-            null,
-        )['items'];
+        $registered = self::withoutSettledRegistrations(
+            $this->monthlyObligations($supplierId, $environment, $periodStart, $periodEnd),
+        );
         $outsideHoz = $this->openHozOutsidePeriod($supplierId, $environment, $periodStart, $periodEnd);
 
         // Odchozí zprávy datové schránky k posledním podáním — JEDNÍM dotazem.
@@ -166,15 +167,26 @@ final readonly class PayrollMonthlyChecklistService
         );
 
         $items = [
-            ...$this->submissionRows($registered, $transport, $outboxes, $environment, $signingReady),
+            ...$this->withUnfiledJmhzPreparation(
+                $this->submissionRows(
+                    $this->withSubjects(
+                        $supplierId,
+                        $this->withoutSettledElsewhere($supplierId, $environment, $registered),
+                    ),
+                    $transport,
+                    $outboxes,
+                    $environment,
+                    $signingReady,
+                ),
+            ),
             ...array_map(
                 static fn (array $row): array => $row + ['outside_period' => true],
                 $this->submissionRows($outsideHoz, $transport, $outboxes, $environment, $signingReady),
             ),
-            ...$this->agendaDutyRows($supplierId, $period, $registered, $transport),
+            ...$this->agendaDutyRows($supplierId, $period, $registered, $transport, $environment, $signingReady),
             ...$this->deadlineRows($supplierId, $environment, $periodStart, $periodEnd),
             ...$this->predecessorJmhzRows($supplierId, $environment, $period),
-            ...$this->awaitingRunRows($supplierId, $period),
+            ...$this->awaitingRunRows($supplierId, $period, $transport, $environment, $signingReady),
         ];
         // Jednotný tvar řádku napříč prameny: podání a odchozí zprávu mají
         // jen řádky evidence, ostatní nesou prázdné hodnoty.
@@ -183,6 +195,7 @@ final readonly class PayrollMonthlyChecklistService
                 'outside_period' => false,
                 'submission_id' => null,
                 'dispatchable' => false,
+                'send_blocked' => null,
                 'dispatch_mode' => null,
                 'dispatch_modes' => [],
                 'dispatch' => null,
@@ -193,8 +206,8 @@ final readonly class PayrollMonthlyChecklistService
         usort(
             $items,
             static fn (array $a, array $b): int
-                => [$a['due_on'], $a['source'], $a['agenda_label']]
-                <=> [$b['due_on'], $b['source'], $b['agenda_label']],
+                => [$a['done'], $a['due_on'], $a['source'], $a['agenda_label']]
+                <=> [$b['done'], $b['due_on'], $b['source'], $b['agenda_label']],
         );
 
         $summary = ['total' => count($items), 'send' => 0, 'generate' => 0, 'manual' => 0, 'await' => 0, 'done' => 0];
@@ -214,6 +227,164 @@ final readonly class PayrollMonthlyChecklistService
             'summary' => $summary,
             'items' => $items,
         ];
+    }
+
+    /**
+     * Povinnosti z evidence, které splnil někdo jiný než vlastní podání:
+     * událost vyřízená předchozím programem
+     * ({@see PayrollPredecessorObligationScope::storedObligationHandledByPredecessor()})
+     * a oznámení pojišťovně pokryté odeslaným hromadným oznámením
+     * ({@see HealthInsuranceSubmissionService::bulkNotifiedAmong()}). Tatáž
+     * pravidla jako hlídač termínů; kdyby je tady přehled neznal, hlásil by
+     * jako nesplněné to, o čem Termíny mlčí. Doplněk k evidenci (agendové
+     * povinnosti) dál vychází z CELÉ evidence, filtr se týká jen výpisu.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return list<array<string,mixed>>
+     */
+    private function withoutSettledElsewhere(int $supplierId, string $environment, array $rows): array
+    {
+        $startPeriod = $this->historicalPeriods?->startPeriod($supplierId);
+        $bulkNotified = $this->healthNotifications?->bulkNotifiedAmong($supplierId, $environment, $rows) ?? [];
+
+        return array_values(array_filter(
+            $rows,
+            static fn (array $row): bool => !PayrollPredecessorObligationScope::storedObligationHandledByPredecessor(
+                $startPeriod,
+                (string) ($row['source_event_type'] ?? ''),
+                (string) $row['period_start'],
+                (string) $row['due_on'],
+                $row['latest_submission']['status'] ?? null,
+            ) && !(
+                ($row['source_event_type'] ?? null) === HealthInsuranceSubmissionService::SOURCE_EVENT_NOTIFICATION
+                && isset($bulkNotified[(string) ($row['source_event_reference'] ?? '')])
+            ),
+        ));
+    }
+
+    /**
+     * Přihláška zaměstnance zakládá při každém novém znění další povinnost
+     * k téže události. V přehledu zůstává jen poslední; odmítnuté podání,
+     * které už nic nedluží, vynechává totéž pravidlo jako fronta
+     * ({@see PayrollSubmissionRepository::SETTLED_REJECTION_SQL}).
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return list<array<string,mixed>>
+     */
+    private static function withoutSettledRegistrations(array $rows): array
+    {
+        $latest = [];
+        foreach ($rows as $row) {
+            if (self::isEmployeeRegistration((string) $row['agenda_code'])) {
+                $event = (string) ($row['source_event_reference'] ?? '');
+                $latest[$event] = max($latest[$event] ?? 0, (int) $row['id']);
+            }
+        }
+
+        return array_values(array_filter(
+            $rows,
+            static function (array $row) use ($latest): bool {
+                if (($row['rejection_settled'] ?? false) === true) {
+                    return false;
+                }
+                $event = (string) ($row['source_event_reference'] ?? '');
+
+                return $event === ''
+                    || !self::isEmployeeRegistration((string) $row['agenda_code'])
+                    || ($row['latest_submission']['status'] ?? null) !== 'cancelled_in_time'
+                    || (int) $row['id'] === $latest[$event];
+            },
+        ));
+    }
+
+    private static function isEmployeeRegistration(string $agendaCode): bool
+    {
+        return in_array(
+            PayrollDispatchCapabilityCatalog::canonical($agendaCode),
+            [
+                PayrollRegistrationSubmissionService::AGENDA_PREZEC,
+                PayrollRegistrationSubmissionService::AGENDA_REGZEC,
+            ],
+            true,
+        );
+    }
+
+    /**
+     * @param list<array<string,mixed>> $rows
+     * @return list<array<string,mixed>>
+     */
+    private function withSubjects(int $supplierId, array $rows): array
+    {
+        if ($this->subjects === null || $rows === []) {
+            return $rows;
+        }
+        foreach ($this->subjects->resolve($supplierId, $rows) as $index => $subject) {
+            $rows[$index]['subject_label'] = $subject['subject_label'];
+        }
+
+        return $rows;
+    }
+
+    /** @return list<array<string,mixed>> */
+    private function monthlyObligations(
+        int $supplierId,
+        string $environment,
+        string $periodStart,
+        string $periodEnd,
+    ): array {
+        $rows = [];
+        $offset = 0;
+        $limit = PayrollSubmissionRepository::LIST_MAX_LIMIT;
+        do {
+            $page = $this->submissions->listOverview(
+                $supplierId, $environment, $periodStart, $periodEnd, $limit, $offset, null,
+            );
+            array_push($rows, ...$page['items']);
+            $count = count($page['items']);
+            $offset += $count;
+        } while ($count === $limit && $offset < $page['total']);
+
+        return self::currentMonthlyObligations($rows);
+    }
+
+    private static function currentMonthlyObligations(array $rows): array
+    {
+        $current = [];
+        $activeOffices = [];
+        $withdrawnOffices = [];
+        foreach ($rows as $row) {
+            $agenda = $row['agenda_code'];
+            $subject = $row['subject_reference'];
+            $monthly = JmhzSpecVersion::isMonthlyAgenda($agenda);
+            $withdrawn = $row['status'] === 'cancelled'
+                && ($row['latest_submission']['status'] ?? null) === 'cancelled_in_time'
+                && ($row['latest_submission']['submission_kind'] ?? null) === 'regular'
+                && ($row['latest_submission']['submitted_at'] ?? null) === null;
+            if ($monthly && str_starts_with($subject, 'payroll_run:')) {
+                $run = $agenda . ':' . explode(':office:', $subject, 2)[0];
+                if ($withdrawn) {
+                    if (($withdrawnOffices[$run][$subject]['id'] ?? 0) < $row['id']) {
+                        $withdrawnOffices[$run][$subject] = $row;
+                    }
+                    continue;
+                }
+                $activeOffices[$run][$subject] = true;
+            }
+            if ($withdrawn && $agenda === HealthInsuranceSubmissionService::AGENDA_PAYMENT_OVERVIEW
+                && str_starts_with($subject, 'payroll_run:')) {
+                continue;
+            }
+            $current[] = $row;
+        }
+        foreach ($withdrawnOffices as $run => $offices) {
+            if (isset($activeOffices[$run])) {
+                foreach (array_diff_key($offices, $activeOffices[$run]) as $office) {
+                    $current[] = $office;
+                }
+            }
+        }
+
+        return $current;
     }
 
     /**
@@ -278,7 +449,7 @@ final readonly class PayrollMonthlyChecklistService
 
     /**
      * Agendové povinnosti období: JMHZ, ELDP, OZUSPOJ, REGZEL, registrace
-     * u ČSSZ (kontrolní náhled), zdravotní agenda a PŘIPRAVENÁ nemocenská
+     * u ČSSZ, zdravotní agenda a PŘIPRAVENÁ nemocenská
      * hlášení — tentýž dotaz jako záložka „Stav odeslání", jen BEZ filtru na
      * jednu skupinu.
      *
@@ -361,12 +532,18 @@ final readonly class PayrollMonthlyChecklistService
             if ($dispatched || $done) {
                 $description['channel'] = self::dispatchedChannel(
                     $outbox,
+                    $row['latest_submission']['channel'] ?? null,
                     $description['channel'],
                 );
-            } elseif (str_starts_with($channels['default'], 'vrep_')) {
+            } else {
                 // JMHZ odejde frontou přes VREP, když je zvolený podpisový
                 // certifikát — sloupec „Jakou cestou" nesmí tvrdit datovku.
-                $description['channel'] = ['label' => 'VREP ČSSZ (podpisový certifikát)', 'note' => ''];
+                $description['channel'] = $this->plannedChannel(
+                    (string) $row['agenda_code'],
+                    $description['channel'],
+                    $environment,
+                    $signingReady,
+                );
             }
             if ($dispatched && !$done) {
                 $description['action'] = [
@@ -379,13 +556,36 @@ final readonly class PayrollMonthlyChecklistService
                 ];
             }
 
+            if ($latestStatus === 'rejected' && !$done) {
+                $description['action'] = [
+                    'kind' => 'generate',
+                    'label' => 'Opravit odmítnuté podání',
+                    'path' => $description['tab_path'],
+                    'reason' => 'Úřad podání odmítl. Důvod najdete u podání; opravte údaj a podejte znovu.',
+                ];
+            }
+
+            $sendBlocked = $dispatched || $done
+                ? null
+                : self::sendBlocked((string) $row['agenda_code'], $environment);
+            if ($sendBlocked !== null && $description['action']['kind'] === 'send') {
+                $description['action'] = [
+                    ...$description['action'],
+                    'kind' => 'manual',
+                    'label' => 'Otevřít podání',
+                    'reason' => $sendBlocked,
+                ];
+            }
+
             $rows[] = [
                 'key' => 'submission:' . $row['id'],
+                'send_blocked' => $sendBlocked,
                 'submission_id' => $latestId,
                 // Připravené podání, které jde odeslat frontou podání
                 // (VREP u JMHZ, datová schránka u PPZ/HOZ) — klient podle toho
                 // nabízí „Odeslat" přímo v přehledu.
                 'dispatchable' => !$done
+                    && $sendBlocked === null
                     && !$cancelled
                     && is_string($latestStatus)
                     && in_array($latestStatus, ['validated', 'prepared', 'ready'], true)
@@ -408,11 +608,16 @@ final readonly class PayrollMonthlyChecklistService
                 // povinností nečte, zůstává tu jen kvůli jednotnému tvaru
                 // řádku napříč prameny.
                 'agenda_label' => $row['agenda_code'],
-                'subject' => PayrollObligationSubjectFormatter::humanSubject(
+                'subject' => $row['subject_label'] ?? PayrollObligationSubjectFormatter::humanSubject(
                     (string) $row['agenda_code'],
                     (string) $row['subject_reference'],
                 ),
-                'period' => substr($row['period_start'], 0, 7),
+                // Přihláška patří ke dni nástupu, ne k měsíci: její období
+                // začíná prvním dnem, kdy ji lze podat.
+                'period' => self::isEmployeeRegistration((string) $row['agenda_code'])
+                    ? null
+                    : substr($row['period_start'], 0, 7),
+                'earliest_submission_on' => $row['earliest_submission_on'],
                 'due_on' => $row['due_on'],
                 'phase' => $assessment->phase,
                 'days_to_due' => $assessment->daysToDue,
@@ -434,8 +639,8 @@ final readonly class PayrollMonthlyChecklistService
                         // vypadá řádek jako chyba („vždyť jsem to zrušil"),
                         // místo aby řekl, co po zrušení zbývá udělat.
                         'reason' => $cancelled
-                            ? 'Podání bylo zrušeno, povinnost tím ale nezanikla '
-                                . '— připravte a odešlete nové.'
+                            ? 'Podání bylo zrušeno, povinnost tím ale nezanikla'
+                                . '; připravte a odešlete nové.'
                             : null,
                     ]),
             ];
@@ -468,12 +673,13 @@ final readonly class PayrollMonthlyChecklistService
                 'agenda_label' => JmhzSubmissionBridgeService::AGENDA_CODE,
                 'subject' => 'převzatý měsíc – hlášení nebylo podáno',
                 'period' => $gap['period'],
+                'earliest_submission_on' => $gap['earliest_submission_on'],
                 'due_on' => $gap['due_on'],
                 'phase' => $gap['phase'],
                 'days_to_due' => $gap['days_to_due'],
                 'is_overdue' => $gap['is_overdue'],
                 'status' => 'open',
-                'document' => ['format' => 'XML (JMHZ — jednotné měsíční hlášení zaměstnavatele)', 'note' => ''],
+                'document' => ['format' => 'XML (JMHZ, jednotné měsíční hlášení zaměstnavatele)', 'note' => ''],
                 'recipient' => self::withApplicable(['label' => 'ČSSZ', 'note' => '']),
                 'channel' => self::withApplicable([
                     'label' => null,
@@ -484,14 +690,25 @@ final readonly class PayrollMonthlyChecklistService
                     'kind' => 'manual',
                     'label' => 'Otevřít podání předchozím programem',
                     'path' => '/payroll/submissions/jmhz',
-                    'reason' => sprintf(
-                        'Hlášení za %s nebylo podáno. Měsíc zpracoval předchozí mzdový program a MyÚčto ho '
-                        . 'nepočítá, takže hlášení nepřipraví. Podejte ho z předchozího programu%s. Když už '
-                        . 'odešlo, nahrajte odeslané hlášení (XML) v Mzdy → Importy nebo zopakujte převod '
-                        . 's novým exportem; MyÚčto ho pak bude evidovat jako podané.',
-                        $label,
-                        $gap['prepared_not_sent'] ? ' (hlášení tam je připravené, jen neodeslané)' : '',
-                    ),
+                    // Hlášení, které předchozí program připravil a odeslání nezaznamenal, mohlo
+                    // odejít mimo něj (XML na ePortálu ČSSZ). Výzva k podání by vedla k druhému
+                    // řádnému hlášení, které ČSSZ zamítne; proto nejdřív ověřit.
+                    'reason' => $gap['prepared_not_sent']
+                        ? sprintf(
+                            'Hlášení za %s není v historii jako odeslané. Předchozí mzdový program ho připravil, ale nemá '
+                            . 'záznam o odeslání ani doručenku; mohlo se podat mimo něj, typicky jako XML na ePortálu ČSSZ. '
+                            . 'Než ho podáte, ověřte na ePortálu ČSSZ nebo v datové schránce, zda ho ČSSZ nemá. Bylo-li podané, '
+                            . 'potvrďte to v oddílu Podání předchozím programem tlačítkem Potvrdit podání mimo MyÚčto. Jinak ho '
+                            . 'podejte z předchozího programu; MyÚčto měsíc nepočítá, takže hlášení nepřipraví.',
+                            $label,
+                        )
+                        : sprintf(
+                            'Hlášení za %s nebylo podáno. Měsíc zpracoval předchozí mzdový program a MyÚčto ho '
+                            . 'nepočítá, takže hlášení nepřipraví. Podejte ho z předchozího programu. Když už '
+                            . 'odešlo, nahrajte odeslané hlášení (XML) v Mzdy → Zaměstnanci → Importy → JMHZ nebo zopakujte převod '
+                            . 's novým exportem; MyÚčto ho pak bude evidovat jako podané.',
+                            $label,
+                        ),
                 ],
             ];
         }
@@ -507,11 +724,24 @@ final readonly class PayrollMonthlyChecklistService
      *
      * @return list<array<string,mixed>>
      */
-    private function awaitingRunRows(int $supplierId, string $period): array
-    {
+    private function awaitingRunRows(
+        int $supplierId,
+        string $period,
+        array $transport = ['automatic' => false, 'channel' => 'manual_upload', 'reason' => null],
+        string $environment = 'production',
+        bool $signingReady = false,
+    ): array {
         if ($this->awaitingRuns === null) {
             return [];
         }
+        // Cesta odeslání je známá už teď: stejná jako u připraveného hlášení.
+        // Dřív tu sloupec „Jakou cestou" říkal „neznámo".
+        $channel = $this->plannedChannel(
+            PayrollAwaitingRunDutyService::agendaCode(),
+            $this->submissionAgendaDescription(PayrollAwaitingRunDutyService::agendaCode(), 'payroll_run:0', $transport)['channel'],
+            $environment,
+            $signingReady,
+        );
         $rows = [];
         foreach ($this->awaitingRuns->missing($supplierId, $period) as $gap) {
             [$year, $month] = explode('-', $gap['period']);
@@ -522,14 +752,15 @@ final readonly class PayrollMonthlyChecklistService
                 'agenda_label' => PayrollAwaitingRunDutyService::agendaCode(),
                 'subject' => sprintf('čeká na schválený mzdový běh (%d vztahů)', $gap['employment_count']),
                 'period' => $gap['period'],
+                'earliest_submission_on' => $gap['earliest_submission_on'],
                 'due_on' => $gap['due_on'],
                 'phase' => $gap['phase'],
                 'days_to_due' => $gap['days_to_due'],
                 'is_overdue' => $gap['is_overdue'],
                 'status' => 'pending',
-                'document' => ['format' => 'XML (JMHZ — jednotné měsíční hlášení zaměstnavatele)', 'note' => ''],
+                'document' => ['format' => 'XML (JMHZ, jednotné měsíční hlášení zaměstnavatele)', 'note' => ''],
                 'recipient' => self::withApplicable(['label' => 'ČSSZ a zdravotní pojišťovny', 'note' => '']),
-                'channel' => self::withApplicable(['label' => null, 'note' => '']),
+                'channel' => self::withApplicable($channel),
                 'done' => false,
                 'action' => [
                     'kind' => 'generate',
@@ -537,9 +768,10 @@ final readonly class PayrollMonthlyChecklistService
                     'path' => '/payroll/runs?period=' . $gap['period'],
                     'reason' => sprintf(
                         'Za %d/%s ještě není schválený mzdový běh. Hlášení JMHZ i přehledy o platbě pojistného '
-                        . 'pro zdravotní pojišťovny vzniknou z jeho schválení; lhůta hlášení JMHZ je %s.',
+                        . 'pro zdravotní pojišťovny vzniknou z jeho schválení. Lhůta pro JMHZ je od %s do %s.',
                         (int) $month,
                         $year,
+                        (new \DateTimeImmutable($gap['earliest_submission_on']))->format('j. n. Y'),
                         (new \DateTimeImmutable($gap['due_on']))->format('j. n. Y'),
                     ),
                     'prepare' => null,
@@ -574,6 +806,8 @@ final readonly class PayrollMonthlyChecklistService
         string $period,
         array $registered,
         array $transport,
+        string $environment = 'production',
+        bool $signingReady = false,
     ): array {
         $rows = [];
         foreach ($this->agendaDuties->unprepared(
@@ -599,13 +833,31 @@ final readonly class PayrollMonthlyChecklistService
                 $transport,
             );
 
+            $action = [
+                'kind' => 'generate',
+                'label' => 'Připravit',
+                'path' => $description['tab_path'],
+                'reason' => null,
+                // Tohle je ten rozdíl proti pouhému odkazu: klient volá
+                // přípravu rovnou pro tuhle agendu, tohle období a tuhle
+                // pojišťovnu, a teprve pak otevře `path` s hotovým
+                // podáním.
+                'prepare' => [
+                    'agenda_code' => $agendaCode,
+                    'period' => $duty['period'],
+                    'insurer_code' => $duty['insurer_code'],
+                ],
+            ];
+
             $rows[] = [
                 'key' => $duty['key'],
+                'send_blocked' => self::sendBlocked($agendaCode, $environment),
                 'source' => 'agenda_duty',
                 'agenda_code' => $agendaCode,
                 'agenda_label' => $agendaCode,
                 'subject' => $duty['subject'],
                 'period' => $duty['period'],
+                'earliest_submission_on' => $duty['earliest_submission_on'],
                 'due_on' => $duty['due_on'],
                 'phase' => $duty['phase'],
                 'days_to_due' => $duty['days_to_due'],
@@ -613,27 +865,102 @@ final readonly class PayrollMonthlyChecklistService
                 'status' => 'not_prepared',
                 'document' => $description['document'],
                 'recipient' => self::withApplicable($description['recipient']),
-                'channel' => self::withApplicable($description['channel']),
+                'channel' => self::withApplicable($this->plannedChannel(
+                    $agendaCode,
+                    $description['channel'],
+                    $environment,
+                    $signingReady,
+                )),
                 'done' => false,
-                'action' => [
-                    'kind' => 'generate',
-                    'label' => 'Připravit',
-                    'path' => $description['tab_path'],
-                    'reason' => null,
-                    // Tohle je ten rozdíl proti pouhému odkazu: klient volá
-                    // přípravu rovnou pro tuhle agendu, tohle období a tuhle
-                    // pojišťovnu, a teprve pak otevře `path` s hotovým
-                    // podáním.
-                    'prepare' => [
-                        'agenda_code' => $agendaCode,
-                        'period' => $duty['period'],
-                        'insurer_code' => $duty['insurer_code'],
-                    ],
-                ],
+                'action' => $agendaCode === JmhzSubmissionBridgeService::AGENDA_CODE
+                    ? $this->withJmhzGate($action)
+                    : $action + ['prepare_blocked' => null],
             ];
         }
 
         return $rows;
+    }
+
+    /**
+     * Povinnost JMHZ v evidenci, ke které ještě NEVZNIKLO podání.
+     *
+     * Vznikne, když se příprava zastaví až na katalogu kontrol: povinnost se
+     * eviduje dřív než zmrazené podání. Řádek pak říkal „Otevřeno" a posílal
+     * na záložku JMHZ, která posílala zpátky sem. Nabízí proto TUTÉŽ přípravu
+     * jako povinnost bez evidence a pravdivý stav „Nepřipraveno"; příprava
+     * povinnost převezme ({@see JmhzSubmissionBridgeService}).
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return list<array<string,mixed>>
+     */
+    private function withUnfiledJmhzPreparation(array $rows): array
+    {
+        foreach ($rows as $index => $row) {
+            if ($row['agenda_code'] !== JmhzSubmissionBridgeService::AGENDA_CODE
+                || $row['submission_id'] !== null
+                || $row['done'] === true
+                || $row['status'] !== 'open'
+                || !is_string($row['period'] ?? null)
+            ) {
+                continue;
+            }
+            $rows[$index]['status'] = 'not_prepared';
+            $rows[$index]['action'] = $this->withJmhzGate([
+                'kind' => 'generate',
+                'label' => 'Připravit',
+                'path' => $row['action']['path'] ?? null,
+                'reason' => null,
+                'prepare' => [
+                    'agenda_code' => JmhzSubmissionBridgeService::AGENDA_CODE,
+                    'period' => $row['period'],
+                    'insurer_code' => null,
+                ],
+            ]);
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Doplní k přípravě měsíčního hlášení důvod, proč ji teď spustit nejde
+     * ({@see JmhzPreparationGate}). Klient podle `prepare_blocked` tlačítka
+     * zneaktivní a větu ukáže u řádku; jinak by účetní klikla a dostala chybu.
+     *
+     * @param array<string,mixed> $action
+     * @return array<string,mixed>
+     */
+    private function withJmhzGate(array $action): array
+    {
+        $period = $action['prepare']['period'] ?? null;
+        $blocked = is_string($period) ? $this->jmhzGate?->blocked($period . '-01') : null;
+        $action['prepare_blocked'] = $blocked;
+        if ($blocked !== null) {
+            $action['reason'] = $blocked['message'];
+        }
+
+        return $action;
+    }
+
+    /**
+     * Kudy podání agendy odejde, dokud neodešlo: tatáž volba jako při odeslání
+     * frontou ({@see PayrollDispatchGate::channels()}). Jedno místo pro řádek
+     * s připraveným podáním, povinnost bez podání i měsíc čekající na běh,
+     * aby tentýž řádek neuváděl v jednom stavu datovou schránku a v jiném VREP.
+     *
+     * @param array{label:?string,note:string} $fallback popis kanálu agendy
+     * @return array{label:?string,note:string}
+     */
+    private function plannedChannel(string $agendaCode, array $fallback, string $environment, bool $signingReady): array
+    {
+        $channels = (new PayrollDispatchGate())->channels(
+            (new PayrollDispatchCapabilityCatalog())->forAgenda($agendaCode),
+            $environment,
+            $signingReady,
+        );
+
+        return str_starts_with($channels['default'], 'vrep_')
+            ? ['label' => self::VREP_CHANNEL_LABEL, 'note' => '']
+            : $fallback;
     }
 
     /**
@@ -642,6 +969,20 @@ final readonly class PayrollMonthlyChecklistService
      */
     private const DISPATCHED_STATUSES = ['submitted', 'processing', 'waiting_for_identity'];
 
+    /** Proč podání agendy ve zvoleném prostředí odeslat nejde, i když ho připravit lze. */
+    private static function sendBlocked(string $agendaCode, string $environment): ?string
+    {
+        $capability = (new PayrollDispatchCapabilityCatalog())->forAgenda($agendaCode);
+
+        return $capability->isDispatchable()
+            ? PayrollDispatchGate::environmentReason($capability, $environment)
+            : null;
+    }
+
+    private const REGISTRATION_TAB = '/payroll/submissions/registration_a1';
+
+    private const VREP_CHANNEL_LABEL = 'VREP ČSSZ (podpisový certifikát)';
+
     private static function settlementPolicy(): PayrollSubmissionSettlementPolicy
     {
         return new PayrollSubmissionSettlementPolicy(new PayrollDispatchCapabilityCatalog());
@@ -649,17 +990,20 @@ final readonly class PayrollMonthlyChecklistService
 
     /**
      * Kanál, kterým zpráva SKUTEČNĚ odešla. Odchozí fronta existuje jen
-     * u datové schránky; bez ní zůstává popis agendy, ale bez poznámky
-     * o tom, jak by se odesílalo dnes.
+     * u datové schránky, podání přes VREP nese kanál samo; jinak zůstává
+     * popis agendy, ale bez poznámky o tom, jak by se odesílalo dnes.
      *
      * @param array<string,mixed>|null $outbox
      * @param array{label:?string,note:string} $fallback
      * @return array{label:?string,note:string}
      */
-    private static function dispatchedChannel(?array $outbox, array $fallback): array
+    private static function dispatchedChannel(?array $outbox, mixed $submissionChannel, array $fallback): array
     {
         if ($outbox !== null) {
             return ['label' => 'datová schránka', 'note' => ''];
+        }
+        if (is_string($submissionChannel) && str_starts_with($submissionChannel, 'vrep_')) {
+            return ['label' => self::VREP_CHANNEL_LABEL, 'note' => ''];
         }
 
         return ['label' => $fallback['label'], 'note' => ''];
@@ -697,7 +1041,7 @@ final readonly class PayrollMonthlyChecklistService
      */
     private static function withoutPreparation(array $action): array
     {
-        return $action + ['prepare' => null];
+        return $action + ['prepare' => null, 'prepare_blocked' => null];
     }
 
     /**
@@ -789,7 +1133,7 @@ final readonly class PayrollMonthlyChecklistService
         return match ($agendaCode) {
             // Odesílací cesta: {@see \MyInvoice\Service\Payroll\Submission\Jmhz\Transport\JmhzIsdsSubmissionService}.
             JmhzSubmissionBridgeService::AGENDA_CODE => $this->isdsAgendaDescription(
-                'XML (JMHZ — jednotné měsíční hlášení zaměstnavatele)',
+                'XML (JMHZ, jednotné měsíční hlášení zaměstnavatele)',
                 'ČSSZ',
                 '/payroll/submissions/jmhz',
                 $transport,
@@ -802,7 +1146,7 @@ final readonly class PayrollMonthlyChecklistService
             // protokol se zapisuje u případu, takže odkaz vede na Nemocenské
             // případy, ne na „Stav odeslání".
             'NEMPRI', 'HZUPN' => $this->isdsAgendaDescription(
-                'XML (' . $agendaCode . ' — hlášení zaměstnavatele o dávce nemocenského pojištění)',
+                'XML (' . $agendaCode . ', hlášení zaměstnavatele o dávce nemocenského pojištění)',
                 'ČSSZ (nebo místně příslušná OSSZ)',
                 '/payroll/submissions/sickness',
                 $transport,
@@ -817,7 +1161,7 @@ final readonly class PayrollMonthlyChecklistService
                     'kind' => 'manual',
                     'label' => 'Otevřít evidenční listy',
                     'path' => '/payroll/submissions/eldp',
-                    'reason' => 'Appka evidenční list jen sestaví — odešlete ho ručně datovou schránkou nebo přes VREP.',
+                    'reason' => 'Aplikace evidenční list jen sestaví; odešlete ho ručně datovou schránkou nebo přes VREP.',
                 ],
                 'tab_path' => '/payroll/submissions/eldp',
             ],
@@ -838,33 +1182,42 @@ final readonly class PayrollMonthlyChecklistService
             // {@see RegzelSubmissionBridgeService} — kanál je explicitně
             // `manual_upload`.
             RegzelSubmissionBridgeService::AGENDA_CODE => [
-                'document' => ['format' => 'XML (REGZELDOPL — doplňující věta registrace zaměstnavatele)', 'note' => ''],
+                'document' => ['format' => 'XML (REGZELDOPL, doplňující věta registrace zaměstnavatele)', 'note' => ''],
                 'recipient' => ['label' => 'ČSSZ', 'note' => ''],
                 'channel' => ['label' => null, 'note' => 'Kanál je ručně nahrávaný (manual_upload).'],
                 'action' => [
                     'kind' => 'manual',
                     'label' => 'Otevřít REGZEL',
                     'path' => '/payroll/submissions/regzel',
-                    'reason' => 'XML si appka jen připraví ke stažení — nahrajte ho ručně do datové schránky.',
+                    'reason' => 'XML si aplikace jen připraví ke stažení; nahrajte ho ručně do datové schránky.',
                 ],
                 'tab_path' => '/payroll/submissions/regzel',
             ],
-            // {@see PayrollRegistrationSubmissionService} — u PREZEC/REGZEC
-            // a prvotní registrace zaměstnavatele je `official_submission.supported`
-            // natvrdo `false`: appka umí jen kontrolní náhled.
             PayrollRegistrationSubmissionService::AGENDA_PREZEC,
-            PayrollRegistrationSubmissionService::AGENDA_REGZEC,
-            PayrollRegistrationSubmissionService::AGENDA_EMPLOYER_REGISTRATION => [
-                'document' => ['format' => 'kontrolní náhled XML (PREZEC/REGZEC), ne právně úplné podání', 'note' => ''],
+            PayrollRegistrationSubmissionService::AGENDA_REGZEC => [
+                'document' => ['format' => 'XML (registrace zaměstnance u ČSSZ)', 'note' => ''],
                 'recipient' => ['label' => 'ČSSZ', 'note' => ''],
-                'channel' => ['label' => null, 'note' => 'Appka nemá odesílací cestu — jde jen o náhled.'],
+                'channel' => ['label' => self::VREP_CHANNEL_LABEL, 'note' => ''],
+                'action' => [
+                    'kind' => 'send',
+                    'label' => 'Otevřít přihlášky zaměstnanců',
+                    'path' => self::REGISTRATION_TAB,
+                    'reason' => null,
+                ],
+                'tab_path' => self::REGISTRATION_TAB,
+            ],
+            // Prvotní registrace zaměstnavatele nemá datovou větu ani XSD.
+            PayrollRegistrationSubmissionService::AGENDA_EMPLOYER_REGISTRATION => [
+                'document' => ['format' => null, 'note' => ''],
+                'recipient' => ['label' => 'ČSSZ', 'note' => ''],
+                'channel' => ['label' => null, 'note' => 'Podává se na místně příslušné OSSZ.'],
                 'action' => [
                     'kind' => 'manual',
-                    'label' => 'Otevřít podání ČSSZ',
-                    'path' => '/payroll/submissions/jmhz',
-                    'reason' => 'Appka umí jen kontrolní náhled, právně úplné podání zatím nepodporuje — vyřiďte přes portál ČSSZ nebo VREP.',
+                    'label' => 'Otevřít REGZEL',
+                    'path' => '/payroll/submissions/regzel',
+                    'reason' => 'První přihlášku zaměstnavatele podejte na místně příslušné OSSZ; MyÚčto hlídá jen lhůtu.',
                 ],
-                'tab_path' => '/payroll/submissions/jmhz',
+                'tab_path' => '/payroll/submissions/regzel',
             ],
             // {@see HealthInsuranceSubmissionService} — odesílací cesta
             // {@see \MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceIsdsSubmissionService}.
@@ -877,14 +1230,14 @@ final readonly class PayrollMonthlyChecklistService
                 $transport,
             ),
             default => [
-                'document' => ['format' => null, 'note' => 'Neznámo — appka pro tuhle agendu nemá ověřený generátor.'],
+                'document' => ['format' => null, 'note' => 'Neznámo; aplikace pro tuhle agendu nemá ověřený generátor.'],
                 'recipient' => ['label' => null, 'note' => ''],
                 'channel' => ['label' => null, 'note' => ''],
                 'action' => [
                     'kind' => 'manual',
                     'label' => 'Otevřít podání',
                     'path' => '/payroll/submissions/other',
-                    'reason' => 'Aplikace pro tuhle agendu nemá ověřenou cestu generování ani odeslání — ověřte ručně.',
+                    'reason' => 'Aplikace pro tuhle agendu nemá ověřenou cestu generování ani odeslání; ověřte ručně.',
                 ],
                 'tab_path' => '/payroll/submissions/other',
             ],
@@ -919,8 +1272,8 @@ final readonly class PayrollMonthlyChecklistService
             'recipient' => ['label' => $recipient, 'note' => ''],
             'channel' => [
                 'label' => match ($transport['channel']) {
-                    'gateway' => 'datová schránka — odesílací brána',
-                    'mobile_key' => 'datová schránka — Mobilní klíč',
+                    'gateway' => 'datová schránka, odesílací brána',
+                    'mobile_key' => 'datová schránka, Mobilní klíč',
                     default => 'datová schránka',
                 },
                 // Odeslat datovkou jde vždy: jménem a heslem nebo SMS kódem
@@ -948,14 +1301,14 @@ final readonly class PayrollMonthlyChecklistService
             default => $kind,
         };
         $note = $kind === 'statutory_insurance'
-            ? 'Čtvrtletní platba — appka ji spočítá, ale nikam ji neodesílá; jde jen o úhradu.'
+            ? 'Čtvrtletní platba: aplikace ji spočítá, ale nikam ji neodesílá; jde jen o úhradu.'
             : '';
 
         return [
             'agenda_code' => $kind,
             'agenda_label' => $label,
             'status' => 'open',
-            'document' => ['format' => null, 'note' => 'Bez dokumentu — jde o platbu, ne o podání.' . ($note !== '' ? ' ' . $note : '')],
+            'document' => ['format' => null, 'note' => 'Bez dokumentu: jde o platbu, ne o podání.' . ($note !== '' ? ' ' . $note : '')],
             'recipient' => ['label' => (string) $item['subject'], 'note' => ''],
             'channel' => ['label' => 'bankovní převod', 'note' => 'ABO/SEPA export v modulu Platby.'],
             'action' => [
@@ -975,6 +1328,36 @@ final readonly class PayrollMonthlyChecklistService
      */
     private function checklistDescription(array $item): array
     {
+        if ((string) $item['title'] === 'eldp_submission') {
+            $description = $this->submissionAgendaDescription(
+                EldpStatementService::AGENDA_CODE,
+                '',
+                ['automatic' => false, 'channel' => 'other', 'reason' => null],
+            );
+            $query = [
+                'person' => (int) $item['employee_id'],
+                'employment' => (int) $item['employment_id'],
+            ];
+            if (!empty($item['employment_end_date'])) {
+                $query['year'] = (int) substr((string) $item['employment_end_date'], 0, 4);
+            }
+            $description['action']['path'] .= '?' . http_build_query($query);
+
+            return $description + [
+                'agenda_code' => (string) $item['title'],
+                'agenda_label' => (string) $item['title'],
+                'status' => 'pending',
+            ];
+        }
+
+        $path = (string) $item['title'] === 'termination_document'
+            ? '/payroll/people?' . http_build_query([
+                'person' => (int) $item['employee_id'],
+                'employment' => (int) $item['employment_id'],
+                'panel' => 'exit_documents',
+            ])
+            : $item['path'];
+
         return [
             'agenda_code' => (string) $item['title'],
             'agenda_label' => (string) $item['title'],
@@ -987,7 +1370,7 @@ final readonly class PayrollMonthlyChecklistService
             'action' => [
                 'kind' => 'generate',
                 'label' => 'Otevřít kartu zaměstnance',
-                'path' => $item['path'],
+                'path' => $path,
                 'reason' => null,
             ],
         ];
@@ -1003,17 +1386,14 @@ final readonly class PayrollMonthlyChecklistService
                 'agenda_code' => (string) $item['title'],
                 'agenda_label' => 'Změna registrace u ČSSZ (REGZEC)',
                 'status' => 'pending',
-                'document' => ['format' => 'kontrolní náhled XML (REGZEC), ne právně úplné podání', 'note' => ''],
+                'document' => ['format' => 'XML (registrace zaměstnance u ČSSZ)', 'note' => ''],
                 'recipient' => ['label' => 'ČSSZ', 'note' => ''],
-                // Žádný kanál neexistuje (appka umí jen náhled) — důvod je
-                // vidět ve sloupci „Co s tím" (`action.reason`), tady stačí
-                // „netýká se", ne dvojení stejné věty.
-                'channel' => ['label' => null, 'note' => '', 'applicable' => false],
+                'channel' => ['label' => self::VREP_CHANNEL_LABEL, 'note' => ''],
                 'action' => [
-                    'kind' => 'manual',
+                    'kind' => 'generate',
                     'label' => 'Otevřít kartu zaměstnance',
                     'path' => $item['path'],
-                    'reason' => 'Appka umí jen kontrolní náhled, právně úplné podání zatím nepodporuje — vyřiďte přes portál ČSSZ nebo VREP.',
+                    'reason' => null,
                 ],
             ];
         }
@@ -1134,8 +1514,8 @@ final readonly class PayrollMonthlyChecklistService
     {
         return match ($reasonCode) {
             'nempri_legacy_variant_not_supported' =>
-                'Appka tuhle historickou variantu NEMPRI (před rokem 2025) nepodporuje — vyřiďte ji mimo aplikaci.',
-            default => 'Appka pro tenhle případ nemá podporovanou cestu (kód ' . $reasonCode . ') — ověřte a vyřiďte ručně.',
+                'Aplikace tuhle historickou variantu NEMPRI (před rokem 2025) nepodporuje; vyřiďte ji mimo aplikaci.',
+            default => 'Appka pro tenhle případ nemá podporovanou cestu (kód ' . $reasonCode . '); ověřte a vyřiďte ručně.',
         };
     }
 

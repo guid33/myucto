@@ -7,16 +7,24 @@ namespace MyInvoice\Tests\Integration\Settings;
 use MyInvoice\Action\Settings\SettingsAction;
 use MyInvoice\Action\Settings\SupplierCarryOverAction;
 use MyInvoice\Bootstrap;
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
+use MyInvoice\Middleware\TenantDomainMiddleware;
 use MyInvoice\Repository\EpoSigningCredentialRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\EffectiveRole;
 use MyInvoice\Service\Auth\PasswordHasher;
 use MyInvoice\Service\Auth\SecretEncryption;
+use MyInvoice\Service\Bank\Connector\CsasSharedConsent;
+use MyInvoice\Service\Epo\EpoSigningCredentialService;
+use MyInvoice\Service\Import\AiCredentialsBulkApplier;
 use MyInvoice\Service\Import\AnthropicClient;
 use MyInvoice\Service\Import\LlmProviderCapabilities;
+use MyInvoice\Service\Signing\CertificateVaultSupplierSharing;
+use MyInvoice\Service\Submission\IsdsAccessService;
+use MyInvoice\Service\Tenant\TenantDomainContext;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -147,6 +155,101 @@ final class SupplierCarryOverTest extends TestCase
         self::assertFalse($this->preview()['ai']['available']);
     }
 
+    /** Firma, kde uživatel AI spravovat nesmí, není zdrojem: klíč, asistence ani DPA se z ní nepřevezmou. */
+    public function testSourceCompanyWithoutAiPermissionIsNeitherOfferedNorCarried(): void
+    {
+        $this->restrictRole($this->b);
+        $this->db->pdo()->prepare('UPDATE supplier SET anthropic_api_key_enc = NULL WHERE id = ?')->execute([$this->a]);
+        $this->enableAssist($this->b);
+
+        $ai = $this->preview()['ai'];
+
+        self::assertFalse($ai['available']);
+        self::assertSame('not_available', $ai['reason']);
+        self::assertSame(0, $ai['companies_count']);
+        self::assertSame([], $ai['companies']);
+
+        [$status, $body] = $this->create(['carry_over' => ['ai' => true]]);
+
+        self::assertSame(201, $status);
+        $id = (int) $body['id'];
+        self::assertSame(['ok' => false, 'error' => 'not_available'], $body['carry_over_result']['ai']);
+        self::assertNull($this->rawKey($id));
+        self::assertSame('0', $this->column($id, 'ai_assist_enabled'));
+        self::assertNull($this->column($id, 'ai_dpa_confirmations'));
+    }
+
+    /** Odlišný klíč ve firmě bez práva AI se do porovnání nepočítá a nic neprozradí. */
+    public function testDifferentKeyInCompanyWithoutAiPermissionIsIgnored(): void
+    {
+        $this->restrictRole($this->b);
+        $this->anthropic->setCredentials($this->b, 'sk-ant-synthetic-restricted', self::MODEL);
+        $this->enableAssist($this->b);
+
+        $ai = $this->preview()['ai'];
+
+        self::assertTrue($ai['available']);
+        self::assertSame(1, $ai['companies_count']);
+    }
+
+    public function testDifferentKeyInCompanyWithoutAiPermissionDoesNotBlockCarryOver(): void
+    {
+        $this->restrictRole($this->b);
+        $this->anthropic->setCredentials($this->b, 'sk-ant-synthetic-restricted', self::MODEL);
+        $this->enableAssist($this->b);
+
+        [$status, $body] = $this->create(['carry_over' => ['ai' => true]]);
+
+        self::assertSame(201, $status);
+        $id = (int) $body['id'];
+        self::assertTrue($body['carry_over_result']['ai']['ok']);
+        self::assertSame($this->key, $this->anthropic->getCredentials($id)['api_key'] ?? null);
+        self::assertSame('0', $this->column($id, 'ai_assist_enabled'), 'asistence se bere jen z povoleného zdroje');
+        self::assertNull($this->column($id, 'ai_dpa_confirmations'));
+    }
+
+    public function testMyEetReadOnlyCompanyIsNotAnAiSource(): void
+    {
+        $this->anthropic->setCredentials($this->a, 'sk-ant-synthetic-myeet', self::MODEL);
+        $a = $this->a;
+        $ai = $this->preview(false, static fn (Request $r): Request => $r->withAttribute(SupplierScopeMiddleware::ATTR_MYEET_READONLY_SUPPLIER_ID, $a))['ai'];
+
+        self::assertTrue($ai['available']);
+        self::assertSame(1, $ai['companies_count'], 'firma jen ke čtení (MyEET) se nepočítá');
+    }
+
+    public function testLockedDomainLimitsAiSourcesToTheLockedCompany(): void
+    {
+        $this->anthropic->setCredentials($this->b, 'sk-ant-synthetic-other', self::MODEL);
+        $domain = new TenantDomainContext(TenantDomainContext::CUSTOM, 'synthetic.example.invalid', 'https://synthetic.example.invalid', 1, $this->a, 'all', 'active');
+
+        $ai = $this->preview(false, static fn (Request $r): Request => $r->withAttribute(TenantDomainMiddleware::ATTR_CONTEXT, $domain))['ai'];
+
+        self::assertTrue($ai['available']);
+        self::assertSame(1, $ai['companies_count']);
+    }
+
+    /** Účetní s přepsanou rolí, která AI spravovat smí, zůstává zdrojem. */
+    public function testAuthorizedRoleOverrideStillCountsInPreview(): void
+    {
+        $this->accountantRole($this->b);
+        self::assertSame(2, $this->preview()['ai']['companies_count']);
+        $this->anthropic->setCredentials($this->b, 'sk-ant-synthetic-accountant', self::MODEL);
+
+        self::assertSame('different', $this->preview()['ai']['reason'], 'firma účetní s právem AI se porovnává dál');
+    }
+
+    public function testAuthorizedRoleOverrideStillCarriesOverIntoNewCompany(): void
+    {
+        $this->accountantRole($this->b);
+
+        [$status, $body] = $this->create(['carry_over' => ['ai' => true]]);
+
+        self::assertSame(201, $status);
+        self::assertSame(['ok' => true, 'provider' => 'anthropic'], $body['carry_over_result']['ai']);
+        self::assertSame($this->key, $this->anthropic->getCredentials((int) $body['id'])['api_key'] ?? null);
+    }
+
     public function testPreviewOffersOnlyValidCertificateEnabledInEveryCompany(): void
     {
         $everywhere = $this->certificate([$this->a, $this->b, $this->noAi]);
@@ -183,6 +286,48 @@ final class SupplierCarryOverTest extends TestCase
         self::assertNull($this->rawKey((int) $body['id']));
     }
 
+    public function testMyEetCompanyCreationIgnoresCarryOverAndKeepsSettingsIndependent(): void
+    {
+        $config = $this->container->get(Config::class);
+        $data = $config->all();
+        $data['app']['url'] = 'https://eet.myucto.online';
+        $this->container->set(Config::class, new Config($data, $config->dataDir()));
+        $certificate = $this->certificate([$this->a]);
+
+        $preview = $this->preview();
+        self::assertFalse($preview['ai']['available']);
+        self::assertSame([], $preview['ai']['companies']);
+        self::assertSame([], $preview['certificates']);
+
+        [$status, $body] = $this->create(['carry_over' => ['ai' => true, 'certificate_ids' => [$certificate]]]);
+        self::assertSame(201, $status, json_encode($body));
+        self::assertSame(['id'], array_keys($body));
+        $id = (int) $body['id'];
+        self::assertNull($this->rawKey($id));
+        self::assertSame('0', $this->column($id, 'ai_assist_enabled'));
+        self::assertNull($this->column($id, 'ai_dpa_confirmations'));
+        self::assertSame(0, $this->auditCount('supplier.carry_over', $id));
+        self::assertFalse($this->vault->isEnabledForSupplier($certificate, $id));
+        self::assertTrue($this->vault->isEnabledForSupplier($certificate, $this->a));
+        self::assertTrue($this->rawKey($this->a) !== null);
+
+        $source = $this->request('GET', '/api/suppliers/carry-over');
+        $bulk = $this->container->get(AiCredentialsBulkApplier::class);
+        self::assertSame([], $bulk->apply($source, $this->a, 'anthropic', false)['updated']);
+        self::assertSame(AiCredentialsBulkApplier::STATUS_FORBIDDEN, $bulk->applyToSupplier($source, $this->a, 'anthropic', $id));
+        self::assertNull($this->rawKey($id));
+
+        $sharing = $this->container->get(CertificateVaultSupplierSharing::class);
+        self::assertSame([$this->a], array_column($sharing->permittedSuppliers($source, $this->userId, AccessLevel::WRITE), 'supplier_id'));
+        $vault = $this->container->get(EpoSigningCredentialService::class);
+        self::assertSame([$certificate], array_column($vault->listOwnedForSupplier($this->userId, $this->a), 'id'));
+        self::assertSame([], $vault->listOwnedForSupplier($this->userId, $id));
+        self::assertSame([], $this->container->get(IsdsAccessService::class)->certificates($this->userId, $id));
+        $consent = $this->container->get(CsasSharedConsent::class);
+        self::assertTrue($consent->disabled());
+        self::assertFalse($consent->allows($this->a));
+    }
+
     public function testAiIsCarriedIntoNewCompany(): void
     {
         [$status, $body] = $this->create(['carry_over' => ['ai' => true]]);
@@ -197,6 +342,51 @@ final class SupplierCarryOverTest extends TestCase
         self::assertNotSame($this->rawKey($this->a), $this->rawKey($id), 'nová firma má vlastní šifrovanou kopii');
         self::assertSame(1, $this->auditCount('import.ai_credentials_set', $id));
         self::assertSame(1, $this->auditCount('supplier.carry_over', $id));
+    }
+
+    public function testAiAssistIsCarriedWhenEnabledInSourceCompany(): void
+    {
+        $sourceSalt = random_bytes(32);
+        $this->db->pdo()->prepare(
+            "UPDATE supplier SET ai_assist_enabled = 1, ai_assist_scope = 'bank_tx,purchase_invoices', ai_pseudo_salt = ?,
+                    ai_dpa_confirmations = ? WHERE id = ?"
+        )->execute([
+            $sourceSalt,
+            json_encode(['anthropic' => ['confirmed_at' => '2026-01-01T00:00:00+00:00', 'user_id' => $this->userId]]),
+            $this->a,
+        ]);
+
+        [$status, $body] = $this->create(['carry_over' => ['ai' => true]]);
+
+        self::assertSame(201, $status);
+        $id = (int) $body['id'];
+        self::assertSame('1', $this->column($id, 'ai_assist_enabled'));
+        self::assertSame('bank_tx,purchase_invoices', $this->column($id, 'ai_assist_scope'));
+        $salt = $this->column($id, 'ai_pseudo_salt');
+        self::assertSame(32, strlen((string) $salt));
+        self::assertNotSame($sourceSalt, $salt, 'sůl se nekopíruje');
+        $dpa = json_decode((string) $this->column($id, 'ai_dpa_confirmations'), true);
+        self::assertSame($this->userId, $dpa['anthropic']['user_id'] ?? null);
+        self::assertSame($this->a, $dpa['anthropic']['carried_from_supplier_id'] ?? null);
+        self::assertSame(2, (int) $this->scalar(
+            "SELECT COUNT(*) FROM ai_jobs WHERE supplier_id = ? AND job_type = 'embed_backfill' AND status = 'queued'",
+            [$id],
+        ));
+    }
+
+    public function testAiAssistIsNotCarriedWhenDisabledOrWithoutDpa(): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE supplier SET ai_assist_enabled = 1, ai_assist_scope = 'bank_tx' WHERE id = ?"
+        )->execute([$this->a]);
+
+        [$status, $body] = $this->create(['carry_over' => ['ai' => true]]);
+
+        self::assertSame(201, $status);
+        $id = (int) $body['id'];
+        self::assertSame(['ok' => true, 'provider' => 'anthropic'], $body['carry_over_result']['ai']);
+        self::assertSame('0', $this->column($id, 'ai_assist_enabled'), 'bez DPA zdrojové firmy se asistence nezapne');
+        self::assertNull($this->column($id, 'ai_dpa_confirmations'));
     }
 
     /** Nepovedené převzetí (klíče se mezitím rozešly, cizí certifikát) firmu nezruší. */
@@ -326,10 +516,11 @@ final class SupplierCarryOverTest extends TestCase
     }
 
     /** @return array<string,mixed> */
-    private function preview(bool $superadmin = false): array
+    private function preview(bool $superadmin = false, ?\Closure $decorate = null): array
     {
+        $request = $this->request('GET', '/api/suppliers/carry-over', $superadmin);
         $response = $this->container->get(SupplierCarryOverAction::class)(
-            $this->request('GET', '/api/suppliers/carry-over', $superadmin),
+            $decorate !== null ? $decorate($request) : $request,
             new Psr7Response(),
         );
         $response->getBody()->rewind();
@@ -382,6 +573,39 @@ final class SupplierCarryOverTest extends TestCase
                 ], 'admin_plus'));
     }
 
+    /** Přepsaná role ve firmě: stejný typ, ale bez práva na nastavení AI. */
+    private function restrictRole(int $supplierId): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("INSERT INTO roles (name, role_type, is_active) VALUES (?, 'staff', 1)")
+            ->execute(['Synthetic carry-over role without AI']);
+        $pdo->prepare('UPDATE user_suppliers SET role_id = ? WHERE user_id = ? AND supplier_id = ?')
+            ->execute([(int) $pdo->lastInsertId(), $this->userId, $supplierId]);
+    }
+
+    private function accountantRole(int $supplierId): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("INSERT INTO roles (name, role_type, is_active) VALUES (?, 'staff', 1)")
+            ->execute(['Synthetic carry-over accountant']);
+        $role = (int) $pdo->lastInsertId();
+        $pdo->prepare('INSERT INTO role_permissions (role_id, permission_key, access_level) VALUES (?, ?, ?)')
+            ->execute([$role, 'settings.ai_provider', AccessLevel::WRITE->value]);
+        $pdo->prepare('UPDATE user_suppliers SET role_id = ? WHERE user_id = ? AND supplier_id = ?')
+            ->execute([$role, $this->userId, $supplierId]);
+    }
+
+    private function enableAssist(int $supplierId): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE supplier SET ai_assist_enabled = 1, ai_assist_scope = 'bank_tx', ai_pseudo_salt = ?, ai_dpa_confirmations = ? WHERE id = ?"
+        )->execute([
+            random_bytes(32),
+            json_encode(['anthropic' => ['confirmed_at' => '2026-01-01T00:00:00+00:00', 'user_id' => $this->userId]]),
+            $supplierId,
+        ]);
+    }
+
     private function supplier(int $template): int
     {
         $id = $this->createIsolatedSupplier($this->db->pdo(), $template);
@@ -389,7 +613,8 @@ final class SupplierCarryOverTest extends TestCase
         $this->db->pdo()->prepare(
             "UPDATE supplier SET ai_provider = 'anthropic', ai_data_region = 'us', ai_eu_residency_required = 0{$effort},
                 anthropic_api_key_enc = NULL, azure_openai_api_key_enc = NULL, openai_api_key_enc = NULL,
-                gemini_api_key_enc = NULL WHERE id = ?"
+                gemini_api_key_enc = NULL, ai_assist_enabled = 0, ai_assist_scope = '', ai_pseudo_salt = NULL,
+                ai_dpa_confirmations = NULL WHERE id = ?"
         )->execute([$id]);
 
         return $id;

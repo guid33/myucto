@@ -256,7 +256,7 @@ final readonly class JmhzCorrectiveSubmissionService
             // obejít kontrolu, že v řádném hlášení zůstane aspoň jedna platná část.
             // Storno a oprava jdou ve verzi období původního hlášení: za 2026
             // tedy verzí 2026 i v roce 2027.
-            JmhzSpecPackageCatalog::requireBuildable($identity->specVersion);
+            JmhzSpecPackageCatalog::requireBuildableForPeriod(sprintf('%04d-%02d-01', $identity->year, $identity->month));
             $request = JmhzCancellationRequest::create(
                 $identity->submissionGuid,
                 $identity->variableSymbol,
@@ -345,8 +345,8 @@ final readonly class JmhzCorrectiveSubmissionService
                     'outbound',
                     'application/xml',
                     $xml,
-                    JmhzSchemaCatalog::PACKAGE_KEY,
-                    JmhzControlSourceCatalog::CATALOG_KEY,
+                    JmhzSchemaCatalog::packageKeyFor($identity->specVersion),
+                    JmhzControlSourceCatalog::keyFor($identity->specVersion),
                     self::CHANNEL,
                     $split
                         ? JmhzSubmissionBridgeService::packageArtifactKey($keys['artifact'], $ordinal)
@@ -403,7 +403,7 @@ final readonly class JmhzCorrectiveSubmissionService
      *   id:int,status:string,row_version:int,request_fingerprint:string,
      *   source_snapshot_hash:string,submission_kind:string,channel:string,
      *   environment:string,obligation_id:int,corrects_submission_id:?int,
-     *   correlation_reference:?string,created:bool
+     *   correlation_reference:?string,created?:bool
      * } $submission
      * @return array{
      *   submission_id:int,part_id:int,artifact_id:int,status:string,
@@ -436,7 +436,7 @@ final readonly class JmhzCorrectiveSubmissionService
         ) {
             throw new JmhzXmlException(
                 'jmhz_submission_replay_mismatch',
-                'Zmrazený artefakt opravného podání JMHZ chybí nebo neodpovídá podání.',
+                'Uložený soubor opravného podání JMHZ chybí nebo neodpovídá podání.',
             );
         }
 

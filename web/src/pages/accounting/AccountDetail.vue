@@ -5,12 +5,15 @@ import { useRoute, RouterLink } from 'vue-router'
 import { accountingApi, type AccountDetailReport, type AccountDetailChild, type AccountingPeriod, type AccountStatementItem } from '@/api/accounting'
 import { useToast } from '@/composables/useToast'
 import { formatDate, formatMoney } from '@/composables/useFormat'
+import { useAccountingYearRange } from '@/composables/useAccountingYearRange'
+import { useAccountBalance } from '@/composables/useAccountBalance'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DateInput from '@/components/ui/DateInput.vue'
 import JournalSourceDrawer from '@/components/accounting/JournalSourceDrawer.vue'
 import { journalSourceLink, journalEntryLink } from '@/utils/journalSourceLink'
 import { ICONS, BTN_ICON_SM_BASE, OUTLINE } from '@/components/ui/buttonStyles'
+import { fiscalPeriodLabel } from '@/utils/accountingPeriod'
 
 /**
  * Karta účtu — rozcestník drill-through nad osnovou.
@@ -21,6 +24,7 @@ import { ICONS, BTN_ICON_SM_BASE, OUTLINE } from '@/components/ui/buttonStyles'
  */
 
 const { t } = useI18n()
+const { balanceLabel, formatBalance, formatBalanceAmount } = useAccountBalance()
 const route = useRoute()
 const toast = useToast()
 
@@ -28,18 +32,20 @@ const accountId = computed(() => Number(route.params.accountId))
 const isClosingAccount = computed(() => /^7(01|02|10)/.test(report.value?.account.code ?? ''))
 
 const report = ref<AccountDetailReport | null>(null)
-const periods = ref<AccountingPeriod[]>([])
 const loading = ref(false)
 const notFound = ref(false)
 
-function defaultRange(): { from: string; to: string } {
-  const year = new Date().getFullYear()
-  return { from: `${year}-01-01`, to: `${year}-12-31` }
-}
+const accountingYear = useAccountingYearRange()
+const periods = accountingYear.periods
+const linkedRange = !!route.query.from || !!route.query.to
 
 const filters = reactive({
-  from: typeof route.query.from === 'string' && route.query.from ? route.query.from : defaultRange().from,
-  to: typeof route.query.to === 'string' && route.query.to ? route.query.to : defaultRange().to,
+  from: typeof route.query.from === 'string' && route.query.from ? route.query.from : accountingYear.range.value.from,
+  to: typeof route.query.to === 'string' && route.query.to ? route.query.to : accountingYear.range.value.to,
+})
+if (!linkedRange) accountingYear.follow(() => filters, (next) => {
+  Object.assign(filters, next)
+  if (report.value) void load()
 })
 
 async function load() {
@@ -101,10 +107,9 @@ const ledgerLink = computed(() => {
 })
 
 /**
- * Deník filtrovaný na tenhle účet. Deník nezná account_id, filtruje textovým
- * ROZSAHEM kódů — u syntetiky je proto horní mez `kód + 999999`, aby se do rozsahu
- * vešly i její analytiky (`221` … `221999999` chytí `221.100` i `221100`, ale už
- * ne `222`). Analytika je list, tam stačí rozsah sama na sebe.
+ * Deník filtrovaný na tenhle účet. Deník nezná account_id, filtruje prefixovým
+ * ROZSAHEM kódů včetně krajů — `221` až `221` zahrne syntetiku i všechny její
+ * analytiky (`221.100`, `221100`), ne už `222`.
  */
 const journalLink = computed(() => {
   const r = report.value
@@ -113,7 +118,7 @@ const journalLink = computed(() => {
     name: 'accounting-journal',
     query: {
       account_from: code,
-      account_to: r?.account.is_synthetic ? code + '999999' : code,
+      account_to: code,
       date_from: filters.from,
       date_to: filters.to,
     },
@@ -196,15 +201,10 @@ const actions = computed<ActionItem[]>(() => {
   ]
 })
 
-/** Zůstatek na „správné" straně účtu — kladné = MD, záporné = Dal. */
-function balanceSide(v: number): string {
-  return v >= 0 ? t('accounting.journal.side.debit') : t('accounting.journal.side.credit')
-}
-
 watch(accountId, () => { void load() })
 
 onMounted(async () => {
-  try { periods.value = await accountingApi.listPeriods() } catch { periods.value = [] }
+  await accountingYear.load()
   await load()
 })
 </script>
@@ -283,7 +283,7 @@ onMounted(async () => {
                 :class="activePeriodId === p.id
                   ? 'border-primary-300 bg-primary-50 text-primary-700 font-medium'
                   : 'border-neutral-200 text-neutral-600 hover:bg-neutral-50'">
-                {{ p.fiscal_year }}
+                {{ fiscalPeriodLabel(p.fiscal_year) }}
               </button>
             </div>
           </div>
@@ -296,8 +296,8 @@ onMounted(async () => {
         <!-- Souhrn účtu -->
         <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
           <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
-            <div class="text-xs text-neutral-500">{{ t('accounting.account_statement.opening') }}</div>
-            <div class="text-lg font-semibold font-mono">{{ formatMoney(report.totals.opening_balance) }}</div>
+            <div class="text-xs text-neutral-500" data-testid="opening-label">{{ balanceLabel(t('accounting.account_statement.opening'), report.totals.opening_balance) }}</div>
+            <div class="text-lg font-semibold font-mono" data-testid="opening-amount">{{ formatBalanceAmount(report.totals.opening_balance) }}</div>
           </div>
           <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
             <div class="text-xs text-neutral-500">{{ t('accounting.account_statement.turnover_md') }}</div>
@@ -308,10 +308,8 @@ onMounted(async () => {
             <div class="text-lg font-semibold font-mono">{{ formatMoney(report.totals.turnover_d) }}</div>
           </div>
           <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-3">
-            <div class="text-xs text-neutral-500">
-              {{ t('accounting.account_statement.closing') }} · {{ balanceSide(report.totals.closing_balance) }}
-            </div>
-            <div class="text-lg font-semibold font-mono">{{ formatMoney(report.totals.closing_balance) }}</div>
+            <div class="text-xs text-neutral-500" data-testid="closing-label">{{ balanceLabel(t('accounting.account_statement.closing'), report.totals.closing_balance) }}</div>
+            <div class="text-lg font-semibold font-mono" data-testid="closing-amount">{{ formatBalanceAmount(report.totals.closing_balance) }}</div>
           </div>
         </div>
 
@@ -403,7 +401,7 @@ onMounted(async () => {
                   <td class="px-3 py-2 text-right font-mono">
                     <template v-if="it.side === 'credit'">{{ formatMoney(it.amount) }}</template>
                   </td>
-                  <td class="px-3 py-2 text-right font-mono">{{ formatMoney(it.balance) }}</td>
+                  <td class="px-3 py-2 text-right font-mono">{{ formatBalance(it.balance) }}</td>
                   <td class="px-3 py-2 text-right whitespace-nowrap">
                     <button type="button" :class="[BTN_ICON_SM_BASE, OUTLINE.neutral]"
                       :title="t('accounting.account_statement.preview_source')" @click="previewEntryId = it.entry_id">
@@ -459,10 +457,10 @@ onMounted(async () => {
                       </RouterLink>
                     </td>
                     <td class="px-3 py-2">{{ c.name }}</td>
-                    <td class="px-3 py-2 text-right font-mono">{{ formatMoney(c.opening_balance) }}</td>
+                    <td class="px-3 py-2 text-right font-mono">{{ formatBalance(c.opening_balance) }}</td>
                     <td class="px-3 py-2 text-right font-mono">{{ formatMoney(c.turnover_md) }}</td>
                     <td class="px-3 py-2 text-right font-mono">{{ formatMoney(c.turnover_d) }}</td>
-                    <td class="px-3 py-2 text-right font-mono font-medium">{{ formatMoney(c.closing_balance) }}</td>
+                    <td class="px-3 py-2 text-right font-mono font-medium">{{ formatBalance(c.closing_balance) }}</td>
                     <td class="px-3 py-2 text-right text-neutral-500">
                       <span v-if="c.line_count">{{ c.line_count }}</span>
                       <span v-else class="text-neutral-300" :title="t('accounting.accounts.detail.no_movement')">—</span>
@@ -478,7 +476,7 @@ onMounted(async () => {
                 class="block p-3 space-y-1 hover:bg-neutral-50" :class="{ 'opacity-50': !c.is_active }">
                 <div class="flex items-baseline justify-between gap-2">
                   <span class="font-mono text-primary-600">{{ c.code }}</span>
-                  <span class="font-mono font-medium">{{ formatMoney(c.closing_balance) }}</span>
+                  <span class="font-mono font-medium">{{ formatBalance(c.closing_balance) }}</span>
                 </div>
                 <div class="text-neutral-900">{{ c.name }}</div>
                 <div class="text-xs text-neutral-500 font-mono">

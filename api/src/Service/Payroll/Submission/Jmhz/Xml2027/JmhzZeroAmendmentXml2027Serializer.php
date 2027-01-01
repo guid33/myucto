@@ -40,12 +40,6 @@ final class JmhzZeroAmendmentXml2027Serializer
         'f:souhrnDataZec/f:zalohaNaDan/f:danBonus',
         'f:souhrnDataZec/f:zalohaNaDan/f:zakladDanePar6',
         'f:souhrnDataZec/f:zalohaNaDan/f:srazenaDanPar6',
-        'f:souhrnDataZec/f:zalohaNaDan/f:prohlaseniPoplatnikaDane/f:zakladniSleva',
-        'f:souhrnDataZec/f:zalohaNaDan/f:prohlaseniPoplatnikaDane/f:zakladniSlevaInvalidita12',
-        'f:souhrnDataZec/f:zalohaNaDan/f:prohlaseniPoplatnikaDane/f:rozsirenaSlevaInvalidita3',
-        'f:souhrnDataZec/f:zalohaNaDan/f:prohlaseniPoplatnikaDane/f:slevaZTPP',
-        'f:souhrnDataZec/f:zalohaNaDan/f:prohlaseniPoplatnikaDane/f:slevaStudent/f:vyseSlevy',
-        'f:souhrnDataZec/f:zalohaNaDan/f:prohlaseniPoplatnikaDane/f:danoveZvyhodneniDetiMesic',
         'f:souhrnDataZec/f:zalohaNaDan/f:prohlaseniPoplatnikaDane/f:slevaDite',
         'f:souhrnDataZec/f:mzdaCista/f:mzdaCista',
         'f:souhrnDataZec/f:zdravPojZamestnavatel/f:zdravotniPojisteni',
@@ -57,7 +51,10 @@ final class JmhzZeroAmendmentXml2027Serializer
         'f:pojisteni/f:pojisteniZamestnavatel/f:socialniPojisteni',
         'f:prijem/f:dan/f:prijem',
         'f:prijem/f:dan/f:prijemPar6',
-        'f:mzda//*',
+        // Průměrný hodinový výdělek (10345) není příjem: souhrnnou ani pojistnou
+        // část nemění a anulační formulář ho stejně vykazuje nulou. Formulář
+        // rodičovské dovolené ho nese z rozhodného období.
+        'f:mzda//*[not(ancestor-or-self::f:vydelek)]',
     ];
 
     /** @param list<string> $formGuids */
@@ -292,7 +289,7 @@ final class JmhzZeroAmendmentXml2027Serializer
             $tax->appendChild($this->el($dom, 'zalohaPar38', self::text($source, './f:zalohaNaDan/f:zalohaPar38', $summary)));
             $signed = self::text($source, './f:zalohaNaDan/f:prohlaseniPoplatnika', $summary);
             $tax->appendChild($this->el($dom, 'prohlaseniPoplatnika', $signed));
-            if ($signed === 'true') {
+            if ($signed === 'true' || $signed === '1') {
                 $declaration = $this->el($dom, 'prohlaseniPoplatnikaDane');
                 $declaration->appendChild($this->el(
                     $dom,
@@ -370,6 +367,12 @@ final class JmhzZeroAmendmentXml2027Serializer
 
         $wage = $this->el($dom, 'mzda');
         $wage->appendChild($this->el($dom, 'mzdaZuctovana', '0'));
+        $breakdown = $this->el($dom, 'mzdaRozpad');
+        foreach (['tarif', 'odmenyPravidelne', 'odmenyNepravidelne'] as $name) {
+            $breakdown->appendChild($this->el($dom, $name, '0'));
+        }
+        $breakdown->appendChild($this->wrap($dom, 'priplatky', 'celkem', '0'));
+        $wage->appendChild($breakdown);
         $wage->appendChild($this->wrap($dom, 'vydelek', 'vydelekPrumernyHod', '0.00'));
         $out->appendChild($wage);
 
@@ -427,7 +430,7 @@ final class JmhzZeroAmendmentXml2027Serializer
         if ($result === false) {
             throw new JmhzXmlException(
                 'jmhz_submission_components_unreadable',
-                'Součásti zmrazeného podání nelze načíst.',
+                'Součásti uloženého podání nelze načíst.',
             );
         }
         $nodes = [];
@@ -488,7 +491,7 @@ final class JmhzZeroAmendmentXml2027Serializer
         if (!$loaded) {
             throw new JmhzXmlException(
                 'jmhz_submission_frozen_payload_invalid',
-                'Zmrazenou datovou větu podání nelze přečíst.',
+                'Uloženou datovou větu podání nelze přečíst.',
             );
         }
         $xpath = new DOMXPath($dom);

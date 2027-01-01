@@ -14,7 +14,7 @@ const m = vi.hoisted(() => ({
   deadlineGroupItems: vi.fn(),
   completeDeadlineChecklist: vi.fn(),
   canRead: vi.fn(() => true),
-  canWrite: vi.fn(() => true),
+  canWrite: vi.fn((_key: string) => true),
 }))
 
 vi.mock('@/api/payroll', () => ({
@@ -173,6 +173,21 @@ describe('PayrollDeadlinesPanel', () => {
     m.deadlineGroups.mockResolvedValue(overview([group()]))
     m.deadlineGroupItems.mockResolvedValue(page([person(1), person(2), person(3)]))
     m.completeDeadlineChecklist.mockResolvedValue(result())
+  })
+
+  it('otevře mzdový běh za měsíc, za který je třeba připravit JMHZ', async () => {
+    m.deadlineGroups.mockResolvedValue(overview([group({ items: [item({
+      title: 'JMHZ25',
+      reference: 'awaiting_run:2026-12',
+      period: '2026-12',
+      due_on: '2027-01-20',
+    })] })]))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const link = wrapper.get('[data-test="payroll-deadline-link-awaiting_run:2026-12"]')
+    expect(JSON.parse(link.attributes('data-to')!)).toEqual({ name: 'payroll-runs', query: { period: '2026-12' } })
   })
 
   it('shows 225 people with the same duty as one row with a count and the oldest delay', async () => {
@@ -362,7 +377,7 @@ describe('PayrollDeadlinesPanel', () => {
     expect(m.deadlineGroupItems).not.toHaveBeenCalled()
     expect(wrapper.get('[data-test="payroll-deadline-l1"]').text()).toContain('money:123400')
     expect(JSON.parse(wrapper.get('[data-test="payroll-deadline-link-l2"]').attributes('data-to') ?? '{}'))
-      .toEqual({ name: 'payroll-payments' })
+      .toEqual({ name: 'payroll-payments', query: { period: '2026-07', remember: '0' } })
   })
 
   it('links single duties to the screen where they are resolved', async () => {
@@ -673,5 +688,68 @@ describe('PayrollDeadlinesPanel', () => {
     })
     expect(wrapper.get('[data-test="payroll-deadlines-bulk-notice"]').text())
       .toBe('payroll.dashboard.deadlines.bulk_done:2')
+  })
+
+  /** Lhůta uplynula dřív, než firma mzdy aktivovala: bez termínu, ale s původním datem. */
+  it('shows the original deadline of an item that lapsed before payroll activation', async () => {
+    m.deadlineGroups.mockResolvedValue(overview([undatedGroup()]))
+    m.deadlineGroupItems.mockResolvedValue(page([
+      { ...undatedPerson(1), lapsed_due_on: '2026-03-10' },
+      undatedPerson(2),
+    ]))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="payroll-deadline-group-toggle-undated:checklist:social_jmhz_registration"]')
+      .trigger('click')
+    await flushPromises()
+
+    const lapsed = wrapper.get('[data-test="payroll-deadline-person-payroll_checklist_item:1"]')
+    expect(lapsed.text()).toContain('payroll.dashboard.deadlines.lapsed_before_activation_label:')
+    expect(lapsed.text()).not.toContain('payroll.dashboard.deadlines.overdue_by')
+    expect(wrapper.get('[data-test="payroll-deadline-person-payroll_checklist_item:2"]').text())
+      .toContain('payroll.dashboard.deadlines.undated_label')
+  })
+
+  it('shows a submission sent after the deadline as awaiting result and points to the data box', async () => {
+    const sent = item({
+      reference: 'payroll_obligation:7',
+      title: 'PPZ_2026',
+      phase: 'awaiting_result',
+      days_to_due: -13,
+      submitted_late: true,
+      dispatched_via_isds: true,
+    })
+    m.deadlineGroups.mockResolvedValue(overview([group({ items: [sent] })]))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="payroll-deadlines-group-overdue"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="payroll-deadline-due-payroll_obligation:7"]').text())
+      .toBe('payroll.dashboard.deadlines.submitted_late_label')
+    const hint = wrapper.get('[data-test="payroll-deadline-isds-reply-payroll_obligation:7"]')
+    expect(hint.text()).toContain('payroll.dashboard.deadlines.isds_reply_hint')
+    expect(hint.get('a').attributes('data-to')).toBe('"/admin/databox?tab=inbox"')
+  })
+
+  it('offers the data box link only to whoever may open the data box', async () => {
+    m.canWrite.mockImplementation((key: string) => key !== 'settings.signing')
+    const sent = item({
+      reference: 'payroll_obligation:8',
+      phase: 'awaiting_result',
+      days_to_due: 3,
+      submitted_late: false,
+      dispatched_via_isds: true,
+    })
+    m.deadlineGroups.mockResolvedValue(overview([group({ items: [sent] })]))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="payroll-deadline-due-payroll_obligation:8"]').text())
+      .toBe('payroll.dashboard.deadlines.awaiting_label')
+    const hint = wrapper.get('[data-test="payroll-deadline-isds-reply-payroll_obligation:8"]')
+    expect(hint.find('a').exists()).toBe(false)
   })
 })

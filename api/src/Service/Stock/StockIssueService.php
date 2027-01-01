@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Stock;
 
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\StockDocumentRepository;
 use MyInvoice\Repository\WarehouseRepository;
@@ -42,6 +43,7 @@ final class StockIssueService
         private readonly StockCommitmentService $commitments,
         private readonly StockUnitConverter $units,
         private readonly \MyInvoice\Repository\StockTrackingRepository $tracking,
+        private readonly Config $config,
     ) {}
 
     /**
@@ -127,6 +129,15 @@ final class StockIssueService
         return $this->supplierFlags($supplierId)['enabled'];
     }
 
+    /**
+     * Hýbe vystavení dokladu tohoto typu skladem? §5.4: proforma a daňový doklad k platbě
+     * ne (sklad hýbe až finál); storno řeší interní storno ({@see self::reverseForInvoice()}).
+     */
+    public static function invoiceTypeMovesStock(string $invoiceType): bool
+    {
+        return !in_array($invoiceType, ['proforma', 'tax_document', 'cancellation'], true);
+    }
+
     // ── auto-výdejka (§5.2) ──────────────────────────────────────────────────────
 
     /**
@@ -135,7 +146,7 @@ final class StockIssueService
      * k platbě, storno a faktury bez skladových položek.
      *
      * @param array<string,mixed> $invoice řádek faktury (id, supplier_id,
-     *   invoice_type, parent_invoice_id, issue_date, varsymbol)
+     *   invoice_type, parent_invoice_id, issue_date, varsymbol, is_simplified)
      */
     public function issueForInvoice(int $supplierId, array $invoice, ?int $userId = null): void
     {
@@ -145,9 +156,7 @@ final class StockIssueService
         }
 
         $type = (string) ($invoice['invoice_type'] ?? '');
-        // §5.4: proforma a daňový doklad k platbě nehýbou skladem (sklad hýbe
-        // až finál); cancellation řeší interní storno (reverseForInvoice).
-        if (in_array($type, ['proforma', 'tax_document', 'cancellation'], true)) {
+        if (!self::invoiceTypeMovesStock($type)) {
             return;
         }
         if ($type === 'credit_note') {
@@ -163,10 +172,21 @@ final class StockIssueService
         if ($rows === []) {
             return;
         }
+        // Obnovení po stornu vydá tytéž kusy, které storno vrátilo (i když se kód šarže mezitím
+        // opravil), ne text z `tracking_json`.
+        $returned = $this->tracking->issuedUnitsByInvoiceItem($supplierId, $invoiceId, 'reversed');
+        foreach ($rows as &$row) {
+            if (($row['tracking_mode'] ?? 'none') !== 'none' && $row['tracking'] !== [] && isset($returned[$row['id']])) {
+                $row['tracking'] = $returned[$row['id']];
+            }
+        }
+        unset($row);
         $hasPostedIssue = false;
         $hasPostedReturn = false;
-        foreach ($this->docsRepo->listByInvoice($supplierId, $invoiceId) as $existing) {
-            if (!self::coversInvoice($existing, 'invoice')) {
+        $existingDocs = $this->docsRepo->listByInvoice($supplierId, $invoiceId);
+        $counters = self::counterDocumentIds($existingDocs);
+        foreach ($existingDocs as $existing) {
+            if (isset($counters[(int) $existing['id']]) || !self::coversInvoice($existing, 'invoice')) {
                 continue;
             }
             $hasPostedIssue = $hasPostedIssue || (string) $existing['doc_type'] === 'issue';
@@ -194,7 +214,8 @@ final class StockIssueService
         ]);
 
         $number = trim((string) ($invoice['varsymbol'] ?? ''));
-        $description = 'Výdej k faktuře ' . ($number !== '' ? $number : ('#' . $invoiceId));
+        $document = (empty($invoice['is_simplified']) ? 'k faktuře ' : 'ke zjednodušenému daňovému dokladu ')
+            . ($number !== '' ? $number : ('#' . $invoiceId));
 
         // Řádky přes víc skladů → jedna výdejka per sklad (doklad má jeden sklad).
         $docDate = (string) (($invoice['tax_date'] ?? null) ?: $invoice['issue_date']);
@@ -206,7 +227,7 @@ final class StockIssueService
                     'origin'       => 'invoice',
                     'warehouse_id' => $warehouseId,
                     'doc_date'     => $docDate,
-                    'description'  => $description,
+                    'description'  => 'Výdej ' . $document,
                     'invoice_id'   => $invoiceId,
                     'lines'        => $lines,
                 ], $userId, false); // B10: deaktivovaná karta neblokuje výdej k FV
@@ -244,7 +265,7 @@ final class StockIssueService
                     'origin'       => 'invoice',
                     'warehouse_id' => $warehouseId,
                     'doc_date'     => $docDate,
-                    'description'  => 'Vratka k faktuře ' . ($number !== '' ? $number : ('#' . $invoiceId)),
+                    'description'  => 'Vratka ' . $document,
                     'invoice_id'   => $invoiceId,
                     'lines'        => $lines,
                 ], $userId, false);
@@ -362,8 +383,13 @@ final class StockIssueService
     {
         $this->assertInTransaction();
 
-        foreach ($this->docsRepo->listByInvoice($supplierId, $invoiceId) as $doc) {
-            if ((string) $doc['status'] !== 'posted') {
+        $docs = $this->docsRepo->listByInvoice($supplierId, $invoiceId);
+        $counters = self::counterDocumentIds($docs);
+        foreach ($docs as $doc) {
+            // Protidoklad dřívějšího storna (po obnovení faktury zůstává zaúčtovaný) se
+            // nestornuje: storno by zboží předchozího cyklu znovu vydalo a nové storno
+            // by se vynulovalo.
+            if ((string) $doc['status'] !== 'posted' || isset($counters[(int) $doc['id']])) {
                 continue;
             }
             // Jen automaticky vzniklé doklady — ručně založený doklad s vazbou
@@ -389,6 +415,23 @@ final class StockIssueService
      *
      * @param array<string,mixed> $doc
      */
+    /**
+     * Protidoklady storna mezi doklady faktury (nesou `invoice_id` originálu).
+     *
+     * @param list<array<string,mixed>> $docs
+     * @return array<int,true>
+     */
+    private static function counterDocumentIds(array $docs): array
+    {
+        $ids = [];
+        foreach ($docs as $doc) {
+            if ($doc['reversal_document_id'] !== null) {
+                $ids[(int) $doc['reversal_document_id']] = true;
+            }
+        }
+        return $ids;
+    }
+
     private static function coversInvoice(array $doc, string $origin): bool
     {
         return (string) $doc['status'] === 'posted'
@@ -398,7 +441,7 @@ final class StockIssueService
     /** @return array{enabled:bool, autoIssue:bool} */
     private function supplierFlags(int $supplierId): array
     {
-        if (!$this->commercialFeatures->isAvailable()) {
+        if (!StockInstanceAvailability::allows($this->config) || !$this->commercialFeatures->isAvailable()) {
             return ['enabled' => false, 'autoIssue' => false];
         }
         $stmt = $this->db->pdo()->prepare(
@@ -659,9 +702,11 @@ final class StockIssueService
     /** Klíč kusu shodný s `TrackingAllocationService::resolveUnit()`. */
     private static function trackingKey(array $allocation): string
     {
-        return ($allocation['serial_number'] ?? null) !== null
-            ? 'serial:' . $allocation['serial_number']
-            : 'lot:' . ($allocation['lot_code'] ?? '') . '|' . ($allocation['expires_on'] ?? '');
+        return TrackingAllocationService::trackingKey(
+            $allocation['serial_number'] ?? null,
+            $allocation['lot_code'] ?? null,
+            $allocation['expires_on'] ?? null,
+        );
     }
 
     /**

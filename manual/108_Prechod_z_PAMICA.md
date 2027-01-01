@@ -10,9 +10,11 @@
 Průvodce převede personalistiku a mzdy z datového souboru mzdového programu
 PAMICA, nebo z databáze PAMICA SQL, do firmy v MyÚčtu, i do firmy, která
 účetnictví z POHODY nepřevádí. Stejnou cestou se převádějí i mzdy z **POHODA
-Mzdy**, je to tentýž mzdový modul STORMWARE se stejným formátem dat. Účetnictví
-tento průvodce nepřevádí, to je samostatná kapitola
-[Přechod z POHODY](107_Prechod_z_POHODY.md).
+Mzdy**, je to tentýž mzdový modul STORMWARE se stejným formátem dat, a mzdy
+vedené **přímo v POHODĚ v agendě Mzdy** (datový soubor `StwPh_<IČO>_<rok>.mdb`):
+jejich export má jinou stavbu, převod ji rozpozná a přizpůsobí sám
+([§ 108.9.14](#108914-mzdy-vedene-primo-v-pohode)). Účetnictví tento průvodce
+nepřevádí, to je samostatná kapitola [Přechod z POHODY](107_Prechod_z_POHODY.md).
 
 ## 108.1 Kdy to potřebujete
 
@@ -22,6 +24,8 @@ tento průvodce nepřevádí, to je samostatná kapitola
   měsíců, srážky, dovolenou a podání, která PAMICA odeslala.
 - Převod skončil chybou nebo rozdílem v protokolu.
 - Chcete po převodu ověřit, že přepočet v MyÚčtu sedí na to, co PAMICA podala.
+- Mzdy počítáte dál v PAMICA a do účetnictví v MyÚčtu chcete každý měsíc
+  načíst jen jejich zaúčtování ([§ 108.10](#10810-mesicni-zauctovani-mezd-z-pamicy-xml)).
 
 <!-- cols: 24 40 36 -->
 | Fáze | Co udělat | Kde |
@@ -30,8 +34,8 @@ tento průvodce nepřevádí, to je samostatná kapitola
 | 2 | Nahrát ZIP a zvolit volby | `Systém → Přechod z jiných účetních systémů → PAMICA` |
 | 3 | Zkouška nanečisto | průvodce |
 | 4 | Ostrý převod | průvodce |
-| 5 | Kontrola převzetí | `Mzdy → Importy → Kontrola převzetí` |
-| 6 | Návrh kontací, doložení exekucí, ověření účtů institucí | `Mzdy → Importy → Kontace z převzetí`, `Mzdy → Srážky a exekuce`, `Mzdy → Nastavení mezd` |
+| 5 | Kontrola převzetí | `Mzdy → Nastavení mezd → Přechod z jiného programu → Kontrola převzetí` |
+| 6 | Návrh kontací, doložení exekucí, ověření účtů institucí | `Mzdy → Nastavení mezd → Přechod z jiného programu → Kontace z převzetí`, `Mzdy → Zaměstnanci → Srážky → Srážky a exekuce`, `Mzdy → Nastavení mezd` |
 
 ## 108.2 Než začnete
 
@@ -46,7 +50,8 @@ tento průvodce nepřevádí, to je samostatná kapitola
 3. **Začátek vedení mezd.** Rozhodněte, od kterého měsíce bude mzdy počítat
    MyÚčto. Jiný než navržený začátek nastavte v `Mzdy → Nastavení mezd` ještě
    před převodem posledního roku ([§ 108.9.2](#10892-co-prevod-prenese)).
-4. **Windows počítač** s PowerShellem 5.1 pro exportní nástroj. Pro datový
+4. **Windows počítač** s PowerShellem 5.1 pro exportní nástroj. Export z PAMICA
+   SQL jde spustit i v PowerShellu 7 na Linuxu nebo macOS. Pro datový
    soubor `.mdb` potřebujete ovladač Microsoft Access Database Engine.
    PAMICA musí být během exportu z datového souboru zavřená.
 5. **Číslo ČSSZ a pojišťoven v Nastavení firmy** (variabilní symbol ČSSZ, kód
@@ -66,7 +71,7 @@ Vyberte cestu podle toho, kde mzdy běží.
 |---|---|---|
 | Datový soubor PAMICA | Běžná instalace s `Mzdy*.mdb` | `Export-Pamica.cmd` |
 | PAMICA SQL | Mzdy běží na SQL Serveru | `Export-PamicaSQL.cmd` |
-| POHODA Mzdy | Mzdy z POHODY | `Export-PohodaMdb.cmd` (viz [§ 107.9.1.4](107_Prechod_z_POHODY.md#107914-majetek-z-datoveho-souboru)) |
+| POHODA Mzdy, agenda Mzdy v POHODĚ | Mzdy z POHODY | `Export-PohodaMdb.cmd` (viz [§ 107.9.1.4](107_Prechod_z_POHODY.md#107914-majetek-z-datoveho-souboru)) |
 
 **Příprava (všechny cesty):**
 
@@ -116,7 +121,8 @@ nehlásí chybu. Parametry a konfigurace jsou v
 4. Nastavte volby:
    - **Převáděné měsíce** (od - do, prázdné = všechny uzavřené měsíce exportu),
    - **Převzatou docházku a mzdové vstupy rovnou schválit** (výchozí zapnuto),
-   - potvrzení původu OIČ a ID PPV z protokolů ČSSZ (jen pokud tomu tak je),
+   - potvrzení původu OIČ a ID PPV z protokolů ČSSZ (jen pokud tomu tak je; čísla
+     z hlášení JMHZ přijatých ČSSZ se převezmou i bez něj),
    - u začátku vedení mezd před zpracovanými měsíci volbu **Posunout začátek na
      MM/RRRR a převést** (výchozí), nebo **Převést bez posunu začátku**
      (vyžaduje potvrzení). Firma bez začátku vedení mezd žádnou volbu nemá;
@@ -152,16 +158,16 @@ jsou převzaté jako zpracované předchozím programem.
 
 ## 108.6 Krok za krokem: kontrola převzatých mezd
 
-1. Otevřete `Mzdy → Importy → Kontrola převzetí` a zvolte rok.
+1. Otevřete `Mzdy → Nastavení mezd → Přechod z jiného programu → Kontrola převzetí` a zvolte rok.
 2. V přehledu měsíců zkontrolujte počet odchylek a největší rozdíl. Rozkliknutý
    měsíc ukáže odchylky po osobách (PAMICA / MyÚčto / rozdíl). Přepínačem **Jen
    měsíce s odchylkou** schováte měsíce, ve kterých vše sedí.
 3. Odchylky vysvětlete ([§ 108.9.10](#108910-kontrola-prevzatych-mezd)). Řádek
    *MyÚčto nepočítalo* a *chybí v původním systému* neznamená nulu.
-4. Otevřete `Mzdy → Importy → Kontace z převzetí` ([§ 108.9.11](#108911-kontace-mezd-z-puvodniho-programu))
+4. Otevřete `Mzdy → Nastavení mezd → Přechod z jiného programu → Kontace z převzetí` ([§ 108.9.11](#108911-kontace-mezd-z-puvodniho-programu))
    a uložte vybrané účty, u kterých je stav **jednoznačné**; u **rozporu** se
    rozhodněte sami.
-5. V `Mzdy → Srážky a exekuce` doložte převzaté exekuce, které protokol vypsal
+5. V `Mzdy → Zaměstnanci → Srážky → Srážky a exekuce` doložte převzaté exekuce, které protokol vypsal
    (aktivní exekuci doložte a aktivujte před prvním mzdovým během).
 6. V `Mzdy → Nastavení mezd` potvrďte odvozené účty finančního úřadu a OSSZ,
    v kartě osoby ověřte neověřené výplatní účty a zařaďte složky bez zařazení
@@ -199,6 +205,9 @@ který už prošel, přeskočí; změněný měsíc počítaný MyÚčtem převe
 | Nepřítomnost bez schváleného průměru | Chybí průměr čtvrtletí | Doplňte průměr a převod zopakujte |
 | Účet finančního úřadu nebo OSSZ nezaložen | V exportu chybí závazek pod předčíslím, nebo jsou pod ním dva účty | Doplňte účet ručně v Nastavení mezd |
 | Lhůta NEMPRI u převzatého případu dávky nesedí | PAMICA NEMPRI podala, nebo naopak nepodala | Použijte **NEMPRI podal předchozí program** nebo **Předchozí program NEMPRI nepodal** |
+| **Mzdy POHODY za … nesedí samy se sebou** | Mzda z agendy Mzdy v POHODĚ nese částku ve sloupci, který převod nezná, nebo byl export upraven | Porovnejte mzdu v POHODĚ, chybějící složku doplňte ručně a rozdíl vědomě přijměte ([§ 108.9.14](#108914-mzdy-vedene-primo-v-pohode)) |
+| **Převzaté mzdy za … nesedí na mzdy POHODY** | Převzatý úhrn měsíce se liší od mezd POHODY | Podívejte se do protokolu na veličinu a měsíc; převod zopakujte, rozdíl nepřijímejte bez vysvětlení |
+| Mzda nemá vazbu na pracovní poměr (RefPomer) | Export míchá mzdy PAMICA a POHODY, nebo je neúplný | Vyexportujte mzdy znovu aktuálním nástrojem |
 
 ## 108.9 Podrobnosti a pravidla
 
@@ -270,7 +279,8 @@ PAMICA za firmu podala (§ 108.9.12). Binární sloupec, který nejde přečíst
 ZIPu vypíše počty řádků po tabulkách, kolik podání se přečetlo a které tabulky
 s daty export vědomě nebere (protokoly změn, odeslané e-maily, nastavení oken).
 
-V náhledu exportu je u agendy sloupec **Mzdy** s počtem zaměstnanců a měsíců.
+V náhledu exportu je u agendy sloupec **Mzdy** s počtem zaměstnanců a měsíců;
+mzdy vedené přímo v POHODĚ mají navíc štítek *agenda Mzdy v POHODĚ*.
 Firma musí v MyÚčtu existovat a mít vyplněné stejné IČO.
 
 Po nahrání server export na pozadí rozbalí a přečte; průvodce mezitím ukazuje,
@@ -284,8 +294,9 @@ převodu hned.
 Přechází-li firma z POHODY zároveň s účetnictvím i se mzdami z **POHODA
 Mzdy**, použije se místo tohoto nástroje `Export-PohodaMdb.cmd` popsaný
 v [§ 107.9.1.4](107_Prechod_z_POHODY.md#107914-majetek-z-datoveho-souboru) - vzniklý
-`91_mzdy.xml` nahrajte beze změny sem, do tohoto průvodce; sám o sobě je
-formátem shodný s exportem z PAMICA.
+`91_mzdy.xml` nahrajte beze změny sem, do tohoto průvodce. Mzdy vedené přímo
+v POHODĚ v něm nemají pracovní poměry ani položky mezd; převod to pozná sám
+([§ 108.9.14](#108914-mzdy-vedene-primo-v-pohode)).
 
 #### 108.9.1.4 Export z PAMICA SQL
 
@@ -319,9 +330,15 @@ je součástí Windows; jen při volbě `"driver": "odbc"` nainstalujte
 [Microsoft ODBC Driver for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server).
 Soubor `pamica-sql.json` s heslem po exportu smažte.
 
+SQL nástroj běží i v PowerShellu 7 na Linuxu nebo macOS:
+`pwsh -File Export-PamicaSQL.ps1 -Config pamica-sql.json`. Mimo Windows je
+potřeba přihlášení SQL (vyplněný `user` a `password`), přihlášení účtem Windows
+nástroj odmítne; pro `odbc` je potřeba i unixODBC. Export z datového souboru
+`.mdb` (`Export-Pamica.cmd`) běží jen ve Windows.
+
 ### 108.9.2 Co převod přenese
 
-**Co převod udělá.** Jde stejnou cestou jako ruční import v `Mzdy → Importy`:
+**Co převod udělá.** Jde stejnou cestou jako ruční import v `Mzdy → Zaměstnanci → Importy`:
 
 1. uloží profil importu *POHODA mzdy (převod)*,
 2. pro každý měsíc sestaví sešit (řádek = pracovní poměr v měsíci): osobní
@@ -361,7 +378,7 @@ jen údaje, které v MyÚčtu chybí; vyplněný údaj nepřepíše:
 | děti s daňovým zvýhodněním (1., 2. a 3. dítě) | vyživované osoby s nárokem daného pořadí, od měsíce podepsaného prohlášení |
 | prohlášení poplatníka u zpracovaných mezd | prohlášení poplatníka po měsících |
 | pracoviště s kódem obce, CZ-ISCO | podmínky vztahu (pracoviště JMHZ) |
-| OIČ a ID PPV | identifikátory ČSSZ, jen s potvrzením v průvodci |
+| OIČ a ID PPV | identifikátory ČSSZ: z přijatých hlášení JMHZ samy, jinak s potvrzením v průvodci |
 | datum skončení pracovního poměru | skončení vztahu k tomuto dni |
 | odeslané registrace a odhlášky ČSSZ, oznámení pojišťovnám, ELDP | splněné položky Zákonných termínů |
 | úhrny mezd za měsíce před začátkem vedení mezd v MyÚčtu | počáteční stavy kumulací |
@@ -379,8 +396,10 @@ zapíše jako *neověřenou* a protokol vypíše osobní čísla. Důvod (např�
 státní pojištěnec nebo držitel průkazu ZTP/P) doplňte v zákonné evidenci
 osoby; dokud chybí, mzdový běh za tyto měsíce nepůjde spočítat.
 
-OIČ a ID PPV se převezmou jen tehdy, když v kroku *Náhled a volby* potvrdíte,
-že čísla v PAMICA pocházejí z protokolů ČSSZ. OIČ s chybnou kontrolní číslicí
+OIČ a ID PPV, která nesou hlášení JMHZ přijatá ČSSZ, převod převezme sám:
+ČSSZ by hlášení s neznámým číslem nepřijala. Ostatní čísla (jen na kartě, nebo
+v hlášení odeslaném, ale nepřijatém) se převezmou jen tehdy, když v kroku
+*Náhled a volby* potvrdíte, že pocházejí z protokolů ČSSZ. OIČ s chybnou kontrolní číslicí
 převod vynechá a vypíše osobní čísla.
 
 Položku Zákonných termínů převod odškrtne jen tam, kde PAMICA nese doklad:
@@ -442,12 +461,20 @@ firmy, převezme do Mezd a k variabilnímu symbolu založí registraci účtárn
 s účinností od začátku vedení mezd
 (viz [§ 90.14.1](90_Nastaveni_mezd.md#90141-mzdove-uctarny-a-registrace-u-cssz));
 co chybí, včetně účtů institucí, vypíše protokol k doplnění v Mzdy → Nastavení.
+Variabilní symbol ČSSZ a kód OSSZ, které Mzdy ještě nemají, doplní převod také
+z registrací zaměstnanců v PAMICA, když je všechny věty uvádějí shodně. Přednost
+mají registrace, které ČSSZ podle PAMICA dostala. Nenesou-li údaj, vezme ho převod
+i z registrací, které PAMICA vede s datem podání, ale bez záznamu o odeslání
+(podané mimo PAMICA, například na ePortálu ČSSZ), a protokol ho uvede k ověření.
 Když k začátku vedení mezd neplatí žádná zaměstnavatelská mzdová politika,
 založí převod výchozí (výplatní termín 10. den následujícího měsíce, doplatek
 zaokrouhlený na celé koruny, zákonné příplatky); bez ní mzdový běh nejde.
 Zapnutý modul, jeho začátek ani existující nastavení převod nemění. Počáteční
 stavy kumulací převod zapíše jen tehdy, když má firma začátek vedení mezd
-nastavený; jiný než navržený začátek nastavte ještě před převodem.
+nastavený; jiný než navržený začátek nastavte ještě před převodem. Nezahrnuje-li
+licence mzdový doplněk, modul Mzdy zapnout nejde: kontrola před převodem to
+ohlásí jako chybu a mzdy se převedou až po rozšíření licence
+(`Aktivace → Zakoupení`).
 
 **Převáděné měsíce.** V kroku *Náhled a volby* jde převod omezit na rozsah
 měsíců **Od měsíce** - **Do měsíce** (obě meze včetně). Bez vyplnění se převedou
@@ -566,10 +593,10 @@ zařadí podle číselníku srážek PAMICA, ne podle čísla složky:
 
 | V PAMICA | Do MyÚčta |
 |---|---|
-| zákonná srážka | případ v `Mzdy → Srážky a exekuce` s jednou pohledávkou |
+| zákonná srážka | případ v `Mzdy → Zaměstnanci → Srážky → Srážky a exekuce` s jednou pohledávkou |
 | deponovaná částka | tentýž případ se stavem odloženého srážení |
 | insolvence a oddlužení | případ s režimem, který jen upozorňuje, nesráží |
-| ostatní srážky | dohoda o srážkách v `Mzdy → Dohody o srážkách` |
+| ostatní srážky | dohoda o srážkách v `Mzdy → Zaměstnanci → Srážky → Dohody o srážkách` |
 
 Den doručení plátci (`DatPoradi`) určuje pořadí pohledávky, počet vyživovaných
 osob zakládá vyživované osoby pro nezabavitelnou částku a příjemce srážky
@@ -627,6 +654,13 @@ mezd. Protokol vypíše, kolik účtů čeká na potvrzení. Když závazek pod 
 dva různé účty, převod mezi nimi nevybírá a účet nezaloží; protokol řekne,
 co doplnit.
 
+Účet finančního úřadu, pro který export žádný závazek nenese, doplní převod
+z kódu finančního úřadu firmy (Nastavení firmy) podle seznamu účtů Finanční
+správy: předčíslí `713` nebo `7720` a matrika úřadu u ČNB. I takový účet se
+zakládá jako **nepotvrzený** a protokol ho vypíše k ověření. Účet, který už
+v Nastavení mezd je, převod nepřepíše. Bez kódu finančního úřadu zůstane
+v protokolu upozornění, že účet je potřeba zadat ručně.
+
 Kód územního pracoviště finančního úřadu export nenese vůbec, pro podání
 REGZEL ho zadejte ručně. Penzijní a životní pojištění, DIP a dlouhodobá péče
 mají v exportu jen názvy, ne účty. Smlouvy se nepřevádějí. Příspěvek
@@ -653,10 +687,12 @@ se zůstatek nepřevede a protokol na to upozorní.
   u nepřítomnosti jako poznámku, ale nepoužije ji: náhradu si MyÚčto počítá
   z průměrného výdělku a rozvržených směn. Vnucená cizí částka by ten výpočet
   obešla.
-- **Zaúčtování mezd (`MZzauct`).** Účetní zápisy se nepřenášejí: mzdy se do
-  účetnictví zaúčtují až v MyÚčtu, podle jeho vlastního nastavení. Převzaté
-  zápisy by proti převedeným dokladům vyrobily duplicitu. Z převzatého
-  zaúčtování se bere jen podklad pro nastavení kontací (§ 108.9.11).
+- **Zaúčtování mezd (`MZzauct`).** Převod celých mezd účetní zápisy
+  nepřenáší: mzdy se do účetnictví zaúčtují až v MyÚčtu, podle jeho vlastního
+  nastavení. Převzaté zápisy by proti převedeným dokladům vyrobily duplicitu.
+  Z převzatého zaúčtování se bere jen podklad pro nastavení kontací
+  (§ 108.9.11). Kdo mzdy dál počítá v PAMICE a do MyÚčta převádět nebude,
+  načítá zaúčtování každého měsíce zvlášť (§ 108.10).
 - **Zákonné pojištění odpovědnosti zaměstnavatele.** Export ho nevede.
 
 ### 108.9.7 Nemocenská přes přelom
@@ -713,11 +749,11 @@ Obě vrstvy plní převod z PAMICA sám. Zákazník, který přichází odjinud,
 postupuje podle kapitoly
 [Přechod mezd v průběhu roku](113_Prechod_mezd_v_prubehu_roku.md): převzaté
 mzdy zadá ručně po měsících, nebo je nahraje z CSV či XLSX v
-`Mzdy → Importy → Převzaté mzdy`. Ruční zadání plní obě vrstvy najednou.
+`Mzdy → Nastavení mezd → Přechod z jiného programu → Převzaté mzdy`. Ruční zadání plní obě vrstvy najednou.
 Import souboru plní jen převzaté mzdy; počáteční stavy se pak doplní na kartě
 pracovního vztahu a **Kontrola převzetí** ukáže, kde se vrstvy rozcházejí.
 
-Celá agenda přechodu žije v `Mzdy → Importy` jako záložky **Převzaté mzdy**,
+Agenda přechodu je v `Mzdy → Nastavení mezd → Přechod z jiného programu` jako záložky **Převzaté mzdy**,
 **Kontrola převzetí** a **Kontace z převzetí**. Poslední dvě se nabízí, až
 když je co převzatého - firmě, která mzdy od začátku počítá v MyÚčtu, se
 neukážou vůbec.
@@ -737,7 +773,7 @@ viz [§ 106.10.5.1](106_Prechod_z_Money_S3.md#1061051-chyby-upozorneni-a-rozdily
 
 ### 108.9.10 Kontrola převzatých mezd
 
-**Cesta: `Mzdy → Importy → Kontrola převzetí`**
+**Cesta: `Mzdy → Nastavení mezd → Přechod z jiného programu → Kontrola převzetí`**
 
 Převzatý měsíc jde v MyÚčtu přepočítat vlastní legislativní sadou. Jenže
 PAMICA ta čísla už podala - do jednotného měsíčního hlášení zaměstnavatele,
@@ -790,14 +826,16 @@ Sestavu vidí uživatel s oprávněním ke mzdovým sestavám (`payroll.reports`
 
 ### 108.9.11 Kontace mezd z původního programu
 
-**Cesta: `Mzdy → Importy → Kontace z převzetí`**
+**Cesta: `Mzdy → Nastavení mezd → Přechod z jiného programu → Kontace z převzetí`**
 
 Kontace mezd (které mzdové plnění jde na který účet) má původní program
 nastavené a export je nese. MyÚčto z nich odvodí **návrh nastavení**, takže
 je nemusíte naklikat znovu.
 
-Není to import účetních zápisů. Mzdy se zaúčtují až v MyÚčtu podle tohoto
-nastavení; převzaté zápisy by proti převedeným dokladům vznikly dvakrát.
+Není to import účetních zápisů. Mzdy převedené do MyÚčta se zaúčtují až
+v MyÚčtu podle tohoto nastavení; převzaté zápisy by proti převedeným dokladům
+vznikly dvakrát. Zaúčtování mezd, které dál počítá PAMICA, se načítá
+samostatně (§ 108.10).
 
 U každého mzdového plnění obrazovka ukáže, **z čeho odvozený účet vyšel**:
 kolik řádků převzatého zaúčtování za ním stojí, kolik přes něj prošlo peněz
@@ -817,11 +855,22 @@ a na jakých střediscích. Stavy jsou čtyři:
 Plnění, pro které MyÚčto kontaci nemá (zálohy, úhrada mzdy, zaokrouhlení,
 dávky nemocenské), se nezahazuje - je ve zvláštní tabulce pod návrhem.
 
-**Nic se neuloží samo.** Uloží se právě ty účty, které jste v nabídce
-vybrali; ostatní plnění zůstanou na dosavadní hodnotě. Zápis jde stejnou
-cestou jako obrazovka `Mzdy → Nastavení mezd`, takže platí stejné kontroly osnovy
-i typu účtu. Obrazovku vidí uživatel s oprávněním k nastavení mezd
-(`payroll.settings`).
+**Sám převod uplatní jen jednoznačné kontace nad výchozím účtem.** Když
+plnění vyšlo jednoznačně a v nastavení mezd u něj je pořád výchozí účet
+(nikdo ho neměnil), převod z Money S3, POHODY, PREMIERU i Stereo NX doporučený
+účet rovnou uloží a protokol vypíše, co z čeho na co změnil. Výchozí účet totiž
+nikdo nevybral a mzdy by se jinak od prvního měsíce účtovaly jinak než
+v původním programu. Rozpor, účet mimo osnovu a plnění, které jste už nastavili
+jinak, převod nemění. Když po převodu nic k rozhodnutí nezbývá, návrh je veden
+jako potvrzený. Opakovaný převod uplatněné účty nemění, protože už nejsou
+výchozí.
+
+Ostatní plnění se uloží, jen když je v nabídce vyberete a potvrdíte; nevybraná
+zůstanou na dosavadní hodnotě. Zápis jde stejnou cestou jako obrazovka
+`Mzdy → Nastavení mezd`, takže platí stejné kontroly osnovy i typu účtu.
+Neprojde-li jimi uložené nastavení (např. neplatný kód OSSZ), převod
+neuplatní nic a důvod uvede v protokolu. Obrazovku vidí uživatel s oprávněním
+k nastavení mezd (`payroll.settings`).
 
 ### 108.9.12 Odeslaná hlášení JMHZ a registrace
 
@@ -840,8 +889,9 @@ chybí, a to stejnými zápisy jako údaje z karet:
 | fond pracovní doby a stanovená týdenní doba | týdenní pracovní doba a úvazek, jen vztahu bez týdenní doby |
 | druh činnosti, upřesnění vztahu, CZ-ISCO | podmínky vztahu, jen prázdná pole |
 | obec, kód obce a stát pracoviště, sjednané místo výkonu práce | pracoviště JMHZ, jen vztahu bez kódu obce a se shodným místem výkonu práce |
-| OIČ a ID PPV | identifikátory ČSSZ, jen s potvrzením v průvodci a jen chybějící |
+| OIČ a ID PPV | identifikátory ČSSZ, jen chybějící: z přijatých hlášení samy, jinak s potvrzením v průvodci |
 | průměrný hodinový výdělek | schválený průměr čtvrtletí, které průměr ze zpracovaných mezd nemá |
+| skutečné datum podpisu prohlášení od hlášení za leden 2027 (10575) | jen do přebíraného podepsaného prohlášení téže osoby, pokud si hodnoty za dobu jeho platnosti neodporují |
 | vyživované děti z prohlášení poplatníka | vyživované osoby, jen osobě, která žádnou nemá |
 | zda tytéž děti vyživuje jiná osoba v domácnosti a kdo to je | odpověď u nároků na zvýhodnění (jen dosud nezodpovězených), u kladné odpovědi i jméno a datum narození té osoby (z rodného čísla, když ho hlášení neuvádí) |
 
@@ -850,9 +900,31 @@ měsíc, stejně jako pracoviště z karet. Dny důchodového pojištění a vyl
 doby z hlášení převod porovná se dny, které převzaté mzdy odvodily ze
 zpracované mzdy; rozdíl vypíše po osobních číslech a měsících, nic nemění.
 
-**Platí poslední odeslané podání za měsíc.** Opravné hlášení nahrazuje řádné
-téhož měsíce. Hlášení, které PAMICA připravila, ale neodeslala, se nepoužije;
-protokol na něj upozorní větou *Hlášení za MM/RRRR nebylo odesláno*.
+**Rozhoduje vykazovaný měsíc.** Od ledna 2027 převod používá nový slovník
+JMHZ. Současné pracovní vztahy rozlišuje podle ID zaměstnání. Oprava nahradí
+jen opravený formulář. Storno součásti vyřadí daný formulář a storno celého
+hlášení vyřadí jeho formuláře včetně navazujících oprav. Stejná pravidla platí
+pro zařazení mzdových složek podle rozpisu příjmů.
+
+Při nesouladu osoby s kartou vztahu, neznámé variantě nebo rozporném datu
+podpisu ověřte upozornění v protokolu. Chybějící den podpisu se nedopočítává
+z účinnosti. Doplňte ho podle dokladu v **Mzdy → Lidé**. Pokud se samostatný
+základ nebo záloha podle § 6 odst. 4 v JMHZ (10307, 10309) liší od zpracované
+mzdy, zkontrolujte počáteční stavy. Převod ponechá částky ze mzdy.
+
+Hlášení bez dokladu o odeslání (příznak odeslání, přijetí ČSSZ
+nebo doručenka datové schránky) se nepoužije. Protokol rozliší dva případy:
+
+- hlášení má v PAMICA datum podání, ale záznam o odeslání ani doručenku ne.
+  PAMICA neví o hlášení, které se podalo mimo ni, typicky jako XML nahrané na
+  ePortál ČSSZ. Protokol proto nevyzývá k podání, ale k ověření: na ePortálu
+  ČSSZ nebo v datové schránce zjistěte, zda ČSSZ hlášení za měsíc má, a dokud
+  to neověříte, znovu ho nepodávejte, protože druhé řádné hlášení ČSSZ zamítne.
+  Bylo-li podané, potvrďte ho v oddílu *Podání předchozím programem* tlačítkem
+  **Potvrdit podání mimo MyÚčto**
+  ([§ 85.14.14](85_Podani_a_hlaseni.md#851414-podani-predchozim-programem)),
+- hlášení nemá ani datum podání, PAMICA ho má jen rozpracované. Protokol na něj
+  upozorní větou *Hlášení za MM/RRRR nebylo odesláno* a hlášení je potřeba podat.
 
 **Historie podání.** Každé hlášení a registrace (i neodeslané) se uloží do
 historie podání předchozím programem: období, druh, GUID podání a formulářů,
@@ -864,7 +936,7 @@ za který řádné hlášení odešlo, MyÚčto řádné hlášení znovu nepři
 
 **Přijaté registrace jdou importem registrací.** Každá věta registrace, kterou
 ČSSZ přijala, se složí zpátky do formuláře REGZEC a projde stejným importem
-jako soubor nahraný v `Mzdy → Importy`. Z vět tak vznikne profil přihlášky A1
+jako soubor nahraný v `Mzdy → Podání a hlášení → Import podání ČSSZ`. Z vět tak vznikne profil přihlášky A1
 a doplní se údaje, které karty PAMICA nenesou: stát a místo narození, daňová
 rezidence, zdravotní pojišťovna, CZ-ISCO, pracoviště, kontaktní adresa a další.
 Věty jdou v pořadí, v jakém je PAMICA vyplnila, a opakovaný převod je nezdvojí.
@@ -915,7 +987,248 @@ spočítaný mzdový běh. Potom převod volbu nemění. Zákonné zaokrouhlení
 (§ 142 odst. 2 zákoníku práce) zapnete v Nastavení mezd
 ([§ 90.3](90_Nastaveni_mezd.md#903-krok-za-krokem-zamestnavatel-a-mzdove-uctarny)).
 
-## 108.10 Související kapitoly
+### 108.9.14 Mzdy vedené přímo v POHODĚ
+
+Vede-li firma mzdy přímo v POHODĚ (agenda Mzdy v datovém souboru
+`StwPh_<IČO>_<rok>.mdb`, bez programu PAMICA), vytvoří `Export-PohodaMdb.cmd`
+tentýž `91_mzdy.xml` se stejnými jmény tabulek a sloupců, ale s jinou stavbou:
+
+- **pracovní poměry nejsou zvlášť**: nástup, druh zaměstnání, úvazek
+  a pojišťovna jsou na kartě zaměstnance, každý zaměstnanec má jediný vztah,
+- **mzda nemá položky**: částky a hodiny (základní mzda, náhrada za dovolenou
+  a za svátek, stravenkový paušál, hodiny nemoci) jsou sloupce zpracované mzdy,
+- **doby nepřítomnosti s daty** (dovolená, pracovní neschopnost) jsou na kartě
+  zaměstnance, náhrada mzdy při nemoci v rozpisu náhrad,
+- **karta dovolené** je ve sloupcích karty zaměstnance a **zaúčtování mezd**
+  vede POHODA interními doklady účetnictví, ne v exportu mezd.
+
+Převod takový export pozná sám: v exportu nejsou pracovní poměry a mzdy nemají
+vazbu na poměr. V náhledu u agendy ukáže štítek *agenda Mzdy v POHODĚ*,
+kontrola před převodem i protokol napíšou, že mzdy vede POHODA. Pak export
+přizpůsobí tvaru mezd PAMICA a pokračuje stejnou cestou jako u PAMICA, se
+stejnými volbami (schválení převzatých podkladů, začátek vedení mezd,
+potvrzení identifikátorů ČSSZ, rozsah měsíců).
+
+<!-- cols: 34 66 -->
+| V POHODĚ | V MyÚčtu |
+|---|---|
+| karta zaměstnance | osoba a jediný pracovní vztah: nástup, druh zaměstnání (0 pracovní poměr, 3 dohoda o pracovní činnosti, 108 dohoda o provedení práce), týdenní úvazek, středisko, CZ-ISCO, ID PPV |
+| základní mzda měsíční (druh mzdy 1) | měsíční mzda vztahu se sjednanou částkou; hodinová mzda (druh 2) jen tehdy, když ji mzda doloží součinem hodin a sazby |
+| náhrada za svátek | hodiny svátku v souhrnu docházky (svátek POHODA do odpracovaných hodin nepočítá) |
+| náhrada za dovolenou a dovolená na kartě | hodiny dovolené v souhrnu docházky, doba s daty do evidence |
+| pracovní neschopnost na kartě a rozpis náhrad | nepřítomnost s daty, případ nemoci s vyčerpanými dny náhrady mzdy |
+| stravenkový paušál | složka *Příspěvek na stravování - osvobozená část* |
+| slevy a děti na kartě | slevy na dani a děti (prohlášení poplatníka) |
+| zvláštní sazba daně | srážková daň místo zálohy |
+| karta dovolené (nárok, převod, krácení, čerpání v hodinách) | zůstatek dovolené |
+| zpracovaná mzda | převzatý měsíc s úhrny POHODY (hrubá a čistá mzda, pojistné, záloha a srážková daň, slevy, bonus, výplata) |
+
+**Co převod nezná, nehádá.** Nenulový sloupec mzdy, jehož význam na mzdách
+ověřený není (přesčasy, příplatky, prémie, osobní ohodnocení, náhrady za
+překážky, benefity, srážky ze mzdy), základní mzda jiného druhu, hodiny nemoci
+bez doby na kartě a doba na kartě neznámého druhu se do mzdových vstupů
+nepřevedou. Protokol je vypíše jako **Položky mezd POHODY, které převod nezná**
+se jménem sloupce, počtem mezd, částkou a hodinami. V převzatých měsících jsou
+v úhrnech POHODY; v měsících, které počítá MyÚčto, je doplňte v `Mzdy → Vstupy`
+nebo `Mzdy → Absence`.
+
+**Co se nepřevede vůbec.** Trvalé srážky a exekuce z karet zaměstnanců (export
+nenese jejich rozpis po mzdách; protokol uvede jejich počet, zadejte je
+v `Mzdy → Zaměstnanci → Srážky → Srážky a exekuce`) a návrh kontací mezd (export účty nenese,
+zaúčtování mezd převádí převod účetnictví).
+
+**Kontrola proti mzdám POHODY.** Na konci převodu, v kroku *Kontrola převzetí
+mezd*, převod porovná za každý převzatý měsíc úhrny uložené v MyÚčtu s mzdami
+POHODY: hrubou mzdu, sociální a zdravotní pojištění zaměstnance
+i zaměstnavatele, zálohu a srážkovou daň, uplatněné slevy na dani, daňový
+bonus, čistou mzdu a částku k výplatě. Každý měsíc má v protokolu řádek
+s úhrny a výsledkem *sedí* nebo *ROZDÍL*. Zároveň ověří každou mzdu samu se
+sebou: hrubá mzda je součtem převedených a známých sloupců, čistá mzda je
+hrubá po pojistném a dani, záloha sedí na slevy, náhrada mzdy na rozpis náhrad
+a výplata na čistou mzdu s náhradou, bonusem a stravným po srážkách. Nesoulad
+je **rozdíl k přijetí**: zkouška nanečisto ho ukáže, ostrý převod bez jeho
+přijetí skončí chybou.
+
+## 108.10 Měsíční zaúčtování mezd z PAMICY (XML)
+
+**Cesta: `Systém → Přechod z jiných účetních systémů → PAMICA`** (soubor
+rozpozná i `Nákup → Import a export → Import faktur`)
+
+Když mzdy dál počítá PAMICA a v MyÚčtu vedete účetnictví, nepřevádíte mzdy,
+ale každý měsíc načtete jen jejich **zaúčtování**: mzdové náklady a závazky
+z mezd. Je to samostatná cesta, nezávislá na převodu celých mezd výše;
+zaměstnance ani mzdové vstupy nezakládá. Funkce je pro firmy v podvojném
+účetnictví.
+
+> [!WARNING]
+> Za měsíc, jehož zaúčtování načítáte z PAMICY, nepočítejte mzdy v modulu
+> Mzdy v MyÚčtu. Zaúčtování mzdového běhu by mzdové náklady a závazky
+> zaúčtovalo podruhé.
+
+### 108.10.1 Export zaúčtování z PAMICY
+
+1. V PAMICA zpracujte mzdy měsíce a otevřete jejich zaúčtování.
+2. Předkontace nastavte **přímo na účty** ve tvaru MD/Dal, například
+   `521000/331000` pro hrubé mzdy nebo `524000/336001` pro sociální pojištění
+   placené firmou. Používá-li PAMICA **zkratky předkontací POHODY** (např.
+   `7Int`, `4Oz`), přiřadíte jim účty při prvním načtení (§ 108.10.2).
+3. Závazky na čisté mzdy zaměstnanců veďte **bez zaúčtování** (předkontace
+   `BEZ` s účtem závazku, například `BEZ331000`). Závazek na účtu 331 vznikl
+   už zaúčtováním hrubé mzdy, výplata se jen eviduje k úhradě.
+4. Zaúčtování nechte vytvořit **souhrnně za firmu**, ne po zaměstnancích.
+   Interní doklad pak nese jeden řádek za každou dvojici účtů a v účetnictví
+   nejsou mzdy jednotlivých lidí. Závazky na výplatu zůstávají po
+   zaměstnancích, protože každý má vlastní účet pro platební příkaz.
+5. Zaúčtování vyvezte do XML pro POHODU. Vznikne soubor
+   `_PAMICA_<IČO>_<číslo>.xml` v kódování Windows-1250; soubor neupravujte.
+
+### 108.10.2 Nahrání a náhled
+
+V průvodci PAMICA v kroku **Export z PAMICA** vyberte místo ZIP souboru
+toto XML a klikněte **Nahrát**. Průvodce formát pozná sám a místo převodu
+mezd ukáže náhled zaúčtování. XML, které zaúčtováním mezd není, pokračuje
+převodem mezd jako dosud.
+
+Stejný soubor rozpozná i import v `Nákup → Import a export → Import faktur`. Přijaté faktury z něj
+nevzniknou: soubor se z dávky vyčlení, ostatní soubory se importují jako
+obvykle a u vyčleněného souboru je tlačítko **Zobrazit náhled
+zaúčtování**. Náhled i načtení jsou stejné jako v průvodci. Soubor zabalený
+v ZIP nahrajte do průvodce samostatně.
+
+**Zkratky předkontací.** Nese-li soubor místo dvojic účtů zkratky
+předkontací (`7Int` pro interní doklad mzdových nákladů, `2Oz`, `4Oz`
+a další pro ostatní závazky), MyÚčto nejdřív ukáže tabulku zkratek, ke
+kterým firma ještě nemá účty. U každé zkratky jsou vzorové řádky ze
+souboru s částkou. Každé zkratce vyberte z účtové osnovy **účet MD a účet
+Dal**: zkratka vždy znamená celou dvojici účtů, oba účty musí být v osnově
+a nesmí být stejné. Syntetický účet, který se v osnově člení na analytiky,
+přiřadit nejde: vyberte jeho analytiku (např. `331.000`). Po kliknutí
+**Uložit a načíst náhled** se přiřazení uloží pro firmu a náhled se načte
+znovu. Příští měsíc se uložené zkratky použijí samy a tabulka se ukáže jen
+pro nové zkratky. U řádků se zkratkou náhled zkratku zobrazí vedle účtů.
+
+**Doklady a položky bez předkontace.** Vlastní předkontace položky má
+přednost. Když chybí, položka převezme předkontaci z hlavičky. Pokud
+předkontace chybí na obou místech, průvodce nabídne v záložce **Bez
+předkontace** samostatné přiřazení pro interní doklady a pro závazky.
+Přiřazení se vztahuje na všechny nenulové řádky daného druhu bez
+předkontace, proto před uložením zkontrolujte vzorové řádky. Potřebují-li
+různé řádky různé účty, nastavte jim předkontace v PAMICE a export zopakujte.
+U rozpoznané srážky průvodce nabídne MD 331 / Dal 379 nebo příslušnou
+analytiku z osnovy. Uložení přiřazení pouze obnoví náhled. Import potvrdíte
+samostatně tlačítkem **Načíst zaúčtování**.
+
+**Úprava přiřazení zkratek.** Tlačítko **Upravit přiřazení zkratek** je
+pod náhledem. Z hotového náhledu otevře přiřazení použitá v souboru,
+a když se náhled sestavit nepodaří (například
+závazek má položky na různých účtech Dal, protože jedna zkratka míří na
+`331` a druhá na `331.000`), otevře všechna uložená přiřazení firmy. Chybová
+hláška jmenuje zkratky, ze kterých účty vzešly. Po uložení se náhled načte
+znovu. Změna platí pro toto a další načtení, už načtené doklady nemění.
+
+Náhled nic neukládá. Ukáže měsíc a párovací symbol PAMICY (např.
+`MZ202603`), interní doklad s řádky MD a Dal a ostatní závazky
+s protistranou, variabilním a konstantním symbolem, splatností, účtem
+protistrany, zaúčtováním nebo příznakem *bez zaúčtování* a částkou. Nad
+nimi jsou kontroly:
+
+<!-- cols: 30 70 -->
+| Kontrola | Co znamená |
+|---|---|
+| IČO | IČO v souboru se musí shodovat s IČO firmy. Soubor jiné firmy se nenačte. |
+| Měsíc | Každý měsíc vyvezte do samostatného XML s jedním párovacím symbolem. Pro datum účetního případu musí existovat otevřené účetní období a měsíc nesmí být uzamčený. |
+| Načtení | Stejný měsíc (IČO a párovací symbol) ještě nebyl načten (§ 108.10.4). |
+| Převod z Money S3 a POHODY | Mzdy měsíce nepřevzal převod z Money S3 ani z POHODY (převedený zápis s předpisem na Dal 331). Takový měsíc už deník má a načtení se zastaví. |
+| Účty | Každý účet PAMICY musí mít účet v účtové osnově (pravidla níže). |
+| Účet 331 | Co interní doklad zaúčtuje na Dal účtu zaměstnanců, musí ostatní závazky srazit na MD nebo převzít jako závazky bez zaúčtování. Rozdíl náhled ukáže jako upozornění. |
+| Závazek na účtu hrubých mezd | Závazek se zaúčtováním nesmí ležet na účtu, na který interní doklad účtuje hrubé mzdy (typicky 331). Obvykle jde o prohozené účty MD a Dal u zkratky (daň správně `331 / 342`, pojistné `331 / 336`). Načtení zastaví; čisté mzdy bez zaúčtování se netýká. |
+| Účet protistrany | Neplatné číslo účtu náhled ohlásí; závazek se načte bez něj a účet doplníte v jeho detailu. |
+| Variabilní symbol | Symbol pro platbu smí mít 1 až 10 číslic. Jinou hodnotu import uloží do poznámky závazku a náhled upozorní, že je třeba před úhradou doplnit správný symbol. |
+| Činnost (vyhláška 504) | Jen u firmy, která účtuje podle vyhlášky 504. Informuje, že mzdové náklady dostanou v dimenzi Činnost hodnotu Hlavní činnost (§ 108.10.3). Má-li firma vypnuté dimenze, načtení je zapne. |
+
+**Účty.** PAMICA uvádí účty šestimístně. MyÚčto hledá v účtové osnově
+nejdřív stejný kód, potom analytiku s tečkou (`336001` → `336.001`)
+a u analytiky `000` syntetiku (`521000` → `521`), pokud ji osnova analyticky
+nečlení. Chybí-li analytika pod existující syntetikou, náhled ji navrhne
+a po zaškrtnutí **Založit chybějící analytické účty** ji načtení založí se
+stejným typem jako syntetika. Chybějící syntetický účet načtení zastaví,
+založte ho v `Účetnictví → Účtová osnova`. Účty přiřazené zkratkám jsou už
+účty osnovy MyÚčta a používají se tak, jak jsou.
+
+Předkontace `BEZ331` a `BEZ331000` lze v jednom závazku kombinovat, pokud
+v osnově vedou na stejný účet. Pokud se účet 331 člení na analytiky, uveďte
+v PAMICE konkrétní účet. Položky se zaúčtováním a položky `BEZ` patří do
+samostatných závazků.
+
+Záporná částka interního dokladu se zaúčtuje s prohozenými stranami MD a Dal.
+Záporné závazky zpracujte jako samostatnou opravu v MyÚčtu. Pro zbytek
+zaúčtování vytvořte v PAMICE samostatný export bez této opravy.
+
+### 108.10.3 Co vznikne
+
+Po kliknutí **Načíst zaúčtování** vznikne v jedné transakci (chyba kdekoli
+vrátí vše zpět):
+
+- **Interní doklad** v `Účetnictví → Interní doklady`, zaúčtovaný k datu
+  účetního případu z PAMICY s číslem z řady interních dokladů. Například
+  hrubé mzdy 30 000 Kč jako zápis `521 / 331`.
+- **Ostatní závazky** v `Ostatní závazky`, každý se svou protistranou,
+  variabilním symbolem, splatností a účtem protistrany. Konstantní symbol je
+  v poznámce. Závazek se zaúčtováním má na straně Dal účet závazku
+  a na straně MD účty položek. Například sociální pojištění 9 570 Kč:
+  `524 / 336.001` 7 440 Kč (pojistné placené firmou) a `331 / 336.001`
+  2 130 Kč (pojistné zaměstnanců).
+- **Závazky bez zaúčtování** (čisté mzdy) se jen potvrdí, vlastní zápis
+  v deníku nemají a leží na účtu 331. Výplata z banky je pak zaúčtuje
+  `331 / 221` a účet 331 se vyrovná.
+- **Daňový bonus**, který převyšuje zálohu na daň, vyveze PAMICA jako
+  pohledávku za finančním úřadem (předkontace například `342000/331000`).
+  MyÚčto ji zaúčtuje **samostatným interním dokladem** MD 342 / Dal 331,
+  ostatní pohledávka nevzniká, protože účet 342 je v osnově účtem pasiv.
+  Náhled to u pohledávky oznámí. Úhradu bonusu od finančního úřadu spárujte
+  z bankovního výpisu na tentýž účet 342. Pohledávka musí mít v PAMICE
+  předkontaci MD/Dal nebo zkratku. Bez předkontace nebo s předkontací `BEZ`
+  se nenačte.
+
+**Firma podle vyhlášky 504.** Neziskové organizace musí mít u nákladů
+a výnosů vyplněnou dimenzi **Činnost**. PAMICA činnost nezná, proto řádky
+na účtech tříd 5 a 6 (mzdové náklady, pojistné placené firmou) dostanou
+**Hlavní činnost**. Přednost má nastavení firmy: pravidlo dimenzí s výchozí
+činností pro daný účet (`Firma → Dimenze → Pravidla`), výchozí dimenze
+partnera závazku a výchozí dimenze druhu závazku. Mzdové náklady
+hospodářské činnosti účetní po načtení přeřadí v dimenzích zápisu
+interního dokladu nebo v dimenzích závazku.
+
+Protistranu dohledá MyÚčto v adresáři podle názvu, jinak založí novou kartu.
+U zaměstnance se na kartu zapíše jen jméno; adresa ani jiné osobní údaje
+z PAMICY se nepřebírají. Když v exportu chybí název i jméno, závazek se
+načte bez protistrany a karta v adresáři nevznikne.
+
+Závazky pak platíte jako ostatní závazky: jdou do platebního příkazu
+a úhrada se spáruje z bankovního výpisu.
+
+### 108.10.4 Ochrana proti druhému načtení
+
+Načtení se pamatuje podle IČO a párovacího symbolu měsíce. Druhé nahrání
+téhož měsíce, i z nového exportu s jiným číslem, MyÚčto odmítne se zprávou,
+kdy byl měsíc načten. Opravu načtete znovu až po stornu interního dokladu
+a všech ostatních závazků z prvního načtení.
+
+Stejně se odmítne měsíc, jehož mzdy převzal převod z Money S3 nebo z POHODY:
+deník převedeného měsíce už nese interní doklad mezd (POHODA ho vede z téhož
+dataPacku PAMICY). Opačně převod z Money ani z POHODY nezaloží mzdové závazky za
+měsíc, který je načtený z PAMICY.
+
+### 108.10.5 Oprávnění
+
+Náhled vidí uživatel se čtením účetnictví a ostatních závazků. Načtení
+zakládá a účtuje interní doklad a ostatní závazky, proto potřebuje zápis
+ručních zápisů deníku, jejich zaúčtování a zápis ostatních závazků
+(`accounting.journal.write`, `accounting.journal.post`, `other_items`).
+Založení chybějících analytik navíc vyžaduje zápis do účetnictví
+(`accounting`). Načtení se zapíše do historie aktivit.
+
+## 108.11 Související kapitoly
 
 - [Přechod z POHODY](107_Prechod_z_POHODY.md)
 - [Přechod mezd v průběhu roku](113_Prechod_mezd_v_prubehu_roku.md)

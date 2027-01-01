@@ -17,10 +17,12 @@ use MyInvoice\Service\Anonymization\DatabaseCloner;
 use MyInvoice\Service\Tax\Nonprofit\NonprofitDppoStoredProof;
 use MyInvoice\Service\Tax\Return\TaxReturnService;
 use MyInvoice\Tests\Integration\Tax\NonprofitDppoNativeWorkflowTest;
+use MyInvoice\Tests\Integration\Tax\NonprofitReferenceAssociationEndToEndTest;
 use MyInvoice\Tests\Support\OwnedTestDatabaseCleanup;
 use MyInvoice\Tests\Support\OwnedTestDatabaseSessions;
 use MyInvoice\Tests\Support\CloneSandbox;
 use PDO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -31,10 +33,16 @@ final class NonprofitDppoFinancialArchiveCloneTest extends TestCase
 {
     private const MARKER = 'archive-private@example.test';
 
-    public function testCloneRewritesArchiveGraphWithoutIdentityAndKeepsProofsAndFinancialProjection(): void
+    public static function formGenerations(): array
     {
-        $this->withOwnedSource(function (Config $config, string $source, string $target, PDO $server): void {
-            $fixture = $this->finalArchive();
+        return ['DPPDP9' => ['dppdp9'], 'DPPD10' => ['dppd10'], 'DPPD10 with uploaded PDF' => ['dppd10', true]];
+    }
+
+    #[DataProvider('formGenerations')]
+    public function testCloneRewritesArchiveGraphWithoutIdentityAndKeepsProofsAndFinancialProjection(string $formCode, bool $uploaded = false): void
+    {
+        $this->withOwnedSource(function (Config $config, string $source, string $target, PDO $server) use ($formCode, $uploaded): void {
+            $fixture = $this->finalArchive($formCode, $uploaded);
             $supplier = $fixture['supplier'];
             $sourceDigest = $this->digest($server, $source);
             $tokens = $this->identityTokens($server, $source, $supplier);
@@ -50,6 +58,8 @@ final class NonprofitDppoFinancialArchiveCloneTest extends TestCase
                 self::assertSame(hash('sha256', $row['xml_content']), $row['xml_sha256']);
                 self::assertNotSame($originals[$id]['xml_sha256'], $row['xml_sha256']);
                 $snapshot = json_decode($row['snapshot_json'], true, 512, JSON_THROW_ON_ERROR);
+                self::assertSame($formCode, $snapshot['podklady']['nonprofit_calculation']['form_manifest']['form_code']);
+                self::assertStringContainsString('<' . strtoupper($formCode) . ' ', $row['xml_content']);
                 $proof = NonprofitDppoStoredProof::verify($snapshot, json_decode($row['source_manifest'], true, 512, JSON_THROW_ON_ERROR), $row['xml_content']);
                 $original = NonprofitDppoStoredProof::verify(
                     json_decode($originals[$id]['snapshot_json'], true, 512, JSON_THROW_ON_ERROR),
@@ -79,7 +89,10 @@ final class NonprofitDppoFinancialArchiveCloneTest extends TestCase
                 json_decode($final['snapshot_json'], true, 512, JSON_THROW_ON_ERROR),
                 json_decode($return['computed'], true, 512, JSON_THROW_ON_ERROR),
             );
-            $copies = $server->query('SELECT id, xml_content, xml_sha256 FROM ' . DatabaseCloner::quote($target) . ".tax_submissions WHERE form_code = 'dppdp9' ORDER BY id")->fetchAll(PDO::FETCH_ASSOC);
+            $query = $server->prepare('SELECT id, xml_content, xml_sha256 FROM ' . DatabaseCloner::quote($target) . ".tax_submissions WHERE supplier_id = ? AND form_code = 'dppdp9' ORDER BY id");
+            $query->execute([$supplier]);
+            $copies = $query->fetchAll(PDO::FETCH_ASSOC);
+            self::assertSame([$fixture['sent'], $fixture['prepared']], array_column($copies, 'id'));
             self::assertCount(2, $copies);
             foreach ($copies as $copy) {
                 self::assertSame($final['xml_content'], $copy['xml_content']);
@@ -93,11 +106,64 @@ final class NonprofitDppoFinancialArchiveCloneTest extends TestCase
                 $container->set(Connection::class, $cloned);
                 $read = $container->get(TaxReturnService::class)->getReturn($supplier, 2026, 'po', $fixture['actor']);
                 self::assertSame('final', $read['return']['status']);
+                if ($uploaded) {
+                    $file = $container->get(TaxReturnService::class)->downloadStatementPdf($supplier, 2026, 'radne', 1);
+                    self::assertSame(\MyInvoice\Service\Anonymization\PlaceholderFiles::pdf(), $file['content']);
+                    self::assertSame($this->attachment($final['xml_content']), $file['content']);
+                }
                 $reopened = $container->get(TaxReturnService::class)->reopen($supplier, 2026, 'po', $read['return']['row_version'], $fixture['actor']);
                 self::assertSame('draft', $reopened['return']['status'] ?? $reopened['status'] ?? null);
             } finally {
                 $cloned->close();
             }
+        });
+    }
+
+    /** Přiznání finalizované se záporným řádkem (dnes jde na ř. 62) kopie sestaví původním způsobem, s týmiž částkami. */
+    public function testCloneKeepsArchiveFinalizedWithNegativeLine(): void
+    {
+        $this->withOwnedSource(function (Config $config, string $source, string $target, PDO $server): void {
+            $fixture = new \MyInvoice\Tests\Integration\Tax\NonprofitDppoNegativeExclusionHttpTest('testReturnFinalizedWithNegativeLineStaysReadableButIsNotFiled');
+            (new \ReflectionMethod($fixture, 'setUp'))->invoke($fixture);
+            $stored = (new \ReflectionMethod($fixture, 'finalizeAsStoredBefore'))->invoke($fixture);
+            (new \ReflectionMethod($fixture, 'property'))->invoke($fixture, 'db')->pdo()->commit();
+
+            $target = CloneSandbox::anonymized($server, $config, $source, 'synthetic-dppo-negative-line-clone');
+
+            $row = $this->snapshots($server, $target)[$stored['snapshot_id']];
+            self::assertStringContainsString('kc_ii130_120="-19"', $row['xml_content']);
+            self::assertStringNotContainsString('kc_ii72_62="19"', $row['xml_content']);
+            $proof = NonprofitDppoStoredProof::verify(json_decode($row['snapshot_json'], true, 512, JSON_THROW_ON_ERROR),
+                json_decode($row['source_manifest'], true, 512, JSON_THROW_ON_ERROR), $row['xml_content']);
+            self::assertArrayHasKey('filing_proof_hash', $proof);
+        });
+    }
+
+    /**
+     * Archiv s přičteným nevyužitým snížením (§ 20 odst. 7) kopie odmítne dřív, než XML znovu sestaví: přičtení vzniká
+     * jen z dorovnání úspory předchozího období a to anonymizace nepodporuje. Přiznání finalizované dřív, než aplikace
+     * sestavovala zvláštní přílohu k ř. 30, by nové sestavení rozšířilo o položku přílohy a kontrola struktury XML by
+     * kopii zastavila. Kdyby kopie dorovnání úspory začala podporovat, musí strukturu takového XML zachovat.
+     */
+    public function testCloneRejectsArchiveWithUnusedReductionAddbackBeforeRebuildingXml(): void
+    {
+        $this->withOwnedSource(function (Config $config, string $source, string $target, PDO $server): void {
+            $workflow = new NonprofitReferenceAssociationEndToEndTest('testPagedSecondPeriodXmlAppendixItemizesUnusedReductionAddbackOnLine30');
+            (new \ReflectionMethod($workflow, 'setUp'))->invoke($workflow);
+            // Anonymizace stránkovaného posouzení J6 není podporovaná, archiv proto vzniká posouzením původní cestou.
+            (new \ReflectionMethod($workflow, 'finalSecondPeriodWithAddback'))->invoke($workflow, false, true);
+            (new \ReflectionMethod($workflow, 'dropStoredAddbackAppendix'))->invoke($workflow);
+            $this->property($workflow, 'db')->pdo()->commit();
+            $sourceDigest = $this->digest($server, $source);
+
+            try {
+                CloneSandbox::anonymized($server, $config, $source, 'synthetic-dppo-archive-addback');
+                self::fail('Kopie archivu s dorovnáním úspory prošla.');
+            } catch (\RuntimeException $e) {
+                self::assertStringContainsString('dorovnání úspory z předchozího období', $e->getMessage());
+                self::assertStringNotContainsString('se liší i mimo identitu poplatníka', $e->getMessage());
+            }
+            self::assertSame($sourceDigest, $this->digest($server, $source), 'Zdrojová databáze se při odmítnuté kopii změnila.');
         });
     }
 
@@ -107,10 +173,10 @@ final class NonprofitDppoFinancialArchiveCloneTest extends TestCase
      *
      * @return array{supplier:int, actor:int, return_id:int, snapshot_id:int}
      */
-    private function finalArchive(): array
+    private function finalArchive(string $formCode, bool $uploaded = false): array
     {
         $workflow = new NonprofitDppoNativeWorkflowTest('testNativeFinalizationStoresActual504XmlAndOnlyActualTaxSaving');
-        (new \ReflectionMethod($workflow, 'setUp'))->invoke($workflow);
+        (new \ReflectionMethod($workflow, 'prepareWorkflow'))->invoke($workflow, $formCode);
         $db = $this->property($workflow, 'db');
         $container = $this->property($workflow, 'container');
         $supplier = $this->property($workflow, 'supplier');
@@ -124,6 +190,12 @@ final class NonprofitDppoFinancialArchiveCloneTest extends TestCase
         $service = $container->get(TaxReturnService::class);
         $read = $service->getReturn($supplier, 2026, 'po', $actor);
         $draft = $service->saveInputs($supplier, 2026, 'po', ['nonprofit' => []], $read['return']['row_version'], $actor, partial: true);
+        if ($uploaded) {
+            $pdf = \MyInvoice\Service\Anonymization\PlaceholderFiles::pdf();
+            $note = \MyInvoice\Service\Anonymization\PlaceholderFiles::NOTE;
+            $pdf = str_replace($note, str_pad(self::MARKER, strlen($note)), $pdf);
+            $draft = $service->changeStatementPdf($supplier, 2026, 'radne', 1, $draft['return']['row_version'], $actor, $pdf);
+        }
         $final = $service->finalize($supplier, 2026, 'po', $draft['return']['row_version'], $actor, expectedNonprofitFilingProofHash: $draft['nonprofit_filing_proof_hash']);
         $built = $service->buildXml($supplier, 2026, 'po');
         $submissions = new TaxSubmissionRepository($db);
@@ -245,7 +317,7 @@ final class NonprofitDppoFinancialArchiveCloneTest extends TestCase
         $base = Config::load(Bootstrap::rootDir());
         $previous = (string) getenv('MYINVOICE_DB_NAME');
         self::assertStringEndsWith('_test', $previous);
-        self::assertContains($base->get('db.host'), ['localhost', '127.0.0.1', '::1']);
+        self::assertTrue(\MyInvoice\Tests\Support\TestDatabaseHost::isAllowed((string) ($base->get('db.host'))), 'Testovací DB musí být lokální nebo v db.test_allowed_hosts.');
         $prefix = 'myucto_dppo_archive_' . bin2hex(random_bytes(5));
         $source = $prefix . '_source_test';
         $target = $prefix . '_target_test';

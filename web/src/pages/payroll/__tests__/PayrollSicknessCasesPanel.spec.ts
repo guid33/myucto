@@ -14,6 +14,9 @@ const m = vi.hoisted(() => ({
   locale: { value: 'cs' },
 }))
 
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: 1 }) }))
+vi.mock('@/api/isdsAccess', () => ({ isdsAccessApi: { choices: vi.fn().mockResolvedValue([]) } }))
+
 vi.mock('@/api/payrollSicknessCases', () => ({
   payrollSicknessCasesApi: {
     list: m.list,
@@ -196,10 +199,60 @@ async function mountPanel() {
 }
 
 describe('PayrollSicknessCasesPanel', () => {
+  it('posune chybu náhledu NEMPRI do zobrazení', async () => {
+    m.preview.mockRejectedValue({
+      isAxiosError: true,
+      response: { data: { error: {
+        code: 'sickness_variable_symbol_missing',
+        message: 'Firma nemá vyplněný variabilní symbol ČSSZ.',
+      } } },
+    })
+    const wrapper = await mountPanel()
+    const original = HTMLElement.prototype.scrollIntoView
+    const scrollIntoView = vi.fn()
+    HTMLElement.prototype.scrollIntoView = scrollIntoView
+    try {
+      await wrapper.findAll('button')
+        .find(button => button.text().includes('actions.previewNempri'))!.trigger('click')
+      await flushPromises()
+      const error = wrapper.get('[data-test="sickness-case-error-box"]')
+      expect(error.text()).toContain('Firma nemá vyplněný variabilní symbol ČSSZ.')
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+      expect(scrollIntoView.mock.contexts[0]).toBe(error.element)
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' })
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+      wrapper.unmount()
+    }
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     m.list.mockResolvedValue(listResponse([sicknessCase()]))
     m.person.mockResolvedValue({ employments: [] })
+  })
+
+  it('z nepřítomnosti načte jen pracovní vztah a upřednostní přesné ID případu i u navazující absence', async () => {
+    m.list.mockResolvedValue(listResponse([
+      sicknessCase({ id: 7, absence_id: 44, incapacity_to: '2026-08-29' }),
+      sicknessCase({ id: 8, absence_id: 42, incapacity_to: '2026-08-29' }),
+      sicknessCase({ id: 9, employment_id: 6, absence_id: 44 }),
+    ]))
+    const wrapper = mount(PayrollSicknessCasesPanel, {
+      props: {
+        environment: 'test',
+        absenceContext: { absenceId: 44, employmentId: 5, caseId: 8, benefitKind: 'NEM', from: '2026-08-20', to: '2026-08-29' },
+      },
+    })
+    await flushPromises()
+    expect(m.list).toHaveBeenLastCalledWith('production', 5)
+    expect(wrapper.find('[data-test="sickness-case-8"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="sickness-case-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="sickness-case-9"]').exists()).toBe(false)
+    await wrapper.setProps({ absenceContext: { absenceId: 45, employmentId: 5, caseId: null, benefitKind: 'NEM', from: '2026-09-10', to: '2026-09-11' } })
+    expect(wrapper.text()).toContain('payroll.sicknessCases.origin.noRelatedCase')
+    await wrapper.get('[data-test="sickness-case-absence-context"] button').trigger('click')
+    expect(wrapper.emitted('clear-absence-context')).toHaveLength(1)
   })
 
   it('vypíše evidované případy dávek', async () => {
@@ -460,6 +513,25 @@ describe('PayrollSicknessCasesPanel', () => {
       .toContain('longTermCare.refusedBadge')
   })
 
+  it('řekne, že rozhodné období ČSSZ bere z JMHZ, jen když ho zákon nevyžaduje', async () => {
+    const decisive = (required: boolean) => ({
+      required,
+      code: required ? 'nempri_decisive_income_transition_event' : 'nempri_decisive_income_from_jmhz',
+      message: '',
+      legal_reference: 'Čl. XXV bod 1 zákona č. 360/2025 Sb.',
+      decisive_period_from: '2026-04-01',
+    })
+    m.list.mockResolvedValue(listResponse([
+      sicknessCase({ decisive_income: decisive(false) }),
+      sicknessCase({ id: 8, decisive_income: decisive(true) }),
+    ]))
+    const wrapper = await mountPanel()
+
+    expect(wrapper.find('[data-test="sickness-case-decisive-jmhz-7"]').text())
+      .toContain('decisiveIncome.fromJmhz')
+    expect(wrapper.find('[data-test="sickness-case-decisive-jmhz-8"]').exists()).toBe(false)
+  })
+
   it('u odmítnuté dlouhodobé péče nabídne opravu v editoru', async () => {
     m.preview.mockRejectedValue({
       isAxiosError: true,
@@ -601,6 +673,26 @@ describe('PayrollSicknessCasesPanel', () => {
     expect(rowVersion).toBe(1)
     expect(payload.incapacity_to).toBe('2026-08-22')
     expect(payload.work_days).toEqual([{ from: '2026-08-10', to: '2026-08-11' }])
+  })
+
+  it('nečitelnou částku neuloží jako prázdnou, odmítne ji u pole', async () => {
+    m.update.mockResolvedValue(sicknessCase())
+    const wrapper = await mountPanel()
+    await wrapper.findAll('button').find(button => button.text().includes('actions.edit'))!.trigger('click')
+    await flushPromises()
+    const field = '[data-test="sickness-case-small-scope-income"]'
+    const save = () => wrapper.findAll('button')
+      .find(button => button.text().includes('actions.save'))!.trigger('click')
+    await wrapper.get(field).setValue('5 tis.')
+    await save()
+    await flushPromises()
+    expect(m.update).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="payroll-amount-error"]').exists()).toBe(true)
+
+    await wrapper.get(field).setValue('5 000,50')
+    await save()
+    await flushPromises()
+    expect(m.update.mock.calls[0][3].small_scope_income_minor).toBe(500_050)
   })
 
   /**
@@ -801,6 +893,24 @@ describe('PayrollSicknessCasesPanel', () => {
     expect(dispatch).toBeDefined()
     expect(dispatch?.show).toBe(true)
     expect(dispatch?.disabled).toBe(false)
+  })
+
+  it('po odeslání ukáže stav z fronty a už nevybízí k dalšímu odeslání', async () => {
+    m.list.mockResolvedValue(listResponse(
+      [sicknessCase({ nempri_submission_id: 44 })],
+      { dispatched_submissions: [{
+        submission_id: 44, outbox_id: 8, outbox_dispatch_state: 'delivered',
+        outbox_sent_at: '2026-08-17 08:00:00', outbox_delivered_at: '2026-08-17 08:00:05',
+      }] },
+    ))
+    const wrapper = await mountPanel()
+
+    expect(wrapper.get('[data-test="sickness-case-documents-7"]').text()).toContain('documentStatuses.delivered')
+    expect(wrapper.get('[data-test="sickness-case-sent-7-nempri"] a').attributes('href')).toContain('outbox=8')
+    expect(actionsOf(wrapper, 'dispatch-nempri')?.show).toBe(false)
+    expect(actionsOf(wrapper, 'prepare-nempri')?.disabledReason).toContain('hints.alreadySent')
+    expect(wrapper.get('[data-test="sickness-case-receipt-7-nempri"]').attributes('open')).toBeDefined()
+    expect(wrapper.get('[data-test="sickness-case-receipt-7-hzupn"]').attributes('open')).toBeUndefined()
   })
 
   it('nenabídne odeslání u případu, ze kterého se ještě nepřipravilo podání', async () => {

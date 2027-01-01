@@ -13,6 +13,8 @@ u dodavatele**, **objednávky vydané dodavatelům** a návrh **doplnění záso
 Prodejní objednávky v sekci **Prodej** rezervují skutečně dostupné zboží před
 fakturací a předávají rezervaci do vychystání.
 
+Ve [Flow dokladů](127_Flow_dokladu.md#12710-objednavka-prijemka-a-faktura) můžete zapnout schválení objednávek před odesláním, kontrolu rozpočtu a porovnání fakturovaných položek s příjmem.
+
 Sklad funguje **nezávisle na účetním režimu**, stejně dobře pro podvojné
 účetnictví i pro daňovou evidenci. Skladové karty sdílí s
 [e-shopovým modulem](38_Eshop.md) (ceny, kategorie, parametry, dodavatelé,
@@ -34,6 +36,7 @@ přílohy k produktu).
 | jednou při zavádění | Založit karty a naskladnit počáteční stav | `Sklad → Skladové karty`; `Sklad → Příjemky a výdejky`, **Import počátečních zásob**; [§ 37.4.3](#3743-pocatecni-stav-zasob) |
 | jednou při přechodu z jiného programu | Převzít historii skladových dokladů | `Sklad → Příjemky a výdejky`, **Import historie skladu**; [§ 37.4.4](#3744-prevzeti-historie-skladu-z-jineho-programu) |
 | při každém dodání zboží | Naskladnit příjemkou nebo z přijaté faktury | `Sklad → Příjemky a výdejky`, nebo detail přijaté faktury; [§ 37.4](#374-krok-za-krokem-naskladnit-zbozi) |
+| při dodávce s tabulkou od dodavatele | Načíst příjemku ze souboru CSV nebo XLSX a založit nové karty | `Sklad → Příjemky a výdejky`, **Příjemka ze souboru**; [§ 37.4.5](#3745-prijem-dodavky-ze-souboru) |
 | při každém prodeji | Vydat zboží fakturou nebo ruční výdejkou | editor faktury, nebo `Sklad → Příjemky a výdejky`; [§ 37.5](#375-krok-za-krokem-vydat-zbozi) |
 | průběžně | Zkontrolovat, co doobjednat, a objednat | `Sklad → Objednávky`, tlačítko **Doplnění zásob**; [§ 37.7](#377-krok-za-krokem-objednat-u-dodavatele) |
 | při expedici | Vychystat a odeslat zásilku | `Sklad → Vychystání a expedice`; [§ 37.8](#378-krok-za-krokem-vychystat-a-expedovat) |
@@ -77,12 +80,10 @@ oprávnění neotevírají. Odchylky při vychystání jsou vyhrazené interním
 
 1. Otevřete `Firma → Nastavení` a záložku **Daně a účetnictví**.
 2. V oddílu **Vést skladovou evidenci** zaškrtněte **Vést skladovou evidenci**.
-3. Podle potřeby nastavte tři navazující volby:
+3. Podle potřeby nastavte dvě navazující volby. Rozpis balení na PDF faktury je mezi volbami **Vzhled PDF dokladů** (viz níže).
    - **Automatická výdejka při vystavení faktury** (výchozí zapnuto). Má-li faktura
      řádky napojené na skladovou kartu, při vystavení se sama založí a zaúčtuje
      výdejka. Vypněte ji, chcete-li výdejky zakládat ručně.
-   - **Na PDF faktury rozepsat balení na základní jednotky** (výchozí zapnuto).
-     U řádku fakturovaného v balení doplní PDF množství v základní jednotce.
    - **Zboží se počítá „na cestě“ od stavu**: **Odeslaná objednávka** (výchozí),
      nebo **Až potvrzená dodavatelem**.
 4. Uložte nastavení tlačítkem v záhlaví stránky.
@@ -105,10 +106,13 @@ hodnota** zásob. Výchozí sklad se předvyplňuje do nových skladových dokla
 2. Vyplňte **Název** (povinný). **SKU** můžete nechat prázdné, doplní se z názvu.
 3. Zvolte **Typ karty**: **Materiál**, **Zboží**, **Výrobek** nebo **Služba**. Typ
    určuje, na které účty se v uzávěrce zaúčtuje stav zásob. **Služba** zásobu nevede.
-4. Vyplňte měrnou jednotku, EAN, sazbu DPH, prodejní cenu bez DPH a **minimální
-   zásobu** (pod ní se karta zvýrazní a navrhuje se k doobjednání).
+4. Vyplňte měrnou jednotku, EAN, sazbu DPH, prodejní cenu (bez DPH, nebo u plátce
+   DPH s DPH) a **minimální zásobu** (pod ní se karta zvýrazní a navrhuje se
+   k doobjednání).
 5. Chcete-li kartu prodávat v e-shopu, zapněte **Exportovat do e-shopu**.
 6. Uložte.
+
+V detailu i editoru skladové karty přepnete tlačítkem **Změnit vzhled** mezi klasickým a kompaktním zobrazením. Volba se přenáší mezi detailem a editací.
 
 **Jak poznáte, že je hotovo:** karta je v seznamu a jde otevřít její detail.
 Po prvním uložení se v editoru zpřístupní další záložky (překlady, kategorie,
@@ -130,26 +134,40 @@ Počáteční zásoby naskladníte podle [§ 37.4.3](#3743-pocatecni-stav-zasob)
 
 1. Otevřete `Sklad → Příjemky a výdejky` a klikněte na **Nová příjemka**.
 2. Zvolte **sklad**, **datum dokladu** a vyplňte **popis** (povinný, je to obsah
-   účetního případu). **Partner** je volný text.
-3. Přidejte řádky: skladovou kartu, **množství** a **jednotkovou cenu**.
+   účetního případu). Pole **Dodavatel** napovídá firmy z adresáře, můžete do něj ale
+   napsat libovolný název.
+3. Přidejte řádky: skladovou kartu, **množství** a **jednotkovou cenu**, tedy nákupní cenu
+   bez DPH. Cenu vždy zadáváte sami, pole zůstává po výběru karty prázdné. Na řádky bez ceny
+   se myúčto před zaúčtováním zeptá, protože se naskladní v nulové hodnotě. Se čtečkou
+   čárových kódů stačí načítat EAN do pole nad hlavičkou, viz
+   [§ 37.12.4.3](#371243-editor-dokladu).
 4. Je-li k příjmu vedlejší náklad (doprava, clo, provize), přidejte ho jako
    **vedlejší pořizovací náklad** a zvolte, zda se rozpustí **podle hodnoty**,
    nebo **podle množství** (jen u rozpracované příjemky).
-5. Klikněte na **Zaúčtovat**. Chcete-li doklad dokončit později, klikněte na
+5. Pod řádky zkontrolujte **Celkem bez DPH**: hodnota příjemky se přepočítává při každé úpravě
+   množství, ceny i vedlejších nákladů. S vedlejšími náklady je vidět zvlášť součet položek
+   a vedlejších nákladů. Stejný součet je na řádku Celkem v PDF příjemky. U výdejky a převodky
+   se hodnota ukáže až po zaúčtování, protože se oceňuje v okamžiku výdeje.
+6. Klikněte na **Zaúčtovat**. Chcete-li doklad dokončit později, klikněte na
    **Uložit koncept**.
 
 **Jak poznáte, že je hotovo:** doklad má číslo tvaru `PRI-RRRR-NNNN`, stav
 **Zaúčtováno** a zásoba na kartě vzrostla (detail karty, záložka **Pohyby**).
+Kliknutím na kód a název v řádku zaúčtovaného nebo stornovaného dokladu otevřete příslušnou
+skladovou kartu. To platí i u příjemky otevřené z dobropisu. V konceptu lze kartu dál vybírat.
 
 ### 37.4.2 Naskladnění z přijaté faktury
 
-1. Otevřete detail [přijaté faktury](23_Prijate_faktury.md). Řádky, které se mají
-   naskladnit, musí být napojené na skladovou kartu.
-2. Klikněte na **Přijmout na sklad**. Tlačítko je jen u faktury, která má aspoň
-   jeden dosud nenaskladněný řádek napojený na kartu.
+1. Otevřete detail [přijaté faktury](23_Prijate_faktury.md). Řádek se naskladní na
+   kartu, na kterou je napojený. Řádek s kódem zboží se s kartou spáruje sám
+   ([§ 37.12.5.2](#371252-naskladneni-z-prijate-faktury)).
+2. Klikněte na **Přijmout na sklad**. Tlačítko je u faktury, která má aspoň jeden
+   dosud nenaskladněný řádek s kartou, s kódem zboží, nebo bez kódu za materiál či drobný majetek. Řádek bez druhu nákladu (třeba doprava) příjem sám nenabídne. Zboží bez kódu, které chcete naskladnit, označte na řádku druhem nákladu materiál nebo drobný majetek. Služby a dlouhodobý majetek nikdy.
 3. V průvodci zkontrolujte **zbývající množství k naskladnění**. Můžete ho
    přepsat na menší (částečné naskladnění), zvolit jinou kartu, nebo rovnou
-   z popisu řádku založit novou skladovou kartu.
+   z popisu řádku založit novou skladovou kartu. Když řádku s kódem vyberete kartu
+   ručně, nechte zaškrtnuté **Zapamatovat kód**. Po zaúčtování příjemky se kód uloží ke kartě
+   a příště se řádek spáruje sám.
 4. Podle potřeby zahrňte vedlejší pořizovací náklady. Nabídnou se řádky téže
    faktury, které nemají skladovou kartu (typicky doprava).
 5. Potvrďte. Vznikne **rozpracovaná příjemka**. Otevřete ji v
@@ -157,6 +175,10 @@ Počáteční zásoby naskladníte podle [§ 37.4.3](#3743-pocatecni-stav-zasob)
 
 **Jak poznáte, že je hotovo:** příjemka s původem **Přijatá faktura** je
 zaúčtovaná a zásoba vzrostla.
+
+Při úpravě popisu nebo ceny položky faktury zůstane příjemka u položky a přijaté
+množství se dál započítává. Chcete-li přijatou položku z faktury odstranit,
+nejdřív stornujte příjemku. U rozpracované příjemky stačí řádek z příjemky odebrat.
 
 ### 37.4.3 Počáteční stav zásob
 
@@ -177,13 +199,16 @@ Průběh můžete bezpečně zavřít a znovu otevřít, dokončené dávky se n
 > Karty se sledováním šarží nebo sériových čísel naskladněte ruční příjemkou,
 > kde lze vyplnit úplné alokace. Prodat je pak jde přímo fakturou s výběrem kusů
 > ([§ 37.5.1](#3751-vydej-fakturou)).
+> Pokud jste už převzali zásobu sériové karty bez čísel, doplníte je
+> [v detailu karty](#prirazeni-seriovych-cisel-k-prevzate-zasobe).
 
 ### 37.4.4 Převzetí historie skladu z jiného programu
 
 Když přecházíte z jiného skladového programu, můžete převzít i jeho skladové
 doklady. Kniha karty pak ukáže pohyby od začátku, ne jen počáteční stav.
 Převzaté doklady se neúčtují do deníku, nečerpají číselnou řadu MyÚčta a nemění
-faktury, jen se na ně odkazují.
+faktury, jen se na ně odkazují. Převzatá historie včetně vyrovnání musí
+skončit před prvním obdobím způsobu A. Počáteční stavy se přebírají samostatně.
 
 **Soubor:** CSV nebo XLSX, jeden řádek souboru je jeden řádek dokladu. Údaje
 hlavičky (typ, datum, sklad, partner, popis, faktura) se opakují na každém řádku
@@ -206,7 +231,8 @@ dokladu a doklad drží pohromadě jeho číslo. Velký export ukládejte raděj
 | Přijatá faktura | ne | číslo dokladu dodavatele, jinak variabilní symbol |
 
 Přebytek se převezme jako příjemka a manko jako výdejka, obojí s původem
-**Inventura**. Výdej ocení klouzavý průměr skladu, ze kterého zboží odchází, a převodka
+**Inventura**. Výdej ocení klouzavý průměr skladu, ze kterého zboží odchází (u účetního FIFO
+nejstarší vrstvy tohoto skladu), a převodka
 přenese hodnotu výdeje na cílový sklad ([§ 37.12.3](#37123-ocenovani-zasob)). Hodnoty se
 proto mohou lišit od starého programu, který oceňoval jinak.
 
@@ -255,6 +281,15 @@ proto mohou lišit od starého programu, který oceňoval jinak.
 
 Během rozpracované inventury (i cyklické) kontrolu, převzetí ani vrácení
 nespustíte. Inventuru nejdřív uzavřete.
+
+**FIFO a import historie se vzájemně vylučují.** Jakmile má firma naplánované nebo
+zapnuté FIFO (analýzu marže i účetní ocenění, [§ 37.12.3.2](#371232-analyza-marze-metodou-fifo)
+a [§ 37.12.3.3](#371233-ucetni-oceneni-metodou-fifo)), převzetí ani vrácení historie
+nespustíte a aplikace ohlásí „Převzetí a vrácení skladové historie je potřeba dokončit
+před naplánováním FIFO.“ Naopak když převzetí nebo vrácení historie právě běží,
+FIFO zapnout nejde: analýza hlásí „Nejdřív dokončete probíhající převzetí historie
+skladu.“ a u účetního FIFO se přechod zablokuje s upozorněním na zámek skladové
+historie. Import tedy dokončete dřív, než FIFO naplánujete.
 
 **Záporný stav:** když by podle historie šel stav karty na některém skladu do
 minusu, kontrola vypíše místa (řádek, doklad, karta, kolik chybí) a převzetí
@@ -321,6 +356,90 @@ tlačítkem **Vrátit import**; do té doby nový import nespustíte.
 > Sestava **Prodeje** vychází z řádků faktur, ne ze skladových dokladů. Převzatá
 > historie se v ní proto neobjeví.
 
+### 37.4.5 Příjem dodávky ze souboru
+
+Dodavatel často posílá k dodávce tabulku (CSV nebo XLSX), kde je na každém řádku
+jedna varianta zboží: EAN, množství, měrná jednotka, nákupní cena, prodejní cena
+bez DPH, sazba DPH, kód a název výrobce, název, velikost, barva nebo materiál.
+Z takové tabulky vznikne jedním importem **jeden koncept příjemky**: řádky se
+známým EAN se napárují na existující karty, pro nové EAN se karty založí.
+
+1. Otevřete `Sklad → Příjemky a výdejky` a klikněte na **Příjemka ze souboru**.
+   Řádky můžete načíst i do už rozpracované ručně založené příjemky: v editoru
+   konceptu příjemky klikněte na **Načíst ze souboru**, řádky se přidají na konec.
+   Neuložené úpravy konceptu se předtím uloží. Do příjemky z přijaté faktury nebo
+   z objednávky řádky ze souboru připojit nejdou.
+2. V kroku **Soubor** zvolte sklad, datum příjemky a volitelně dodavatele
+   a nahrajte soubor.
+3. V kroku **Mapování** přiřaďte sloupcům souboru pole příjemky. Povinné jsou
+   **EAN**, **Množství** a **Nákupní cena za jednotku** (v Kč bez DPH). Aplikace
+   sama navrhne mapování podle názvů sloupců v češtině i angličtině. Velikost,
+   barvu a další vlastnosti varianty přiřaďte **parametrům karty**. Mapování si
+   můžete uložit jako **profil** a u dodavatele ho označit jako výchozí. Příště
+   se po výběru dodavatele použije samo.
+4. Zvolte, co se má při potvrzení stát navíc: zakládat chybějící výrobce
+   a hodnoty parametrů, doplnit prázdné údaje na existujících kartách,
+   zapamatovat kód dodavatele nebo uložit nákupní cenu do nabídky dodavatele.
+5. Klikněte na **Zobrazit náhled**. V záložkách **Vše**, **Spárované**,
+   **Nové karty** a **Chyby** uvidíte, co se stane s každým řádkem. U chyby je
+   napsáno, jak ji opravit (opravit soubor, změnit mapování, založit hodnotu
+   v číselníku). Po opravě vytvořte náhled znovu.
+6. Klikněte na **Vytvořit koncept příjemky** (u rozpracované příjemky
+   **Připojit do konceptu**). Otevře se koncept příjemky.
+7. Příjemku zkontrolujte a **zaúčtujte**. Do té doby se stav zásob nemění.
+
+**Jak poznáte, že je hotovo:** koncept příjemky má všechny řádky ze souboru,
+nové karty najdete v seznamu skladových karet a po zaúčtování zásoba vzrostla.
+
+**Co import vytvoří a co ne**
+
+- **Nová karta** dostane kód (SKU) z namapovaného sloupce, jinak EAN. Název je
+  u nového EAN povinný. Převezme měrnou jednotku (výchozí `ks`), prodejní cenu
+  bez DPH, sazbu DPH, výrobce a hodnoty parametrů. Sazba DPH musí k datu
+  příjemky platit a výrobce nesmí být v číselníku archivovaný, jinak náhled
+  řádek označí jako chybu.
+- **Seskupení podle modelu.** Když namapujete sloupec **Kód výrobce (model)**,
+  nové karty se stejným kódem modelu se založí jako varianty jednoho
+  **hlavního produktu**. Pokud hlavní produkt s tímto kódem ještě neexistuje,
+  import ho založí (název převezme z první karty modelu). Varianty se rozliší
+  výběrovými parametry s jednou hodnotou, které máte v mapování (např.
+  velikost nebo barva). Každá varianta proto musí mít jejich hodnotu vyplněnou.
+  Náhled ukáže, které hlavní produkty se založí, a u nové karty označí model.
+  Archivovaný hlavní produkt import nepoužije, náhled řádek označí jako chybu.
+- **Existující karta** se nemění. Volba **Doplnit prázdné údaje** doplní jen EAN,
+  sazbu DPH, výrobce, poznámku a prodejní cenu, které na kartě chybějí. Parametry
+  existující karty import nemění.
+- **Opakovaný EAN** v souboru se sloučí do jednoho řádku. Množství se sečte
+  a cena se spočítá jako vážený průměr zaokrouhlený na 6 desetinných míst, hodnota
+  řádku se proto může od součtu řádků souboru lišit o haléře. Náhled to označí
+  upozorněním. Stejný EAN v různých jednotkách se nesčítá, náhled ho označí jako
+  chybu a jednotku je potřeba v souboru sjednotit.
+- **Ocenění** řádku příjemky je nákupní cena ze souboru. Jiná měrná jednotka než
+  na kartě se přepočte podle převodu jednotek karty. Množství musí odpovídat počtu
+  desetinných míst jednotky (např. celé kusy). Nulovou nákupní cenu náhled ukáže
+  jako upozornění.
+- U karet se **šaržemi nebo sériovými čísly** náhled upozorní, že je před
+  zaúčtováním musíte doplnit v konceptu.
+- Řádky se párují podle kódu dodavatele a EAN. EAN, který má víc karet, je chyba;
+  vyberte správnou kartu a duplicitní EAN na druhé kartě opravte. Když kód
+  dodavatele vede na kartu s jiným EAN, je to také chyba: opravte EAN v souboru,
+  nebo kód dodavatele na kartě. Prázdný EAN se na kartu doplní, jen když ho nemá
+  jiná karta.
+- Potvrzení je bezpečné zopakovat: stejný náhled vytvoří příjemku jen jednou.
+  Pokud se mezitím změnily karty nebo číselníky, aplikace požádá o nový náhled.
+  Když stejná data zrovna upravuje někdo jiný, akci za chvíli zopakujte.
+
+> [!TIP]
+> V XLSX mějte sloupec EAN naformátovaný jako text. Číselný formát ho u dlouhých
+> kódů zkrátí na vědecký zápis (`8,59E+12`) a import takový řádek odmítne.
+
+> [!NOTE]
+> Příjem ze souboru vyžaduje oprávnění k zápisu skladových dokladů. Zakládání
+> karet potřebuje navíc zápis skladových karet a zakládání výrobců a hodnot
+> parametrů zápis e-shopu. Bez nich náhled označí dotčené řádky jako chyby.
+> Stejný import umí přes MCP server nástroje `preview_stock_receipt_import`
+> a `confirm_stock_receipt_import` ([§ 105.8.9](105_MCP_server.md#10589-e-shop-a-sklad)).
+
 ## 37.5 Krok za krokem: vydat zboží
 
 ### 37.5.1 Výdej fakturou
@@ -368,31 +487,66 @@ výběr kusů, které jsou ve zvoleném skladu skladem:
 1. Otevřete `Sklad → Příjemky a výdejky` a klikněte na **Nová výdejka**. Můžete
    také otevřít detail karty a použít **Nová výdejka**, která kartu předvyplní.
 2. Zvolte sklad, datum, popis a řádky s množstvím. Cenu nezadáváte, spočítá se
-   z klouzavého průměru při zaúčtování.
+   z klouzavého průměru při zaúčtování (u účetního FIFO z nejstarších vrstev).
 3. Klikněte na **Zaúčtovat**.
 
 **Jak poznáte, že je hotovo:** doklad `VYD-RRRR-NNNN` je zaúčtovaný a zásoba klesla.
 
 ### 37.5.3 Převod mezi sklady
 
-V editoru dokladu přepněte typ na **Převodka**, zvolte různý zdrojový a cílový
-sklad, přidejte řádky a zaúčtujte. Číslo má tvar `PRE-RRRR-NNNN`.
+V editoru dokladu přepněte typ na **Převodka**, zvolte zdrojový a cílový sklad,
+přidejte řádky a zaúčtujte. Číslo má tvar `PRE-RRRR-NNNN`. Při přesunu nesledované
+karty uvnitř skladu zvolte stejný sklad na obou stranách a na každém řádku dvě různá
+umístění. Jedno z nich může být **Bez lokace**. Množství a ocenění celého skladu
+zůstává při tomto přesunu stejné.
 
-### 37.5.4 Oprava chybného dokladu
+### 37.5.4 Faktura z příjemky
+
+Když nakupujete zboží na zakázku, připravíte fakturu odběrateli rovnou z příjemky.
+
+1. Otevřete zaúčtovanou příjemku a klikněte na **Vytvořit fakturu**.
+2. Vyberte **odběratele**, případně **cenovou hladinu dokladu**, a označte řádky.
+3. Klikněte na **Vytvořit koncept faktury**. Otevře se editor faktury.
+
+Ceny plynou z běžného nacenění odběratele. Sériová čísla a šarže z příjemky se přenesou
+na řádky faktury, výdejka při vystavení vydá právě tyto kusy. Karta bez ceny v měně dokladu
+dostane cenu 0 a v editoru upozornění **Zadejte cenu**.
+
+Příjemka ukazuje faktury, které z ní vznikly, a faktura v kartě **Sklad** svou příjemku.
+Když z řádku už faktura vznikla, okno na to upozorní a řádek nabídne nezaškrtnutý. Vytvořit
+druhou fakturu jde dál, stornovaná faktura se nepočítá. Dobropis k faktuře řádky
+neuvolní: když zboží fakturujete znovu, zaškrtněte řádek vědomě. Taková faktura se zapíše
+do historie činností.
+
+Fakturu s řádkem bez ceny nejde vystavit, dokud cenu nedoplníte.
+
+Sériové číslo nebo šarži, které už na skladě příjemky nejsou (prodané, převedené nebo vybrané
+na jiném konceptu z této příjemky), koncept nepřevezme. Okno je vypíše dřív, než otevře editor,
+a kusy doplníte v editoru. Firma, která není plátcem DPH, dostane řádky s nulovou sazbou. Identifikovaná osoba má u firmy s DIČ z jiného státu EU navíc zapnuté přenesení daně, stejně jako v editoru faktury.
+U odběratele z ciziny bez přenesení daňové povinnosti zůstane tuzemská sazba a okno na to
+upozorní: sazbu nebo přenesení zkontrolujte v editoru.
+
+### 37.5.5 Oprava chybného dokladu
 
 Zaúčtovaný doklad nejde upravit. V editoru klikněte na **Stornovat**, vyplňte
 **Důvod storna** a potvrďte. Vznikne protidoklad se stejnými hodnotami.
+
+### Etikety skladové karty
+
+Na aktivní kartě otevřete nabídku **… → Tisk etiket**. Zvolte arch A4 nebo roli 58 × 42 mm, počet etiket a otevřete PDF. Nastavte v tiskovém dialogu měřítko 100 %. Použije se platný EAN, jinak kód skladové karty. Delší kódy skladových karet jsou na etiketě jako QR a vyžadují čtečku 2D kódů.
 
 ## 37.6 Krok za krokem: inventura
 
 1. Otevřete `Sklad → Inventury` a klikněte na **Nová inventura**.
 2. Zvolte **sklad**, **datum**, způsob zjištění skutečného stavu a odpovědné
-   osoby. Poznámka je nepovinná.
+   osoby. Pro inventuru nesledovaných karet na jedné pozici zvolte také **Lokaci**.
+   Poznámka je nepovinná.
 3. Počkejte, až skončí příprava očekávaných stavů (průběh je vidět v detailu
    inventury), a klikněte na **Zahájit sčítání**.
 4. U každé položky zadejte **skutečně napočítané množství**. Sedí-li stav, pomůže
-   **Převzít očekávané u všech**. Rozepsané počty průběžně ukládejte
-   tlačítkem **Uložit rozpracované**.
+   **Převzít očekávané u všech**. Se čtečkou čárových kódů každý sken přičte počet
+   ke kartě (podrobně v [§ 37.12.7](#37127-inventury)). Rozepsané počty průběžně
+   ukládejte tlačítkem **Uložit rozpracované**, po skenech se ukládají samy.
 5. U kladného rozdílu zadejte reprodukční pořizovací cenu za jednotku. Kartu,
    kterou jste našli na skladu navíc, přidejte polem **Přidat kartu nalezenou
    na skladu**.
@@ -459,8 +613,23 @@ Ceník dodavatele můžete nahrát najednou tlačítkem **Import ceníku** (post
 **Jak poznáte, že je hotovo:** stav objednávky se sám přepne na **Částečně
 přijato** nebo **Přijato** a pod řádky je sekce **Vzniklé příjemky**.
 
+**Příjem čtečkou čárových kódů.** Dialog předvyplní celé zbývající množství.
+Chcete-li zboží při vybalování načítat, klikněte na **Přijímat skenováním**.
+Přijímaná množství se vynulují a nahoře se objeví pole čtečky. Každý sken
+přičte kartu k jejímu řádku objednávky, EAN balení se přepočte na základní
+jednotku karty a násobek zadáte jako `5*kód`. Je-li karta v objednávce na více
+řádcích, plní se první, který ještě není kompletní. Kód, který v objednávce
+není, čtečka odmítne s chybovým tónem a vibrací.
+
+U každého řádku vidíte **přijato / objednáno** a stav **Chybí**, **Kompletní**
+nebo **Přebytek**, nad řádky souhrn **Kompletní N z M řádků**. Naposledy
+načtený řádek je zvýrazněný. Tlačítkem **Vyplnit vše zbývající** se vrátíte
+k předvyplněným množstvím. Přebytek odešlete jen se zaškrtnutým **Povolit
+nadměrné dodání**.
+
 > [!WARNING]
-> Odhadnutá cena vstupuje rovnou do klouzavého průměru karty. Po doručení faktury
+> Odhadnutá cena vstupuje rovnou do klouzavého průměru karty (u účetního FIFO tvoří
+> cenu vrstvy příjemky). Po doručení faktury
 > proto cenu na příjemce opravte dřív, než ji zaúčtujete (viz
 > [§ 37.12.11.4](#3712114-prijem-zbozi-z-objednavky)).
 
@@ -487,12 +656,16 @@ a doplnění zásob ho začne navrhovat znovu. Zavřenou objednávku vrátíte t
 ### 37.8.1 Prodejní objednávka s rezervací
 
 1. Otevřete `Prodej → Prodejní objednávky` a objednávku zadejte.
+   Nabídka zboží u řádku ukazuje stav skladu vybraného skladu řádku a po výběru
+   zboží se doplní cena podle odběratele (cenová hladina, individuální cena), kterou
+   můžete přepsat.
 2. **Potvrzením** objednávky se zásoba rezervuje na konkrétním skladu. Nestačí-li
    zásoba, platí zvolená politika: **Vše, nebo nic** potvrzení odmítne,
    **Povolit částečnou rezervaci** rezervuje dostupné a objednávku zařadí do fronty nedostatků.
 3. Po doplnění skladu klikněte na detailu na **Rezervovat zbývající množství**.
 4. Fakturu založíte akcí **Vytvořit fakturu**. Vznikne koncept vydané faktury,
    automaticky se nevystaví.
+5. Objednávku pro odběratele stáhnete tlačítkem **PDF**.
 
 ## 37.9 Krok za krokem: sestavy a ocenění
 
@@ -502,11 +675,20 @@ a doplnění zásob ho začne navrhovat znovu. Zavřenou objednávku vrátíte t
    tlačítkem sloupců přidáte prodejní cenu nebo poznámku karty a v poli
    **Parametr** vyberete parametr karty, který se zobrazí jako další sloupec.
 3. Záložka **Ocenění k datu** spočítá stav k historickému datu. Výpočet běží na
-   pozadí, průběh je vidět na stránce. V poli **Seskupit podle kategorií** zvolte
-   kategorii a nad tabulkou se objeví hodnota zásob po jejích podkategoriích.
-4. Záložka **Prodeje** ukáže, kolik kusů, komu a za kolik jste prodali (filtry
+   pozadí, průběh je vidět na stránce. Pole **Kategorie** omezí výpis na karty
+   v kategorii (včetně podkategorií), takže vznikne položkový soupis kategorie
+   k datu. V poli **Seskupit podle kategorií** zvolte kategorii a nad tabulkou se
+   objeví hodnota zásob po jejích podkategoriích.
+4. Záložka **Vývoj hodnoty** ukáže hodnotu zásob po kategoriích ke koncům měsíců
+   vedle sebe. Zadejte **Od** (první sloupec je první konec měsíce od tohoto data)
+   a **Do** (poslední sloupec je přesně toto datum, třeba dnešek), případně sklad
+   a kategorii, jejíž podkategorie tvoří řádky, a stiskněte **Spočítat**. Výpočet
+   běží na pozadí, průběh je vidět na stránce a jde ho zrušit.
+5. Záložka **Prodeje** ukáže, kolik kusů, komu a za kolik jste prodali (filtry
    období, sklad, odběratel, kategorie; **Po odběratelích** a po kartách sečte).
-5. Pro export použijte **Export PDF** nebo **Export XLSX**.
+   Při zapnutém FIFO přidá volba **Zobrazit marži FIFO** náklad a hrubou marži
+   ([§ 37.12.8.1](#371281-prodeje-skladovych-karet)).
+6. Pro export použijte **Export PDF** nebo **Export XLSX**.
 
 **Jak poznáte, že je hotovo:** sestava má součtový řádek (počet položek a celková
 hodnota) a export se stáhl.
@@ -516,7 +698,9 @@ hodnota) a export se stáhl.
 Pro podání od 1. 1. 2026 se používá aplikace Celní správy InstatEvo. MyÚčto hlášení
 nepodává, jen připraví CSV a zkontroluje podklady.
 
-1. Otevřete `Sklad → Intrastat export`.
+1. Otevřete `Sklad → Intrastat export`. V části **Práh pro vykazování** zkontrolujte,
+   zda vám v daném směru povinnost vykazovat vůbec vznikla a od kterého měsíce
+   ([§ 37.12.15.1](#3712151-prah-pro-vykazovani-a-zjednodusene-hlaseni)).
 2. Vyberte **referenční období** (nejstarší je leden 2026) a **směr pohybu**:
    odeslání pracuje s výdejkami navázanými na vydané faktury, přijetí s příjemkami
    navázanými na přijaté faktury.
@@ -563,10 +747,20 @@ a InstatEvo soubor přijalo.
 | Upravovat lze jen rozpracovanou (draft) objednávku. Odeslanou objednávku uprav přes potvrzení nebo uzavření zbytku. | Odeslaná objednávka je uzamčená | Použijte **Potvrdit** nebo **Zavřít zbytek** |
 | Cena je odhad z objednávky - po doručení faktury přeceňte. | Příjemka má cenu z objednávky | Cenu před zaúčtováním přepište, nebo zaúčtovanou příjemku stornujte a přijměte znovu |
 | Náhled Intrastatu hlásí chybu a CSV nejde stáhnout | Chybí KN8, země původu, hmotnost, kurz, DIČ, nebo faktura obsahuje nenavázanou položku | Doplňte údaje podle [§ 37.12.15](#371215-intrastat-export-pro-instatevo) a vytvořte nový náhled |
+| Kód KN8 … není v kombinované nomenklatuře platné pro rok … | Kód na skladové kartě v nomenklatuře daného roku neexistuje, typicky po roční změně KN | Na skladové kartě v záložce **Intrastat** zadejte kód platný pro rok referenčního období a vytvořte nový náhled |
 | Doklad spadá do převzaté historie skladu, kterou nejde měnit. | Datum dokladu je v období převzaté historie, nebo jde o převzatý doklad | Doklad dejte až za konec historie. Chybu v převzaté historii opravte vrácením importu a novým importem ([§ 37.4.4](#3744-prevzeti-historie-skladu-z-jineho-programu)) |
 | Probíhá převzetí nebo vrácení historie skladu. | Import historie bez data přechodu právě převádí nebo vrací doklady a zamyká celý sklad | Počkejte na dokončení úlohy na stránce importu, pak doklad zaúčtujte ([§ 37.4.4](#3744-prevzeti-historie-skladu-z-jineho-programu)) |
 | Ve firmě běží inventura. Import historie spusťte až po jejím uzavření. | Rozpracovaná inventura nebo cyklická inventura | Inventuru uzavřete, pak import spusťte znovu |
 | Historie vede k zápornému stavu zásob. | Ve starém programu chybí příjem | Doplňte příjem do souboru, nebo zapněte doplnění technických příjemek ([§ 37.4.4](#3744-prevzeti-historie-skladu-z-jineho-programu)) |
+| Pro tento den nebo později už existují zaúčtované skladové pohyby. Zvolte den po posledním takovém pohybu. | Analýzu FIFO nejde spustit k datu, kdy už skladové pohyby existují | Zvolte pozdější datum ([§ 37.12.3.2](#371232-analyza-marze-metodou-fifo)) |
+| Firma už má datum spuštění nastavené. Obnovte stránku. | Analýza FIFO už je zapnutá a její datum ani způsob nejdou měnit | Obnovte stránku, nastavení je platné |
+| Firma oceňuje sklad účetním FIFO, marže prodejů se počítá z něj. | Analýzu marže nejde zapnout u firmy s účetním FIFO | Nic nenastavujte, marži ukazují sestavy z účetního FIFO ([§ 37.12.3.3](#371233-ucetni-oceneni-metodou-fifo)) |
+| Část zásoby z dokladu už byla vydána v režimu FIFO. Nejdřív opravte navazující pohyby. | Storno příjemky, z jejíž vrstvy už se vydávalo | Opravte nebo stornujte navazující výdeje a pak zopakujte storno |
+| Skladový stav nelze spárovat s nákladovými vrstvami FIFO. / Skladový pohyb by vytvořil záporný stav FIFO. | Výdej by převýšil zásobu ve vrstvách FIFO | Zkontrolujte datum a množství dokladu a navazující pohyby. Nesedí-li sklad se skutečností, srovnejte ho inventurou nebo opravnou příjemkou |
+| Doklad před začátkem účetního FIFO by změnil již převzatý počáteční stav. | Od přechodu na účetní FIFO už existují pohyby | Dejte dokladu datum od přechodu ([§ 37.12.3.3](#371233-ucetni-oceneni-metodou-fifo)) |
+| Datum spadá do uzavřeného účetního období. | Pohyb oceněný účetním FIFO potřebuje otevřené neschválené období | Zvolte datum v otevřeném období |
+| Náklady této příjemky nelze upravit. Ověřte typ dokladu, období a dosavadní rozpis. | Příjemka nesplňuje podmínky dodatečné úpravy nákladů | Podmínky jsou v [§ 37.12.4.4](#371244-vedlejsi-porizovaci-naklady) |
+| Převzetí a vrácení skladové historie je potřeba dokončit před naplánováním FIFO. / Nejdřív dokončete probíhající převzetí historie skladu. | FIFO a import historie se vzájemně vylučují | Viz [§ 37.4.4](#3744-prevzeti-historie-skladu-z-jineho-programu) |
 
 ## 37.12 Podrobnosti a pravidla
 
@@ -584,17 +778,577 @@ vůbec nezobrazí a skladové funkce odmítnou i čtecí požadavky, aby se ven 
   se automaticky založí a zaúčtuje výdejka. Vypnutím přejdete na ruční vydávání zboží.
   Použijte to, chcete-li mít nad výdejem plnou kontrolu nebo výdejky slučujete
   jinak, než fakturujete.
-- **Na PDF faktury rozepsat balení na základní jednotky** se zobrazí jen po zapnutí
-  evidence (výchozí zapnuto). U řádku fakturovaného v balení doplní PDF množství
-  v základní jednotce ([§ 37.12.5.1](#371251-automaticky-vydej-pri-vystaveni-faktury)).
+- **Na PDF faktury rozepsat balení na základní jednotky** (výchozí zapnuto) je mezi
+  volbami **Vzhled PDF dokladů** (interně `Firma → Nastavení`, klientsky
+  `Firma → Nastavení firmy → Branding`). Účinek má jen se zapnutou evidencí skladu:
+  u řádku fakturovaného v balení doplní PDF množství v základní jednotce
+  ([§ 37.12.5.1](#371251-automaticky-vydej-pri-vystaveni-faktury)).
 - **Zboží se počítá „na cestě“ od stavu** určuje, kdy se objednávka počítá jako
   zboží na cestě ([§ 37.12.9.3](#371293-na-ceste)).
+- **FIFO pro analýzu marže** umožňuje sledovat náklad podle nejstarších dostupných
+  příjmů ([§ 37.12.3.2](#371232-analyza-marze-metodou-fifo)).
+- **FIFO pro ocenění zásob** nastavuje účetní ocenění výdejů, inventurních rozdílů
+  a konečného stavu ([§ 37.12.3.3](#371233-ucetni-oceneni-metodou-fifo)).
 
-Sklad účtuje **způsobem B** podle ČÚS 015 (bod 4.3). V průběhu roku se skladové
-pohyby neúčtují na účty, jen evidují. Do účetnictví se promítne až **uzávěrkový
-krok** (konečný a počáteční stav zásob, reklasifikace inventurních mank
-a přebytků, viz uzávěrka v modulu Účetnictví). Je to jediný podporovaný způsob
-účtování zásob, způsob A funkčně implementovaný není.
+**Způsob B je výchozí a doporučený.** V průběhu roku evidujete příjmy a výdeje
+ve skladu. Nákup se projeví v nákladech a při uzávěrce aplikace zaúčtuje konečný
+stav a inventurní rozdíly. Ve výsledovce a rozvaze lze zapnout **Průběžné ocenění
+zásob** bez zápisu do deníku ([§ 58.7.8](58_Vysledovka_druhova.md#5878-prubezne-oceneni-zasob)).
+
+**Způsob A** zvolte, pokud potřebujete mít v hlavní knize hodnotu zásob po každém
+příjmu a výdeji. Je dostupný firmám s podvojným účetnictvím podle vyhlášky
+500/2002 Sb. Volba platí pro celou firmu. U obou způsobů lze vést ocenění
+váženým průměrem nebo zapnout účetní FIFO. Samotné FIFO pro analýzu marže
+ocenění v deníku nezmění.
+
+**Jak začít se způsobem A**
+
+1. Ve **Firma → Nastavení → Daně a účetnictví** uložte zapnutou skladovou evidenci
+   a podvojné účetnictví. Připravte otevřené účetní období.
+2. V oddílu **Způsob účtování zásob** vyberte začátek období a způsob A.
+   Zvolte **Prověřit změnu**. Ověřte rozhodný den, způsob ocenění, počty skladů
+   a karet a rozdíl proti jednotlivým účtům. Doplňte důvod a odkaz na směrnici.
+   Změnu potvrďte až po kontrole. Budoucí volbu uvidíte vedle současné.
+   Pokud mezitím někdo opravil pohyb nebo nastavení, obnovte náhled.
+   Zápis vyžaduje oprávnění k nastavení firmy, skladu a účetnictví.
+3. Přechod naplánujte před prvními skladovými operacemi a před otevřením knih
+   z předchozího roku. Zámky, rozpracovaná uzávěrka, inventura nebo zaúčtované
+   pohyby a související zápisy v dotčené době mohou změnu zablokovat.
+   Zvolte další volné období. U chybně otevřeného roku se nejprve vraťte
+   v průvodci uzávěrkou ke kroku otevření roku.
+4. Porovnejte počáteční hodnotu po druzích s hlavní knihou. Při převzetí skladu
+   použijte import počátečního stavu. Běžná příjemka by vytvořila další zápis.
+   Způsob A se z importu účetního deníku automaticky nenastaví.
+
+**Práce během roku**
+
+- Na přijaté faktuře přiřaďte řádky ke kartám zboží a materiálu. V A se pořízení
+  účtuje na 131 a 111. Řádky služeb bez vazby na sklad posuzujte zvlášť. Příjem
+  vlastního výrobku má jiný účel než nákup zboží. Na skladovou část nákupu
+  nepoužívejte kartu vlastního výrobku.
+- Pokud příjemka dosud neexistuje, přijměte položky z faktury. Pokud už jste
+  dodávku přijali, otevřete detail přijaté faktury, vyhledejte číslo příjemky,
+  vyberte řádky stejné karty a zadejte množství. Lze rozdělit jednu fakturu
+  mezi více příjemek i obráceně. Párování nemění počet kusů. Při rozdílné ceně
+  před potvrzením výslovně zvolte, zda opravit ocenění. K uvolnění vazby použijte
+  zrušení přiřazení v detailu faktury.
+- U dopravy nebo jiného vedlejšího nákladu vyberte přijatou fakturu a její
+  konkrétní zaúčtovanou položku. Částka se rozpočítá podle zvolené základny.
+  Dodatečná změna může upravit cenu již vydaných kusů. V deníku se zachová
+  původní zápis a přibude rozdíl. Zkontrolujte i navazující převody a vratky.
+- U ruční výdejky zvolte účel. Prodej, spotřeba, vrácení dodavateli, manko, škoda,
+  úbytek do normy, dar a likvidace mají rozdílné předkontace. Při kombinaci
+  běžných účelů použijte **Zadat na řádcích**. Ke každému řádku přiřaďte účel,
+  případně středisko a zakázku. Rozdělení do více středisek vyžaduje samostatné řádky.
+  Manko, škoda, dar, úbytek do normy a likvidace vyžadují každý vlastní doklad,
+  protože daňové posouzení platí pro celou výdejku.
+  U výdeje z faktury nevytvářejte ruční výdejku
+  na stejné kusy. Převod mezi sklady firmy zachovává celkovou hodnotu.
+- Storno provádějte od zdrojového dokladu. Pokud příjemku už čerpají další výdeje,
+  nejprve vypořádejte navazující pohyby. Storno protidokladu je u A blokované.
+
+| Pohyb | Výchozí MD / D |
+|---|---|
+| Příjem zboží, prodej zboží | 132 / 131, 504 / 132 |
+| Příjem materiálu, vlastní spotřeba, prodej materiálu | 112 / 111, 501 / 112, 542 / 112 |
+| Příjem vlastního výrobku, jeho prodej | 123 / 583, 583 / 123 |
+| Manko zboží, přebytek zboží | 549 / 132, 132 / 648 |
+
+**Příklad.** Zaúčtujete příjem deseti kusů zboží po 1 100 Kč. Hodnota na účtu
+132 se zvýší o 11 000 Kč. Při výdeji šesti kusů na prodej přejde 6 600 Kč na účet
+504 a na účtu 132 zůstane 4 400 Kč. Dokud chybí protistrana pořízení, kontrola
+ukáže i zůstatek −11 000 Kč na účtu 131. Výnos a DPH řeší prodejní doklad.
+Skladové zaúčtování samo neurčuje daňovou uznatelnost škody ani případné
+vypořádání DPH u manka nebo daru.
+
+V **Sklad → Sestavy** vyberte záložku **Kontrola způsobu A**, nastavte datum a zvolte
+**Zkontrolovat zůstatky**. Jak vyřešit rozdíly vysvětluje
+[uzávěrka](72_Uzaverka.md#7248-krok-9-zasoby).
+
+#### Volitelné postupy způsobu A
+
+U způsobu A zapněte v nastavení firmy jen postupy, které používáte. Datum u
+způsobu určuje, jak se budou účtovat pohyby. Přepínače platí pro celou firmu
+ihned po uložení. Uživatel současně potřebuje příslušná přístupová práva.
+Při výchozím B bez historie A se další záložky nezobrazují. Po návratu z A na B
+můžete v sestavách zkontrolovat staré doklady k datu, kdy ještě platil způsob A.
+
+| Volba | Kde pokračovat |
+|---|---|
+| Analytické účty zásob podle skladu | Po uložení ve stejném oddílu nastavení firmy |
+| Přímá spotřeba vybraného materiálu | Nastavení firmy → Přímá spotřeba vybraného materiálu a příslušný řádek přijaté faktury |
+| Nevyfakturované dodávky a zásoby na cestě | Sklad → Sestavy → Kontrola způsobu A → Otevřená pořízení, Případy vypořádání a Počáteční stavy |
+| Manka, škody, daňové posouzení a opravné položky | Sklad → Sestavy → Daně a opravné položky |
+| Reklamace, nedodané zboží a karanténa | Sklad → Sestavy → Dodání a reklamace |
+| Účetní údaje skladu v integracích | Přístupy k API, čtecí nástroje MCP a odběr účetní události skladu |
+
+Ve způsobu A zapisuje zaúčtování i storno skladového dokladu do deníku. Přes API
+token je proto e-shop nebo jiná integrace provede jen se zapnutou volbou
+**Účetní údaje skladu v integracích**. Bez ní odpoví chybou `token_write_forbidden`.
+V aplikaci se nic nemění.
+
+**Oprava ceny příjemky po zamčení a pozdní doprava**
+
+V nastavení firmy zapněte **Nevyfakturované dodávky a zásoby na cestě**.
+K potvrzení potřebujete právo zapisovat do skladu i účtovat do deníku a přístup
+k přijatým fakturám. Vypořádání nemění množství ani datum původního příjmu.
+
+1. Na přijaté faktuře v části **Párování se zaúčtovanými příjemkami** vyberte
+   položku, zadejte číslo příjemky a zvolte **Vyhledat**. Zkontrolujte řádek
+   a zadejte jen množství, k němuž se faktura vztahuje.
+2. Pokud chcete samostatný zápis, vyplňte **Datum spárování nebo dodatečného
+   vypořádání**. Musí být v otevřeném, nezamčeném období A a nesmí předcházet
+   příjmu ani zaúčtování faktury. Prázdné pole dovolí při otevřené historii
+   opravit přímo původní ocenění. Při zámku nebo následném schváleném
+   posouzení výdeje aplikace nabídne samostatnou úpravu, pokud má vhodné datum.
+3. Zvolte **Spárovat**. Při rozdílu cen nejprve ověřte datum a rozdělení částky
+   na sklad a náklady. Zaškrtněte souhlas a potvrďte spárování. Při změně
+   podkladů ověřte nový návrh. Doklad v deníku otevřete z uložené vazby.
+4. Dopravu nebo clo doplňte v oddílu vedlejších nákladů původní příjemky.
+   Vyberte zaúčtovanou fakturu, řádek a základnu rozvržení. Při úpravě
+   zkontrolujte celý rozpis včetně dřívějších nákladů. Zvolte den vypořádání,
+   prohlédněte náhled dopadu včetně účtů a až potom změnu uložte.
+
+Při příjmu deseti kusů po 100 Kč, výdeji čtyř kusů a faktuře na 1 200 Kč
+je rozdíl 200 Kč. Zbývá-li právě šest kusů této dodávky, připadne na zboží
+120 Kč (MD 132 / D 131) a na vydanou část 80 Kč (MD 504 / D 131).
+U spotřeby materiálu odpovídají výchozí účty 112, 111 a 501. Při prodeji
+materiálu ověřte náklad na 542, u manka typicky 549. Při kompletaci
+čtyř kusů bez dalších nákladů připadne po zdražení 720 Kč na zbývající
+materiál a 480 Kč na dosud neprodané výrobky. Při vrácení dvou ze čtyř
+prodaných kusů zboží zákazníkem bude hodnota zboží 960 Kč a náklad
+240 Kč. Ověřte vlastní analytiky a návazné doklady. Při poklesu ceny se
+strany otočí. Při úplném prodeji bez vratek připadne celý rozdíl na náklady. Podíl se
+určuje podle používaného FIFO nebo váženého průměru včetně převodů mezi sklady.
+Ověřte soulad rozvržení s vnitřní směrnicí a u posouzeného manka také daňový
+dopad. Původní daňový protokol se sám nezmění.
+
+Pro opravu párování zadejte datum zrušení a zvolte **Zrušit spárování**.
+Při pozdějším zrušení se zohlední i mezitím vydané kusy. Zápis nerušte
+samostatně v deníku. Dodatečný pohyb před již zaúčtovanou úpravu může být
+odmítnut, protože by zpětně změnil její rozdělení. Převzatou uzamčenou
+historii nelze tímto postupem přepisovat.
+
+**Vratka dodavateli a přijatý dobropis**
+
+1. Zapněte tutéž volbu pro vypořádání pořízení. Vystavte výdejku s účelem
+   vrácení dodavateli a zaúčtujte přijatý dobropis se stejnou skladovou kartou.
+   Pořadí dokladů je libovolné. Pouhou cenovou slevu bez fyzického vrácení
+   kusů tímto postupem nepárujte.
+2. V detailu dobropisu otevřete **Vypořádání dobropisu dodavatele → Spárovat
+   vratku**. Zvolte položku, vyhledejte číslo výdejky a vyberte řádek.
+   U ruční výdejky bez vazby na nákup ověřte dodavatele podle předávacího
+   dokladu. Zkontrolujte množství a otevřený den nejdříve k pozdějšímu
+   z obou zápisů. Lze vypořádat jen část.
+3. Prohlédněte náhled a potvrďte vypořádání. U zboží vráceného ve skladové
+   ceně 200 Kč a dobropisu na 160 Kč bez odpočitatelné DPH se doúčtuje
+   40 Kč MD 504 / D 131. U vyššího dobropisu je směr opačný. Při odlišných
+   analytikách ověřte i jejich převod. Při stejné částce a účtu stačí vazba.
+4. Na záložce **Historie vypořádání** zkontrolujte číslo výdejky a případný
+   zápis. Před opravou podkladu zrušte vazbu ke zvolenému otevřenému dni.
+   Storno zachová oba původní doklady. Je-li doklad převzatý bez průkazného
+   rozpisu účtu pořízení po řádcích, aplikace párování nenabídne.
+
+**Měrné jednotky, dodavatel a den spárování**
+
+Před zaúčtováním nastavte na kartě převod každého balení použitého na faktuře.
+U kusové karty lze použít ks, ks., kus, kusy nebo kusů. Výslovně nastavené
+balení má přednost. U jiné neznámé jednotky opravte doklad nebo doplňte převod.
+Zaúčtováním se uloží
+obě jednotky, převodní poměr, základní množství a hodnota. Pozdější změna
+balení nezvýší zbývající množství u už přijaté dodávky. Nová faktura na
+1 karton po 8 kusech dovolí přijmout 3 kusy a poté zbývajících 5.
+
+U ruční příjemky i vratky ověřte dodavatele a dodací list. Na některých
+řádcích může zbývat volné množství po předchozím spárování. Pokud jde
+o jiného dodavatele, rozdělte dodávku na řádky. Skutečné společné převzetí
+doložte číslem dodacího listu a zdůvodněním výjimky. Nesmí tím vzniknout
+rozpor s přiřazenou objednávkou. Po stornu původní vazby k 5. únoru je možné
+uvolněné množství znovu použít nejdříve 5. února. Lednové čerpání zůstane
+doložené původní vazbou.
+
+**Cenová sleva bez fyzické vratky**
+
+1. U přijatého dobropisu rozlište slevu z ceny a vrácené kusy. Při kombinaci
+   oddělte obě části do samostatných položek. Pro slevu nevystavujte výdejku.
+2. U zaúčtovaného dobropisu otevřete **Vypořádání dobropisu dodavatele →
+   Cenová sleva bez vratky**. Ověřte původní fakturu. U samostatného dobropisu
+   vyhledejte jednu nebo více faktur. Označte řádky příjemek na odpovídající
+   kartě od stejného dodavatele se shodným účtem pořízení a sazbou DPH.
+3. Automatické rozdělení používá zbývající pořizovací cenu po předchozích
+   slevách a po odečtení kusů vrácených dodavateli. Při volbě **Rozdělit
+   částku ručně v Kč** vyplňte kladné částky.
+   Musí pokrýt celou položku. Při základech 300 a 700 Kč se sleva 100 Kč
+   automaticky rozdělí na 30 a 70 Kč.
+4. Uveďte den zjištění slevy, datum vypořádání a podklad. Ověřte období
+   opravy odpočtu podle [§ 74 ZDPH](https://www.zakonyprolidi.cz/cs/2004-235#p74).
+   Při odlišném měsíci zkontrolujte Knihu DPH a případnou potřebu opravy
+   podání. Datum účetního vypořádání tuto kontrolu nenahrazuje. Nevkládejte
+   DPH podruhé. Vypořádání ceny nemění daňové datum dobropisu.
+5. Otevřete **Náhled dopadu**. Příklad pro deset kusů po 100 Kč a čtyři
+   prodané kusy po slevě 100 Kč ukáže snížení hodnoty zásob o 60 Kč
+   na 540 Kč a snížení nákladu o 40 Kč na 360 Kč. Zbývá šest kusů.
+   Potvrďte po ověření rozpisu. Změní-li se mezitím podklady, načtěte
+   nový náhled. Před opravou zrušte vypořádání celé položky včetně všech
+   napojených příjemek. V historii zůstane původní zápis i storno.
+
+**Sleva po vratce dodavateli.** Z deseti kusů po 100 Kč jste dva vrátili
+dodavateli a tři prodali. Nejprve vypořádejte dobropis za vrácené kusy.
+U další slevy 80 Kč zkontrolujte základ 800 Kč. Na pět zbývajících kusů
+připadá sleva 50 Kč, na prodané kusy 30 Kč. Hodnota skladu je 450 Kč,
+náklad na prodej 270 Kč. Ověřte nulový zůstatek pořízení za tuto dodávku.
+
+**Kontrola starších dokladů**
+
+V **Sklad → Sestavy → Kontrola starších dokladů** zadejte datum. Výběr
+začíná vždy 1. ledna zvoleného roku. U hospodářského roku prověřte samostatně
+obě kalendářní části. Pro tuto kontrolu zapněte vypořádání pořízení.
+Pro daňovou záložku zapněte také daňové posouzení zásob.
+
+- **Cenové opravy** ukážou uložený rozpis. U staršího zápisu bez rozpisu
+  zvolte **Porovnat pohyby**. Porovnejte evidovaný a dopočtený podíl
+  na skladě a účel dotčených výdejů. I při nule může být nesprávný nákladový
+  účet. Po ověření podkladů uveďte důvod a schvalte vytvoření návrhu v CSV.
+  Pokud nejde staré vazby jednoznačně obnovit, porovnejte příjemky, výdejky,
+  převody, kompletace a storna ručně.
+- **Měrné jednotky** porovnávají původní množství s přepočtem podle dnešního
+  číselníku a čerpáním faktury. Ověřte dodací list. U dokladu bez původního
+  poměru se rozdíl zobrazí také při uzávěrce jako MJ s číslem řádku.
+- **Daňové posouzení** slouží ke kontrole původního protokolu, nedaňové části
+  a DPH. Prověřte zvlášť pozdější změny ceny a náhrady. Uživatel s přístupem
+  k podáním může otevřít přiznání za období dokladu. Jde o výběr podle období,
+  přítomnost konkrétního dokladu v podání je potřeba ověřit.
+
+Kontrola ani export nic nepřeúčtují. Zvlášť posuďte změnu odhadu a významnou
+chybu minulých let. U původního dohadu uložte výsledek do jeho posouzení
+a připojte odpovídající doklady. Uzavřenou historii nepřepisujte.
+
+**Analytika podle skladu a druhu zásoby**
+
+1. Připravte aktivní analytiky v účtové osnově. V nastavení vyberte účinnost,
+   sklad a druh zásoby. Například pro zboží v prodejně použijte 132001 a pro
+   centrální sklad 132002, pokud tak máte označené účty pod 132. Pro ostatní
+   kombinace ponechte **Účet z předkontace**.
+2. U skladu se zůstatkem nastavte změnu k prvnímu dni období před pohyby.
+   S právem účtovat vyberte **Náhled převodu zůstatků**. Zkontrolujte
+   převáděné částky i účty a zvolte **Uložit a zaúčtovat převod**. V deníku
+   dohledáte zápis podle označení `SKL-AN-`. Pokud rozdělení už souhlasí,
+   použijte **Uložit bez převodu**. Při nesouladu s knihou, nejednoznačných
+   dimenzích nebo cizí měně nejprve zkontrolujte otevření knih a případně
+   rozdělte zápis ručně. Zachovejte starší použitou analytiku.
+3. Přesuňte například zboží za 800 Kč z centrálního skladu do prodejny.
+   U těchto účtů očekávejte MD 132001 a D 132002 po 800 Kč. Hodnota firmy
+   se nezmění. V **Odsouhlasení analytik** musí souhlasit oba účty jednotlivě.
+   Rozdíly +800 Kč a −800 Kč se v součtu skryjí.
+
+**Výjimka pro přímou spotřebu materiálu**
+
+Pokud ve vnitřní směrnici vymezíte konkrétní materiál, který se při nákupu
+ihned spotřebuje, povolte příslušnou volbu firmy. Na záložce přímé spotřeby
+vyhledejte kartu materiálu. Vyberte dobu platnosti, uveďte odkaz na směrnici
+a důvod, zvolte **Schválit pravidlo**. Ověřte obě data před schválením.
+Období pro stejnou kartu se nesmějí překrývat. Volte konec s ohledem na
+případný přechod na B. Schválené pravidlo s platností přes tuto hranici
+přechod zablokuje.
+
+Na běžné přijaté faktuře vyberte kartu a pouze pro skutečně spotřebovanou část
+označte **Přímo do spotřeby na 501, bez příjemky**. Nespotřebovaný zbytek
+zadejte na jiný řádek bez výjimky. Například při okamžité spotřebě materiálu
+za 100 Kč a nákupu zboží za 200 Kč má předpis obsahovat 501 za 100 Kč a 131
+za 200 Kč před případnou DPH. K příjmu se nabídne jen zboží. Při uzávěrce
+ověřte, že z přímo spotřebovaného materiálu nic nezbylo. Výjimka vyžaduje
+platnost k datu dokladu i účtování. Nelze ji použít na zboží, dlouhodobý
+majetek, řádek ze skladové objednávky ani odpočet zálohy.
+
+**Vedlejší náklady a změna ceny**
+
+Na příjemce vyberte zaúčtovanou položku služby, částku a způsob rozvržení.
+U cla doplňte číslo celního dokladu k položce přijaté faktury. Číslo samo
+nezaúčtuje clo ani dovozní DPH. Pro rozvržení podle hmotnosti vyplňte
+hmotnost u všech dotčených karet. Dvě položky o celkové hmotnosti 2 a 3 kg
+si z dopravy 500 Kč rozdělí 200 Kč a 300 Kč. Podle množství by při stejném
+počtu kusů připadlo na každou 250 Kč.
+
+Před změnou vedlejšího nákladu na zaúčtované příjemce použijte **Náhled dopadu**.
+Zkontrolujte nejen zůstatek na skladě, ale také již vydané kusy, převody, účty,
+střediska a zakázky. Dlouhý rozpis ukazuje nejvýše 250 účetních řádků.
+Při změně podkladů zopakujte výpočet. Zasahuje-li oprava do uzavřeného období,
+předejte rozdíl účetnímu k rozhodnutí o období a druhu opravy. Druhou příjemkou
+byste zvýšili i počet kusů.
+
+**Faktura před dodávkou nebo dodávka před fakturou**
+
+1. V **Kontrole způsobu A** zvolte rozhodné datum. V **Otevřených pořízeních**
+   porovnejte zbývající množství a částku se smlouvou, přepravním dokladem,
+   fakturou a skladovým dokladem. Prověřte stáří položek. Přehled můžete
+   stáhnout jako CSV. Je-li doklad jen nespárovaný, nejprve přiřaďte jeho řádky.
+2. Pokud zásoba firmě k tomuto dni patří a chybí druhá strana, zvolte
+   **Připravit návrh**. Zadejte pouze dotčenou část, podklad rozhodnutí, termín
+   a odpovědnou osobu. Ověřte částku a uložte návrh. Návrh ještě nemění deník.
+3. V **Případech vypořádání** otevřete detail a ověřte strany účtů. Při shodném
+   dřívějším zápisu zvolte **Připojit existující zápis**. Ověřte i původ a číslo
+   dokladu. Pokud zápis chybí, zvolte **Potvrdit případ**. Při konfliktu částek
+   nejprve vyjasněte původ rozdílu.
+4. Po doručení zboží přijměte skutečný počet z navázané faktury. U došlé faktury
+   ji přiřaďte k původní příjemce. Posuňte datum kontroly na den vypořádání,
+   v detailu vyberte odpovídající podklad a zvolte **Uvolnit**. Ověřte zbytek
+   a zápis v deníku. Každý další podklad použijte zvlášť.
+5. Chybný návrh zrušte. U potvrzeného případu stornujte nejprve související
+   uvolnění a potom původní zápis z detailu případu. U převzatého zápisu
+   před stornem prověřte dopad také v původním účetnictví.
+
+| Příklad u zboží | K rozvahovému dni | Po doplnění podkladů |
+|---|---|---|
+| Ze 100 vyfakturovaných kusů po 100 Kč přišlo 60, dalších 40 již patří firmě | 139 / 131 za 4 000 Kč | Přijměte 25 ks a uvolněte 131 / 139 za 2 500 Kč. Na cestě je 1 500 Kč. Po dalších 15 ks a uvolnění je zůstatek nulový. |
+| Přijato 10 ks po 100 Kč bez faktury, 6 už prodáno | 131 / 389 za 1 000 Kč. Důležitá je celá nevyfakturovaná dodávka. | Po přiřazení faktury uvolněte 389 / 131. Rozdíl skutečné ceny posuďte zvlášť. |
+
+Pro materiál se místo 131 a 139 používají 111 a 119. Samotné časové
+pořadí dokladů nerozhoduje o vlastnictví. Chybí-li podklad k uvolnění,
+zkontrolujte datum, kartu, vazbu na položku, již využité množství a zaúčtování.
+Nepřidávejte druhý ruční zápis ke stejnému případu.
+
+**Rozdíl mezi dohadem a skutečnou cenou**
+
+V detailu potvrzené nevyfakturované dodávky vyberte **Posoudit rozdíl**.
+Zadejte den zjištění, datum navazujícího postupu a rozdíl v Kč se znaménkem.
+Uveďte, zda okolnost existovala již k rozvahovému dni, zda jde o opravu chyby
+nebo změnu odhadu a zda je rozdíl významný. Doplňte důkaz, dopad na každý rok
+a odůvodnění. Uložení uchová záznam rozhodnutí. Samotné částky v deníku
+a ocenění na kartě zůstanou beze změny.
+
+- Při původním ocenění 10 000 Kč, nové ceně 10 500 Kč a již vydaných 60 %
+  z jedné dodávky připadá při rovnoměrném rozdělení rozdílu 300 Kč na úbytek
+  a 200 Kč na zbývající stav. Pokud lze opravit původní období, pokračujte
+  přes párování přijaté faktury a před potvrzením částky ověřte.
+- Je-li historie zamčená nebo schválená, zvažte s účetní samostatné vypořádání
+  v otevřeném období podle postupu výše. U již vypořádaného rozdílu nevytvářejte
+  další ruční zápis. Kladný rozdíl vyžaduje na účtu pořízení stranu D, záporný
+  stranu MD. Samotný zápis na 389 nestačí. Lze také uložit stav **Čeká na rozhodnutí**.
+  Při samostatném zápisu dohledávejte přesný účet, částku a den. Po stornu
+  připojeného zápisu zkontrolujte upozornění a zapište nové posouzení.
+  Aplikace sama neúčtuje na 426 a nepřepisuje minulý rok.
+
+**Přelom období a podklady ke kontrole**
+
+U volby pro nevyfakturované dodávky se s oprávněním číst vydané faktury
+zobrazí záložka **Přelom období**. Nastavte poslední den období. Rozlište
+dodávku bez výnosu, vyúčtování bez odpovídajícího výdeje a chybějící spojení
+dokladů. Například při prosincovém výdeji a lednové fakturaci doložte den
+předání a zkontrolujte výnos i náklad. Porovnejte účetní řádky včetně vratek,
+oprav a středisek. Rozdíl mezi marží faktury a účetním výsledkem může
+způsobit datum výdeje. Sestava je stránkovaná. Úplný export zahrnuje
+také řádky ze zbývajících stran. Uložte jeho otisk. Při změně podkladů
+nejprve načtěte aktuální sestavu a znovu ji ověřte.
+
+Při dodání deseti kusů a fakturaci čtyř zbývá prověřit šest kusů. Při ceně
+150 Kč za kus je to 900 Kč. Ověřte předání, jednotky a vratky. Podle dokladů
+připojte konkrétní řádek vydané faktury nebo doložený zápis časového rozlišení
+či dohadu (385 nebo 388), množství, částku u zápisu a podklad. Zrušení vazby
+vrátí nevyřešený rozdíl do kontroly. Výnos a datum plnění pro DPH ověřte
+samostatně. U prosincového prodeje s lednovým doúčtováním nákladu 80 Kč
+hledejte rozdíl v lednu s odkazem na původní výdej. Při stornu zkontrolujte
+oba pohyby i jejich čistý součet.
+
+Převod vlastnictví, cizí zboží, sady a nejednoznačné vazby prověřte jednotlivě.
+Kontrola neposouvá DUZP a nevystavuje fakturu. U položek označených jako
+orientační se vychází z aktuální podoby faktury. Také čísla a vazby dokladů
+se mohou později změnit. K uzávěrce si uložte CSV z načtené sestavy a původní
+doklady. Nové načtení po opravě faktury může vrátit odlišné údaje.
+
+Na záložce **Kontrola zásob** stáhněte s právem číst přijaté faktury
+**Stáhnout úplnou kontrolu v CSV**. Soubor zahrnuje i řádky pořízení a chybějící
+zápisy nad limitem náhledu, součty, analytiky, datum, verzi formátu a otisk
+otevřených položek. Uložte jej spolu s přehledem otevřených případů.
+Po změně dokladů vytvořte export znovu.
+
+**Manka, škody, úbytky, likvidace a dary**
+
+V nastavení firmy zapněte **Manka, škody, daňové posouzení a opravné položky**.
+U volby rozhoduje začátek vybraného účetního období. Změna v dalším roce
+zachová posouzení starších výdejů. Při první změně se jako výchozí stav
+starších období uloží dosavadní nastavení. Při nesouladu s dřívějším podáním
+porovnejte podklady s archivem.
+
+V **Sklad → Sestavy → Daně a opravné položky → Posouzení výdejů** vyhledejte
+výdejku. Při různých důvodech vyřazení rozdělte výdej na samostatné doklady.
+Připravte podklady k dani z příjmů a samostatně rozhodněte o DPH.
+
+1. Uveďte skutečný důvod, průkazné podklady a rozhodná data. Pro normovaný
+   úbytek ověřte v **Normách úbytků** platnost normy, sklad, kartu, zbývající
+   limit a množství. Je-li v normě jen část, posuďte i zbytek. U náhrady
+   ověřte vazbu na zaúčtovanou částku. U pozdější náhrady doložte, jaká
+   část byla v minulém období skutečně vyloučena.
+2. U likvidace zapište příčinu, způsob, místo, den a čas, naložení se
+   zlikvidovanými zásobami, odpovědnou osobu a odkaz na protokol. U zboží
+   s omezením oběhu doložte splnění podmínek. Samotné prošlé datum na obalu
+   nepovažujte za úplný podklad. Ověřte [§ 24 odst. 2 písm. zg) ZDP](https://www.zakonyprolidi.cz/cs/1992-586#p24).
+3. U daru ověřte počet předávaných celků a hodnotu jednoho předmětu či celé
+   sady. U předmětu za 1 000 Kč nelze bez podkladu použít 500 Kč. Na hranici
+   500 Kč zkontrolujte i haléře a podmínky označení a spotřební daně podle
+   [§ 25 ZDP](https://www.zakonyprolidi.cz/cs/1992-586#p25). Pro DPH samostatně
+   rozlište obchodní vzorek, dárek v rámci ekonomické činnosti a pořízení
+   bez nároku na odpočet. U přiznané daně na výstupu ověřte doklad, částku
+   a datum podle [§ 13 ZDPH](https://www.zakonyprolidi.cz/cs/2004-235#p13).
+4. Před dokončením přiznání projděte i nevyřízená posouzení. Nepodložené
+   náklady na dotčené úbytky aplikace předběžně vyloučí. U doloženého manka
+   400 Kč s náhradou 350 Kč ve stejném období zkontrolujte nedaňových 50 Kč.
+   Posouzení dokončete ještě před zahájením uzávěrky, v uzavíraném období už
+   je změnit nejde. Uzávěrka na neposouzené úbytky upozorní a odkáže sem.
+   Bez zapnutého daňového posouzení zásob se úbytky v přiznání řídí jen
+   daňovou uznatelností účtu.
+5. U vyrovnání odpočtu podle § 77 ZDPH posuďte zvlášť i náklad z DPH. Náhrada
+   400 Kč pokryje manko 400 Kč, ale ne vyrovnání DPH 84 Kč. Aplikace pak
+   rozhodnutí o uznatelnosti DPH nepředvyplní a vyžádá si ho. Za uznatelný ho
+   předvyplní jen tehdy, když náhrada pokryje zásobu i DPH.
+   Zdražení o 80 Kč znamená přezkum 130 Kč. Ověřte rozdíl v podkladech
+   DPPO nebo DPFO, původní protokol a návaznou opravu. Nepřičítejte částku
+   podruhé jen proto, že nákladový účet je už označený jako nedaňový.
+   U DPPO porovnejte výsledek hospodaření na řádku 10, přičtení na řádku 40
+   a součet v tabulce A přílohy č. 1. Například při výnosu 100 010 Kč, plně
+   nedaňovém manku 400 Kč a souvisejícím nedaňovém nákladu DPH 84 Kč je
+   výsledek 99 526 Kč a přičtení 484 Kč. Bez jiných úprav je na řádku 200
+   opět 100 010 Kč. V návrzích k ručnímu přičtení zkontrolujte zbylé zápisy,
+   zejména pokud používáte vlastní nastavení daňovosti účtu 549.
+
+**Jedna inventura s více kartami**
+
+1. V **Normách úbytků** ověřte pro každou kartu sklad, období platnosti
+   a zbývající množství. Ekonomické zdůvodnění normy uschovejte spolu
+   s podklady k inventuře podle [§ 25 odst. 2 ZDP](https://www.zakonyprolidi.cz/cs/1992-586#p25-2).
+2. V posouzení inventurního manka zadejte u příslušných karet skutečný
+   přirozený úbytek. Nevyčerpaný limit jedné karty nelze použít na jinou.
+   Zbytek manka a případné vyrovnání DPH ověřte samostatně.
+3. Například u pěti chybějících kusů po 100 Kč doložíte tři kusy v normě.
+   U druhé karty chybí dva kusy po 60 Kč, v normě je jeden kus.
+   Do normy se zahrne 360 Kč. Bez náhrady a dalších úprav zbývá
+   260 Kč k přičtení. Po změně ocenění zkontrolujte jednotlivé karty znovu.
+4. Je-li třeba změnit kontaci, zkontrolujte **Návrh přeúčtování přirozeného
+   úbytku** včetně analytik. Schválením uložíte návrh a podklad. Zápis
+   vytvořte zvlášť v deníku k datu výdejky a po zaúčtování použijte
+   **Připojit zápis**. Ověřte obě strany i částku. U stejného nákladu
+   znovu nezadávejte ruční úpravu řádku 40 DPPO. Před odpojením ověřte,
+   jak se změní daňové posouzení podle použitých účtů.
+
+**Reklamní předmět po změně ceny**
+
+V daňovém posouzení zásob zvolte období změny ceny a zaškrtněte
+**Reklamní předměty přeceněné v období**. V původním protokolu otevřete
+**Posoudit nové ocenění**. Ověřte počet předmětů či sad a doložte hodnotu
+jednoho celku bez DPH. Při změně ze 490 na 510 Kč znovu posuďte původně
+uznaný náklad. Při poklesu na 500 Kč ověřte i označení předmětu a ostatní
+podmínky. Pokud jste původně dokládali předmět nad limitem, uložte tento
+údaj už při prvním posouzení.
+
+DPH ověřte samostatně k okamžiku poskytnutí. U přecenění v dalším období
+doložte také závěr pro původní rok. Ověřte s účetní dopad na původní přiznání
+i na nákladový rozdíl v roce přecenění. Uložením posouzení se dříve podané
+přiznání nezmění.
+
+**Vyrovnání odpočtu u ztráty zásob**
+
+- Nejprve posuďte průkaznost zničení, ztráty nebo odcizení. Při použití
+  [§ 77 ZDPH](https://www.zakonyprolidi.cz/cs/2004-235#p77) ověřte den
+  zjištění, podklad rozhodnutí a příslušné období. Liší-li se datum od protokolu,
+  zdůvodněte rozdíl. Berte v úvahu i den, kdy jste se o ztrátě měli a mohli dozvědět. U jednotlivých faktur
+  ověřte množství v původní i základní jednotce a již použitý podíl.
+  Při nejednoznačném původu zvolte **Náhradní metoda** jen s průkaznou
+  kalkulací a odůvodněním. Uložte její podklady spolu s protokolem.
+- Při souběhu poměru a krácení vyberte v přijaté faktuře **Poměrný odpočet**,
+  zadejte procento podle § 75 a výslovně zaškrtněte také koeficient podle § 76.
+  Volba se zobrazí u položky napojené na skladovou kartu při aktivním
+  daňovém posouzení zásob A. Platí pro celý doklad bez rozpisu alokací.
+  Zálohový koeficient nastavte pro daný rok před uložením. Samotná volba
+  kráceného odpočtu nepoužívá procento ze staršího poměrného nastavení.
+- Zkontrolujte původní daň, skutečně uplatněný odpočet, poměr podle § 75,
+  krácení podle § 76, dobropisy, případné opravy neuhrazených závazků
+  a obnovení odpočtu po úhradě podle [§ 74b](https://www.zakonyprolidi.cz/cs/2004-235#p74b).
+  Příklad pro 4 z 10 stejných kusů při původní dani 210 Kč a bez dalších oprav
+  dává při plném nároku 84 Kč, při poměru 60 % částku 50,40 Kč a při dalším
+  krácení 50 % částku 25,20 Kč. Při nulovém nároku není co vyrovnávat.
+- Před potvrzením porovnejte náhled s účtem 343 a Knihou DPH. Samotné
+  snížení odpočtu podle § 77 zkontrolujte se záporným znaménkem na řádku 45
+  přiznání, mimo kontrolní hlášení. Rozlišujte haléře v účetnictví a celé
+  koruny ve výsledném XML. Při krácení prověřte původní rok, koeficient
+  a roční vypořádání na řádcích 52 a 53. Již vypořádanou část nekráťte
+  znovu. Viz [metodika GFŘ k § 77](https://financnisprava.gov.cz/assets/cs/prilohy/d-seznam-dani/Informace-par77_ZDPH.pdf#page=11).
+- Příklad krácení ve stejném roce bez dalších oprav. Za leden je na kráceném
+  ř. 46 daň 210 Kč a při 60 % na ř. 52 odpočet 126 Kč. V únoru chybí čtyři
+  z deseti kusů. Účetní zápis činí 50,40 Kč, krácený sloupec ř. 45 a 46
+  obsahuje −84 Kč a ř. 52 obsahuje −50 Kč. Při konečném koeficientu 100 %
+  vyjde ř. 53 jako (210 − 84) − (126 − 50) = 50 Kč. U samotného poměru
+  podle § 75 patří poměrná část do plného sloupce.
+- U plně nedaňového manka za 400 Kč s nedaňovým nákladem z vyrovnání
+  odpočtu 84 Kč ověřte celkem 484 Kč. U části s náhradou doložte samostatné
+  posouzení daňové uznatelnosti. Viz [stanovisko GFŘ ke KV 510](https://financnisprava.gov.cz/assets/cs/prilohy/d-prispevky-kv-kdp/zapis_KV_KDP_2018-01.pdf#page=5).
+- Získáte-li později důkaz o ztrátě po podání přiznání, použijte
+  **Přezkoumat vyrovnání po podání**. Zaznamenejte den, důvod a podklad.
+  Ověřte správný opravný postup, případné roční vypořádání a nezávisle
+  připravený účetní zápis. Potvrďte, že doklady prokazují důvod obnovy
+  u všech dotčených zásob. Při částečném nálezu tuto volbu nepoužívejte.
+  Zvolte **Připojit opravný zápis** a ověřte
+  rozdíl v dodatečném přiznání za původní období. Původní podání se zachová.
+  Dodatečné přiznání zkontrolujte a podejte samostatně. Pozdější dobropis,
+  změnu původního poměru, přechod mezi roky nebo starý zápis bez průkazného
+  rozpisu vždy samostatně prověřte s účetní.
+
+**Pracovní počátek a návrat k B**
+
+V **Počátečních stavech** nastavte den nového období A. Dokud je minulý rok
+otevřený, uložte pracovní verzi s důvodem a odkazem na sestavu. Po doúčtování
+prosincové dopravy obnovte porovnání a uložte další verzi. Po otevření knih
+vyberte původní verzi, ověřte změnu ocenění a rozdíl proti otevírací rozvaze.
+Běžné lednové pohyby se do porovnání počátku nepřičítají. Ani opakované uložení
+verze nezakládá příjemku ani zápis do deníku.
+
+Před přechodem na B vypořádejte otevřené dohady, zásoby na cestě a opravné
+položky. Je-li návrat k B již naplánovaný a potřebujete otevřít nový případ,
+změňte plán pro dané období zpět na A a po vypořádání znovu prověřte přechod.
+Zkontrolujte také všechny karantény. Vypnutí volby se staršími analytikami,
+aktivním posouzením nebo rozpracovanými případy může být zablokované.
+Platné daňové posouzení nerušte jen kvůli skrytí záložky.
+
+**Dodání a reklamace**
+
+Vyhledejte zaúčtovaný skladový doklad podle čísla. Vyberte řádek a rozlište
+reklamaci, chybějící část, čekání na dobropis, čekání na předání nebo karanténu.
+Uveďte množství, odpovědnou osobu, datum zjištění, termín a odkaz na podklad.
+Případ chybějící části vyžaduje existující řádek dodávky. U zcela nedodané
+faktury začněte v otevřených pořízeních.
+
+Do karantény lze dát příjem nebo převod na cílovém skladu. Z 10 ks při blokaci
+4,5 ks zbývá pro výdej nejvýše 5,5 ks. Rezervace omezují množství, které lze
+nově blokovat. Při vychystávání se kusy v karanténě nenabízejí k výdeji.
+Blokace platí za kartu a sklad,
+bez výběru konkrétní šarže. Po kontrole zvolte **Vyřešit**, doplňte výsledek,
+datum a číslo navazujícího dokladu a zvolte **Uzavřít případ**. Tím uvolníte
+blokované množství. Skutečné vrácení dodavateli, dobropis, výměnu a úbytek
+zpracujte příslušnými doklady. Čekání na předání samo nemění výnos ani deník.
+
+**Manka, škody, normy a snížení hodnoty**
+
+1. Na záložce **Daně a opravné položky** načtěte období výdeje. U úbytku
+   do normy nejprve založte schválenou normu pro konkrétní sklad, kartu
+   a období. Uveďte množstevní limit v základní jednotce a podklad výpočtu.
+   Čerpání patří k samostatné výdejce s účelem úbytku do normy na jednu kartu.
+   U inventurního manka se norma automaticky neuplatní. Stejný úbytek nevydávejte
+   podruhé. Překročení řešte odděleně. Zrušení posouzení vrací jeho čerpání.
+2. Zvolte **Posoudit**. Srovnejte účel, cenu a množství. Založte protokol,
+   připojte odkazy na podklady a zdůvodněte zvlášť daň z příjmů a DPH.
+   U škody doložte náhradu nebo podklad pro zákonnou výjimku. U likvidace
+   doložte průběh a odpovědné osoby. Po schválení stáhněte protokol.
+3. Zkontrolujte [daň z příjmů](43_Dan_z_prijmu.md) a případné
+   [vyrovnání odpočtu](41_Vykazy_DPH.md). Před opravou výdejky zrušte
+   navázanou pozdější náhradu a posouzení s uvedením důvodu. Ověřte zámky
+   a případná již podaná přiznání.
+4. Pokud zásoby stále máte, ale jejich hodnota dočasně klesla, vyberte sklad,
+   kartu a den. Zadejte odhad hodnoty **celé zbývající zásoby** a důkaz.
+   Při ceně 10 000 Kč a odhadu 7 500 Kč bez dřívější opravy činí tvorba
+   2 500 Kč. Aplikace zohlední i nerozpuštěné částky. Ověřte nedaňový účet
+   559Z a protistranu 191 pro materiál, 194 pro výrobky nebo 196 pro zboží.
+5. Po výdeji nebo pominutí důvodu vyberte původní tvorbu, částku a datum
+   rozpuštění. U výdeje doložte příslušný doklad. Zkontrolujte zbývající
+   částku. Rozpuštění je samostatný krok. Počet kusů a původní pořizovací
+   cena se tvorbou ani rozpuštěním nemění.
 
 ### 37.12.2 Skladové karty
 
@@ -602,7 +1356,8 @@ a přebytků, viz uzávěrka v modulu Účetnictví). Je to jediný podporovaný
 (výchozí stránkování 50 karet).
 
 Vedle hledání podle SKU, názvu nebo EAN jsou rovnou **výrobce, dodavatel, kategorie
-a dostupnost**. Kategorie zahrnuje i své podkategorie. Rozbalené **Filtry** přidávají
+a dostupnost**. V poli **Dodavatel** můžete hledat podle názvu nebo IČO.
+Kategorie zahrnuje i své podkategorie. Rozbalené **Filtry** přidávají
 typ karty, sklad, štítky, chybějící obrázek, kategorii, cenu, výrobce či EAN,
 rozsah množství a filtrovatelný atribut. Sklad omezí stav a hodnotu na vybraný sklad.
 Podmínky platí pro celý katalog, ne jen pro zobrazenou stránku.
@@ -645,7 +1400,7 @@ Pole editoru nové karty:
   v rámci firmy jedinečné, jinak se uložení odmítne („Skladová karta s tímto SKU
   už existuje“). Totéž hlídá i databáze, takže ke kolizi nedojde ani při souběžném
   zakládání.
-- **Služba** je karta bez zásoby: vyberete ji na faktuře, má ceny, jednotky a výnosový
+- **Služba** je karta bez zásoby, vhodná pro práci, dopravu a poplatky: vyberete ji na faktuře, má ceny, jednotky a výnosový
   účet a vidíte ji v přehledu prodejů. Faktura z ní nic nevydá, příjemka ani inventura
   ji neberou a na objednávce zůstane řádkem bez karty. Kartu se skladovými pohyby na
   službu změnit nejde.
@@ -661,6 +1416,20 @@ Pole editoru nové karty:
 - **Měrná jednotka** (výchozí „ks“), **EAN**, **sazba DPH** (výchozí do řádku
   faktury), **prodejní cena bez DPH** (výchozí do řádku faktury) a **minimální
   zásoba**. Klesne-li stav pod ni, karta se v seznamu i sestavách zvýrazní.
+- **Prodejní cena s DPH** (jen u plátce DPH). Vyplňte jednu z obou cen, druhá se
+  dopočte podle sazby DPH karty. Změna sazby přepočte druhou cenu z té, kterou jste
+  zadali naposledy. Má-li firma v nastavení zapnuté **Nové faktury s cenami včetně
+  DPH**, je cena s DPH v editoru první.
+  Zadaná cena s DPH se uloží přesně a cena bez DPH se z ní dopočte na šest desetinných
+  míst (149,90 Kč při sazbě 21 % je 123,884298 Kč bez DPH). Faktura, nabídka
+  a pokladna s cenami včetně DPH pak převezmou přesně 149,90 Kč. Platí to pro
+  standardní cenu karty v korunách se sazbou karty. Akční cena, sleva cenové hladiny
+  nebo zákaznická cena, cena balení a cena v cizí měně se dál počítají z ceny bez DPH.
+  Když cenu bez DPH později přepíše jiná cesta (cenotvorba e-shopu, import, převod
+  dat) nebo se změní sazba bez nové ceny s DPH, karta se vrátí k ceně zadané bez DPH.
+  Prodejní cenu, stejně jako zákaznické, akční a nákupní ceny a ceny cenových hladin,
+  lze zadat až na šest desetinných míst (například 0,004 Kč za kus). Cena v haléřích
+  se ukazuje na dvě místa, přesnější na tolik míst, kolik jich má.
   Má-li jednotka v číselníku nastavená **desetinná místa množství** (například `0`
   u kusů), ruční skladový doklad s touto kartou přesnější množství nepřijme, viz
   [§ 96.16.1](96_Nastaveni.md#96161-ciselniky-podrobnosti).
@@ -727,8 +1496,11 @@ posune do viditelné části lišty.
 Kliknutím na řádek v seznamu otevřete **detail karty**: dlaždice s počátečním
 stavem, prodejní cenou, minimální zásobou a EAN. U plátce DPH má dlaždice prodejní
 ceny druhý řádek s **cenou s DPH** podle sazby karty, zaokrouhlenou stejně jako řádek
-faktury (DPH na haléře, pak součet). Bez sazby na kartě nebo u neplátce se cena s DPH
-neukazuje.
+faktury (DPH na haléře, pak součet). Cena pod haléř se s DPH počítá na šest desetinných
+míst, aby se nevynulovala. Karta se zadanou cenou s DPH ukazuje přesně ji. Bez sazby
+na kartě nebo u neplátce se cena s DPH neukazuje. Má-li firma zapnuté **Nové faktury
+s cenami včetně DPH**, je velkým písmem cena s DPH a menším cena bez DPH. Stejně se
+pak ukazuje i volitelný sloupec **Prodejní cena** v seznamu karet.
 
 Pod dlaždicemi je tabulka **Stav po skladech**: pro každý sklad s nenulovým stavem
 množství, průměrná nákupní (skladová) cena a hodnota zásoby, při více skladech
@@ -738,12 +1510,21 @@ sloupcích seznamu karet, jen rozepsaná po skladech (výpočet viz
 parametrů karty (jen s právem k e-shopu, kde se parametry spravují) a panel
 **Poznámka**, pokud je na kartě vyplněná.
 
+Na detail karty se dostanete i z dokladů. V detailu vydané i přijaté faktury (včetně zálohy,
+dobropisu a zjednodušeného dokladu), prodejní objednávky, objednávky dodavateli a cenové
+nabídky klikněte u řádku na název zboží. V rozepsaném dokladu se karta otevírá v nové záložce,
+takže o neuložené řádky nepřijdete: na faktuře a nabídce klikněte na kód ve štítku
+karty, na objednávce, příjemce a výdejce na **Otevřít kartu**. Po návratu do rozepsané
+vydané faktury se načtou změny karty a cena, kterou jste ručně nepřepsali. Ceny
+dokladu, který už byl uložený, se samy nemění, pro novou cenu vyberte kartu znovu.
+Odkaz vidí jen uživatel s právem číst sklad.
+
 Úplně dole je záložka **Pohyby**, tedy
 kompletní **skladová kniha** karty (datum, doklad s prokliknutím, sklad, množství
 se znaménkem, jednotková cena, hodnota a **běžná bilance** po každém řádku).
-Stránka pohybů se natahuje po 100 řádcích (lze vyžádat až 500 najednou), počáteční
-bilance před zobrazenou stránkou se dopočítává ze všech předchozích řádků se stejnými
-filtry. Stornované doklady se v knize zobrazí ztlumeně, ale zůstávají viditelné.
+Začíná nejnovějším pohybem. Tlačítkem **Nejnovější nahoře** pořadí změníte.
+Aplikace si vaši volbu pamatuje a přidává po 50 pohybech. Bilance u každého řádku
+vždy ukazuje stav po daném pohybu bez ohledu na pořadí zobrazení. Stornované doklady se v knize zobrazí ztlumeně, ale zůstávají viditelné.
 
 Sloupec **Faktura / partner** ukazuje, co pohyb vyvolalo: u výdeje k faktuře
 a vratky k dobropisu číslo dokladu s proklikem a odběratele, u příjmu z přijaté
@@ -752,6 +1533,11 @@ partnera. Sloupec **Prodejní cena** má cenu bez DPH z řádku faktury, u ostat
 pohybů je prázdný. Jméno odběratele je z dokladu, tedy takové, jaké bylo při
 vystavení. Uživatel bez práva číst vydané, resp. přijaté faktury vidí jen skladový
 doklad, bez faktury, partnera a ceny. Oba sloupce jsou i v exportu skladové karty.
+
+U karty bez skladové evidence (například služby) s prázdnou historií najdete v části
+**Pohyby** odkaz na **Prodeje karty**, pokud máte právo číst vydané faktury.
+V sestavě můžete změnit období, které ve výchozím nastavení začíná 1. ledna aktuálního roku.
+Pokud jste skladovou evidenci u karty vypnuli dodatečně, dřívější pohyby zůstanou viditelné.
 
 Akce v hlavičce detailu: **Nová výdejka**, **Nová příjemka** a **Nová převodka**
 (každá otevře nový skladový doklad daného typu s touto kartou na prvním řádku),
@@ -856,11 +1642,14 @@ Detail karty ukazuje balení jen jako přehled s odkazem do editoru.
 
 ### 37.12.3 Oceňování zásob
 
-Sklad oceňuje zásoby **váženým aritmetickým klouzavým průměrem** (§ 49 odst. 3
+Sklad ve výchozím nastavení oceňuje zásoby **váženým aritmetickým klouzavým průměrem** (§ 49 odst. 3
 vyhlášky 500/2002 Sb., ČÚS 015 bod 3.6). Při každém příjmu se dopočítá nová průměrná
-cena z dosavadní hodnoty skladu a hodnoty přijaté dávky. Výdej se vždy oceňuje
-aktuální průměrnou cenou v okamžiku zaúčtování dokladu, ne cenou z minulého příjmu.
-Je to jediná podporovaná oceňovací metoda, FIFO ani LIFO modul nenabízí.
+cena z dosavadní hodnoty skladu a hodnoty přijaté dávky. Při váženém průměru se
+výdej oceňuje aktuální průměrnou cenou v okamžiku zaúčtování dokladu, ne cenou
+z minulého příjmu. Při účetním FIFO se výdej oceňuje cenami nejstarších vrstev
+([§ 37.12.3.3](#371233-ucetni-oceneni-metodou-fifo)).
+Pro sledování hrubé marže lze samostatně zapnout [analýzu FIFO](#371232-analyza-marze-metodou-fifo).
+V podvojném účetnictví je možné zvolit také [účetní ocenění FIFO](#371233-ucetni-oceneni-metodou-fifo).
 Průměrná cena se vede zvlášť pro každý sklad. Aktuální průměrnou cenu karty na
 jednotlivých skladech ukazuje tabulka **Stav po skladech** v detailu karty
 ([§ 37.12.2.3](#371223-detail-karty-a-skladova-kniha)).
@@ -891,7 +1680,8 @@ inventurou ([§ 37.12.7](#37127-inventury)) nebo opravnou příjemkou.
 
 #### 37.12.3.1 Příklad výpočtu klouzavého průměru
 
-Karta nemá zatím žádný pohyb (stav 0 ks, 0 Kč). Následují dva příjmy a jeden výdej:
+Příklad platí pro výchozí metodu, vážený klouzavý průměr. Karta nemá zatím žádný
+pohyb (stav 0 ks, 0 Kč). Následují dva příjmy a jeden výdej:
 
 | Datum | Doklad | Pohyb | Množství | Jedn. cena | Hodnota pohybu | Stav (ks) | Hodnota skladu | Prům. cena |
 |---|---|---|--:|--:|--:|--:|--:|--:|
@@ -915,11 +1705,143 @@ Karta nemá zatím žádný pohyb (stav 0 ks, 0 Kč). Následují dva příjmy a
   poslední výdej by se ocenil přesně zbývající hodnotou skladu bez zaokrouhlovacího
   zbytku a stav by klesl přesně na 0 ks a 0,00 Kč.
 
+#### 37.12.3.2 Analýza marže metodou FIFO
+
+FIFO přiřazuje k výdejům náklady nejstarších dosud dostupných příjmů na daném
+skladu. Hodí se pro srovnání hrubé marže, když se dodávky stejného zboží pořizují
+za různé ceny. Výsledek analýzy je v přehledu prodejů
+([§ 37.12.8.1](#371281-prodeje-skladovych-karet)). Účetní ocenění má vlastní
+[nastavení](#371233-ucetni-oceneni-metodou-fifo).
+
+1. V nabídce **Firma → Nastavení** otevřete záložku **Daně a účetnictví** a blok **Vést skladovou evidenci**.
+   Pokud evidenci zapínáte poprvé, nejprve ji uložte, jinak se místo nastavení zobrazí
+   výzva „Nejdřív uložte zapnutí skladové evidence.“
+2. V části **FIFO pro analýzu marže** do pole **Počítat od** zadejte dnešní nebo
+   budoucí datum, od kterého chcete náklad touto metodou sledovat.
+3. U **Počátečních zásob** vyberte způsob převzetí.
+   - **Stav v průměrné ceně** vytvoří na každé kartě a skladu jednu
+     vrstvu v účetní hodnotě dosavadních zásob.
+   - **Vrstvy z historie** rozliší dosavadní příjmy, kde se vrstvy
+     dají spolehlivě doložit. Pro kartu a sklad se místo toho použije jedna vrstva
+     v účetní hodnotě, když historie před zahájením obsahuje převodku, storno nebo
+     stornovaný doklad, vratku (příjem z faktury nebo dobropisu), příjem z inventury
+     nebo z kompletace, příjem jiného původu než ruční, z přijaté faktury nebo
+     z objednávky, doklad z převzaté historie ([§ 37.4.4](#3744-prevzeti-historie-skladu-z-jineho-programu)),
+     výdej většího množství, než jaké vrstvy pokryjí, nebo víc než 5 000 pohybů karty
+     na daném skladu. Totéž platí, když zbytek vrstev nesouhlasí s aktuálním stavem.
+4. Klikněte na **Zapnout analýzu FIFO** a v potvrzovacím dialogu potvrdíte datum i způsob
+   převzetí. Nastavení se uloží hned tímto potvrzením, tlačítko **Uložit** na stránce
+   k tomu není potřeba. Platí pro právě otevřenou firmu. Potřebujete právo měnit nastavení
+   firmy i zapisovat do skladu.
+
+**Jak poznáte, že je hotovo:** u bloku se místo formuláře zobrazí **Aktivní od {datum}**
+a zvolený způsob převzetí počátečních zásob. U budoucího data stojí
+**Naplánováno od {datum}**.
+
+Pravidla analýzy:
+
+- Analýzu nelze vypnout a datum ani způsob převzetí po potvrzení změnit. Druhý pokus
+  skončí hláškou „Firma už má datum spuštění nastavené. Obnovte stránku.“
+- Pokud už k vybranému datu nebo později existují zaúčtované skladové pohyby
+  (převodky v rámci jednoho skladu se nepočítají), zvolte den po posledním takovém
+  pohybu.
+- Jednotlivé nové příjmy se sledují od zvoleného data.
+- Doklad s datem před posledním sledovaným pohybem karty (i před zahájením analýzy,
+  když už karta vrstvy má) aplikace přijme, stejně jako fakturu se zpětným DUZP, storno
+  starší faktury nebo dobropis. V analýze ho zařadí podle pořadí zaúčtování: zpětný
+  příjem tvoří vrstvu se svým datem, zpětný výdej čerpá nejstarší vrstvy dostupné
+  v okamžiku zaúčtování. Marže dříve zaúčtovaných prodejů se nepřepočítají. Účetní
+  ocenění se tím nemění, vrstvy dál souhlasí se stavem skladu.
+- Storno příjemky, ze které už bylo něco vydáno, aplikace odmítne: „Část zásoby z dokladu
+  už byla vydána v režimu FIFO. Nejdřív opravte navazující pohyby.“ Stejně nejde
+  stornovat výdej, k němuž už existuje vratka.
+- Analýza ani účetní FIFO nejdou zapnout během probíhajícího převzetí historie skladu
+  ([§ 37.4.4](#3744-prevzeti-historie-skladu-z-jineho-programu)).
+
+#### 37.12.3.3 Účetní ocenění metodou FIFO
+
+V podvojném účetnictví lze pro způsob B i A zvolit FIFO
+jako účetní metodu ocenění. Při výdeji se postupně spotřebují nejstarší
+dostupné vrstvy na daném skladu. Hodnota zbylých vrstev určuje účetní stav zásob
+k rozhodnému dni. Metoda se promítá i do inventurních rozdílů a uzávěrky.
+
+Blok **FIFO pro ocenění zásob** se v nastavení objeví až po **uložení** podvojného
+účetnictví u firmy se zapnutým skladem. Je-li sklad jen zaškrtnutý a neuložený, nabídne
+blok místo formuláře výzvu „Nejdřív uložte zapnutí skladové evidence.“
+
+1. V nabídce **Firma → Nastavení** otevřete záložku **Daně a účetnictví** a u skladu
+   najděte **FIFO pro ocenění zásob**.
+2. Do pole **Začátek účetního období** zadejte první den existujícího otevřeného
+   účetního období (aplikace předvyplní začátek účetního roku) a klikněte na **Ověřit přechod**.
+   Náhled zobrazí **Účetní hodnotu počátečních zásob**, počet **Karet s počátečním
+   stavem** a případné překážky. Pokud přepočet projde, uvidíte také **Dopad na aktuální
+   ocenění zásob**: hodnotu před přechodem a po něm, rozdíl a počet řádků se změnou
+   ocenění. Ověření samo údaje nemění.
+3. Pokud ověření uspěje, zvolte **Zapnout účetní FIFO** a potvrďte datum v dialogu.
+   Metoda se uloží hned tímto potvrzením, tlačítko **Uložit** není potřeba. Nastaví se
+   pro právě otevřenou firmu. Potřebujete právo zápisu do skladu, účetnictví
+   i nastavení firmy.
+
+**Jak poznáte, že je hotovo:** u bloku se zobrazí **Účetní FIFO od {datum}**. U data
+v budoucnosti stojí **Naplánováno od {datum}**. V sestavách je pak štítek
+metody ([§ 37.12.8](#37128-skladove-sestavy)).
+
+Počáteční stav se pro každou kartu a sklad převezme v dosavadní účetní hodnotě
+jako jedna vrstva. Další příjmy tvoří samostatné vrstvy. Již existující pohyby
+od zvoleného data se přepočítají. Uzavřená období mají hodnoty podle původní
+metody. Zpětná oprava v otevřeném období přepočítá dotčené pohyby a jejich
+navazující ocenění.
+
+Účetní FIFO poskytuje náklady pro vyhodnocení prodejů od data přechodu.
+Analýza marže spuštěná dřív zůstane pro období před přechodem. U firmy, která už
+účetní FIFO má, analýzu marže zapnout nejde.
+
+Vratka k dobropisu vrací na sklad nejstarší části původního výdeje (první vrstvy,
+ze kterých se k faktuře vydávalo), ne jeho průměrnou cenu. Stejně postupuje analýza
+marže. Náklad prodeje po dobropisu tak odpovídá novějším vrstvám, které zákazníkovi
+zůstaly. Vratka bez dohledatelného výdeje se ocení odhadem a v rozpisu FIFO je
+označená jako **Odhadovaný náklad**.
+
+U karty s velmi dlouhou historií (desítky tisíc pohybů od data přechodu) trvá
+zaúčtování zpětného dokladu déle, protože aplikace přepočítá celou frontu vrstev
+karty od přechodu.
+Firma s nastaveným účetním FIFO vede skladovou evidenci i podvojné účetnictví.
+
+**Co přechod blokuje.** Ověření vypíše všechny překážky najednou:
+
+<!-- cols: 38 62 -->
+| Hláška | Co s tím |
+|---|---|
+| Zadejte první den existujícího otevřeného účetního období. | Datum musí být prvním dnem otevřeného období, které není schválené. Upravte datum, případně založte období |
+| Přechod by zasáhl uzavřené nebo právě uzavírané účetní období. | Od zvoleného data nesmí být žádné uzavřené ani schválené období |
+| Přechod blokuje zámek skladové historie nebo probíhající převzetí historie. | Počkejte na dokončení importu historie, nebo zvolte datum po konci převzaté historie ([§ 37.4.4](#3744-prevzeti-historie-skladu-z-jineho-programu)) |
+| Počáteční stav skladu má nesoulad v množství nebo hodnotě. Ověřte skladovou evidenci. | Opravte záporný stav nebo hodnotu bez množství, třeba inventurou |
+| Skladové pohyby od navrženého data nelze spolehlivě přepočítat. Ověřte navazující pohyby. | Zkontrolujte navazující skladové pohyby od tohoto data |
+| Firma potřebuje zapnutou skladovou evidenci a podvojné účetnictví. | Zapněte a uložte sklad a podvojné účetnictví |
+| Firma už má účetní FIFO nastavené. Obnovte stránku. | Nic, metoda už je zapnutá |
+
+Pravidla účetního FIFO:
+
+- Účetní FIFO nelze vypnout ani změnit jeho datum. Po zapnutí se zamkne vypnutí
+  skladu, vypnutí účetnictví i přepnutí do daňové evidence. Nastavení zobrazí hlášku
+  „Firma s účetním FIFO musí mít zapnutý sklad a podvojné účetnictví.“
+- Doklad s datem před přechodem aplikace přijme (a ocení původní metodou), jen když od
+  data přechodu ještě nejsou žádné pohyby. Jinak ho odmítne hláškou „Doklad před začátkem
+  účetního FIFO by změnil již převzatý počáteční stav.“
+- Doklad s datem od přechodu musí patřit do otevřeného neschváleného období.
+  U uzavřeného období aplikace hlásí „Datum spadá do uzavřeného účetního období.“
+- Dodatečně změnit vedlejší pořizovací náklady zaúčtované příjemky lze za podmínek
+  v [§ 37.12.4.4](#371244-vedlejsi-porizovaci-naklady).
+
 ### 37.12.4 Skladové doklady
 
 `Sklad → Příjemky a výdejky` je seznam všech skladových dokladů se záložkami
 **Vše**, **Příjemky**, **Výdejky** a **Převodky** (stránkovaný, nejvýše 500 řádků
-na stránku). Filtry: sklad, stav a fulltext. Sloupce zahrnují číslo dokladu, datum,
+na stránku). Filtry: sklad, stav, původ a fulltext. Volba původu **Automaticky (mimo ruční)**
+ukáže vše, co vzniklo z faktur, dobropisů, objednávek a inventur, **Ručně** naopak jen doklady
+založené v editoru. Po návratu z detailu se podle adresy obnoví filtry a stránka seznamu.
+Totéž platí pro `Objednávky dodavatelům`. U `Skladových karet` se obnoví filtry a seznam
+se načte od začátku. Sloupce zahrnují číslo dokladu, datum,
 typ, sklad (u převodky „odkud → kam"), partnera, popis, **původ** a **stav**.
 
 Doklad má tři podoby:
@@ -988,7 +1910,7 @@ o účetnictví) a nepovinný **partner** (volný text, dodavatel nebo odběrate
 
 **Řádky dokladu**: skladová karta (našeptávač podle SKU a názvu), **množství**,
 u příjemky i **jednotková cena** (u výdejky a převodky se cena nezadává, dopočítá
-se z klouzavého průměru při zaúčtování) a poznámka. U výdejky a převodky se u každého
+se z klouzavého průměru při zaúčtování, u účetního FIFO z nejstarších vrstev) a poznámka. U výdejky a převodky se u každého
 řádku zobrazuje náhled **dostupného množství** na zvoleném skladu. Je jen
 informativní, závaznou kontrolu dělá až zaúčtování. Nesedí-li množství, zobrazí se
 u řádku hláška ve tvaru „{SKU} - {název}: požadováno {X}, skladem {Y}“.
@@ -996,16 +1918,71 @@ Množství je v jednotce karty. Má-li ta jednotka nastavená desetinná místa 
 editor přesnější zadání zvýrazní a doklad neuloží (nic se nezaokrouhluje), viz
 [§ 37.12.2](#37122-skladove-karty).
 
+U karty bez sledování lze na příjemce a výdejce zadat **Lokaci** a na převodce
+**Zdrojovou lokaci** a **Cílovou lokaci**. Příjem bez vybrané lokace se eviduje
+bez umístění. Při výdeji nebo převodu do jiného skladu s automatickým výběrem se
+nejdřív čerpá zásoba bez umístění a potom zásoba z pojmenovaných lokací v pořadí
+jejich založení. U ručně zvolené zdrojové lokace musí být dané množství právě tam.
+Storno vrátí množství do stejných umístění, která použil původní doklad.
+
 Akce v hlavičce editoru: **Zaúčtovat** (uloží a rovnou zaúčtuje), **Uložit koncept**,
 tisk do PDF a u zaúčtovaného dokladu **Stornovat** (přes dialog s polem **Důvod storna**).
+Na mobilu a na čtečce jsou **Uložit** a **Zaúčtovat** navíc v liště u spodního okraje
+spolu s počtem řádků. Množství řádku tam upravíte i tlačítky **−** a **+**.
+
+**Čtečka čárových kódů.** Nad hlavičkou rozpracovaného dokladu je pole **EAN nebo
+kód karty**. Čtečka v klávesnicovém režimu (například Zebra TC22 nebo TC7x
+s DataWedge, který za kód pošle Enter) do něj načte kód a karta se přidá do dokladu:
+
+- hledá se jen **přesná shoda** kódu karty (SKU), EAN karty nebo EAN balení
+  (u balení se přidá jeho obsah v jednotce karty, například 12 ks za karton),
+- opakovaný sken téže karty zvýší množství na jejím řádku. Karta se sledováním
+  šarží nebo sériových čísel dostane pokaždé nový řádek,
+- před kód můžete napsat násobek, například `5*8590000000048` přidá pět kusů,
+- má-li kód víc karet, editor nabídne výběr. Neznámý kód ohlásí pod polem,
+- výsledek ohlásí i zvukem a vibrací a kurzor zůstává v poli, takže lze skenovat
+  dál bez dotyku displeje. Na mobilu zůstává pole nahoře i při rolování řádků,
+- tlačítko s klávesnicí vedle pole skryje dotykovou klávesnici, aby při skenování
+  nezakrývala displej. Volba se pamatuje v zařízení.
+- **štítek lokace** (kód lokace skladu dokladu) nastaví lokaci pro další skeny, pod
+  polem ji ukazuje odznak s křížkem na zrušení. U převodky do jiného skladu načtená
+  lokace cílového skladu nastaví cílovou lokaci. U převodu v rámci skladu je první
+  načtená lokace zdrojová a další cílová. Stejná karta se sčítá jen na řádku se
+  stejnými lokacemi,
+- **sériové číslo nebo šarže**, které už sklad eviduje, rovnou najdou kartu a přidají
+  přiřazení do jejího řádku (sériové číslo jako jeden kus, na dokladu jen jednou;
+  stejná šarže množství sčítá),
+- na **příjemce** po kódu karty se sledováním načtete nová sériová čísla kusů nebo
+  kód šarže. Neznámý kód se pak zapíše k tomuto řádku. Na výdejce a převodce lze
+  načíst jen evidovaná sériová čísla a šarže.
 
 #### 37.12.4.4 Vedlejší pořizovací náklady
 
-U příjemky ve stavu rozpracováno (jen tehdy, po zaúčtování už se položky nedají
-přidávat) můžete přidat libovolný počet položek **vedlejších pořizovacích nákladů**
+U příjemky ve stavu rozpracováno můžete přidat položky **vedlejších pořizovacích nákladů**
 (doprava, clo, provize apod. podle § 49 odst. 1 vyhlášky 500/2002 Sb.): popis, částka
 a způsob rozpuštění, buď **podle hodnoty** (výchozí), nebo **podle množství**
 přijímaných řádků.
+
+U konceptu z faktury nebo objednávky se načtou i uložené vedlejší náklady.
+Při uložení a zaúčtování musí mít každá položka částku aspoň 0,01 Kč a popis
+nejvýše 255 znaků. Položku odstraníte tlačítkem s košem v jejím řádku.
+
+U zaúčtované příjemky s účetním FIFO nebo se způsobem A můžete rozpis dodatečně
+změnit v sekci **Vedlejší pořizovací náklady** přes **Upravit náklady**.
+Potřebujete právo zápisu ke skladovým dokladům i do účetnictví. **Uložit náklady**
+přepočítá ocenění navazujících pohybů. U způsobu B zůstanou původní ruční náklady
+zadané přímo do řádků příjemky zachované.
+
+Tlačítko se nabídne jen u příjemky, která splňuje všechny podmínky:
+
+- je zaúčtovaná a vznikla ručně, z přijaté faktury nebo z objednávky,
+- spadá do platnosti účetního FIFO nebo způsobu A a leží v otevřeném neschváleném účetním období
+  (stejně tak dotčené navazující pohyby),
+- nejde o storno ani stornovanou příjemku, vratku, kompletaci ani doklad z převzaté
+  historie skladu a datum není v zamčeném období převzaté historie.
+
+Když podmínky nejsou splněné, tlačítko se nezobrazí, a při pokusu o uložení aplikace
+hlásí „Náklady této příjemky nelze upravit. Ověřte typ dokladu, období a dosavadní rozpis.“
 
 Algoritmus rozpouštění je čistě celočíselný (v haléřích), aby součet rozpuštěných
 částí vždy přesně souhlasil se zadanou částkou nákladu:
@@ -1019,13 +1996,11 @@ Algoritmus rozpouštění je čistě celočíselný (v haléřích), aby součet
 - Ve výjimečném případě, kdy je základna nulová (například všechny řádky mají nulovou
   hodnotu i množství), se náklad rozdělí rovnoměrně a případný zbytek po haléřích jde
   postupně na první řádky (ne na řádek s nejvyšší hodnotou).
-- Nákladová položka s nulovou nebo zápornou částkou se přeskočí a nerozpouští se
-  vůbec.
-
 Rozpuštěná částka se u řádku uloží zvlášť jako informativní **vedlejší náklad**, ale
-zvyšuje i celkovou hodnotu, ze které se počítá klouzavý průměr (viz příklad
+zvyšuje i celkovou hodnotu, ze které se počítá klouzavý průměr (u účetního FIFO
+zvyšuje cenu vrstev příjemky). Viz příklad
 v [§ 37.12.3.1](#371231-priklad-vypoctu-klouzaveho-prumeru), kde druhý příjem obsahuje
-dopravu 200 Kč).
+dopravu 200 Kč.
 
 ### 37.12.5 Vazba na faktury
 
@@ -1039,11 +2014,13 @@ popisu, pro sklad řádku (viz [§ 15.9.3](15_Faktura_editor.md#1593-polozky)).
 Je-li zapnutá **automatická výdejka** ([§ 37.12.1](#37121-zapnuti-modulu)), při
 vystavení běžné nebo finální faktury s takto napojenými řádky systém automaticky
 založí a rovnou zaúčtuje výdejku (původ „Vydaná faktura“), v jedné transakci se
-samotným vystavením faktury. Má-li faktura řádky z víc skladů, založí se samostatná
+samotným vystavením faktury. Popis výdejky uvádí číslo dokladu a rozlišuje fakturu
+a zjednodušený daňový doklad. Má-li faktura řádky z víc skladů, založí se samostatná
 výdejka pro každý sklad. Proforma a daňový doklad k platbě skladem nehýbou, čerpá se
 až finální faktura. Storno faktury (interní zrušení) automaticky stornuje i navázanou
 výdejku a **dobropis** zboží vrátí zpátky na sklad **v původní pořizovací ceně**
-výdeje k faktuře, ke které se dobropis vztahuje.
+výdeje k faktuře, ke které se dobropis vztahuje (u váženého průměru jeho cena, u FIFO
+nejstarší části výdeje, viz [§ 37.12.3.3](#371233-ucetni-oceneni-metodou-fifo)).
 
 Datum automatické výdejky nebo vratky odpovídá **DUZP faktury**. Datum vystavení se
 použije jen tehdy, když doklad DUZP nemá. Záporný skladový řádek na běžné faktuře se
@@ -1073,16 +2050,48 @@ nezobrazuje nikdy.
 #### 37.12.5.2 Naskladnění z přijaté faktury
 
 Na detailu [přijaté faktury](23_Prijate_faktury.md) je tlačítko **Přijmout na sklad**,
-pokud má alespoň jeden dosud nenaskladněný řádek navázaný na skladovou kartu. Faktura
-bez jediné takové vazby tlačítko nenabízí. Akce otevře průvodce naskladněním. Ten
-nabídne řádky faktury s vazbou na skladovou kartu a **zbývající množství
-k naskladnění**: fakturované množství mínus součet množství, které už bylo
+pokud má alespoň jeden dosud nenaskladněný řádek s kartou, s kódem zboží, nebo bez kódu za materiál či drobný majetek. Řádek bez druhu nákladu (třeba doprava) příjem sám nenabídne. Zboží bez kódu, které chcete naskladnit, označte na řádku druhem nákladu materiál nebo drobný majetek. Služby a dlouhodobý majetek nikdy. Faktura
+bez takového řádku tlačítko nenabízí. Akce otevře průvodce naskladněním. Ten
+nabídne řádky faktury s kartou i bez ní. Řádek bez kódu se s kartou sám nespáruje:
+kartu mu vyberete nebo založíte v průvodci, a když ji nevyberete, do příjemky se
+nedostane. Takový řádek má v průvodci popisek **Řádek bez kódu**. U řádku uvidíte **zbývající množství k naskladnění**: fakturované množství mínus součet množství, které už bylo
 naskladněno dřívějšími zaúčtovanými příjemkami napojenými na tentýž řádek faktury.
 Pokus naskladnit víc systém odmítne hláškou „Množství přesahuje zbývající k příjmu
 z faktury“ (s tolerancí na zaokrouhlení asi 0,0005 jednotky). Kontroluje se hned při
 zakládání konceptu příjemky, ne až při zaúčtování. Pole lze ručně přepsat na menší
 množství (částečné naskladnění). K jednotlivým řádkům lze zvolit existující kartu,
 napojit jinou nebo rovnou z popisu řádku faktury **založit novou skladovou kartu**.
+Po změně karty průvodce přepočte zbývající množství a cenu podle balení nové karty,
+cenu pak můžete ručně upravit. Zbytek částečně naskladněného řádku jde přijmout jen na
+stejnou kartu jako dřívější příjemka.
+
+**Párování podle kódu.** Vytěžení z PDF, ISDOC i Pohoda XML přebírá z řádku kód zboží
+dodavatele a EAN. Řádek bez napojené karty průvodce spáruje v tomto pořadí: kód uložený
+u karty pro tohoto dodavatele (nabídky dodavatelů), platný EAN z řádku, kód karty, kód
+řádku jako EAN karty. První dvě shody průvodce použije sám. Shodu podle kódu karty a kódu
+jako EAN jen navrhne se štítkem **Navrženo…, zkontrolujte**, protože vlastní kód karty se
+s kódem dodavatele může shodovat náhodou. Kartu potvrdíte založením příjemky, nebo vyberete
+jinou. Bere jen aktivní karty, které nejsou služba. Když kódu odpovídá víc karet, řádek
+zůstane bez karty a vyberete ji ručně. Řádek vedený jako služba se nenabízí. Párování nezapisuje
+kartu na řádek faktury, takže nemění její zaúčtování. Vyberete-li kartu ručně nebo potvrdíte návrh, průvodce
+nabídne **Zapamatovat kód**. U karty vybrané ručně je volba zaškrtnutá, u návrhu ji musíte zaškrtnout sami.
+Kód se uloží ke kartě pro tohoto dodavatele až při zaúčtování příjemky; smazání konceptu kartu nezmění. Má-li kód
+u tohoto dodavatele jiná karta, průvodce u volby napíše, ze které karty se odebere. Volbu v konceptu zrušíte
+v editoru příjemky odkazem **Neukládat**. Volba je jen pro uživatele, který smí upravovat skladové karty, ostatním
+se nenabídne a při přímém volání rozhraní se požadavek odmítne. Zaúčtuje-li koncept s touto volbou někdo bez tohoto
+práva, příjemka se zaúčtuje, karta se nezmění a aplikace to oznámí. Zápis je v logu aktivit u cílové karty i u karet,
+kterým se kód odebral. Storno příjemky uložený kód nevrací, opravíte ho ručně na kartě v nabídkách dodavatelů.
+
+**Intrastat z faktury.** Kód zboží a zemi původu umí přečíst vytěžení z PDF. Formáty ISDOC a Pohoda XML
+tyto údaje u řádku faktury nenesou. Uvádí-li řádek kód zboží a zemi původu, průvodce je ukáže s volbou
+**Po zaúčtování doplnit na kartu**. Volba je nezaškrtnutá. Se zaškrtnutím se hodnoty doplní
+až po zaúčtování příjemky a jen tam, kde na kartě chybí; vyplněné hodnoty se nepřepisují.
+Volbu vidí a smí nastavit jen uživatel, který smí upravovat skladové karty, a v editoru
+příjemky ji lze před zaúčtováním zrušit. Zaúčtuje-li koncept s touto volbou někdo bez tohoto
+práva, příjemka se zaúčtuje, karta se nezmění a aplikace to oznámí. Zápis je v logu aktivit.
+Hodnotu lze vzít jen z řádku faktury, ze které příjemka vznikla. Storno příjemky doplněné
+údaje z karty neodebere: hodnota zůstane a opravíte ji ručně na kartě, záznam o doplnění
+najdete v logu aktivit.
 
 Volitelně lze zahrnout i **vedlejší pořizovací náklady**. Kandidáti se nabídnou
 automaticky: jsou to řádky **téže** přijaté faktury, které nemají napojenou žádnou
@@ -1117,18 +2126,87 @@ pohyby (na kterémkoli z obou směrů převodky), **nejde smazat**. Pokus o smaz
 hláškou „Sklad nelze smazat - má nenulový stav nebo skladové pohyby. Deaktivujte jej
 místo mazání." a nabídne deaktivaci.
 
-Sklad lze rozdělit na volitelné **lokace** s vlastním kódem a názvem. Lokace vždy
-patří právě jednomu skladu a nelze ji při editaci přesunout jinam. U karet se
-sledováním šarží nebo sériových čísel může příjemka, výdejka a převodka určit
-zdrojovou a cílovou lokaci. Karta bez zapnutého sledování dál používá běžný stav
-skladu a při fakturaci ani při skladovém pohybu nevyžaduje žádnou lokaci.
+Tlačítko **Skladové pozice** u vybraného skladu rozbalí jeho seznam pozic. Hledat lze
+podle kódu nebo názvu. Sklad lze rozdělit na volitelné **lokace**. Lokace vždy
+patří právě jednomu skladu a nelze ji při editaci přesunout jinam. Tlačítko
+**Obsah pozice** ukazuje karty a aktuální množství na vybrané pozici. U karet se
+sledováním zadáváte lokaci u šarže nebo sériového čísla. U ostatních karet je
+volba lokace přímo na řádku skladového dokladu. Dřívější zásoby bez přiřazené
+lokace můžete do konkrétních pozic rozdělit převodkami v rámci jednoho skladu.
+
+Pro skladové čtečky vrací `GET /api/v1/stock/locations/{id}/contents` obsah pozice
+a `GET /api/v1/stock/items/{id}/locations` množství karty na jednotlivých pozicích.
+Přehled inventur lze filtrovat podle `location_id` na `GET /api/v1/stock/takes`.
 
 Na kartě lze zapnout sledování **šarží a expirace** nebo **sériových čísel**.
 Zaúčtování sledované karty vyžaduje rozdělit celé množství řádku do alokací.
 Sériové číslo představuje vždy jeden nedělitelný kus a je jedinečné v rámci firmy
-a karty. Šarže dovoluje množství a volitelné datum expirace. Detail karty ukazuje
-aktuální rozpad i historii od příjmu přes převody a výdeje po vratku. Storno použije
+a karty. Šarže dovoluje množství a volitelné datum expirace. Na detailu karty
+v přehledu aktuální zásoby lze hledat sériové číslo, šarži, kód skladu nebo pozice.
+Pohyby ukazují historii od příjmu přes převody a výdeje po vratku. Storno použije
 přesně stejné identity a množství jako původní doklad.
+
+#### Přiřazení sériových čísel k převzaté zásobě
+
+V **Sklad → Skladové karty** otevřete detail sériové karty a v **Přehledu**
+v části **Sériová čísla** vyberte **Přiřadit sériová čísla**. Tlačítko je
+dostupné s právem zapisovat skladové doklady, když na aktivním skladu zbývají
+celé kusy bez sériového čísla a lokace.
+
+Vyberte sklad a případně aktivní cílovou lokaci. Zadejte nebo načtěte čtečkou
+jedno sériové číslo na řádek. Dávka pojme nejvýš 1 000 čísel a patří jedné lokaci.
+Přiřazené kusy jsou dostupné pro výdej a převod ode dne přiřazení. V historii
+je vidět doklad **Přiřazení sériových čísel**. Množství a ocenění skladu
+zůstávají stejné. Chybné přiřazení můžete stornovat, dokud žádný kus z dávky
+nebyl vydán ani převeden.
+
+Čtečka nebo integrace může přiřazení poslat také přes
+`POST /api/v1/stock/items/{id}/serial-assignments` s `warehouse_id`,
+`serial_numbers` a volitelným `location_id`.
+
+Překlep v kódu šarže nebo v datu spotřeby opravíte na úpravě skladové karty
+(`Sklad → Skladové karty`, tlačítko **Upravit**, právo **Spravovat skladové karty**).
+V rámečku **Šarže karty** pod polem **Sledování zásoby** přepíšete kód nebo datum
+spotřeby přímo v poli, jako ostatní údaje karty, a uložíte běžným **Uložit**.
+Rámeček ukazuje i šarže s nulovým stavem. Šarže se načítají po padesáti: má-li karta
+víc než deset šarží, objeví se nad seznamem hledání v kódu a pod ním tlačítko
+**Načíst další šarže**. Rozepsané změny zůstanou i po novém hledání a uloží se
+společně. Nepodaří-li se šarže načíst, rámeček ukáže chybu a tlačítko
+**Zkusit znovu**. Karta se uloží první a pak změněné šarže.
+Šarže, kterou systém odmítne, zůstane v poli označená hláškou (u kódu i u data)
+a po opravě ji uložíte znovu. Stejnou opravu umí REST API
+(`PUT /api/v1/stock/items/{id}/tracking-units/{unitId}`, seznam šarží po stránkách
+vrací `GET /api/v1/stock/items/{id}/tracking-units`). Opravit jde jen šarži,
+ne sériové číslo, a šarže se nesloučí: šarže, která by měla stejný kód a datum
+spotřeby jako jiná šarže téže karty, se odmítne (porovnání nerozlišuje velikost
+písmen ani diakritiku).
+
+Kódy dvou šarží nejde prohodit jedním uložením (A na B a B na A): první uložená by
+dostala kód, který ještě drží druhá, a systém ji odmítne jako duplicitu (409).
+Prohoďte je přes pomocný kód: A přejmenujte na dočasný kód, B na A a dočasný kód
+na B. Kdyby se oprava potkala s vystavením faktury nebo zaúčtováním dokladu téže
+karty, systém ji odmítne hláškou **Zkuste to prosím znovu** a nic se nezmění.
+
+Pohyby šarže zůstávají a nový kód a datum se propíšou do rozpracovaných dokladů
+této karty:
+
+- konceptů faktur,
+- nezaúčtovaných i zaúčtovaných skladových dokladů (příjemka, výdejka, převodka,
+  protidoklad storna),
+- rozpracované expedice.
+
+Dobropis k vystavené faktuře a obnovení stornované faktury vezmou opravenou
+šarži samy: vrací nebo znovu vydávají kusy, které výdejky faktury skutečně
+vydaly. U dobropisu se sečtou všechny výdejky faktury (i když byla vydaná po částech,
+každou zásilkou zvlášť); obnovení stornované faktury bere jen automatickou výdejku
+vystavení. Oprava se zapisuje do historie změn.
+
+Beze změny zůstávají vystavené a stornované faktury, vystavené zálohové faktury,
+expedované zásilky a jejich vratky. U vystavené faktury a zálohové faktury zůstává
+i uložené PDF s původním kódem, protože odešlo zákazníkovi. Finální faktura
+vytvořená ze zálohové faktury po opravě šarže proto nese původní kód. Nejde ji
+vystavit se starým kódem: otevřete koncept finální faktury a šarži na řádku
+vyberte znovu z nabídky, kde je už opravený kód.
 
 Převodní jednotky šarží se definují přesným zlomkem vůči základní jednotce karty,
 například 12 kusů jako 12/1, a slouží jen k zadání množství v alokacích šarží
@@ -1142,13 +2220,15 @@ se tyto jednotky nepromítají, k tomu slouží balení karty
 `Sklad → Inventury` slouží k fyzické kontrole skutečného stavu zásob podle
 § 29 a 30 zákona o účetnictví. Založíte ji tlačítkem **Nová inventura**: zvolíte
 **sklad**, **datum**, způsob zjištění skutečného stavu a osoby odpovědné za zjištění
-stavu a za provedení inventury. Poznámka je nepovinná.
+stavu a za provedení inventury. Volitelná **Lokace** omezí inventuru na karty bez
+sledování se stavem na této pozici. Případné rozdíly se zaúčtují na stejnou pozici.
+Poznámka je nepovinná.
 
 Na daném skladu smí běžet vždy jen **jedna otevřená** inventura (ve stavu Založena
 nebo Probíhá sčítání). Dokud ji neuzavřete, další na tentýž sklad založit nejde, a to
 bez ohledu na zvolené datum („Na skladu už je rozpracovaná inventura."). Nezávisle na
-tom je i v databázi vynucené, že na jeden sklad a den existuje nejvýš jeden záznam
-inventury vůbec.
+tom platí, že na jeden den lze založit jednu inventuru celého skladu a jednu
+inventuru každé jeho pozice. Seznam inventur lze podle lokace filtrovat.
 
 Průvodce inventurou má tři kroky. Mezi založením a sčítáním probíhá příprava
 očekávaných stavů na pozadí (Založena, Příprava, Probíhá sčítání, Uzavřena). Dokud
@@ -1175,6 +2255,16 @@ inventury, po chybě lze přípravu opakovat a běžící přípravu zrušit.
    uzavřít. Kartu, kterou na skladu najdete navíc a v inventuře není, přidáte polem
    **Přidat kartu nalezenou na skladu** pod řádky. Dostane očekávaný stav 0 a zapíšete
    k ní přebytek.
+
+   Se čtečkou čárových kódů sčítáte do pole nad řádky (na mobilu zůstává přilepené
+   nahoře). Každý načtený EAN nebo kód karty **přičte** jeden kus k napočítanému
+   množství karty, EAN balení přičte celé balení v základní jednotce a násobek se
+   zadá jako `5*kód`. Prázdný počet se bere jako nula. Karta, která v inventuře není,
+   se přidá stejně jako polem **Přidat kartu nalezenou na skladu**. Naposledy načtený
+   řádek se zvýrazní a posune do zorného pole. Když kód odpovídá více kartám, vyberete
+   správnou pod polem čtečky. Napočítané stavy se po skenech průběžně ukládají
+   (zhruba 1,5 s po posledním skenu), tlačítko **Uložit rozpracované** zůstává.
+   Na mobilu mají řádky velké pole počtu a tlačítka −/+.
 3. **Rekapitulace.** Po uzavření (tlačítko **Uzavřít**, s potvrzovacím dialogem,
    akci nejde vzít zpět) se zobrazí jen řádky s nenulovým rozdílem. Uzavření
    v jedné databázové transakci vytvoří (podle znaménka rozdílu) jednu souhrnnou
@@ -1182,7 +2272,8 @@ inventury, po chybě lze přípravu opakovat a běžící přípravu zrušit.
    výdejku** pro všechna manka. Obě jsou rovnou zaúčtované, s původem „Inventura“
    a popisem „Inventurní přebytek - inventura #…“ resp. „Inventurní manko -
    inventura #…“. Přebytek se ocení uloženou reprodukční pořizovací cenou, manko se
-   ocení standardně jako běžný výdej (klouzavým průměrem v okamžiku zaúčtování).
+   ocení standardně jako běžný výdej (klouzavým průměrem v okamžiku zaúčtování,
+   u účetního FIFO z nejstarších vrstev).
    Číslo dokladu čerpají ze **stejné** řady jako ruční doklady
    ([§ 37.12.4.2](#371242-cislovani-dokladu)), žádný zvláštní prefix pro inventuru
    neexistuje. Inventura přejde do stavu **Uzavřena** a už se nedá znovu otevřít.
@@ -1210,6 +2301,11 @@ je šarže vedena. Cyklická inventura celého skladu zahrne jen karty, které n
 někdy byly. Nalezenou kartu mimo ně zapíšete běžnou inventurou (pole **Přidat kartu
 nalezenou na skladu**).
 
+Ve sčítání cyklické inventury je stejné pole čtečky jako v běžné inventuře: sken
+přičte počet ke kartě a počty se průběžně ukládají. Kód karty mimo cyklus skončí
+hláškou, že kód v tomto cyklu není. U karty s více řádky (šarže, sériová čísla)
+zadejte počet do správného řádku ručně.
+
 Rozsah cyklické inventury lze omezit na **kategorii včetně podkategorií** (výběr
 **Kategorie (vč. podkategorií)** vedle skladu a lokace). Výběr se zobrazí jen
 uživateli s právem číst e-shop číselníky, protože strom kategorií patří k nim.
@@ -1222,15 +2318,20 @@ u řádků inventury, karty mimo rozsah se nezmění. Seznam cyklických inventu
 detail zobrazuje zvolenou kategorii. Smazáním kategorie se inventura nesmaže, jen
 přestane kategorii zobrazovat. Na jednom skladu a lokaci smí současně běžet jen jedna
 cyklická inventura, i když se kategorie liší. Běžná (roční) inventura se na kategorii
-omezit nedá a vždy zahrne celý sklad.
+omezit nedá. Při založení lze vybrat celý sklad nebo jednu lokaci pro nesledované karty.
 
 ### 37.12.8 Skladové sestavy
 
-`Sklad → Sestavy` nabízí tři záložky:
+`Sklad → Sestavy` si zvolenou záložku a filtry drží v adrese stránky. Když ze sestavy otevřete
+doklad nebo kartu a vrátíte se zpět, najdete ji tak, jak jste ji opustili. Adresu můžete poslat
+i kolegovi. Základní záložky:
 
 - **Stav zásob k datu** ukazuje aktuální množství, průměrnou cenu a hodnotu po
   jednotlivých kartách a skladech k okamžiku zobrazení. Řádky pod nastaveným minimem
-  se zvýrazní.
+  se zvýrazní. Kliknutím na SKU otevřete kartu.
+  - **Zobrazit i karty s nulovým stavem:** karty, které se vyprodaly a nemají ani zbylou
+    hodnotu, se neukazují, dokud volbu nezapnete. Vyprodaná karta s nastaveným minimem
+    zůstává vidět vždy, protože patří doobjednat. Export obsahuje stejné řádky jako obrazovka.
   - **Filtry:** sklad a kategorie. Kategorie zahrnuje i všechny své podkategorie,
     karta zařazená do více kategorií se v sestavě objeví jen jednou.
   - **Sloupce:** průměrnou cenu a hodnotu můžete skrýt, prodejní cenu bez DPH
@@ -1258,11 +2359,48 @@ omezit nedá a vždy zahrne celý sklad.
     Kdo kartu mezitím přeřadil, uvidí ji v nové kategorii i ve starším ocenění.
   - Změna seskupení výpočet neopakuje, jen znovu načte hotové ocenění. Export XLSX
     přidá list **Podle kategorií**, export PDF souhrnnou tabulku nad seznam.
+  - **Kategorie** omezí ocenění na karty v kategorii včetně podkategorií. Platí
+    pro řádky, součet, seskupení i export do PDF a XLSX. Oba exporty uvádějí
+    kategorii v záhlaví. V REST API a nástroji MCP `stock_valuation` se filtr
+    zadává parametrem `category_id`. Karty se vybírají podle zařazení v době výpočtu.
+    Karta přeřazená po rozhodném dni se proto započítá do nové kategorie. Změna
+    kategorie nebo zařazení karet spustí nový výpočet.
+- **Vývoj hodnoty** ukáže hodnotu zásob po kategoriích **k více datům vedle sebe**:
+  ke koncům měsíců od data **Od** a k datu **Do** (nejvýše 36 sloupců, jinak
+  aplikace vyzve zkrátit období). Řádky jsou přímé podkategorie zvolené kategorie
+  (výchozí je kategorie nejvyšší úrovně), pod nimi je řádek **Celkem**.
+  - Hodnota za každé datum je stejná, jako vyjde v sestavě **Ocenění k datu** pro
+    tentýž den. Výpočet se spouští tlačítkem **Spočítat** a běží jako úloha na pozadí
+    s průběhem a možností zrušení. Čte sklad po malých dávkách, takže běžné zaúčtování
+    a výdeje neblokuje. Hotová tabulka je **snímek** s uvedeným časem výpočtu: zůstane
+    čitelná i exportovatelná, i když se sklad dál mění. Přibude-li během výpočtu nebo
+    se změní doklad s datem do posledního sloupce (u zvoleného skladu jen v něm),
+    aplikace výpočet sama dvakrát zopakuje od začátku, teprve potom ho ukončí s výzvou
+    ke spuštění znovu. Pohyby s pozdějším datem výpočet neovlivní. Totéž zadání nad
+    stejným stavem skladu se nepočítá znovu; rozpracovaný výpočet se zruší, když ho
+    spustíte znovu s jiným zadáním nebo stránku opustíte, ale jen ten, který jste
+    sami založili (cizí výpočet jen přestanete sledovat). Zrušit smí výpočet jeho
+    zakladatel, jiné uživatele zrušit smí jen správce skladu.
+  - Karty se zařazují podle **dnešních** kategorií, ne podle kategorií k danému
+    datu, a karta ve více kategoriích se počítá jen jednou (stejně jako u ocenění
+    k datu). Součet řádků se rovná řádku Celkem.
+  - Bez práva číst katalog se zobrazí jen řádek Celkem.
+  - Export XLSX má přesné částky s haléři. Export PDF je na šířku, částky jsou
+    v celých korunách (řádek Celkem je součet zaokrouhlených řádků) a víc než 12 dat
+    se rozdělí do více tabulek, každá na vlastní stránce. Exportuje se hotový výpočet.
 - **Prodeje** viz [§ 37.12.8.1](#371281-prodeje-skladovych-karet).
 
 Stav zásob a ocenění mají **součtový řádek** (počet položek a celková hodnota) a jdou
 exportovat do **PDF** i **XLSX**. Každý export se zaznamenává do žurnálu aktivit
 firmy (typ, formát, čas, uživatel).
+
+**Štítek metody ocenění.** Je-li zapnuté účetní FIFO ([§ 37.12.3.3](#371233-ucetni-oceneni-metodou-fifo)),
+ukazují záložky **Stav zásob k datu**, **Ocenění k datu** a **Vývoj hodnoty** v hlavičce
+štítek **Účetní FIFO od {datum}**. U **Vývoje hodnoty**, který začíná před přechodem
+a končí po něm, je tam **Vážený průměr, od {datum} účetní FIFO**. U **Ocenění k datu**
+před přechodem se štítek nezobrazí, sestava vychází z váženého průměru. Stejný údaj uvádí export PDF a XLSX textem
+„Účetní ocenění: FIFO od {datum}“, případně „Účetní ocenění: vážený průměr,
+od {datum} FIFO“.
 
 #### 37.12.8.1 Prodeje skladových karet
 
@@ -1281,21 +2419,80 @@ sériová čísla nebo šarže, množství, cena za jednotku a celkem bez DPH.
   Stornovaná výdejka se neukáže, v řádku jsou jen kusy, které opravdu odešly.
 - **Sklad:** řádek faktury bez vybraného skladu patří k výchozímu skladu firmy,
   ze kterého ho vydala automatická výdejka.
+- **Včetně převzatých faktur** přidá do sestavy položky, u kterých se kód řádku
+  shoduje s kódem skladové karty. Jedná se o párování pro sestavu podle kódu,
+  bez skladového pohybu. Řádky bez známého skladu se zobrazí při výběru všech
+  skladů. Převzatý dobropis odečte množství ze svého řádku. Pokud se kód
+  karty uvolnil změnou kódu nebo smazáním karty,
+  sestava ho už znovu nepoužije. U starších změn se vychází z dochovaných
+  záznamů v žurnálu aktivit.
 - **Souhrn** nad tabulkou platí pro celý filtr, ne jen pro zobrazenou stránku: počet
   řádků, prodané množství (když mají všechny řádky stejnou jednotku) a tržbu bez DPH
-  po měnách. Částky se nepřepočítávají kurzem, každá měna má svůj součet.
+  po měnách. Je-li ve výběru cizí měna, přibude **Tržba v Kč**: jeden součet, ve kterém je
+  každý doklad přepočtený svým kurzem. Stejný sloupec mají i řádky a seskupení. Když některému
+  dokladu kurz chybí, součet v Kč se neukáže, aby nebyl neúplný.
 - **Po odběratelích** a po kartách sečte počet dokladů, řádků, množství a tržbu za
   každého odběratele nebo kartu. Kliknutím na řádek souhrnu se zobrazí jeho
   jednotlivé řádky.
 - **Export XLSX** obsahuje všechny řádky filtru (nejvýše 20 000) a při seskupení
-  i list se souhrnem.
+  i list se souhrnem. Na listu **Řádky** zůstávají ceny a součty v měně dokladu.
+  Pokud výběr obsahuje i cizí měnu, přibude jednotková cena a celkem bez DPH v Kč
+  podle kurzu každého dokladu, včetně součtu a sloupce na listu se souhrnem. U převzatých řádků s korunovým základem z původního
+  systému se použije tento základ, stejně jako u marže FIFO. Bez platného kurzu
+  zůstanou přepočtené částky prázdné.
+  U karet s jedinou hodnotou textového parametru s kódem `vin` se zobrazí samostatný
+  sloupec **VIN (parametr karty)**. Jde o aktuální údaj karty. Sériová čísla
+  a šarže v původním sloupci pocházejí z pohybu konkrétních kusů.
+- Se čtením účetnictví dostanete u výdeje také skladovou jednotku, cenu z příjemky
+  a skladovou cenu při výdeji v Kč za tuto jednotku. První cena je zadaná nákupní
+  cena bez rozpočítaných vedlejších nákladů. Export ji uvádí jen při shodě cen
+  na platných příjemkách dané karty do dne výdeje. Započítávají se ruční příjemky,
+  příjemky z přijaté faktury a příjemky z objednávky u dodavatele. Příjemky
+  z inventury, vratky z dobropisu ani příjemky z přiřazení sériových čísel se
+  nezapočítávají, stejně jako stornované příjemky. Při různých cenách zůstane
+  prázdná. Druhá cena vychází z hodnoty
+  skutečného výdeje, může tedy zahrnovat i vedlejší náklady. Bez platného výdeje
+  se obě pole ponechají prázdná.
+
+**Marže FIFO.** Je-li zapnutá analýza FIFO nebo účetní FIFO
+([§ 37.12.3.2](#371232-analyza-marze-metodou-fifo), [§ 37.12.3.3](#371233-ucetni-oceneni-metodou-fifo))
+a máte kromě skladu a vydaných faktur právo číst účetnictví, nabídne záložka volbu
+**Zobrazit marži FIFO** (výchozí je zapnutá). Bez FIFO nebo bez práva číst účetnictví
+se volba ani marže nezobrazí. Zapnutá volba přidá:
+
+- **Souhrn Marže FIFO** nad tabulkou: **Tržba s doloženým nákladem**, **Náklad FIFO**,
+  **Hrubý zisk**, **Marže** a údaj **Doloženo X z Y řádků**. Nemá-li žádný řádek
+  doložený náklad, souhrn hlásí „Pro vybrané prodeje není k dispozici úplný podklad
+  pro marži.“
+- U každého řádku **Náklad FIFO**, **Hrubý zisk** a **Marži**, při seskupení
+  (**Po odběratelích**, po kartách) hrubý zisk, marži a doložení za skupinu.
+- Odkaz **Rozpis FIFO** u řádku: z kterých příjmů se náklad vzal, v jakém množství
+  a za kolik. Příjem je odkaz na skladovou příjemku. Kde doklad není, uvede rozpis
+  zdroj: **Skladová příjemka**, **Převzatý počáteční stav** (vrstva z počátečních
+  zásob) nebo **Odhadovaný náklad** (vratka, u níž aplikace nenašla původní výdej).
+- Štítek **Neúplné údaje pro marži** u řádku, jehož náklad je doložený jen z části
+  (ukáže se doložené množství), a **Náklad nedostupný** u řádku bez podkladu.
+
+Součty počítají **jen řádky s úplně doloženým nákladem**. Řádek s neúplnými údaji
+nebo s nedostupným nákladem se do součtu nezapočítá a nejde o nulový náklad, proto
+sledujte údaj **Doloženo X z Y řádků**.
+
+Stejný souhrn a řádky s marží jsou na detailu vydané faktury nebo dobropisu nad
+položkami (u firmy s FIFO, ne u konceptu nebo stornované faktury, jen s položkami
+napojenými na skladové karty).
+
+**Export XLSX** při zapnuté marži přidá sloupce **Čistá tržba v Kč**, **Náklad FIFO
+v Kč**, **Hrubý zisk FIFO v Kč**, **Hrubá marže FIFO v %** a **Pokrytí FIFO**
+(**Úplné**, **Částečné**, **Nedostupné**), součtový řádek „FIFO · pouze úplné řádky“
+a stejné sloupce na listu se souhrnem při seskupení (tam je pokrytí ve tvaru
+„X / Y úplných“).
 
 Záložku vidí jen uživatel, který má kromě skladu i právo číst vydané faktury.
 
 ### 37.12.9 Skladem, rezervováno, na cestě, u dodavatele
 
 Samotné číslo „skladem“ na otázku „můžu to prodat?“ neodpovídá. Část zásoby už je
-vyfakturovaná zákazníkovi a jen fyzicky nevydaná, další kusy jsou objednané u dodavatele
+slíbená zákazníkovi na prodejní objednávce nebo faktuře a dosud nevydaná, další kusy jsou objednané u dodavatele
 a ještě nedorazily, a dodavatel má ve svém skladu ještě další. Modul proto vede
 **čtyři množstevní veličiny** a dvě dopočtené hodnoty.
 
@@ -1303,7 +2500,7 @@ a ještě nedorazily, a dodavatel má ve svém skladu ještě další. Modul pro
 | Veličina | Co znamená | Odkud se bere |
 |---|---|---|
 | **Skladem** | fyzický stav na skladě | zaúčtované skladové doklady ([§ 37.12.4](#37124-skladove-doklady)) |
-| **Rezervováno** | vyfakturováno zákazníkovi, ale ještě nevydáno ze skladu | řádky vystavených faktur bez zaúčtované výdejky ([§ 37.12.9.2](#371292-rezervace)) |
+| **Rezervováno** | slíbeno zákazníkovi a dosud nevydáno | aktivní tvrdé rezervace prodejních objednávek a řádky vystavených faktur bez zaúčtované výdejky ([§ 37.12.9.2](#371292-rezervace)) |
 | **Na cestě** | objednáno u dodavatele a ještě nedodáno | objednávky u dodavatele ([§ 37.12.11](#371211-objednavky-u-dodavatele)) |
 | **U dodavatele** | kolik toho podle svého ceníku drží dodavatel | nabídky dodavatelů ([§ 37.12.10](#371210-nabidky-dodavatelu-u-dodavatele)) |
 
@@ -1322,11 +2519,13 @@ Z nich se počítají dvě odvozené hodnoty:
 > tomu **plánovací** číslo pro nákup a rozhodování uvnitř firmy. Tam „na cestě“ smysl
 > dává, protože jde o to, kdy zboží bude, ne co se dá slíbit dnes.
 
-**Žádná z těch čtyř veličin se nikam neukládá.** Počítají se v okamžiku dotazu
-z objednávek a dokladů. Objednané ani rezervované zboží nemá pořizovací cenu,
-nevstupuje do rozvahy, a proto nepatří mezi skladové stavy, ze kterých se dělá
-ocenění ([§ 37.12.3](#37123-ocenovani-zasob)) ani inventura
-([§ 37.12.7](#37127-inventury)). Objednávka ani rezervace skladovou knihou nehýbe.
+**Souhrnná dostupnost se počítá v okamžiku dotazu** z uložených skladových
+stavů, dokladů, objednávek, rezervací a nabídek dodavatelů. Samotná objednávka
+ani rezervace skladovou knihou nehýbe a nevytváří další oceněnou zásobu.
+Rezervované kusy, které fyzicky leží na skladě, však dál patří do účetní
+hodnoty zásob, [ocenění](#37123-ocenovani-zasob)
+i [inventury](#37127-inventury). Rezervace omezuje prodejnost, nikoli
+hodnotu skutečně naskladněného zboží.
 Veličiny se počítají v tisícinách jednotky, stejně jako zbytek skladu, takže na nich
 nevzniká zaokrouhlovací chyba.
 
@@ -1342,7 +2541,7 @@ Karta, která nemá jediný pohyb ani objednávku, ukazuje ve všech čtyřech d
 
 Hodnota **prodejné** vlastní dlaždici nemá. Je to číslo pro strojové odběratele
 ([REST API](103_API.md) a [MCP server](105_MCP_server.md)), odkud si ho bere e-shop.
-Může vyjít i **záporně**: znamená to, že je vyfakturováno víc, než je fyzicky skladem,
+Může vyjít i **záporně**: znamená to, že je rezervováno víc, než je fyzicky skladem,
 a záměrně se to neschovává nulou.
 
 > [!TIP]
@@ -1352,27 +2551,28 @@ a záměrně se to neschovává nulou.
 
 #### 37.12.9.2 Rezervace
 
-**Rezervaci vytvoří řádek vystavené faktury napojený na skladovou kartu, ke kterému
-ještě neexistuje zaúčtovaná výdejka.** Rezervováno je tedy množství, které sice
-fyzicky leží ve skladu, ale už je slíbené konkrétnímu odběrateli.
+**Rezervace mají dva zdroje:** aktivní tvrdé rezervace
+[prodejních objednávek](#371214-prodejni-objednavky-a-tvrde-rezervace) a dosud nevydané řádky
+vystavených faktur napojené na skladovou kartu. U objednávky se započítá
+rezervované množství po odečtení spotřebované a uvolněné části. Faktura
+navázaná na objednávku se nezapočítá podruhé.
 
-Rezervaci **netvoří** koncept faktury, proforma (zálohová faktura) ani stornovaná
+Fakturační rezervaci **netvoří** koncept faktury, proforma (zálohová faktura) ani stornovaná
 faktura. Storno faktury rezervaci uvolní. Naopak **storno výdejky rezervaci vrátí**:
 protidoklad se do součtu započítá se záporným znaménkem, takže se řádek faktury zase
 tváří jako nevydaný.
 
 > [!WARNING]
-> **Firmy se zapnutou automatickou výdejkou ([§ 37.12.1](#37121-zapnuti-modulu))
-> uvidí v rezervacích trvale nulu, a je to správně.** Když se výdejka zakládá
-> a účtuje v tomtéž okamžiku jako vystavení faktury, žádné okno mezi „slíbeno“
-> a „vydáno“ neexistuje a rezervovat není co. Rezervace mají smysl pro firmy, které
-> automatickou výdejku **vypnuly** a zboží vydávají ze skladu ručně (typicky později,
-> při expedici). Teprve tam vzniká mezera, ve které by se stejný kus dal prodat
-> podruhé.
+> **Automatická výdejka odstraňuje čekání mezi vystavením samostatné faktury
+> a výdejem** ([§ 37.12.1](#37121-zapnuti-modulu)). Pokud se výdejka rovnou
+> zaúčtuje, tato faktura už nic nerezervuje. Tvrdé rezervace prodejních
+> objednávek však mohou existovat i při zapnuté automatické výdejce, například
+> před fakturací. Nenulová rezervace proto sama o sobě neznamená chybu.
 
 Rezervace se sčítají **za celou kartu**. Filtr na sklad je jen omezením, ne rozpadem.
-U každé karty je k dispozici i rozpad na konkrétní faktury (číslo, odběratel, datum
-vystavení, splatnost, množství).
+Má-li karta rezervaci, její detail pod dlaždicemi vypíše v části **Rezervaci drží**
+konkrétní faktury a prodejní objednávky s odkazem a zbývajícím množstvím.
+Karta typu **Služba** nerezervuje nikdy, ze skladu se nevydává.
 
 #### 37.12.9.3 Na cestě
 
@@ -1652,7 +2852,9 @@ v objednávce zůstává to, co jste objednali.
 Pořizovací cenu na příjemce systém určuje v tomto pořadí:
 
 1. **Z řádku přijaté faktury** navázaného na řádek objednávky (jednotková cena =
-   částka řádku bez DPH ÷ množství). Cena je pak skutečná.
+   částka řádku bez DPH ÷ množství). Cena je pak skutečná. Neodpočitatelná DPH
+   (neplátce k DUZP faktury, faktura bez nároku, poměrný nárok, samovyměřená daň
+   identifikované osoby) je součástí pořizovací ceny stejně jako v zaúčtování faktury.
 2. **Odhad z objednávky**: cena za jednotku z objednávky přepočtená kurzem
    z hlavičky. Řádek dostane v dialogu i na dokladu příznak **Odhad** a nahoře svítí
    varování „Cena je odhad z objednávky - po doručení faktury přeceňte.“
@@ -1661,14 +2863,24 @@ Pořizovací cenu na příjemce systém určuje v tomto pořadí:
 > [!WARNING]
 > Odhadnutá cena **vstupuje rovnou do váženého klouzavého průměru** karty
 > ([§ 37.12.3](#37123-ocenovani-zasob)) a tím i do ocenění všech následujících výdejů.
+> U účetního FIFO tvoří cenu vrstvy příjemky a tím nákladů výdejů, které z ní
+> vydáte.
 > Není to jen kosmetický údaj, dokud ji neopravíte, má karta špatnou průměrnou cenu.
 >
-> **Automatické přecenění příjemky po doručení faktury v aplikaci není.** Máte dvě
-> cesty: buď nechat příjemku **v konceptu**, dokud faktura nedorazí, a cenu před
-> zaúčtováním přepsat (nejlevnější varianta), nebo ji, je-li už zaúčtovaná,
-> **stornovat** a přijmout znovu se správnou cenou. Storno je hodnotově neutrální
+> **Po doručení faktury cenu ověřte.** V konceptu příjemky můžete cenu před
+> zaúčtováním přepsat. U způsobu A se zapnutou volbou **Nevyfakturované dodávky
+> a zásoby na cestě** otevřete na faktuře **Párování se zaúčtovanými příjemkami**.
+> U příjemky dostupné k párování zkontrolujte rozpis rozdílu mezi zásoby
+> a náklady. I při zamčeném příjmu můžete rozdíl vypořádat v otevřeném období
+> podle postupu **Oprava ceny příjemky po zamčení a pozdní doprava**.
+>
+> Pokud je potřeba opravit samotný příjem a doklad lze **stornovat**,
+> přijměte po stornu zboží znovu se správnou cenou. Storno je hodnotově neutrální
 > a množství se navíc vrátí „na cestu“, takže se objednávka rozpadne zpátky do
 > částečně přijatého stavu a příjem jde zopakovat.
+>
+> U účetního FIFO storno příjemky nejde, jakmile byla část zásoby z její vrstvy
+> vydána. Nejdřív opravte navazující výdeje.
 
 #### 37.12.11.5 Seznam objednávek
 
@@ -1752,7 +2964,9 @@ a odhad ceny. Filtrovat jde podle skladu, **Jen pod minimem** a **Koeficientu**
 (násobek minimální zásoby, na který se doobjednává). Zaškrtnuté řádky pak tlačítkem
 **Vytvořit objednávky** hromadně založíte: vznikne jedna objednávka na dodavatele,
 vždy jako koncept, a karty bez dodavatele nebo množství se vypíšou jako přeskočené.
-Odeslat objednávku (a tím pustit zboží „na cestu“) můžete až na jejím detailu.
+Objednáváte-li v systému dodavatele, stáhněte návrh tlačítkem **Export XLSX**: obsahuje
+všechny karty podle zvolených filtrů i s kódem dodavatele, také karty bez dodavatele.
+Množství přepsaná na obrazovce se do souboru nepřenášejí. Odeslat objednávku (a tím pustit zboží „na cestu“) můžete až na jejím detailu.
 Stejný výpočet je dostupný i přes [REST API](103_API.md) a
 [MCP server](105_MCP_server.md).
 
@@ -1764,7 +2978,8 @@ uzamkne pro tuto úlohu, takže jej už nelze samostatně upravit, smazat ani za
 a zásoba se nevydá dvakrát. Pro prodejní objednávku zvolte příslušný zdroj
 a identifikátor (UUID) objednávky, nebo otevřete vychystání přímo z jejího detailu.
 
-Na mobilní obrazovce skladník skenuje **SKU nebo EAN**. Každý sken nese vlastní
+Na mobilní obrazovce skladník skenuje **SKU nebo EAN** u úloh založených z výdejky
+i z prodejní objednávky. Každý sken nese vlastní
 identifikátor operace, takže opakování stejného požadavku po výpadku nepřidá další
 kus. Cizí kód a množství nad požadovaný počet systém odmítne. Oprávněná odchylka
 vyžaduje samostatné právo a uvedený důvod.
@@ -1790,8 +3005,11 @@ Pokud fyzický tok faktury spravuje objednávka nebo vychystání, její vystave
 následný dobropis nevytvoří další automatický skladový pohyb. Fyzickou vratku
 zaznamenejte u zásilky. Běžné faktury mimo tento tok používají dosavadní nastavení
 automatického výdeje a vratky. Snapshot komponent, sledovaných jednotek, šarží
-a sériových čísel zůstává u zásilky a vratky, takže pozdější změna karty nebo složení
-setu historii nepřepíše.
+a sériových čísel zůstává u expedované zásilky a vratky, takže pozdější změna karty
+nebo složení setu historii nepřepíše. Oprava kódu nebo data spotřeby šarže
+([§ 37.12.6](#37126-sklady-vice-skladu)) přepíše jen rozpracovanou zásilku a otevřenou
+úlohu vychystání; vratka k expedované zásilce vybírá šarži podle původního snapshotu
+zásilky.
 
 Právo **Vychystání a expedice** dovoluje skenovat, balit, expedovat a přijímat
 vratky. Právo **Odchylky při vychystání** navíc dovoluje potvrdit výslovně zdůvodněnou
@@ -1800,11 +3018,12 @@ odchylku. Běžné čtení stránky vyžaduje skladové oprávnění.
 ### 37.12.14 Prodejní objednávky a tvrdé rezervace
 
 Stránka `Prodej → Prodejní objednávky` odděluje obchodní stav, platební stav a stav
-expedice. Koncept lze měnit. Potvrzení uloží neměnný snapshot odběratele, cen, slev,
-měny, kurzu, režimu cen s DPH a skladových komponent a potom atomicky rezervuje
-dostupné množství na konkrétním skladu. Politika **Vše, nebo nic** potvrzení při
+expedice. Koncept lze měnit, částky řádků a součet se přepočítávají hned při úpravě.
+Potvrzení uloží neměnný snapshot odběratele, cen, slev, měny, kurzu, režimu cen s DPH
+a skladových komponent a potom atomicky rezervuje dostupné množství na konkrétním skladu. Politika **Vše, nebo nic** potvrzení při
 nedostatku odmítne. Politika **Povolit částečnou rezervaci** rezervuje dostupnou část
-a objednávku zařadí do fronty nedostatků.
+a objednávku zařadí do fronty nedostatků. Neuložené změny konceptu se při potvrzení
+nejdřív uloží.
 
 Po doplnění skladu použijte na detailu objednávky **Rezervovat zbývající množství**.
 Akce přidá pouze dosud chybějící rezervaci. Existující vychystání rozšíří o nové
@@ -1817,6 +3036,22 @@ vypršení platnosti uvolní pouze dosud nespotřebovaný zbytek. Hromadné uvol
 prošlých rezervací běží jako trvalá úloha a obrazovka ukazuje skutečný počet
 zpracovaných objednávek.
 
+Když odběratel část objednávky odřekne dřív, než se vychystá, použijte pod tabulkou
+řádků u potvrzené objednávky akci **Uvolnit z rezervace**. Zadáte množství nejvýše do
+výše rezervovaného a dosud nevydaného zbytku řádku. Řádek ani snapshot objednávky se
+nemění, uvolněné množství se jen vede zvlášť. Částka řádku a součet na detailu objednávky
+uvolněné kusy nepočítají, původní částka řádku zůstává přeškrtnutá. Uvolněné množství
+přestane být rezervované (zvýší volnou zásobu i množství k prodeji v e-shopu),
+**Rezervovat zbývající množství** ho znovu
+nerezervuje a faktura z objednávky ho nezahrne: řádek bez zbývajícího množství na
+faktuře chybí a když jsou uvolněné všechny řádky, faktura nevznikne. Když jsou uvolněná
+celá objednaná množství všech řádků, stav expedice se vrátí na **Bez rezervace**. Zbývá-li
+na některém řádku dosud nerezervovaný nedostatek, objednávka zůstane ve frontě nedostatků
+a zbytek jde dorezervovat akcí **Rezervovat zbývající množství**. Uvolnit lze jen řádek
+s jednou skladovou položkou (ne sadu), a to dokud k objednávce neexistuje faktura a dokud
+nezačalo vychystání. Po zahájení vychystání už rezervaci uvolnit nelze. Opakované
+odeslání se stejným klíčem nic neuvolní dvakrát.
+
 Akce **Vytvořit fakturu** založí jeden koncept vydané faktury a zachová režim
 **Ceny obsahují DPH**. Opakování akce vrátí stejný doklad. Faktura se automaticky
 nevystaví a běžná fakturace nezískává žádný nový povinný krok. Platební stav lze
@@ -1825,6 +3060,11 @@ měnit nezávisle a sám o sobě nemění sklad.
 Vratka rozlišuje peněžní řešení, například dobropis nebo refundaci, od fyzického
 návratu zboží. Naskladnění vráceného zboží se provádí přes zásilku a skladový
 protidoklad. Peněžní vypořádání tento pohyb samo nespouští.
+
+Tlačítko **PDF** na detailu objednávky stáhne objednávku k tisku nebo k odeslání
+odběrateli: dodavatel, odběratel, řádky s množstvím, cenami a sazbou DPH a součty.
+Množství uvolněné z rezervace se v PDF nepočítá. Stav objednávky je v záhlaví.
+Objednávka není daňový doklad.
 
 ### 37.12.15 Intrastat export pro InstatEvo
 
@@ -1882,39 +3122,79 @@ Pro vytvoření úplného řádku musí být k dispozici zejména:
 - u KN8 s doplňkovou jednotkou také její kód a kladný množstevní koeficient,
 - měna faktury a u cizí měny kurz do CZK.
 
+Kód KN8 náhled ověří proti **kombinované nomenklatuře roku referenčního období**.
+Aplikace obsahuje platné osmimístné kódy pro roky 2026 a 2027 převzaté z prováděcích
+nařízení Komise, kterými se mění příloha I nařízení Rady (EHS) č. 2658/87. Kód, který
+v nomenklatuře daného roku není, je blokující chyba. Na kartě ho opravte podle nového
+sazebníku, například když roční změna KN původní podpoložku rozdělila. Najetím na kód
+v tabulce náhledu se zobrazí jeho popis z nomenklatury. Pro rok, jehož nomenklaturu
+aplikace zatím nemá, náhled jen upozorní, že kódy ověřil formálně.
+
+#### 37.12.15.1 Práh pro vykazování a zjednodušené hlášení
+
+Část **Práh pro vykazování** na stránce `Sklad → Intrastat export` ukazuje pro rok
+zvoleného období zvlášť odeslání a přijetí:
+
+- hodnotu zboží od začátku roku a za předchozí rok,
+- práh pro vykazování (15 000 000 Kč za směr a kalendářní rok),
+- stav povinnosti: pod prahem, povinnost od měsíce, ve kterém kumulovaná hodnota prahu
+  dosáhla, nebo povinnost po celý rok, protože práh byl dosažen už v předchozím roce,
+- zda lze podat zjednodušené hlášení.
+
+Součet vychází ze stejných pohybů a stejné fakturované hodnoty jako výkaz, tedy jen ze
+zaúčtovaných skladových pohybů navázaných na fakturu s partnerem v jiném státě EU.
+Zboží, které neprochází skladem, do součtu nevstupuje. Pokud ho s partnery v EU také
+obchodujete, posuďte práh včetně něj. Řádky bez státu partnera, kurzu nebo hodnoty
+se nezapočítají a stránka na ně upozorní.
+
+Pravidla podle nařízení vlády č. 333/2021 Sb.:
+
+- Povinnost vzniká od referenčního období, ve kterém hodnota zboží v daném směru od
+  začátku roku dosáhla prahu. Pohyby z dřívějších měsíců se nevykazují. Náhled za
+  takové dřívější období na to upozorní.
+- Povinnost trvá nejméně celý následující kalendářní rok.
+- Zjednodušené hlášení lze podat, pokud hodnota zboží v daném směru nepřesáhla
+  30 000 000 Kč a firma nevyvezla ani nedovezla zboží ze seznamu ČSÚ ZJEDVYK. Seznam se
+  mění k 1. 1., aplikace obsahuje jeho stav pro roky 2022 až 2027. U povinnosti po
+  celý rok se posuzuje předchozí rok, u povinnosti vzniklé v průběhu roku běžný rok.
+- Zjednodušené hlášení se podává jednou ročně do termínu výkazu za leden, nebo za
+  měsíc, ve kterém byl práh dosažen. Přestanou-li podmínky platit, vykazují se úplné
+  údaje od toho měsíce. Stránka tento měsíc ukáže.
+
+Zjednodušené hlášení s typem věty `ZH` se podává přímo v InstatEvo. CSV export ho
+neobsahuje, protože struktura CSV Celní správy je určená pro řádky se zbožím. Dokud
+zjednodušené hlášení platí, náhled za dotčené období upozorní, že výkaz neposíláte.
+
 Změna období, směru nebo některého kódu zruší předchozí náhled. Před každým stažením
 proto vytvořte nový náhled a zkontrolujte, že odpovídá aktuálním parametrům.
 
 ### 37.12.16 Omezení a tipy
 
-- Modul podporuje jen **způsob B** účtování zásob (průběžná evidence bez účtování,
-  promítnutí do účetnictví až uzávěrkou). Způsob A funkční není, ačkoliv je pro něj
-  v datech i posuzovacích pravidlech připravené místo.
+- U způsobu B můžete ve výkazu zapnout **Průběžné ocenění zásob**. U způsobu A
+  vychází výkazy přímo z průběžných zápisů v deníku.
 - Záporný stav zásob **nejde nijak povolit**. Nedostatek se musí vždy vyřešit
   příjmem nebo inventurou dřív, než doklad, který ho způsobuje, půjde zaúčtovat.
 - Dlouhá historie pohybů se zpracovává po dávkách. Příprava inventur a ocenění
   vyžadují běžící plánovač s úlohou `cron-catalog-worker` (viz
   [Po instalaci](05_Po_instalaci.md)).
-- Skladová karta typu **Výrobek** se při uzávěrce zaúčtuje na **MD 123 / D 583**,
-  při otevření roku se počáteční stav zrcadlově rozpustí.
-- Zaúčtovaný doklad se needituje. Jedinou cestou zpět je **storno** (protidoklad),
-  ne oprava původního dokladu. Opakované kliknutí na **Zaúčtovat** u už zaúčtovaného
+- Příjem výrobku se účtuje na **MD 123 / D 583** v A průběžně, v B jako
+  součást konečného stavu. Rozpuštění na začátku roku závisí na způsobu nového období.
+- K opravě zaúčtovaného pohybu použijte **storno** (protidoklad). Pro opravy
+  ocenění slouží zvlášť oprava ceny nebo vedlejších nákladů. Opakované kliknutí na **Zaúčtovat** u už zaúčtovaného
   dokladu ale chybu nehlásí (je to bezpečné proti dvojkliku).
 - Zobrazení karty v e-shopu je nezávislé na jejím skladovém typu, řídí ho samostatný
   příznak **Exportovat do e-shopu** ([§ 37.12.2.5](#371225-vazba-na-e-shopovou-kartu)).
 
 #### 37.12.16.1 Co objednávky ještě neumí
 
-Nákupní část modulu záměrně řeší jen evidenci objednaného zboží. Tohle v ní **není**:
+Přes [Flow dokladů](127_Flow_dokladu.md) lze v řízeném oběhu propojit koncept přijaté faktury s řádky objednávky a zkontrolovat množství, příjem i cenu. Pro víceúrovňové schválení zvolte v uloženém konceptu **Uložit a předat do řízeného nákupu**. Předpokladem je zapnutý řízený nákup a práva k zápisu objednávek a přijatých faktur. Podrobný postup najdete v § 127.14.
 
 <!-- cols: 34 66 -->
 | Chybí | Náhradní řešení |
 |---|---|
-| **Účetní zápis z objednávky** | Není chyba, ale záměr: objednávka není účetní případ. Do deníku vstoupí až zaúčtovaná příjemka. |
-| **Párování objednávka ↔ přijatá faktura** | Obrazovka ani akce pro spárování neexistuje. Objednávku a fakturu k sobě dohledáte ručně přes číslo objednávky (pole **Reference dodavatele** a popis příjemky). |
-| **Kontrola cenové odchylky** faktura vs. objednávka | Neprovádí se, cenu z faktury porovnejte ručně. |
+| **Účetní zápis z objednávky** | Do deníku vstoupí až příslušné účetní doklady. Schválení objednávky slouží k rezervaci rozpočtu a plánování výdajů. |
 | **Odeslání objednávky e-mailem** | Tlačítko **Odeslat** znamená „označ za odeslanou“, ne „odešli“. PDF stáhněte a pošlete dodavateli sami. |
-| **Automatické přecenění příjemky po doručení faktury** | Nechat příjemku v konceptu, nebo ji po zaúčtování stornovat a přijmout znovu ([§ 37.12.11.4](#3712114-prijem-zbozi-z-objednavky)). |
+| **Automatické přecenění příjemky po doručení faktury** | Cenu v konceptu opravte před zaúčtováním. U způsobu A ověřte možnost vypořádat rozdíl při párování příjemky s fakturou ([§ 37.12.11.4](#3712114-prijem-zbozi-z-objednavky)). |
 | **Dropshipping**, objednávání zboží až na zakázku | Doplnění zásob pracuje jen s kartami, které mají **minimální zásobu**. Zboží na objednávku objednávejte ručně. Cenotvorbu pro dropshipping popisuje [kapitola E-shop](38_Eshop.md#381192-dropshipping-zbozi-bez-skladu). |
 | **Schvalovací workflow objednávky** | PDF má podpisové pole „Schválil“, ale žádný schvalovací krok v aplikaci není. |
 | **Hromadné akce nad existujícími objednávkami** | Hromadně jde jen zakládat (z návrhu doplnění zásob). Odeslat, uzavřít nebo stornovat se musí po jedné. |

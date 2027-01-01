@@ -1,4 +1,5 @@
 import { api } from './client'
+import type { EntityTag } from './entityTags'
 import type { PaymentMethod } from './invoices'
 import type { CatalogDescriptionSource, CatalogPolicy } from './priceList'
 
@@ -8,7 +9,7 @@ export type RecurringSort = 'client' | 'next_run' | 'amount_czk'
 export type TaxDateMode = 'same_as_issue' | 'previous_month_last_day'
 export type DraftOpenMode = 'at_issue' | 'period_start'
 
-export type OssRateType = 'standard' | 'reduced' | 'second_reduced' | 'parking'
+export type OssRateType = 'standard' | 'reduced' | 'second_reduced' | 'super_reduced' | 'parking'
 export type OssSupplyType = 'goods' | 'services'
 
 /**
@@ -61,6 +62,7 @@ export interface RecurringTemplateItem extends RecurringTemplateItemOss {
 }
 
 export interface RecurringTemplate {
+  tags?: EntityTag[]
   id: number
   supplier_id: number
   client_id: number
@@ -101,6 +103,8 @@ export interface RecurringTemplate {
   note_below_items: string | null
   /** Platební VS předávaný vygenerovaným fakturám (#249); null = z čísla dokladu. */
   payment_variable_symbol?: string | null
+  /** Popis vygenerovaných faktur s placeholdery období (#522). */
+  invoice_description?: string | null
   increment_month_in_descriptions: boolean
 
   auto_issue: boolean
@@ -111,6 +115,8 @@ export interface RecurringTemplate {
   /** Poslední chyba (automatického) generování — banner na detailu/seznamu. */
   last_error?: string | null
   last_error_at?: string | null
+  /** Šablona z doby neplátcovství s nulovou sazbou, příští faktura už má být s DPH. */
+  vat_review_required?: boolean
   /** Součet faktury šablony (base + DPH, respektuje reverse_charge) — vrací list(). */
   total_with_vat?: number
   catalog_total_is_estimate?: boolean
@@ -124,6 +130,7 @@ export interface RecurringTemplate {
 }
 
 export interface RecurringTemplatePayload {
+  tags?: string[]
   client_id: number
   project_id?: number | null
   branding_profile_id?: number | null
@@ -149,6 +156,7 @@ export interface RecurringTemplatePayload {
   note_above_items?: string | null
   note_below_items?: string | null
   payment_variable_symbol?: string | null
+  invoice_description?: string | null
   increment_month_in_descriptions?: boolean
   auto_issue?: boolean
   auto_send_email?: boolean
@@ -232,9 +240,10 @@ export interface RecurringInvoicesResponse {
 }
 
 export const recurringApi = {
-  list: (filters: { client_id?: number; status?: RecurringStatus; q?: string; page?: number; per_page?: number; sort?: RecurringSort } = {}) => {
+  list: (filters: { client_id?: number; status?: RecurringStatus; q?: string; tag_ids?: string; page?: number; per_page?: number; sort?: RecurringSort } = {}) => {
     const params: Record<string, string | number> = {}
     if (filters.client_id) params.client_id = filters.client_id
+    if (filters.tag_ids) params.tag_ids = filters.tag_ids
     if (filters.q)         params.q = filters.q
     if (filters.status)    params.status = filters.status
     if (filters.page)      params.page = filters.page

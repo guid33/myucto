@@ -35,7 +35,7 @@ final readonly class PayrollRegistrationXmlValidator
             $this->invalid(
                 'registration_xml_snapshot_mismatch',
                 'Připravený soubor pro ČSSZ neodpovídá uloženým údajům '
-                    . 'registrace — údaje se mezitím změnily. Připravte podání '
+                    . 'registrace; údaje se mezitím změnily. Připravte podání '
                     . 'znovu, ať se soubor vytvoří z aktuálních dat.',
             );
         }
@@ -178,7 +178,7 @@ final readonly class PayrollRegistrationXmlValidator
             ) {
                 $this->invalid(
                     'registration_prezec_foreign_requires_full_registration',
-                    'PREZEC (částečné přihlášení před nástupem) se tady podává jen zaměstnanci s českým státním občanstvím. U zaměstnance s jiným občanstvím — i když má přidělené české rodné číslo — podejte místo něj plnou registraci REGZEC, a to před zahájením práce.',
+                    'PREZEC (částečné přihlášení před nástupem) se tady podává jen zaměstnanci s českým státním občanstvím. U zaměstnance s jiným občanstvím, i když má přidělené české rodné číslo; podejte místo něj plnou registraci REGZEC, a to před zahájením práce.',
                 );
             }
             if ($payload->interaction->actionCode === 9) {
@@ -195,16 +195,23 @@ final readonly class PayrollRegistrationXmlValidator
                     'Datum vyhotovení podání',
                 );
                 $days = (int) $prepared->diff($start)->format('%r%a');
-                if ($days < 0 || $days > 8) {
+                if ($days > PayrollRegistrationEarliestFiling::DAYS_BEFORE_START) {
+                    // Plná registrace má totéž okno, radit ji tu by byla
+                    // slepá ulička: obě cesty dostanou týž den.
+                    $this->invalid(
+                        'registration_prezec_start_window_invalid',
+                        PayrollRegistrationEarliestFiling::tooEarlyMessage(
+                            $start->format('Y-m-d'),
+                        ),
+                    );
+                }
+                if ($days < 0) {
                     $this->invalid(
                         'registration_prezec_start_window_invalid',
                         'Částečné přihlášení před nástupem (PREZEC P1) jde '
-                            . 'podat nejdřív osm dnů před nástupem a nejpozději '
-                            . 'v den nástupu. Mezi vyhotovením ('
-                            . $prepared->format('d.m.Y') . ') a nástupem ('
-                            . $start->format('d.m.Y') . ') je ' . $days
-                            . ' dnů. Buď s podáním počkejte, nebo podejte rovnou '
-                            . 'plnou registraci REGZEC.',
+                            . 'podat nejpozději v den nástupu a nástup ('
+                            . $start->format('j. n. Y') . ') už proběhl. '
+                            . 'Podejte plnou registraci REGZEC.',
                     );
                 }
                 // EDV 1.4.0.6, kontrola "Rodné číslo x Předpokládané datum
@@ -223,7 +230,7 @@ final readonly class PayrollRegistrationXmlValidator
                     $this->invalid(
                         'registration_prezec_underage',
                         'Zaměstnanci je k předpokládanému datu nástupu ('
-                            . $start->format('d.m.Y') . ') méně než '
+                            . $start->format('j. n. Y') . ') méně než '
                             . PayrollRegistrationMinimumAge::YEARS . ' let, takže '
                             . 'ČSSZ částečné přihlášení zamítne na vstupu. '
                             . 'Zkontrolujte rodné číslo na kartě osoby a datum '
@@ -248,7 +255,7 @@ final readonly class PayrollRegistrationXmlValidator
             $this->invalid(
                 'registration_regzec_full_payload_incomplete',
                 mb_ucfirst(implode(' a ', $missing))
-                    . ' chybí — podání REGZEC bez toho ČSSZ nepřijme. '
+                    . ' chybí; podání REGZEC bez toho ČSSZ nepřijme. '
                     . PayrollRegistrationFieldVocabulary::describe(
                         'employer_name',
                     ),
@@ -262,6 +269,38 @@ final readonly class PayrollRegistrationXmlValidator
             $this->validateEventSnapshot($payload);
         }
         PayrollRegistrationSpecVersionRules::assert($payload);
+        $this->validateProfession($payload);
+    }
+
+    private function validateProfession(PayrollRegistrationXmlPayload $payload): void
+    {
+        if ($payload->interaction->documentType !== 'REGZEC25') {
+            return;
+        }
+        $action = $payload->interaction->actionCode;
+        if ($action === 1) {
+            $employment = $payload->identity->regzecA1?->employment ?? [];
+            $effectiveOn = $employment['actual_start_on'] ?? $payload->actualStartOn;
+        } elseif ($action === 3 || $action === 4) {
+            $data = $payload->eventSnapshot['data'] ?? [];
+            $employment = $data['delta']['employment'] ?? [];
+            $effectiveOn = $payload->eventSnapshot['effective_on'] ?? null;
+            if (is_string($effectiveOn)) {
+                $effectiveOn = min($effectiveOn, PayrollRegistrationSchemaCatalog::decisiveDate($action, $effectiveOn, $data));
+            }
+        } else {
+            return;
+        }
+        $code = $employment['profession_code'] ?? null;
+        if (is_string($code) && is_string($effectiveOn)
+            && PayrollRegistrationA1CodebookValues::professionProblem($code, $effectiveOn) !== null
+        ) {
+            $this->invalid(
+                'registration_cz_isco_unavailable_on_date',
+                "Profese CZ-ISCO {$code} není platná k datu {$effectiveOn}. "
+                    . 'Vyberte v pracovním vztahu platný pětimístný kód.',
+            );
+        }
     }
 
     private function validateEventSnapshot(
@@ -281,7 +320,7 @@ final readonly class PayrollRegistrationXmlValidator
                 PayrollRegistrationFieldVocabulary::action(
                     $payload->interaction->documentType,
                     $payload->interaction->actionCode,
-                ) . ' neodpovídá uloženému záznamu události — od chvíle, kdy se '
+                ) . ' neodpovídá uloženému záznamu události; od chvíle, kdy se '
                     . 'podání připravilo, se záznam změnil nebo se zaměnil za '
                     . 'jiný. Otevřete oznámení znovu a připravte podání ještě '
                     . 'jednou.',
@@ -305,7 +344,7 @@ final readonly class PayrollRegistrationXmlValidator
                     PayrollRegistrationFieldVocabulary::label(
                         'employment_external_identifier',
                     ),
-                ) . ' chybí nebo nemají platný tvar — OIČ má přesně 10 číslic, '
+                ) . ' chybí nebo nemají platný tvar; OIČ má přesně 10 číslic, '
                     . 'ID PPV 1 až 22 číslic. Obě čísla přiděluje ČSSZ '
                     . 'v odpovědi na první přihlášení zaměstnance; než odpověď '
                     . 'přijde a načte se, navazující oznámení podat nelze.',
@@ -440,15 +479,12 @@ final readonly class PayrollRegistrationXmlValidator
             'Datum vyhotovení podání',
         );
         $days = (int) $prepared->diff($start)->format('%r%a');
-        if ($days > 8) {
+        if ($days > PayrollRegistrationEarliestFiling::DAYS_BEFORE_START) {
             $this->invalid(
                 'registration_regzec_a1_start_window_invalid',
-                'Přihlášku zaměstnance (REGZEC A1) jde podat nejdřív osm dnů '
-                    . 'před nástupem. Mezi vyhotovením ('
-                    . $prepared->format('d.m.Y') . ') a nástupem ('
-                    . $start->format('d.m.Y') . ') je ' . $days . ' dnů — '
-                    . 'přihlášku připravte nejdřív '
-                    . $start->modify('-8 days')->format('d.m.Y') . '.',
+                PayrollRegistrationEarliestFiling::tooEarlyMessage(
+                    $start->format('Y-m-d'),
+                ),
             );
         }
     }
@@ -479,11 +515,11 @@ final readonly class PayrollRegistrationXmlValidator
         if ($days > 8) {
             $this->invalid(
                 'registration_a3_start_window_invalid',
-                'Nový den nástupu (' . $startDate->format('d.m.Y') . ') je '
+                'Nový den nástupu (' . $startDate->format('j. n. Y') . ') je '
                     . 'o ' . $days . ' dnů později než datum vyhotovení podání ('
-                    . $prepared->format('d.m.Y') . '); ČSSZ připouští nejvýš '
+                    . $prepared->format('j. n. Y') . '); ČSSZ připouští nejvýš '
                     . 'osm dnů dopředu. Podání připravte nejdřív '
-                    . $startDate->modify('-8 days')->format('d.m.Y') . '.',
+                    . $startDate->modify('-8 days')->format('j. n. Y') . '.',
             );
         }
     }

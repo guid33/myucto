@@ -3,7 +3,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import type { PayrollRunResultPerson } from '@/api/payroll'
 
-vi.mock('vue-i18n', () => ({
+// Sdílené formátování (`useFormat`) táhne @/i18n se skutečným `createI18n`,
+// proto továrna původní modul rozprostírá a přepisuje jen `useI18n`.
+vi.mock('vue-i18n', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-i18n')>()),
   useI18n: () => ({
     locale: ref('cs-CZ'),
     t: (key: string, params?: Record<string, unknown>) =>
@@ -167,6 +170,7 @@ describe('PayrollIncomeTaxBreakdown', () => {
     expect(wrapper.text()).toContain('payroll.runs.tax.rounding_title')
     expect(wrapper.text()).toContain('payroll.runs.tax.credits_title')
     expect(wrapper.text()).toContain('payroll.runs.tax.withholding_groups_title')
+    expect(wrapper.text()).not.toContain('_from2027')
     expect(wrapper.find('table').exists()).toBe(true)
     expect(wrapper.find('.md\\:hidden').exists()).toBe(true)
     expect(wrapper.text()).toContain('15')
@@ -175,6 +179,27 @@ describe('PayrollIncomeTaxBreakdown', () => {
     expect(bonus.text()).toContain('payroll.runs.tax.bonus_eligibility.eligible')
     expect(bonus.text()).toContain('11 200')
     expect(bonus.text()).toContain('50')
+  })
+
+  it('od roku 2027 mluví o záloze ze samostatného základu, ne o srážkové dani', () => {
+    const people = fixture()
+    people[0]!.statutory!.income_tax!.calculation_date = '2027-01-31'
+    const wrapper = mount(PayrollIncomeTaxBreakdown, { props: { people } })
+
+    expect(wrapper.text()).toContain('payroll.runs.tax.regime.mixed_from2027')
+    expect(wrapper.text()).toContain('payroll.runs.tax.regime.withholding_from2027')
+    expect(wrapper.text()).toContain('payroll.runs.tax.withholding_groups_title_from2027')
+    expect(wrapper.text()).toContain('payroll.runs.tax.withholding_tax_from2027')
+    expect(wrapper.text()).not.toMatch(/withholding_tax(?!_from2027)/)
+  })
+
+  it('datum výpočtu daně píše česky, ne ve tvaru ISO', () => {
+    const wrapper = mount(PayrollIncomeTaxBreakdown, {
+      props: { people: fixture(), personNames: { 31: 'Syntetická osoba' } },
+    })
+
+    expect(wrapper.text()).toContain('31. 08. 2026')
+    expect(wrapper.text()).not.toContain('2026-08-31')
   })
 
   it('vysvětlí nulový měsíční bonus příjmem pod hranicí', () => {

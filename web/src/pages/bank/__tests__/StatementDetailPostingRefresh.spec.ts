@@ -8,12 +8,12 @@ import { describe, expect, it } from 'vitest'
 describe('StatementDetail – obnovení po akci nad pohybem (#272)', () => {
   it('změna řádku pohybu obnovuje šetrně, ne plným load()', () => {
     expect(source).not.toMatch(/@changed="load"/)
-    expect(source.match(/@changed="refreshTransactions"/g)?.length).toBe(2)
+    expect(source.match(/@changed="refreshTransactions"/g)?.length).toBe(3)
   })
 
   it('akce návrhů spárování obnovují šetrně', () => {
-    expect(source).toContain(
-      'useBankTransactionActions({ reload: () => refreshTransactions(), refresh: () => refreshTransactions() })',
+    expect(source).toMatch(
+      /useBankTransactionActions\(\{\s*reload: \(\) => refreshTransactions\(\),\s*refresh: \(\) => refreshTransactions\(\)/,
     )
   })
 

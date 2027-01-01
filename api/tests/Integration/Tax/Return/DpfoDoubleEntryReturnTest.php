@@ -167,6 +167,29 @@ final class DpfoDoubleEntryReturnTest extends TestCase
     }
 
     /**
+     * Rozpuštění účetní opravné položky (559) z minulého roku bez nové tvorby: obrat
+     * nedaňových účtů je záporný. Výdaje § 7 musí zůstat skutečnými daňovými náklady
+     * (518 200 000), základ 300 000 Kč = tržby − daňové náklady; rozpuštění se nezdaní
+     * (§ 23 odst. 3 písm. c) bod 3 ZDP) a reprezentace 513 se přičte zpět.
+     */
+    public function testReleaseOfNonDeductibleProvisionDoesNotDistortSection7(): void
+    {
+        $this->manual([['account_code' => '311', 'side' => 'debit', 'amount' => 500000.00], ['account_code' => '602', 'side' => 'credit', 'amount' => 500000.00]], self::YEAR . '-03-01');
+        $this->manual([['account_code' => '518', 'side' => 'debit', 'amount' => 200000.00], ['account_code' => '321', 'side' => 'credit', 'amount' => 200000.00]], self::YEAR . '-04-01');
+        $this->manual([['account_code' => '513', 'side' => 'debit', 'amount' => 20000.00], ['account_code' => '221', 'side' => 'credit', 'amount' => 20000.00]], self::YEAR . '-05-01');
+        $this->manual([['account_code' => '391', 'side' => 'debit', 'amount' => 50000.00], ['account_code' => '559', 'side' => 'credit', 'amount' => 50000.00]], self::YEAR . '-06-01');
+
+        $result = $this->provider->gather($this->supplierId, self::YEAR);
+
+        self::assertEqualsWithDelta(500000.0, $result['s7_income'], 0.001);
+        self::assertEqualsWithDelta(200000.0, $result['s7_expenses'], 0.001);
+        self::assertEqualsWithDelta(300000.0, $result['s7_base'], 0.001);
+        $warnings = implode("\n", $result['warnings']);
+        self::assertStringContainsString('Nedaňové náklady (§25 ZDP, 20 000 Kč', $warnings);
+        self::assertStringContainsString('Rozpuštění účetních rezerv a opravných položek (50 000 Kč)', $warnings);
+    }
+
+    /**
      * REGRESE (nález N1): ruční položky §23 (manual_increase_items/manual_decrease_items,
      * stejné jako DPPO) se promítnou do §7 základu FO s podvojným účetnictvím.
      */
@@ -190,6 +213,66 @@ final class DpfoDoubleEntryReturnTest extends TestCase
         // VH 300000 + manual increase 10000 − manual decrease 4000 = 306000.
         self::assertEqualsWithDelta(306000.0, $result['s7_base'], 0.001);
         self::assertStringContainsString('Ruční položky', implode("\n", $result['warnings']));
+    }
+
+    /**
+     * FO s účetnictvím: Příloha 1 nese roční úhrn čistého obratu (VetaT.kc_cisobr, § 1d
+     * odst. 2 ZoÚ) ze stejného výkazu zisku a ztráty jako DPPO (ke konci zdaňovacího
+     * roku), ř. 101/102 zůstávají prázdné. Zkušební EPO 8. 12. 2026 bez něj: „vedete
+     * účetnictví a není vyplněn roční úhrn čistého obratu". Tržby 602 = 500 000.
+     */
+    public function testNetTurnoverGoesToAppendix1(): void
+    {
+        $this->manual([
+            ['account_code' => '311', 'side' => 'debit', 'amount' => 500000.00],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 500000.00],
+        ], self::YEAR . '-03-01');
+        $this->closePeriod();
+
+        $xml = (string) $this->returns->previewXml($this->supplierId, self::YEAR, 'fo')['xml'];
+
+        self::assertMatchesRegularExpression('/<VetaT [^>]*kc_cisobr="500000"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaT [^>]*uc_soust="2"/', $xml);
+        self::assertDoesNotMatchRegularExpression('/<VetaT [^>]*kc_prij7=/', $xml);
+    }
+
+    /** Rozběhnutý rok: výsledovka je k dnešku, roční úhrn čistého obratu se nepředstírá. */
+    public function testRunningYearDoesNotAnnualizeIncompleteTurnover(): void
+    {
+        $this->manual([
+            ['account_code' => '311', 'side' => 'debit', 'amount' => 500000.00],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 500000.00],
+        ], self::YEAR . '-03-01');
+
+        $built = $this->returns->previewXml($this->supplierId, self::YEAR, 'fo');
+
+        self::assertDoesNotMatchRegularExpression('/kc_cisobr=/', (string) $built['xml']);
+        self::assertStringContainsString('není sestavena ke konci', implode("\n", $built['warnings']));
+    }
+
+    /**
+     * FO s účetnictvím: DPFDP7 nese rozvahu a výkaz zisku a ztráty (VetaUA/UB/UD) z účetního
+     * období roku ke konci období (ne k dnešku) a projde XSD.
+     */
+    public function testPreviewCarriesFinancialStatements(): void
+    {
+        $this->manual([
+            ['account_code' => '221', 'side' => 'debit', 'amount' => 500000.00],
+            ['account_code' => '602', 'side' => 'credit', 'amount' => 500000.00],
+        ], self::YEAR . '-03-01');
+        $this->closePeriod();
+
+        $built = $this->returns->previewXml($this->supplierId, self::YEAR, 'fo');
+        $xml = (string) $built['xml'];
+
+        self::assertMatchesRegularExpression('/<VetaD [^>]*uv_vyhl="500"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaD [^>]*d_uv="31\.12\.' . self::YEAR . '"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaUA [^>]*c_radku="1"[^>]*kc_netto="500"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaUB [^>]*c_radku="55"[^>]*kc_sled="500"/', $xml);
+        // Mikro ÚJ: zkrácená rozvaha (uv_rozsah_rozv="M"), pasiva jen souhrnné řádky.
+        self::assertMatchesRegularExpression('/<VetaD [^>]*uv_rozsah_rozv="M"/', $xml);
+        self::assertMatchesRegularExpression('/<VetaUD [^>]*kc_sled="500"[^>]*c_radku="1"/', $xml);
+        self::assertNotSame('failed', $built['xsd_status'], implode(' | ', $built['warnings']));
     }
 
     public function testClosingEntriesExcludedFromSection7(): void
@@ -234,5 +317,12 @@ final class DpfoDoubleEntryReturnTest extends TestCase
             $lines,
             ['entry_date' => $date, 'posted_by' => $this->userId, 'user_id' => $this->userId],
         );
+    }
+
+    /** Přiznání se podává za uplynulý rok: uzavřené období má výkazy ke konci období. */
+    private function closePeriod(): void
+    {
+        $this->db->pdo()->prepare("UPDATE accounting_periods SET status = 'closed' WHERE supplier_id = ? AND fiscal_year = ?")
+            ->execute([$this->supplierId, self::YEAR]);
     }
 }

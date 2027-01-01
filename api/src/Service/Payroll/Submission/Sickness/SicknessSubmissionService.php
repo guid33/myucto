@@ -113,6 +113,7 @@ final readonly class SicknessSubmissionService
             'xml' => $resolved['xml'],
             'xml_sha256' => hash('sha256', $resolved['xml']),
             'channel' => $this->channels->dispatchChannel(),
+            'decisive_income' => $resolved['decisive_income'],
             'window' => [
                 'earliest_notification_on' =>
                     $resolved['window']->earliestNotificationOn,
@@ -231,7 +232,7 @@ final readonly class SicknessSubmissionService
             )) {
                 throw new SicknessException(
                     'sickness_artifact_mismatch',
-                    'Otisk uloženého artefaktu neodpovídá zmrazenému XML podání.',
+                    'Otisk uloženého souboru neodpovídá uloženému XML podání.',
                 );
             }
             $validated = $this->submissions->transition(
@@ -434,6 +435,7 @@ final readonly class SicknessSubmissionService
         // a tím okno 14 dnů i lhůty, stejně jako v seznamu případů a v hlídači.
         $workedFirstDay = SicknessDeadlinePolicy::firstDayShiftDefersSupport($kind)
             && SicknessCaseService::firstDayFullyWorked($row);
+        $decisiveIncome = null;
         if ($document->isNempri()) {
             if (!$this->deadlines->nempriRequired($kind, $incapacityFrom, $incapacityTo, 0, $workedFirstDay)) {
                 throw new SicknessException(
@@ -453,22 +455,16 @@ final readonly class SicknessSubmissionService
              * prvním (pravděpodobný příjem), po doplnění na dalším (číslo
              * rozhodnutí) a účetní opravovala a zkoušela náhled pořád dokola.
              */
-            $missing = [];
-            try {
-                $payload = $this->nempriPayload(
-                    $supplierId,
-                    $environment,
-                    $caseId,
-                    $row,
-                    $kind,
-                    $context,
-                    $identity,
-                    $document,
-                );
-            } catch (SicknessException $exception) {
-                $missing[] = $exception;
-                $payload = null;
-            }
+            [$payload, $missing] = $this->nempriPayload(
+                $supplierId,
+                $environment,
+                $caseId,
+                $row,
+                $kind,
+                $context,
+                $identity,
+                $document,
+            );
             // Číslo rozhodnutí podle druhu dávky (povinnost, zákaz i tvar) se
             // ohlídá hned, stejným pravidlem jako ve validátoru věty, a hlásí
             // se spolu s ostatními chybami případu; validátor ho jinak vidí
@@ -495,16 +491,23 @@ final readonly class SicknessSubmissionService
                 );
             }
             if ($missing !== [] || $payload === null) {
+                // `problems` nese každou chybu zvlášť s jejím upřesněním, aby
+                // obrazovka nabídla proklik ke každé, ne jen k první.
                 throw new SicknessException(
                     $missing[0]->validationCode,
                     implode("\n", array_map(
                         static fn (SicknessException $exception): string => $exception->getMessage(),
                         $missing,
                     )),
+                    ['problems' => array_map(
+                        static fn (SicknessException $exception): array => $exception->problem(),
+                        $missing,
+                    )],
                 );
             }
             $xml = $this->nempriSerializer->serialize($payload);
             $this->validator->validateNempri($payload, $xml);
+            $decisiveIncome = self::decisiveIncome($payload, $incapacityFrom, $context);
             $window = $this->deadlines->forNempri(
                 $kind,
                 $incapacityFrom,
@@ -557,7 +560,35 @@ final readonly class SicknessSubmissionService
             ])),
             'employment_id' => $employmentId,
             'window' => $window,
+            'decisive_income' => $decisiveIncome,
         ];
+    }
+
+    /**
+     * Vyžaduje zákon ve větě rozhodné období, nebo ho ČSSZ bere z JMHZ?
+     * Rozhoduje skutečně použité období (i posunuté podle § 18 odst. 6),
+     * ne jen hranice podle § 18 odst. 3. Věta bez rozhodného období (ošetřovné
+     * bez akce vznik) nemá co posuzovat.
+     *
+     * @param array<string,mixed> $context
+     * @return array{required:bool,code:string,message:string,legal_reference:string,decisive_period_from:?string}|null
+     */
+    private static function decisiveIncome(NempriXmlPayload $payload, string $incapacityFrom, array $context): ?array
+    {
+        $period = $payload->decisivePeriod;
+        if ($period === null || !NempriXmlSerializer::carriesStartSection($payload)) {
+            return null;
+        }
+        $end = $context['end_date'] ?? null;
+        $decisiveDate = NempriDecisivePeriodResolver::decisiveDate(
+            $incapacityFrom,
+            is_string($end) && $end !== '' ? $end : null,
+        );
+        if ($period->probableIncomeCzk !== null) {
+            return NempriRequirementPolicy::assess($decisiveDate, null);
+        }
+
+        return NempriRequirementPolicy::assess($decisiveDate, $period->from, $period->to);
     }
 
     /**
@@ -566,9 +597,15 @@ final readonly class SicknessSubmissionService
      * ošetřovanou osobu, rozhodné období z převzatých mezd a způsob výplaty
      * mzdy.
      *
+     * Rozhodné období, způsob výplaty a údaje vztahu a osoby jsou na sobě
+     * nezávislé a opravují se na různých místech (mzdový běh, karta osoby,
+     * podmínky vztahu). Chyba jednoho proto nezakryje ostatní: vrací se
+     * všechny najednou a věta jen tehdy, když žádná není.
+     *
      * @param array<string,mixed> $row
      * @param array<string,mixed> $context
      * @param array<string,mixed> $identity
+     * @return array{0:?NempriXmlPayload,1:list<SicknessException>}
      */
     private function nempriPayload(
         int $supplierId,
@@ -579,7 +616,7 @@ final readonly class SicknessSubmissionService
         array $context,
         array $identity,
         SicknessDocumentKind $document = SicknessDocumentKind::Nempri,
-    ): NempriXmlPayload {
+    ): array {
         $manifest = $this->schemas->manifestFor(CsszSchemaCatalog::NEMPRI25);
         $employeeId = (int) $row['employee_id'];
         $eventOn = (string) $row['incapacity_from'];
@@ -610,7 +647,26 @@ final readonly class SicknessSubmissionService
             );
         }
 
-        return $this->payloads->nempri(
+        $problems = [];
+        $attempt = static function (callable $part) use (&$problems): mixed {
+            try {
+                return $part();
+            } catch (SicknessException $exception) {
+                $problems[] = $exception;
+
+                return null;
+            }
+        };
+        $caredPerson = $kind->hasApplication()
+            ? $attempt(fn (): ?NempriPerson => $this->caredPerson($supplierId, $employeeId, $row))
+            : null;
+        $decisivePeriod = $startsClaim
+            ? $attempt(fn (): NempriDecisivePeriod => $this->decisivePeriod($supplierId, $environment, $caseId, $row, $context, $transferredOn))
+            : null;
+        $paymentConnection = $startsClaim
+            ? $attempt(fn (): ?NempriPaymentConnection => $this->paymentConnection($supplierId, $employeeId, $eventOn))
+            : null;
+        $payload = $attempt(fn (): NempriXmlPayload => $this->payloads->nempri(
             $row,
             $kind,
             $context,
@@ -618,17 +674,13 @@ final readonly class SicknessSubmissionService
             $manifest['payload_version'],
             $this->software->productName,
             $this->software->productVersion,
-            $kind->hasApplication()
-                ? $this->caredPerson($supplierId, $employeeId, $row)
-                : null,
-            $startsClaim
-                ? $this->decisivePeriod($supplierId, $environment, $caseId, $row, $context, $transferredOn)
-                : null,
-            $startsClaim
-                ? $this->paymentConnection($supplierId, $employeeId, $eventOn)
-                : null,
+            $caredPerson,
+            $decisivePeriod,
+            $paymentConnection,
             $this->insuredContacts->forEmployee($supplierId, $employeeId),
-        );
+        ));
+
+        return [$problems === [] ? $payload : null, $problems];
     }
 
     /**

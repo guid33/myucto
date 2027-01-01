@@ -94,11 +94,20 @@ const defaultAccounts: PayrollEmployerAccounts = {
   employer_insurance_debit: '524',
   social_insurance_credit: '336',
   health_insurance_credit: '336',
+  employee_social_insurance_credit: '',
+  employee_health_insurance_credit: '',
+  partner_social_insurance_credit: '',
+  partner_health_insurance_credit: '',
+  employer_social_insurance_credit: '',
+  employer_health_insurance_credit: '',
+  employer_social_insurance_debit: '',
+  employer_health_insurance_debit: '',
   income_tax_credit: '342',
   withholding_tax_credit: '342',
   other_deductions_credit: '379',
   enforcement_deductions_credit: '379',
   enforcement_fee_revenue_credit: '648',
+  statutory_nonpartner_gross_credit: '331',
   partner_settlement_credit: '365',
   risky_savings_debit: '527',
   risky_savings_credit: '379',
@@ -237,6 +246,23 @@ describe('EmployerSettings — účtová osnova', () => {
     document.body.innerHTML = ''
   })
 
+  it('v daňové evidenci uloží zaměstnavatele bez účtové osnovy i po příchodu na účetní záložku', async () => {
+    m.routeQuery = { tab: 'accounting' }
+    const wrapper = await mountPage({ ...settings(), posting_accounts_required: false })
+
+    expect(m.accountOptions).not.toHaveBeenCalled()
+    expect(wrapper.findAll('[role="tab"]').map(tab => tab.text())).not.toContain('payroll.employer.tabs.accounting')
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toBe('payroll.employer.tabs.employer')
+
+    const save = wrapper.findAll('button').find(button => button.text() === 'common.save')
+    await save!.trigger('click')
+    await flushPromises()
+    expect(m.saveEmployerSettings).toHaveBeenCalledOnce()
+    expect(m.saveEmployerSettings.mock.calls[0][0]).not.toHaveProperty('accounts')
+    expect(m.saveEmployerSettings.mock.calls[0][0]).not.toHaveProperty('posting_granularity')
+    wrapper.unmount()
+  })
+
   it('uloží VS pouze přes dialog účinné registrace, ne přes bulk nastavení', async () => {
     const wrapper = await mountPage()
     const open = wrapper.findAll('button').find(button => button.text().includes('manage_registration'))
@@ -257,6 +283,8 @@ describe('EmployerSettings — účtová osnova', () => {
       social_security_variable_symbol: '0012345678',
       source_reference: 'synthetic-approved-source',
     }))
+    // Po uložení se dialog zavře sám; dřív zůstal otevřený s prázdným formulářem.
+    expect(document.querySelector('[data-registration-vs]')).toBeNull()
     wrapper.unmount()
   })
 
@@ -353,6 +381,49 @@ describe('EmployerSettings — účtová osnova', () => {
     expect(optionTexts).not.toContain('331')
     expect(optionTexts).not.toContain('521999Neaktivní mzda')
 
+    wrapper.unmount()
+  })
+
+  it('umožní rozbalit podrobné účty pojistného a uložit jen vybranou analytiku', async () => {
+    const wrapper = await mountPage()
+    await openAccounting(wrapper)
+    const details = wrapper.get('details[data-insurance-accounts]')
+    expect(details.attributes('open')).toBeUndefined()
+    expect(details.findAll('[data-account-key]')).toHaveLength(8)
+    await details.get('summary').trigger('click')
+
+    const picker = details.get('[data-account-key="employee_social_insurance_credit"]')
+    expect(picker.text()).toContain('336')
+    const input = picker.get('input[role="combobox"]')
+    await input.trigger('focus')
+    await input.setValue('336.100')
+    await input.trigger('keydown', { key: 'ArrowDown' })
+    await input.trigger('keydown', { key: 'Enter' })
+
+    const save = wrapper.findAll('button').find(button => button.text() === 'common.save')
+    await save!.trigger('click')
+    await flushPromises()
+    expect(m.saveEmployerSettings.mock.calls[0][0].accounts).toEqual({
+      ...defaultAccounts,
+      employee_social_insurance_credit: '336.100',
+    })
+    wrapper.unmount()
+  })
+
+  it('zobrazí uloženou předkontaci pojistného a po vymazání ukáže společný účet', async () => {
+    const wrapper = await mountPage(settings({ ...defaultAccounts, employer_health_insurance_debit: '524' }))
+    await openAccounting(wrapper)
+    const details = wrapper.get('details[data-insurance-accounts]')
+    expect(details.attributes('open')).toBeDefined()
+    const picker = details.get('[data-account-key="employer_health_insurance_debit"]')
+    await picker.get('button').trigger('click')
+    expect(picker.text()).toContain('payroll.employer.insurance_inherited')
+    expect(picker.text()).toContain('524')
+
+    const save = wrapper.findAll('button').find(button => button.text() === 'common.save')
+    await save!.trigger('click')
+    await flushPromises()
+    expect(m.saveEmployerSettings.mock.calls[0][0].accounts.employer_health_insurance_debit).toBe('')
     wrapper.unmount()
   })
 
@@ -723,8 +794,9 @@ describe('EmployerSettings — účtová osnova', () => {
     const tabs = wrapper.findAll('[role="tab"]')
 
     // Šestá záložka je Dimenze (MZ-03-W05, střediska/zakázky/činnosti),
-    // sedmá Skrytá varování mzdových běhů.
-    expect(tabs).toHaveLength(7)
+    // Po dosavadních sekcích následují šablony dohod.
+    expect(tabs).toHaveLength(8)
+    expect(tabs[7].text()).toContain('payroll.employer.tabs.agreement_templates')
     expect(tabs[0].attributes('aria-selected')).toBe('true')
     expect(wrapper.text()).toContain('payroll.employer.registration_title')
     expect(wrapper.text()).not.toContain('payroll.employer.health_accounts.title')
@@ -776,6 +848,23 @@ describe('EmployerSettings — účtová osnova', () => {
     await names[1].setValue('Účtárna Ostrava')
     expect((codes[1].element as HTMLInputElement).value).toBe('BRNO2')
 
+    wrapper.unmount()
+  })
+
+  it('první účtárna se při psaní názvu sama stane výchozí a další ji nepřevezme', async () => {
+    const wrapper = await mountPage()
+    const vm = wrapper.vm as unknown as { $: { setupState: { form: { default_office_code: string } } } }
+    const form = vm.$.setupState.form
+    form.default_office_code = ''
+    const add = wrapper.findAll('button').find(button => button.text() === 'payroll.employer.add_office')!
+    await add.trigger('click')
+    await wrapper.findAll('[data-office-name]')[1].setValue('Hl')
+    await wrapper.findAll('[data-office-name]')[1].setValue('Hlavní')
+    expect(form.default_office_code).toBe('HLAVNI')
+
+    await add.trigger('click')
+    await wrapper.findAll('[data-office-name]')[2].setValue('Brno')
+    expect(form.default_office_code).toBe('HLAVNI')
     wrapper.unmount()
   })
 

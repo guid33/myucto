@@ -32,7 +32,7 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
  * | `people[].summary.taxpayer_declaration_signed_on` (`Y-m-d`) | 10575 | při `taxpayer_declaration_signed = true` (IN16) |
  * | `people[].summary.student_credit` (`{amount_czk:int, doctoral:bool}` nebo `null`) | 10565, 10566 | klíč při podepsaném prohlášení; `null` = sleva neuplatněna |
  * | `people[].summary.paragraph6_tax_czk` (`{base:int, withheld:int}` nebo `null`) | 10307, 10309 | nepovinný; povinný, nese-li dokument ještě 2026 `withholding_tax_czk` |
- * | `people[].summary.nonresident_board_fee_czk` (int nebo `null`) | 10308 | nepovinný |
+ * | `people[].summary.nonresident_board_fee_czk` (int nebo `null`) | 10308 | nepovinný; od 2027 všechny příjmy nerezidenta za funkci člena orgánu včetně osvobozených (odpověď MPSV 32) |
  * | `people[].summary.annual.monthly_bonus_total_czk` (int nebo `null`) | 10577 | nepovinný (jen leden) |
  * | `people[].summary.ozp_wage.social_insurance_paid_on` (`Y-m-d`) | 10570 | při vyplněném `ozp_wage` (IN28) |
  * | `people[].summary.ozp_wage.health_insurance_paid_on` (`Y-m-d`) | 10571 | při vyplněném `ozp_wage` (IN28) |
@@ -40,8 +40,8 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
  * | `people[].employments[].state_prosecutor` (bool) | 10587 | formulář činnosti K–S (scénář 3) |
  * | `people[].employments[].risk_work.categories` (list `{code, worked_millihours, shift_count}`) | 10273, 10274, 10580 | při rizikové práci (IN29); `shift_count` při kódu 1 a hodinách > 0 (IN42) |
  * | `people[].employments[].sickness_insurance` (`{excluded_days_total, excluded_days:{omluvenaNepritomnost, pracovniNeschopnost, vyplaceniDavek}}` nebo `null`) | 10366, 10473–10475 | nepovinný; bez klíče se § 18 sečte ze sekcí ELDP |
- * | `people[].employments[].term.jmhz_workplace_house_number` (číslo nebo `null`) | 10552 | klíč u formulářů s místem výkonu práce mimo „Mimo ČR" (111111) |
- * | `people[].employments[].term.jmhz_workplace_postal_code` (`\d{5}` nebo `null`) | 10554 | dtto |
+ * | `people[].employments[].term.jmhz_workplace_house_number` (číslo) | 10552 | klíč u formulářů s místem výkonu práce mimo „Mimo ČR" (111111) |
+ * | `people[].employments[].term.jmhz_workplace_postal_code` (`\d{5}`) | 10554 | dtto |
  * | `people[].employments[].term.jmhz_workplace_address_point_code` | 10550 | nepovinný |
  * | `people[].employments[].term.jmhz_workplace_street` | 10551 | nepovinný |
  * | `people[].employments[].term.jmhz_workplace_orientation_number` | 10553 | nepovinný |
@@ -55,7 +55,15 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzXmlException;
  *   z ročního zúčtování = 10322 přeplatek na dani + 10323 doplatek bonusu
  *   (kontrola 78),
  * - `summary.ozp_wage.payment_date` je 10589 (dříve 10347),
- * - `social_base.reported_income_czk` je 10476 „započitatelný příjem".
+ * - `social_base.reported_income_czk` je 10476 „započitatelný příjem",
+ * - `summary.nonresident_board_fee_czk` je 10308 včetně příjmů od daně
+ *   osvobozených (Pokyny MH 1.5, MPSV Dotazy JMHZ, odpověď 32).
+ *
+ * U odloženého příjmu typů 2, 3 a 6 obsahuje `eldp.deferred_income.periods`
+ * jednotlivé měsíce (`month`, `year`) s jejich vlastními `eldp_sections`.
+ * U staršího payloadu s jediným datovaným obdobím mohou sekce ležet v
+ * `eldp.eldp_sections`. Typy 1, 4 a 5 používají jednu společnou sadu sekcí
+ * `eldp.eldp_sections` bez vykazování měsíce a roku.
  *
  * Zrušené atributy (10267, 10292–10296, 10310, 10347, 10411, 10412, 10416,
  * 10418, 10531–10533) serializér 2027 nepíše, i když je dokument nese.
@@ -105,6 +113,8 @@ final class Jmhz2027DocumentContract
 
     /** Kód obce „Mimo ČR" (CISOB, interakce IN41): adresa se nevyplňuje. */
     public const MUNICIPALITY_ABROAD = '111111';
+    /** Název hodnoty 111111 v číselníku obcí datového slovníku 1.5.0.3 (10229). */
+    public const MUNICIPALITY_ABROAD_NAME = 'Mimo ČR';
 
     /** Scénáře, jejichž formulář nese místo výkonu práce (`vykonavanaPozice`). */
     private const POSITION_SCENARIOS = ['scenario_1', 'scenario_3', 'scenario_4', 'scenario_6'];
@@ -188,25 +198,33 @@ final class Jmhz2027DocumentContract
         ) {
             $missing[] = '10587';
         }
-        if (self::workplaceAddressRequired($employment)) {
-            $term = self::object($employment['term'] ?? null);
-            if (!array_key_exists(self::TERM_HOUSE_NUMBER, $term)) {
-                $missing[] = '10552';
-            }
-            if (!array_key_exists(self::TERM_POSTAL_CODE, $term)) {
-                $missing[] = '10554';
-            }
-        }
+        array_push($missing, ...self::missingWorkplaceAddress($employment));
         $risk = self::object($employment['risk_work'] ?? null);
         $codes = $risk['categorization_codes'] ?? null;
         if (is_array($codes) && $codes !== []
             && !array_key_exists(self::RISK_CATEGORIES, $risk)
         ) {
             $missing[] = '10273';
-            $missing[] = '10580';
         }
 
         return array_values(array_unique($missing));
+    }
+
+    public static function missingWorkplaceAddress(array $employment): array
+    {
+        if (!self::workplaceAddressRequired($employment)) {
+            return [];
+        }
+        $term = self::object($employment['term'] ?? null);
+        $missing = [];
+        foreach ([self::TERM_HOUSE_NUMBER => '10552', self::TERM_POSTAL_CODE => '10554'] as $key => $id) {
+            $value = $term[$key] ?? null;
+            if ($value === null || (is_string($value) && trim($value) === '')) {
+                $missing[] = $id;
+            }
+        }
+
+        return $missing;
     }
 
     /**
@@ -224,6 +242,8 @@ final class Jmhz2027DocumentContract
     /**
      * Musí formulář vztahu nést adresu místa výkonu práce v ČR (10552,
      * 10554)? Formuláře s `vykonavanaPozice` mimo kód obce „Mimo ČR" (IN41).
+     * Podle MPSV (Dotazy JMHZ, odpověď 39) platí pro všechny zaměstnance
+     * kromě OZP v přípravě (scénář 2), jejichž formulář místo výkonu nemá.
      *
      * @param array<string,mixed> $employment
      */
@@ -239,7 +259,7 @@ final class Jmhz2027DocumentContract
     }
 
     /** Vykazuje kategorie rizika počet směn (IN42: 10274 = 1 a 10273 > 0)? */
-    public static function riskShiftCountRequired(string $categorizationCode, int $workedMillihours): bool
+    public static function riskShiftCountAllowed(string $categorizationCode, int $workedMillihours): bool
     {
         return $categorizationCode === self::RISK_SHIFT_CODE && $workedMillihours > 0;
     }

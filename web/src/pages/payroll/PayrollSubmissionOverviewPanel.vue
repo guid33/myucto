@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { promptDialog } from '@/composables/useConfirmDialog'
 import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { apiErrorMessage } from '@/api/errors'
@@ -8,11 +9,13 @@ import { dataBoxApi, type MobileKeyBatchItemResult } from '@/api/dataBox'
 import {
   payrollHealthNotificationApi,
   type HealthIsdsEnqueueResult,
+  type HealthIsdsTarget,
   type HealthPreparedOverview,
 } from '@/api/payrollHealthNotifications'
 import {
   payrollApi,
   type PayrollHealthPaymentOverview,
+  type PayrollJmhzPreparationGate,
   type PayrollJmhzPvpojOffice,
   type PayrollJmhzPvpojPreview,
   type PayrollRegzelEnvironment,
@@ -26,6 +29,7 @@ import DateInput from '@/components/ui/DateInput.vue'
 import PayrollSubmissionSubject from '@/components/payroll/PayrollSubmissionSubject.vue'
 import PayrollSubmissionManualAcceptance from '@/components/payroll/PayrollSubmissionManualAcceptance.vue'
 import { useAuthStore } from '@/stores/auth'
+import { useSupplierStore } from '@/stores/supplier'
 import { navigateFullPage } from '@/workspace/fullPageNavigation'
 import EnvironmentSwitch from '@/components/ui/EnvironmentSwitch.vue'
 import { useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
@@ -37,8 +41,9 @@ import PayrollJmhzXmlDryRunPanel from './PayrollJmhzXmlDryRunPanel.vue'
 import PayrollJmhzDispatchPanel from './PayrollJmhzDispatchPanel.vue'
 import { btnFilledSm, btnOutline, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 // Formátování je sdílené (useFormat) — místní kopie se rozcházely v locale i tvaru.
-import { formatDate, formatDateTime, formatPeriod } from '@/composables/useFormat'
+import { formatDate, formatDateTime, formatPeriod, formatUtcDate } from '@/composables/useFormat'
 import { payrollWorkingPeriod } from './payrollComponentsUi'
+import { healthOverviewRemediation } from './payrollRemediation'
 import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import { useTablePrefs, type ColumnDef } from '@/composables/useTablePrefs'
@@ -56,7 +61,11 @@ import { healthPaymentStatus, localToday } from './healthPaymentStatus'
  */
 const props = defineProps<{
   mode: PayrollSubmissionAgendaGroup
+  submissionId?: number | null
+  focusOrdinaryEvidence?: boolean
+  embedded?: boolean
 }>()
+const emit = defineEmits<{ 'close-submission': [] }>()
 
 const { locale, t } = useI18n()
 const {
@@ -79,6 +88,10 @@ const {
 const loading = ref(true)
 const error = ref('')
 const healthError = ref('')
+// Proklik k chybě přípravy přehledu ZP (číslo plátce, platební účet pojišťovny).
+const healthErrorCode = ref<string | null>(null)
+const healthErrorRemediation = computed(() =>
+  healthError.value === '' ? null : healthOverviewRemediation(healthErrorCode.value))
 
 /**
  * Nadpis karty je název pojišťovny, ne její kód — „111" účetní s pojišťovnou
@@ -98,6 +111,7 @@ const environment = defineModel<PayrollRegzelEnvironment>('environment', {
 })
 const { testAllowed: submissionTestAllowed } = useSubmissionEnvironment(environment)
 const auth = useAuthStore()
+const supplier = useSupplierStore()
 const canWriteSubmissions = computed(() => auth.canWrite('payroll.submissions'))
 // Server filtruje podle `agenda_group`, takže `items` je rovnou to, co panel
 // ukazuje — žádné doufiltrovávání na klientovi.
@@ -120,6 +134,12 @@ const EMPTY_DEADLINE_SUMMARY: Record<PayrollSubmissionDeadlinePhase, number> = {
 const deadlineSummary = ref<Record<PayrollSubmissionDeadlinePhase, number>>({
   ...EMPTY_DEADLINE_SUMMARY,
 })
+/** Povinnosti období, které ještě nemají řádek v evidenci (měsíční přehled je hlásí „Nepřipraveno"). */
+const unpreparedSummary = ref<Record<PayrollSubmissionDeadlinePhase, number>>({
+  ...EMPTY_DEADLINE_SUMMARY,
+})
+/** Proč hlášení JMHZ za zvolené období teď nejde zmrazit ani odeslat (ze serveru). */
+const jmhzPreparationGate = ref<PayrollJmhzPreparationGate | null>(null)
 const healthOverviews = ref<PayrollHealthPaymentOverview[]>([])
 const jmhzPreviews = ref<PayrollJmhzPvpojPreview[]>([])
 const jmhzApprovedRuns = ref<PayrollRun[]>([])
@@ -137,6 +157,8 @@ const selectedHealthKeys = ref<Set<string>>(new Set())
 const healthBatchBusy = ref(false)
 const healthBatchError = ref('')
 const healthBatchQueuedIds = ref<number[]>([])
+const healthBatchNeedsReview = ref(false)
+let healthScopeVersion = 0
 const healthBatchTransport = ref<HealthIsdsEnqueueResult['transport'] | null>(null)
 const healthBatchSentResults = ref<MobileKeyBatchItemResult[] | null>(null)
 const downloadingJmhzKey = ref<string | null>(null)
@@ -155,10 +177,17 @@ const jmhzBlockedOffices = ref<Array<{
   message: string
 }>>([])
 const detail = ref<PayrollSubmissionDetail | null>(null)
+const detailPanel = ref<HTMLElement | null>(null)
 const detailLoadingId = ref<number | null>(null)
 const detailError = ref('')
 /* Detail se kreslí u svého řádku, takže je potřeba vědět, který to je. */
 const expandedId = ref<number | null>(null)
+/* Úkoly pojišťoven ukazuje přehled měsíce a karty nad seznamem, evidence podání je proto sbalená. */
+const listOpen = ref(false)
+function onListToggle(event: Event) {
+  if (event.target === event.currentTarget) listOpen.value = (event.currentTarget as HTMLDetailsElement).open
+}
+watch(expandedId, id => { if (id !== null) listOpen.value = true })
 const downloadingArtifactId = ref<number | null>(null)
 const artifactDownloadError = ref('')
 
@@ -191,13 +220,30 @@ const detailHost = computed<HTMLElement | null>(
  */
 const counts = computed(() => {
   const phases = deadlineSummary.value
+  const unprepared = unpreparedSummary.value
+  // Nepřipravená povinnost (bez řádku v evidenci) je taky povinnost období.
+  // Bez ní souhrn ukazoval „Celkem 0", zatímco řádek nad ním hlásil měsíc
+  // jako „Nepřipraveno".
+  const unpreparedOpen = unprepared.not_open + unprepared.open + unprepared.due_soon + unprepared.due_today
+  const unpreparedAttention = unprepared.overdue + unprepared.action_required
   return {
-    total: total.value,
-    open: phases.not_open + phases.open + phases.due_soon + phases.due_today,
+    total: total.value + unpreparedOpen + unpreparedAttention,
+    open: phases.not_open + phases.open + phases.due_soon + phases.due_today + unpreparedOpen,
     submitted: phases.awaiting_result,
     fulfilled: phases.fulfilled,
-    attention: phases.overdue + phases.action_required,
+    attention: phases.overdue + phases.action_required + unpreparedAttention,
   }
+})
+
+// Souhrn po termínu platí za celé období, stránka nese jen 50 řádků.
+function unpreparedOverdue(item: PayrollSubmissionOverviewItem): boolean {
+  return item.latest_submission === null
+    && (item.deadline?.is_overdue === true || item.deadline?.phase === 'overdue')
+}
+
+const unpreparedOverdueCount = computed(() => {
+  const onPage = items.value.filter(unpreparedOverdue).length
+  return onPage === 0 ? 0 : Math.max(deadlineSummary.value.overdue, onPage)
 })
 
 function statusClass(status: string): string {
@@ -226,6 +272,7 @@ function deadlineLabel(item: PayrollSubmissionOverviewItem): string {
   return t(
     `payroll.submissions.overview.deadline_phase.${item.deadline.phase}`,
     { count: Math.abs(item.deadline.days_to_due) },
+    Math.abs(item.deadline.days_to_due),
   )
 }
 
@@ -256,11 +303,14 @@ async function settle(item: PayrollSubmissionOverviewItem) {
   const latest = item.latest_submission
   if (!latest || settlingId.value !== null) return
 
-  const note = window.prompt(
-    t('payroll.submissions.overview.settle_prompt'),
-    t('payroll.submissions.overview.settle_prompt_default'),
-  )
-  if (note === null || note.trim() === '') return
+  const note = await promptDialog({
+    title: t('payroll.submissions.overview.settle_action'),
+    message: t('payroll.submissions.overview.settle_prompt'),
+    inputLabel: t('payroll.submissions.overview.settle_note'),
+    inputValue: t('payroll.submissions.overview.settle_prompt_default'),
+    confirmLabel: t('payroll.submissions.overview.settle_action'),
+  })
+  if (note === null || settlingId.value !== null) return
 
   settlingId.value = item.id
   settleError.value = ''
@@ -385,16 +435,25 @@ function readableBytes(bytes: number): string {
 async function openDetail(item: PayrollSubmissionOverviewItem) {
   if (!item.latest_submission || detailLoadingId.value !== null) return
   if (expandedId.value === item.id) {
-    closeDetail()
+    closeDetail(true)
     return
   }
+  await openSubmission(item.latest_submission.id, item.id)
+}
+
+async function openSubmission(submissionId: number, obligationId: number | null = null) {
   detailError.value = ''
   artifactDownloadError.value = ''
-  expandedId.value = item.id
+  expandedId.value = obligationId
   detail.value = null
-  detailLoadingId.value = item.latest_submission.id
+  detailLoadingId.value = submissionId
   try {
-    detail.value = await payrollApi.submissionDetail(item.latest_submission.id)
+    detail.value = await payrollApi.submissionDetail(submissionId)
+    expandedId.value = detail.value.submission.obligation_id
+    if (obligationId === null) {
+      await nextTick()
+      detailPanel.value?.scrollIntoView?.({ block: 'start' })
+    }
   } catch (exception) {
     detail.value = null
     detailError.value = apiErrorMessage(
@@ -409,10 +468,11 @@ async function openDetail(item: PayrollSubmissionOverviewItem) {
 /** Detail podání po ručním přijetí: přenačte se seznam i otevřený detail. */
 async function afterManualAcceptance(item: PayrollSubmissionOverviewItem | undefined) {
   await load()
-  if (item) await openDetail(item)
+  if (item && expandedId.value !== item.id) await openDetail(item)
 }
 
-function closeDetail() {
+function closeDetail(clearRequest = false) {
+  if (clearRequest) emit('close-submission')
   expandedId.value = null
   detail.value = null
   detailError.value = ''
@@ -441,17 +501,21 @@ async function downloadArtifact(
 }
 
 async function loadHealthOverviews() {
+  const version = healthScopeVersion
   healthOverviews.value = []
   healthError.value = ''
+  healthErrorCode.value = null
   if (props.mode !== 'health') return
   try {
     const runs = await payrollApi.runs(period.value)
+    if (version !== healthScopeVersion) return
     const approved = runs.filter(run =>
       run.revision_status === 'approved' && run.revision_id !== null,
     )
     const responses = await Promise.all(approved.map(run =>
       payrollApi.healthPaymentOverviews(run.revision_id!),
     ))
+    if (version !== healthScopeVersion) return
     healthOverviews.value = responses.flatMap(response => response.items)
     // Nesestavitelná pojišťovna nezastaví výpis ostatních, jen se ohlásí.
     healthError.value = responses
@@ -462,6 +526,7 @@ async function loadHealthOverviews() {
       }))
       .join(' ')
   } catch (exception) {
+    if (version !== healthScopeVersion) return
     healthError.value = apiErrorMessage(
       exception,
       t('payroll.submissions.overview.health_load_failed'),
@@ -543,6 +608,13 @@ async function loadJmhzPreviews() {
   }
 }
 
+function jmhzPreviewBase(preview: PayrollJmhzPvpojPreview): number {
+  const contributions = preview.pvpoj.pojistne
+  return (contributions.zakladZamestnavateleA ?? 0)
+    + (contributions.zakladZamestnavateleB ?? 0)
+    + (contributions.zakladZamestnavateleC ?? 0)
+}
+
 function jmhzPreviewKey(preview: PayrollJmhzPvpojPreview): string {
   return `${preview.revision_id}-${preview.office.office_id}`
 }
@@ -562,84 +634,126 @@ async function downloadJmhz(preview: PayrollJmhzPvpojPreview) {
   }
 }
 
-async function prepareHealth(overview: PayrollHealthPaymentOverview): Promise<HealthPreparedOverview> {
-  return payrollHealthNotificationApi.preparePaymentOverview(
-    overview.revision_id,
-    overview.insurer.code,
-    environment.value,
-  )
+function healthErrorCodeOf(exception: unknown): string | null {
+  const code = (exception as { response?: { data?: { error?: { code?: unknown } } } })?.response?.data?.error?.code
+  return typeof code === 'string' ? code : null
 }
 
-async function officialHealthArtifact(prepared: HealthPreparedOverview) {
-  const format = prepared.dispatch.channel.isds_attachment_format
-  const artifactId = format === 'text_pdf'
-    ? prepared.pdf_artifact_id
-    : prepared.artifact_id
-  const mimeType = format === 'text_pdf' ? 'application/pdf' : 'application/xml'
+function healthTarget(overview: PayrollHealthPaymentOverview): HealthIsdsTarget {
+  return {
+    supplier_id: supplier.currentSupplierId,
+    environment: environment.value,
+    agenda_code: 'PPZ_2026',
+    period: overview.period,
+    revision_id: overview.revision_id,
+  }
+}
+
+async function prepareHealth(overview: PayrollHealthPaymentOverview, target: HealthIsdsTarget): Promise<HealthPreparedOverview> {
+  const result = await payrollHealthNotificationApi.preparePaymentOverview(
+    overview.revision_id,
+    overview.insurer.code,
+    target.environment,
+  )
+  if (result.supplier_id !== target.supplier_id || result.environment !== target.environment
+    || result.agenda_code !== target.agenda_code || result.period !== target.period
+    || result.revision_id !== target.revision_id || result.insurer_code !== overview.insurer.code) {
+    throw new Error(t('payroll.health_notifications.prepare.scope_mismatch'))
+  }
+  return result
+}
+
+async function officialHealthArtifacts(prepared: HealthPreparedOverview) {
+  const format = prepared.attachment_format ?? prepared.dispatch.channel.isds_attachment_format
   const detail = await payrollApi.submissionDetail(prepared.submission_id)
-  const artifact = (artifactId !== undefined
-    ? detail.artifacts.find(candidate => candidate.id === artifactId)
-    : undefined)
-    ?? detail.artifacts.find(candidate => candidate.mime_type === mimeType)
-  if (!artifact) throw new Error('health_submission_artifact_missing')
-  return artifact
+  const pick = (artifactId: number | undefined, mimeType: string) => {
+    const artifact = (artifactId !== undefined
+      ? detail.artifacts.find(candidate => candidate.id === artifactId)
+      : undefined)
+      ?? detail.artifacts.find(candidate => candidate.mime_type === mimeType)
+    if (!artifact) throw new Error('health_submission_artifact_missing')
+    return artifact
+  }
+  return [
+    ...(format === 'text_pdf' || format === 'text_pdf_and_xml' ? [pick(prepared.pdf_artifact_id, 'application/pdf')] : []),
+    ...(format !== 'text_pdf' ? [pick(prepared.artifact_id, 'application/xml')] : []),
+  ]
 }
 
 async function downloadHealth(overview: PayrollHealthPaymentOverview) {
+  const version = healthScopeVersion
   healthError.value = ''
+  healthErrorCode.value = null
   healthBatchError.value = ''
   downloadingHealthKey.value = healthOverviewKey(overview)
   try {
-    const prepared = await prepareHealth(overview)
-    const artifact = await officialHealthArtifact(prepared)
-    await payrollApi.downloadSubmissionArtifact(prepared.submission_id, artifact)
+    const prepared = await prepareHealth(overview, healthTarget(overview))
+    if (version !== healthScopeVersion) return
+    const artifacts = await officialHealthArtifacts(prepared)
+    for (const artifact of artifacts) {
+      if (version !== healthScopeVersion) return
+      await payrollApi.downloadSubmissionArtifact(prepared.submission_id, artifact)
+    }
   } catch (exception) {
+    if (version !== healthScopeVersion) return
     healthError.value = apiErrorMessage(
       exception,
       t('payroll.submissions.overview.health_download_failed'),
     )
+    healthErrorCode.value = healthErrorCodeOf(exception)
   } finally {
-    downloadingHealthKey.value = null
+    if (version === healthScopeVersion) downloadingHealthKey.value = null
   }
 }
 
 async function sendHealthViaDataBox(overview: PayrollHealthPaymentOverview) {
+  if (sendingHealthKey.value !== null || healthBatchBusy.value) return
+  const version = healthScopeVersion
+  const target = healthTarget(overview)
+  const isCurrent = () => version === healthScopeVersion && healthOverviews.value.includes(overview)
+  if (target.environment !== 'production' || overview.supplier_id !== target.supplier_id) return
   const confirmed = await confirmProductionSend(
-    environment.value,
-    t('payroll.production_send.health_overview', { insurer: overview.insurer.code }),
+    target.environment,
+    t('payroll.production_send.health_overview', { insurer: overview.insurer.code, period: formatPeriod(target.period) }),
   )
-  if (!confirmed) return
+  if (!confirmed || !isCurrent()) return
   // Jednotlivé a dávkové odeslání jsou dvě větve téhož; kdyby si každá držela
   // vlastní hlášku, zůstaly by na stránce viset dvě identické červené lišty.
   healthError.value = ''
+  healthErrorCode.value = null
   healthBatchError.value = ''
   const key = healthOverviewKey(overview)
   sendingHealthKey.value = key
   healthMobileKeySentKey.value = null
   try {
-    const prepared = await prepareHealth(overview)
+    const prepared = await prepareHealth(overview, target)
+    if (!isCurrent()) return
     if (!prepared.schema_validated || prepared.status !== 'ready') {
       throw new Error('health_submission_not_ready')
     }
     const queued = await payrollHealthNotificationApi.enqueuePaymentOverviewIsds(
       prepared.submission_id,
       prepared.insurer_code,
+      target,
     )
-    if (queued.transport.automatic) {
+    if (!isCurrent()) return
+    if (queued.transport.automatic && !queued.attachment.review_required) {
       const gateway = await dataBoxApi.gatewayStartPayroll(queued.outbox_id)
-      navigateFullPage(gateway.redirect_url)
+      if (isCurrent()) navigateFullPage(gateway.redirect_url)
       return
     }
     // Způsoby odeslání se nabídnou rovnou tady, ne jen přesměrováním do fronty,
     // kde by účetní musela hledat, co dál.
     healthQueuedByKey.value = { ...healthQueuedByKey.value, [key]: queued }
   } catch (exception) {
+    if (!isCurrent()) return
     healthError.value = apiErrorMessage(
       exception,
       t('payroll.submissions.overview.health_send_failed'),
     )
+    healthErrorCode.value = healthErrorCodeOf(exception)
   } finally {
-    sendingHealthKey.value = null
+    if (version === healthScopeVersion) sendingHealthKey.value = null
   }
 }
 
@@ -660,43 +774,57 @@ function toggleHealthSelection(overview: PayrollHealthPaymentOverview) {
  * přihlášením (viz komentář u `selectedHealthKeys`).
  */
 async function sendSelectedHealthViaDataBox() {
+  if (environment.value !== 'production' || sendingHealthKey.value !== null || healthBatchBusy.value) return
+  const version = healthScopeVersion
   const selected = healthOverviews.value.filter(overview =>
     selectedHealthKeys.value.has(healthOverviewKey(overview)),
   )
-  if (selected.length === 0) return
+  if (selected.length === 0 || selected.some(overview => overview.supplier_id !== supplier.currentSupplierId)) return
+  const isCurrent = () => version === healthScopeVersion
+    && selected.length === selectedHealthKeys.value.size
+    && selected.every(overview => healthOverviews.value.includes(overview) && selectedHealthKeys.value.has(healthOverviewKey(overview)))
   const confirmed = await confirmProductionSend(
     environment.value,
     t('payroll.production_send.health_batch', { count: selected.length }),
   )
-  if (!confirmed) return
+  if (!confirmed || !isCurrent()) return
   healthBatchError.value = ''
   healthError.value = ''
+  healthErrorCode.value = null
   healthBatchQueuedIds.value = []
+  healthBatchNeedsReview.value = false
   healthBatchTransport.value = null
   healthBatchSentResults.value = null
   healthBatchBusy.value = true
   try {
     const queued: HealthIsdsEnqueueResult[] = []
     for (const overview of selected) {
-      const prepared = await prepareHealth(overview)
+      if (!isCurrent()) return
+      const target = healthTarget(overview)
+      const prepared = await prepareHealth(overview, target)
+      if (!isCurrent()) return
       if (!prepared.schema_validated || prepared.status !== 'ready') continue
       queued.push(await payrollHealthNotificationApi.enqueuePaymentOverviewIsds(
         prepared.submission_id,
         prepared.insurer_code,
+        target,
       ))
     }
+    if (!isCurrent()) return
     if (queued.length === 0) {
       throw new Error('health_batch_nothing_ready')
     }
+    healthBatchNeedsReview.value = queued.some(item => item.attachment.review_required)
     healthBatchTransport.value = queued[0]!.transport
     healthBatchQueuedIds.value = queued.map(item => item.outbox_id)
   } catch (exception) {
+    if (!isCurrent()) return
     healthBatchError.value = apiErrorMessage(
       exception,
       t('payroll.submissions.overview.health_send_failed'),
     )
   } finally {
-    healthBatchBusy.value = false
+    if (version === healthScopeVersion) healthBatchBusy.value = false
   }
 }
 
@@ -714,6 +842,7 @@ function healthBatchSent(results: MobileKeyBatchItemResult[]) {
 const loadedOnce = ref(false)
 
 async function load() {
+  const version = healthScopeVersion
   loading.value = true
   error.value = ''
   closeDetail()
@@ -723,17 +852,23 @@ async function load() {
       period.value,
       { agenda_group: props.mode, limit: pageSize, offset: offset.value },
     )
+    if (version !== healthScopeVersion) return
     items.value = response.items
     total.value = response.total
     deadlineSummary.value = response.deadline_summary
+    unpreparedSummary.value = { ...EMPTY_DEADLINE_SUMMARY, ...(response.unprepared_deadline_summary ?? {}) }
+    jmhzPreparationGate.value = response.jmhz_preparation_gate ?? null
     await Promise.all([
       loadHealthOverviews(),
       loadJmhzPreviews(),
     ])
   } catch (exception) {
+    if (version !== healthScopeVersion) return
     items.value = []
     total.value = 0
     deadlineSummary.value = { ...EMPTY_DEADLINE_SUMMARY }
+    unpreparedSummary.value = { ...EMPTY_DEADLINE_SUMMARY }
+    jmhzPreparationGate.value = null
     healthOverviews.value = []
     jmhzPreviews.value = []
     jmhzApprovedRuns.value = []
@@ -742,9 +877,12 @@ async function load() {
       t('payroll.submissions.overview.load_failed'),
     )
   } finally {
-    loading.value = false
-    loadedOnce.value = true
+    if (version === healthScopeVersion) {
+      loading.value = false
+      loadedOnce.value = true
+    }
   }
+  if (version === healthScopeVersion && props.submissionId) await openSubmission(props.submissionId)
 }
 
 function goToPage(nextPage: number) {
@@ -753,16 +891,39 @@ function goToPage(nextPage: number) {
 }
 
 // Změna filtru mění obsah seznamu, takže stránka musí zpět na začátek.
-watch([environment, period, () => props.mode], () => {
+const overviewScope = [environment, period, () => props.mode, () => supplier.currentSupplierId] as const
+watch(overviewScope, () => {
+  healthScopeVersion++
+  healthOverviews.value = []
+  selectedHealthKeys.value = new Set()
+  sendingHealthKey.value = null
+  downloadingHealthKey.value = null
+  healthQueuedByKey.value = {}
+  healthMobileKeySentKey.value = null
+  healthBatchBusy.value = false
+  healthBatchQueuedIds.value = []
+  healthBatchNeedsReview.value = false
+  healthBatchTransport.value = null
+  healthBatchSentResults.value = null
+  healthBatchError.value = ''
+}, { flush: 'sync' })
+watch(overviewScope, () => {
   offset.value = 0
   void load()
+})
+watch(() => props.submissionId, id => {
+  if (id && !loading.value) void openSubmission(id)
+})
+onBeforeUnmount(() => {
+  healthScopeVersion++
+  settleSendConfirm(false)
 })
 onMounted(load)
 // Po odeslání v jiném okně (datová schránka, fronta) se obsah jen zašedne
 // a přepíše; rozbalený detail ani rozdělaná akce se nezavírají.
 useWindowRefresh(load, () => !loading.value && expandedId.value === null && settlingId.value === null
   && sendingHealthKey.value === null && !healthBatchBusy.value && externalFilingItem.value === null
-  && healthBatchTransport.value === null)
+  && healthBatchTransport.value === null, { partial: true })
 </script>
 
 <template>
@@ -797,7 +958,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
         </button>
       </div>
 
-      <div class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div v-if="!embedded" class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
         <label class="block text-sm font-medium text-neutral-700">
           {{ t('payroll.submissions.overview.period') }}
           <input
@@ -849,14 +1010,26 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
           </p>
         </div>
 
-        <p
+        <div
           v-if="healthError"
           class="m-4 rounded-lg border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700"
           role="alert"
           data-test="health-overview-error"
         >
-          {{ healthError }}
-        </p>
+          <p>{{ healthError }}</p>
+          <RouterLink
+            v-if="healthErrorRemediation"
+            :to="healthErrorRemediation.path"
+            class="mt-2 whitespace-nowrap"
+            :class="btnOutlineSm('warning')"
+            data-test="health-overview-error-remediation"
+          >
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.edit" />
+            </svg>
+            {{ t(healthErrorRemediation.actionKey) }}
+          </RouterLink>
+        </div>
 
         <div v-if="healthOverviews.length === 0 && !healthError" class="p-6 text-sm text-neutral-500">
           {{ t('payroll.submissions.overview.health_empty') }}
@@ -896,6 +1069,9 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
           class="m-4 rounded-lg border border-primary-200 bg-primary-50/40 p-3"
           data-test="health-batch-databox"
         >
+          <p v-if="healthBatchNeedsReview" class="mb-2 text-sm text-warning-800 dark:text-warning-200">
+            {{ t('databox.outbox.healthOverviewAttachmentReview') }}
+          </p>
           <IsdsBatchSendMethods
             :key="healthBatchQueuedIds.join(',')"
             :outbox-ids="healthBatchQueuedIds"
@@ -970,7 +1146,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
                     <path :d="ICONS.check" />
                   </svg>
                   {{ healthFiling(overview)!.submittedAt
-                    ? t('payroll.submissions.overview.health_filed_on', { date: formatDate(healthFiling(overview)!.submittedAt!) })
+                    ? t('payroll.submissions.overview.health_filed_on', { date: formatUtcDate(healthFiling(overview)!.submittedAt!) })
                     : t('payroll.submissions.overview.health_filed') }}
                 </span>
                 <button
@@ -988,6 +1164,10 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
                 </button>
               </div>
             </div>
+            <p v-if="healthQueuedByKey[healthOverviewKey(overview)]?.attachment.review_required"
+              class="mt-3 text-sm text-warning-800 dark:text-warning-200">
+              {{ t('databox.outbox.healthOverviewAttachmentReview') }}
+            </p>
             <p
               v-if="healthMobileKeySentKey === healthOverviewKey(overview)"
               class="mt-3 text-sm font-medium text-success-800"
@@ -1057,6 +1237,21 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
         </div>
       </section>
 
+      <component
+        :is="mode === 'health' ? 'details' : 'div'"
+        :open="mode === 'health' ? listOpen : undefined"
+        :class="mode === 'health' ? 'rounded-xl border border-neutral-200 bg-surface shadow-sm' : ''"
+        data-test="submission-list"
+        @toggle="onListToggle"
+      >
+      <summary
+        v-if="mode === 'health'"
+        class="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-neutral-800 sm:px-6"
+        data-test="submission-list-toggle"
+      >
+        {{ t('payroll.submissions.overview.health_list', { count: counts.total }) }}
+      </summary>
+      <div class="space-y-4" :class="mode === 'health' ? 'border-t border-neutral-200 p-4 sm:p-6' : ''">
       <dl class="grid grid-cols-2 gap-3 lg:grid-cols-5">
         <div
           v-for="entry in (['total', 'open', 'submitted', 'fulfilled', 'attention'] as const)"
@@ -1066,11 +1261,27 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
           <dt class="text-xs font-medium text-neutral-500">
             {{ t(`payroll.submissions.overview.summary.${entry}`) }}
           </dt>
-          <dd class="mt-1 text-2xl font-semibold text-neutral-900">
+          <dd class="mt-1 text-2xl font-semibold text-neutral-900" :data-test="`submission-summary-${entry}`">
             {{ counts[entry] }}
           </dd>
         </div>
       </dl>
+
+      <!--
+        Desítky povinností po termínu bez podání (typicky přihlášky dohod
+        podané dřív jiným programem) se po jedné neodškrtávají: hromadné
+        „vyřízeno mimo aplikaci" je v panelu Zákonné termíny na přehledu mezd.
+      -->
+      <p
+        v-if="unpreparedOverdueCount > 1"
+        class="flex flex-wrap items-center gap-2 rounded-xl border border-warning-500/30 bg-warning-50 p-4 text-sm text-warning-700"
+        data-test="submission-bulk-external-hint"
+      >
+        <span>{{ t('payroll.submissions.overview.bulk_external_hint', { count: unpreparedOverdueCount }) }}</span>
+        <RouterLink :to="{ name: 'payroll-dashboard', hash: '#payroll-deadlines' }" :class="btnOutlineSm('neutral')" data-test="submission-bulk-external-link">
+          {{ t('payroll.submissions.overview.bulk_external_action') }}
+        </RouterLink>
+      </p>
 
       <p
         v-if="settleError"
@@ -1132,7 +1343,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
                       {{ t('payroll.submissions.overview.no_authority_result') }}
                     </span>
                   </td>
-                  <td v-if="tbl.isVisible('channel')" class="px-4 py-3 text-neutral-700">{{ submissionChannelLabel(item.dispatch_channel ?? item.preferred_channel) }}</td>
+                  <td v-if="tbl.isVisible('channel')" class="px-4 py-3 text-neutral-700">{{ submissionChannelLabel(item.dispatch_channel ?? item.planned_channel ?? item.preferred_channel) }}</td>
                   <td v-if="tbl.isVisible('status')" class="px-4 py-3">
                     <span class="rounded-full px-2.5 py-1 text-xs font-medium" :class="statusClass(item.status)">
                       {{ submissionStatusLabel(item.status) }}
@@ -1198,7 +1409,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
                       -->
                       <RouterLink
                         v-else
-                        :to="{ name: 'payroll-submissions-tab', params: { tab: 'monthly' } }"
+                        :to="{ name: 'payroll-submissions-tab', params: { tab: 'monthly' }, query: { period } }"
                         :class="btnOutlineSm('neutral')"
                         data-test="submission-not-prepared"
                       >
@@ -1265,7 +1476,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
               </div>
               <div>
                 <dt class="text-neutral-500">{{ t('payroll.submissions.overview.channel_label') }}</dt>
-                <dd class="mt-0.5 text-neutral-800">{{ submissionChannelLabel(item.dispatch_channel ?? item.preferred_channel) }}</dd>
+                <dd class="mt-0.5 text-neutral-800">{{ submissionChannelLabel(item.dispatch_channel ?? item.planned_channel ?? item.preferred_channel) }}</dd>
               </div>
             </dl>
             <button
@@ -1315,7 +1526,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
             </button>
             <RouterLink
               v-else
-              :to="{ name: 'payroll-submissions-tab', params: { tab: 'monthly' } }"
+              :to="{ name: 'payroll-submissions-tab', params: { tab: 'monthly' }, query: { period } }"
               class="mt-4"
               :class="btnOutline('neutral')"
               data-test="submission-not-prepared"
@@ -1337,6 +1548,8 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
           @update:page="goToPage"
         />
       </section>
+      </div>
+      </component>
 
       <Teleport v-if="detailError || detail" :to="detailHost" :disabled="!detailHost">
       <p
@@ -1350,6 +1563,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
 
       <section
         v-if="detail"
+        ref="detailPanel"
         class="overflow-hidden rounded-xl border border-neutral-200 bg-surface shadow-sm"
         data-test="submission-detail"
       >
@@ -1391,7 +1605,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
               />
             </div>
           </div>
-          <button type="button" :class="btnOutline('neutral')" @click="closeDetail">
+          <button type="button" :class="btnOutline('neutral')" @click="closeDetail(true)">
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <path :d="ICONS.x" />
             </svg>
@@ -1520,7 +1734,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
                   class="mt-2 text-xs text-neutral-600"
                   data-test="submission-issue-remediation"
                 >
-                  {{ submissionIssueRemediation(issue.validation_stage) }}
+                  {{ submissionIssueRemediation(issue.validation_stage, issue.issue_code) }}
                 </p>
                 <details class="mt-2 text-xs text-neutral-500" data-test="submission-issue-technical">
                   <summary class="cursor-pointer">{{ t('payroll.submissions.overview.issue_technical') }}</summary>
@@ -1647,7 +1861,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
                   {{ t('payroll.submissions.overview.jmhz_preview_base') }}
                 </dt>
                 <dd class="mt-0.5 font-medium text-neutral-900">
-                  {{ formatCzk(preview.pvpoj.pojistne.zakladZamestnavateleA) }}
+                  {{ formatCzk(jmhzPreviewBase(preview)) }}
                 </dd>
               </div>
               <div>
@@ -1682,6 +1896,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
       <PayrollJmhzOrdinaryEvidencePanel
         v-if="mode === 'jmhz'"
         :runs="jmhzApprovedRuns"
+        :focus-requested="focusOrdinaryEvidence"
       />
 
       <PayrollJmhzXmlDryRunPanel
@@ -1695,6 +1910,7 @@ useWindowRefresh(load, () => !loading.value && expandedId.value === null && sett
         :environment="environment"
         :previews="jmhzPreviews"
         :obligations="items"
+        :preparation-gate="jmhzPreparationGate"
         @refresh="load"
       />
 

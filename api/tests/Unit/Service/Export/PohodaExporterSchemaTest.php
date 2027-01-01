@@ -71,6 +71,29 @@ final class PohodaExporterSchemaTest extends TestCase
             $xml, '//inv:invoiceHeader/inv:partnerIdentity/typ:address/typ:company'));
     }
 
+    /**
+     * Zjednodušený daňový doklad je v myúčtu běžná faktura (invoice_type = invoice) s příznakem
+     * is_simplified a vlastní číselnou řadou. Exportér ho nerozlišuje: vyjde jako issuedInvoice
+     * s číslem z vlastní řady. Dokladům bez odběratele (nebo s prázdným snapshotem) vyjde
+     * partnerIdentity s prázdnými poli, což XSD akceptuje.
+     */
+    public function testSimplifiedDocumentWithOwnSeriesIsSchemaValid(): void
+    {
+        $inv = $this->issuedInvoice(['is_simplified' => true, 'hide_customer_on_pdf' => true, 'varsymbol' => 'ZD2026-0007']);
+        $xml = $this->exporter->buildXml([$inv], $this->issuedCfg());
+        $this->assertValidPohoda($xml);
+        self::assertSame('issuedInvoice', $this->xpathOne($xml, '//inv:invoiceHeader/inv:invoiceType'));
+        self::assertSame('ZD2026-0007', $this->xpathOne($xml, '//inv:invoiceHeader/inv:number/typ:numberRequested'));
+    }
+
+    public function testSimplifiedDocumentWithoutCustomerIsSchemaValid(): void
+    {
+        $inv = $this->issuedInvoice(['is_simplified' => true, 'varsymbol' => 'ZD2026-0008', 'client_snapshot' => []]);
+        $xml = $this->exporter->buildXml([$inv], $this->issuedCfg());
+        $this->assertValidPohoda($xml);
+        self::assertSame('ZD2026-0008', $this->xpathOne($xml, '//inv:invoiceHeader/inv:number/typ:numberRequested'));
+    }
+
     public function testIssuedCreditNoteAndProformaTypesAreValid(): void
     {
         $credit = $this->exporter->buildXml([$this->issuedInvoice(['invoice_type' => 'credit_note'])], $this->issuedCfg());
@@ -102,6 +125,35 @@ final class PohodaExporterSchemaTest extends TestCase
         $this->assertValidPohoda($xml);
         self::assertSame('EUR', $this->xpathOne($xml, '//inv:invoiceSummary/inv:foreignCurrency/typ:currency/typ:ids'));
         self::assertNull($this->xpathOne($xml, '//inv:foreignCurrency/typ:priceHigh'), 'foreignCurrency nesmí nést buckety');
+    }
+
+    public function testIssuedForeignImportExportsBothSourceCurrenciesOnEachLine(): void
+    {
+        $invoice = $this->issuedInvoice([
+            'currency' => 'EUR',
+            'exchange_rate' => 25.12,
+            'items' => [$this->item([
+                'quantity' => 1.0,
+                'unit_price_without_vat' => 10.0,
+                'total_without_vat' => 10.0,
+                'total_vat' => 2.10,
+                'total_with_vat' => 12.10,
+                'import_tax_base_czk' => 251.21,
+                'import_tax_vat_czk' => 52.76,
+            ])],
+            'totals' => ['without_vat' => 10.0, 'vat' => 2.10, 'with_vat' => 12.10, 'rounding' => 0.0],
+            'import_total_without_vat_czk' => 251.21,
+            'import_total_vat_czk' => 52.76,
+            'import_total_with_vat_czk' => 304.0,
+            'czk_recap' => ['breakdown' => [['rate' => 21.0, 'base_czk' => 251.21, 'vat_czk' => 52.76, 'with_vat_czk' => 303.97]]],
+        ]);
+        $xml = $this->exporter->buildXml([$invoice], $this->issuedCfg());
+
+        $this->assertValidPohoda($xml);
+        self::assertSame('52.76', $this->xpathOne($xml, '//inv:invoiceItem/inv:homeCurrency/typ:priceVAT'));
+        self::assertSame('2.10', $this->xpathOne($xml, '//inv:invoiceItem/inv:foreignCurrency/typ:priceVAT'));
+        self::assertSame('52.76', $this->xpathOne($xml, '//inv:invoiceSummary/inv:homeCurrency/typ:priceHighVAT'));
+        self::assertSame('0.03', $this->xpathOne($xml, '//inv:invoiceSummary/inv:homeCurrency/typ:round/typ:priceRound'));
     }
 
     public function testMinuteDurationKeepsHourlyUnitAndPreciseRate(): void
@@ -272,6 +324,80 @@ final class PohodaExporterSchemaTest extends TestCase
         );
         $this->assertValidPohoda($received);
         self::assertSame('5xx', $this->xpathOne($received, '//inv:invoiceHeader/inv:accounting/typ:ids'));
+    }
+
+    /**
+     * Issue #391: forma úhrady chyběla v exportu u všech dokladů (`inv:paymentType`
+     * se negeneroval vůbec).
+     *
+     * @return iterable<string,array{string,string}>
+     */
+    public static function paymentMethodProvider(): iterable
+    {
+        yield 'převodem' => ['bank_transfer', 'draft'];
+        yield 'hotově' => ['cash', 'cash'];
+        yield 'kartou' => ['card', 'creditcard'];
+        yield 'dobírka' => ['cash_on_delivery', 'delivery'];
+        yield 'inkaso' => ['direct_debit', 'encashment'];
+        yield 'zápočet' => ['offset', 'compensation'];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('paymentMethodProvider')]
+    public function testPaymentTypeIsExportedForIssuedAndReceivedInvoices(string $method, string $pohoda): void
+    {
+        foreach ([
+            $this->exporter->buildXml([$this->issuedInvoice(['payment_method' => $method])], $this->issuedCfg()),
+            $this->exporter->buildXml([$this->receivedInvoice(['payment_method' => $method])], $this->purchaseCfg()),
+            $this->exporter->buildXml(
+                [$this->issuedInvoice(['payment_method' => $method, 'invoice_type' => 'proforma'])],
+                $this->issuedCfg(),
+            ),
+        ] as $xml) {
+            $this->assertValidPohoda($xml);
+            self::assertSame($pohoda, $this->xpathOne($xml, '//inv:invoiceHeader/inv:paymentType/typ:paymentType'));
+        }
+    }
+
+    /** Terminál a platební brána mají v Pohodě stejný token, rozliší je až název formy úhrady. */
+    public function testOnlineCardCarriesTheNameOfThePohodaPaymentType(): void
+    {
+        $ids = '//inv:invoiceHeader/inv:paymentType/typ:ids';
+        $type = '//inv:invoiceHeader/inv:paymentType/typ:paymentType';
+        $cfg = array_merge($this->issuedCfg(), ['pohoda_card_online_code' => 'GoPay']);
+
+        foreach (['invoice', 'credit_note', 'proforma'] as $invoiceType) {
+            $online = $this->exporter->buildXml([$this->issuedInvoice(['payment_method' => 'card_online', 'invoice_type' => $invoiceType])], $cfg);
+            $this->assertValidPohoda($online);
+            self::assertSame('GoPay', $this->xpathOne($online, $ids), $invoiceType);
+            self::assertSame('creditcard', $this->xpathOne($online, $type), $invoiceType);
+        }
+
+        $terminal = $this->exporter->buildXml([$this->issuedInvoice(['payment_method' => 'card'])], $cfg);
+        $this->assertValidPohoda($terminal);
+        self::assertNull($this->xpathOne($terminal, $ids), 'Karta na terminálu název nenese.');
+
+        $withoutName = $this->exporter->buildXml([$this->issuedInvoice(['payment_method' => 'card_online'])], $this->issuedCfg());
+        $this->assertValidPohoda($withoutName);
+        self::assertNull($this->xpathOne($withoutName, $ids));
+        self::assertSame('creditcard', $this->xpathOne($withoutName, $type));
+
+        $long = $this->exporter->buildXml(
+            [$this->issuedInvoice(['payment_method' => 'card_online'])],
+            array_merge($this->issuedCfg(), ['pohoda_card_online_code' => str_repeat('Ž', 40)]),
+        );
+        $this->assertValidPohoda($long);
+        self::assertSame(32, mb_strlen((string) $this->xpathOne($long, $ids)));
+    }
+
+    public function testPaymentTypeOtherIsOmittedAndMissingFallsBackToTransfer(): void
+    {
+        // `other` nemá v Pohodě ekvivalent — element se vynechá, Pohoda dosadí svou výchozí formu.
+        $other = $this->exporter->buildXml([$this->issuedInvoice(['payment_method' => 'other'])], $this->issuedCfg());
+        $this->assertValidPohoda($other);
+        self::assertNull($this->xpathOne($other, '//inv:invoiceHeader/inv:paymentType'));
+
+        $missing = $this->exporter->buildXml([$this->issuedInvoice()], $this->issuedCfg());
+        self::assertSame('draft', $this->xpathOne($missing, '//inv:invoiceHeader/inv:paymentType/typ:paymentType'));
     }
 
     // ─── Přijaté faktury (purchase) ───

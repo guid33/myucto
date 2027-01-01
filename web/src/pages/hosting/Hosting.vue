@@ -5,6 +5,7 @@ import { useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import {
   licenseApi,
+  type LicenseStatus,
   type ManagedPerformanceInfo,
   type PerformanceQuote,
   type StorageQuote,
@@ -29,7 +30,9 @@ import {
   storageUpgradeOptionsGb,
 } from '@/api/instanceHealth'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
+import { useSessionAwarePolling } from '@/composables/useSessionAwarePolling'
 import PayAgainNotice from './PayAgainNotice.vue'
+import { nextUserCount, needsNewCard } from '@/api/licenseUsers'
 
 /**
  * Předplatné a provoz — co zákazník má, co mu dochází a co s tím (H-31).
@@ -55,7 +58,7 @@ import PayAgainNotice from './PayAgainNotice.vue'
  * Náhled stavů (`?nahled=…`) je jen pro superadmina a mění POUZE zobrazení —
  * viz `@/api/instancePreview`.
  */
-const { t, te, tm, rt } = useI18n()
+const { t, te, tm, rt, locale } = useI18n()
 const route = useRoute()
 const auth = useAuthStore()
 
@@ -107,9 +110,9 @@ async function load(): Promise<void> {
   loading.value = true
   errorMsg.value = null
   try {
-    const result = await licenseApi.status()
+    const result = await licenseApi.status(undefined, true)
     serverDevelopment.value = result.development === true
-    publishInstanceStatus(result)
+    receiveStorageStatus(result)
     syncPreviewFromRoute()
   } catch (e: unknown) {
     serverDevelopment.value = false
@@ -150,17 +153,16 @@ async function refreshEntitlement(): Promise<void> {
 onMounted(async () => {
   await load()
   if (!auth.isSuperadmin) return
-  const settled = await licenseApi.resumePendingChanges()
-  if (settled.some(change => change.applied)) {
+  await licenseApi.resumePendingChanges(async () => {
     await load()
     await auth.refresh()
-  }
+  })
 })
 
 // ─── Formátování ───────────────────────────────────────────────────────────
 
-function fmtDate(ts: number | null): string {
-  return ts ? new Date(ts * 1000).toLocaleDateString() : '—'
+function fmtDate(ts: number | null, language?: string): string {
+  return ts ? new Date(ts * 1000).toLocaleDateString(language) : '—'
 }
 function fmtDateTime(value: string | null): string {
   if (!value) return '—'
@@ -193,14 +195,15 @@ function fmtPeriodEnd(value: number | string | null): string | null {
  * jediná nabídka, která dává smysl — opakovat nákup se stejnou kartou dopadne
  * stejně.
  */
-function apiError(e: unknown, fallbackKey: string): { code: string | null; message: string; payUrl: string | null } {
-  const err = e as { response?: { data?: { error?: { code?: string; message?: string; pay_url?: string } } } }
+function apiError(e: unknown, fallbackKey: string) {
+  const err = e as { response?: { data?: { error?: { code?: string; message?: string; pay_url?: string; order_id?: string } } } }
   const error = err.response?.data?.error
 
   return {
     code: error?.code ?? null,
     message: error?.message ?? t(fallbackKey),
     payUrl: error?.pay_url ?? null,
+    orderId: error?.order_id ?? null,
   }
 }
 
@@ -213,10 +216,57 @@ function apiError(e: unknown, fallbackKey: string): { code: string | null; messa
 const payUrl = ref<string | null>(null)
 /** Předplatné placené fakturou nemá kartu — odkaz je jednorázová platba změny, ne „jiná karta". */
 const payCardRequired = ref(false)
+const payPrevious = ref(false)
 
 function showPayLink(failure: { code: string | null; payUrl: string | null }): void {
   payUrl.value = failure.payUrl
   payCardRequired.value = failure.code === 'card_payment_required'
+  payPrevious.value = failure.code === 'previous_payment_open'
+}
+
+/**
+ * Zrušené, ale zaplacené předplatné (typicky roční s jednorázovou úhradou) nemá
+ * kartu, ze které by šel doplatek strhnout. Změna se platí jednorázově na bráně.
+ */
+const savesNewCard = computed(() => needsNewCard(status.value?.subscription))
+const paysOnce = computed(() => status.value?.subscription?.state === 'cancelled' || savesNewCard.value)
+
+/** Okno pro bránu se musí otevřít hned po kliknutí, později ho prohlížeč zablokuje. */
+function openCheckoutTab(amount: number | null): Window | null {
+  if (!paysOnce.value || !amount || amount <= 0) return null
+  const tab = window.open('', '_blank')
+  if (tab) tab.opener = null
+  return tab
+}
+
+function clearChangeErrors(): void {
+  userError.value = tierError.value = storageError.value = null
+  userQuote.value = null
+  tierQuote.value = null
+  storageQuote.value = null
+}
+
+function followCheckout(
+  failure: { code: string | null; payUrl: string | null; orderId: string | null },
+  tab: Window | null,
+  applied: () => void | Promise<void>,
+): void {
+  if (!failure.payUrl) {
+    tab?.close()
+    return
+  }
+  const previous = failure.code === 'previous_payment_open'
+  if (previous) tab?.close()
+  else if (tab && !tab.closed) tab.location.replace(failure.payUrl)
+  if (!failure.orderId) return
+  void licenseApi.waitForCheckout(failure.orderId).then(async result => {
+    if (!result.applied) return
+    if (payUrl.value === failure.payUrl) payUrl.value = null
+    await load()
+    if (previous) clearChangeErrors()
+    else await applied()
+    await auth.refresh()
+  }).catch(() => undefined)
 }
 
 // ─── Co mám ────────────────────────────────────────────────────────────────
@@ -389,8 +439,8 @@ const attention = computed(() => {
   const items: Array<{ key: string; anchor: string; tone: Tone }> = []
   if (billingTone.value !== 'ok') items.push({ key: 'hosting.attention_billing', anchor: '#platba', tone: billingTone.value })
   if (licenseKeyTone.value !== 'ok') items.push({ key: 'hosting.attention_key', anchor: '#klic', tone: licenseKeyTone.value })
-  if (usersTone.value === 'critical') items.push({ key: 'hosting.attention_users', anchor: '#uzivatele', tone: usersTone.value })
-  if (companiesTone.value === 'critical') items.push({ key: 'hosting.attention_companies', anchor: '#tarif', tone: companiesTone.value })
+  if (usersTone.value === 'critical') items.push({ key: 'hosting.attention_users', anchor: canBuyUsers.value ? '#uzivatele' : '#licence-uzivatele', tone: usersTone.value })
+  if (companiesTone.value === 'critical') items.push({ key: 'hosting.attention_companies', anchor: canBuyUsers.value ? '#tarif' : '#licence-tarif', tone: companiesTone.value })
   if (storageTone.value !== 'ok') items.push({ key: 'hosting.attention_storage', anchor: '#misto', tone: storageTone.value })
 
   return items
@@ -436,12 +486,14 @@ async function calcTierQuote(): Promise<void> {
 async function applyTierChange(): Promise<void> {
   const quote = tierQuote.value
   if (!quote || changingTier.value || previewing.value) return
-  if (!confirm(t(quote.scheduled ? 'license.tier_schedule_confirm' : 'license.tier_change_confirm'))) return
+  if (!confirm(t(quote.scheduled ? 'license.tier_schedule_confirm' : paysOnce.value ? 'license.tier_change_confirm_once' : 'license.tier_change_confirm'))) return
+  const tab = openCheckoutTab(quote.amount)
   changingTier.value = true
   tierError.value = null
   payUrl.value = null
   try {
     let result = await licenseApi.changeTier(quote.new_tier, quote.quote_token)
+    tab?.close()
     if (result.pending && result.order_id) {
       const settled = await licenseApi.waitForChange(result.order_id)
       if (settled.applied && settled.license) result = { ...result, pending: false, state: settled.license }
@@ -457,6 +509,12 @@ async function applyTierChange(): Promise<void> {
     const failure = apiError(e, 'license.tier_change_failed')
     tierError.value = failure.message
     showPayLink(failure)
+    followCheckout(failure, tab, () => {
+      if (tierQuote.value !== quote) return
+      tierQuote.value = null
+      tierError.value = null
+      tierMessage.value = t('license.tier_change_success')
+    })
   } finally {
     changingTier.value = false
   }
@@ -476,7 +534,7 @@ const canBuyUsers = computed(() => {
 })
 
 watch(status, (s) => {
-  if (s && !userQuote.value) upgradeUsers.value = Math.max(s.users_active, s.users_licensed, 1)
+  if (s && !userQuote.value) upgradeUsers.value = nextUserCount(s)
 }, { immediate: true })
 
 async function calcUserQuote(): Promise<void> {
@@ -503,15 +561,18 @@ async function calcUserQuote(): Promise<void> {
 async function buyUsers(): Promise<void> {
   // ⚠️ Zámek jako první příkaz — dvojklik nesmí odeslat druhou platbu.
   if (upgradingUsers.value || previewing.value || !userQuote.value) return
-  const n = userQuote.value.new_users
-  if (!confirm(t(userQuote.value.scheduled ? 'license.capacity_schedule_confirm' : 'license.upgrade_confirm', { n }))) return
+  const quote = userQuote.value
+  const n = quote.new_users
+  if (!confirm(t(quote.scheduled ? 'license.capacity_schedule_confirm' : paysOnce.value ? 'license.upgrade_confirm_once' : 'license.upgrade_confirm', { n }))) return
 
+  const tab = openCheckoutTab(quote.amount)
   upgradingUsers.value = true
   userError.value = null
   userDone.value = null
   payUrl.value = null
   try {
-    let res = await licenseApi.upgrade(n, userQuote.value.quote_token)
+    let res = await licenseApi.upgrade(n, quote.quote_token)
+    tab?.close()
     if (res.pending && res.order_id) {
       const settled = await licenseApi.waitForChange(res.order_id)
       if (settled.applied && settled.license) res = { ...res, pending: false, state: settled.license }
@@ -523,11 +584,19 @@ async function buyUsers(): Promise<void> {
       : res.pending
         ? t('license.change_pending')
         : t('license.upgrade_success', { n: res.new_users })
+    await load()
     await auth.refresh()
   } catch (e: unknown) {
     const failure = apiError(e, 'license.upgrade_failed')
     userError.value = failure.message
     showPayLink(failure)
+    followCheckout(failure, tab, () => {
+      if (userQuote.value !== quote) return
+      userQuote.value = null
+      userError.value = null
+      userDone.value = t('license.upgrade_success', { n })
+      if (status.value) upgradeUsers.value = nextUserCount(status.value)
+    })
   } finally {
     upgradingUsers.value = false
   }
@@ -544,6 +613,16 @@ const quotingStorage = ref(false)
 const buyingStorage = ref(false)
 const storageError = ref<string | null>(null)
 const storageDone = ref<string | null>(null)
+const awaitingStorageQuota = ref<number | null>(null)
+
+function receiveStorageStatus(result: LicenseStatus): void {
+  publishInstanceStatus(result)
+  const received = result.instance?.storage
+  const expected = awaitingStorageQuota.value
+  if (expected !== null && received?.change_pending === false && (received.quota_bytes ?? 0) >= expected * 1024 ** 3) {
+    awaitingStorageQuota.value = null
+  }
+}
 
 /**
  * Nabídka se po objednávce zavře natvrdo.
@@ -555,7 +634,21 @@ const storageDone = ref<string | null>(null)
 const offerClosed = ref(false)
 
 /** Zaplacené rozšíření, které se právě zavádí — nabízet znovu se NESMÍ. */
-const changePending = computed(() => storage.value?.change_pending === true)
+const changePending = computed(() => awaitingStorageQuota.value !== null || storage.value?.change_pending === true)
+const pollStorageChange = computed(() => auth.isSuperadmin && !previewing.value && !loading.value && !refreshing.value && !buyingStorage.value && changePending.value)
+
+useSessionAwarePolling(async signal => {
+  await licenseApi.refresh(signal)
+  const updated = await licenseApi.status(signal)
+  if (signal.aborted) return
+  receiveStorageStatus(updated)
+  errorMsg.value = null
+  if (!changePending.value && updated.instance?.storage.change_pending === false) {
+    const quota = currentQuotaGb(updated.instance.storage)
+    if (storageDone.value && quota !== null) storageDone.value = t('hosting.storage_done', { gb: quota })
+    await auth.refresh()
+  }
+}, 15_000, pollStorageChange)
 
 const offerVisible = computed(() =>
   isManaged.value && !changePending.value && !offerClosed.value && sizeOptions.value.length > 0,
@@ -587,18 +680,20 @@ async function buyStorage(): Promise<void> {
   const quote = storageQuote.value
   if (!quote) return
 
-  const confirmed = confirm(t(quote.scheduled ? 'license.capacity_schedule_confirm' : 'hosting.storage_confirm', {
+  const confirmed = confirm(t(quote.scheduled ? 'license.capacity_schedule_confirm' : paysOnce.value ? 'hosting.storage_confirm_once' : 'hosting.storage_confirm', {
     gb: quote.new_quota_gb,
     amount: fmtAmount(quote.amount, quote.currency),
   }))
   if (!confirmed) return
 
+  const tab = openCheckoutTab(quote.amount)
   buyingStorage.value = true
   storageError.value = null
   storageDone.value = null
   payUrl.value = null
   try {
     let res = await licenseApi.storageUpgrade(quote.new_quota_gb, quote.quote_token)
+    tab?.close()
     if (res.pending && res.order_id) {
       const settled = await licenseApi.waitForChange(res.order_id)
       if (settled.applied && settled.license) res = { ...res, pending: false, state: settled.license }
@@ -607,23 +702,31 @@ async function buyStorage(): Promise<void> {
     offerClosed.value = true
     storageQuote.value = null
     selectedGb.value = null
+    if (!res.scheduled && !res.pending) awaitingStorageQuota.value = res.new_quota_gb
+    await load()
     storageDone.value = res.scheduled
       ? t('license.change_scheduled', { date: fmtPeriodEnd(res.effective_at) ?? '—' })
       : res.pending
         ? t('license.change_pending')
-        : res.provisioning_pending
+        : changePending.value
       ? t('hosting.storage_pending', { gb: res.new_quota_gb })
       : t('hosting.storage_done', { gb: res.new_quota_gb })
-    publishInstanceStatus(res.state)
-    // Backend si po nákupu sám vynutí obnovu licence, takže nová kvóta přijde
-    // hned; bez tohohle by zákazník po zaplacení viděl starý objem.
-    await load()
     await auth.refresh()
   } catch (e: unknown) {
     const failure = apiError(e, 'hosting.storage_order_failed')
     storageError.value = failure.message
     showPayLink(failure)
     if (failure.code === 'result_unknown') offerClosed.value = true
+    followCheckout(failure, tab, async () => {
+      if (storageQuote.value !== quote) return
+      offerClosed.value = true
+      storageQuote.value = null
+      selectedGb.value = null
+      storageError.value = null
+      awaitingStorageQuota.value = quote.new_quota_gb
+      await load()
+      storageDone.value = t(changePending.value ? 'hosting.storage_pending' : 'hosting.storage_done', { gb: quote.new_quota_gb })
+    })
   } finally {
     buyingStorage.value = false
   }
@@ -699,16 +802,18 @@ async function applyPerformanceChange(): Promise<void> {
   const message = quote.cancel_scheduled
     ? t('hosting.performance_confirm_keep')
     : quote.new_enabled
-      ? t('hosting.performance_confirm_enable', { amount: fmtAmount(quote.amount, quote.currency) })
+      ? t(paysOnce.value ? 'hosting.performance_confirm_enable_once' : 'hosting.performance_confirm_enable', { amount: fmtAmount(quote.amount, quote.currency) })
       : t('hosting.performance_confirm_disable', { date })
   if (!confirm(message)) return
 
+  const tab = quote.new_enabled ? openCheckoutTab(quote.amount) : null
   changingPerformance.value = true
   performanceError.value = null
   performanceDone.value = null
   payUrl.value = null
   try {
     let res = await licenseApi.changePerformance(quote.new_enabled, quote.quote_token)
+    tab?.close()
     if (res.pending && res.order_id) {
       const settled = await licenseApi.waitForChange(res.order_id)
       if (settled.applied && settled.license) res = { ...res, pending: false, state: settled.license }
@@ -728,6 +833,12 @@ async function applyPerformanceChange(): Promise<void> {
     const failure = apiError(e, 'hosting.performance_failed')
     performanceError.value = failure.message
     showPayLink(failure)
+    followCheckout(failure, tab, () => {
+      if (performanceQuote.value !== quote) return
+      performanceQuote.value = null
+      performanceError.value = null
+      performanceDone.value = t('hosting.performance_enable_done')
+    })
     if (failure.code === 'result_unknown') performanceQuote.value = null
   } finally {
     changingPerformance.value = false
@@ -968,7 +1079,7 @@ watch(previewScenario, (scenario) => {
 
         <ul class="mt-4 grid gap-3 sm:grid-cols-2">
           <!-- Tarif licence -->
-          <li id="tarif" class="rounded-lg border p-4" :class="TONE_ROW[companiesTone]" data-hosting-row="tier">
+          <li id="licence-tarif" class="rounded-lg border p-4" :class="TONE_ROW[companiesTone]" data-hosting-row="tier">
             <p class="text-xs uppercase tracking-wider text-neutral-500">{{ t('hosting.row_tier') }}</p>
             <p class="mt-0.5 text-base font-semibold text-neutral-900">{{ tierLabel }}</p>
             <p class="mt-1 text-sm text-neutral-600">
@@ -995,7 +1106,7 @@ watch(previewScenario, (scenario) => {
           </li>
 
           <!-- Uživatelé -->
-          <li class="rounded-lg border p-4" :class="TONE_ROW[usersTone]" data-hosting-row="users">
+          <li id="licence-uzivatele" class="rounded-lg border p-4" :class="TONE_ROW[usersTone]" data-hosting-row="users">
             <p class="text-xs uppercase tracking-wider text-neutral-500">{{ t('hosting.row_users') }}</p>
             <p class="mt-0.5 text-base font-semibold text-neutral-900">
               {{ status.users_active }} / {{ status.users_licensed > 0 ? status.users_licensed : '∞' }}
@@ -1005,10 +1116,32 @@ watch(previewScenario, (scenario) => {
               <span class="rounded px-2 py-0.5 text-xs font-medium" :class="TONE_BADGE[usersTone]">
                 {{ t(usersTone === 'critical' ? 'hosting.badge_over' : 'hosting.badge_at_limit') }}
               </span>
-              <a href="#uzivatele" :class="btnOutline('primary')">
+              <a v-if="canBuyUsers" href="#uzivatele" :class="btnOutline('primary')">
                 <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.user" /></svg>
                 {{ t('hosting.buy_users_cta') }}
               </a>
+              <RouterLink v-else to="/activation/purchase" :class="btnOutline('primary')">
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.user" /></svg>
+                {{ t('hosting.buy_users_cta') }}
+              </RouterLink>
+            </div>
+          </li>
+
+          <!-- Mzdy -->
+          <li v-if="!auth.payrollModuleDisabled" class="rounded-lg border border-neutral-200 bg-surface p-4" data-hosting-row="payroll">
+            <p class="text-xs uppercase tracking-wider text-neutral-500">{{ t('hosting.row_payroll') }}</p>
+            <p class="mt-0.5 text-base font-semibold text-neutral-900">{{ t(status.payroll_enabled ? 'hosting.payroll_on' : 'hosting.payroll_off') }}</p>
+            <p v-if="status.payroll_enabled" class="mt-1 text-sm text-neutral-600">
+              {{ t('hosting.payroll_row_desc', {
+                employees: `${status.payroll_employees_active} / ${status.payroll_max_employees ?? '∞'}`,
+                users: `${status.payroll_users_active} / ${status.payroll_users_licensed}`,
+              }) }}
+            </p>
+            <div class="mt-3 flex flex-wrap items-center gap-2">
+              <RouterLink to="/activation/purchase#payroll-addon" :class="btnOutline('primary')" data-hosting-payroll-cta>
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.coin" /></svg>
+                {{ t(status.payroll_enabled ? 'hosting.payroll_change_cta' : 'hosting.payroll_buy_cta') }}
+              </RouterLink>
             </div>
           </li>
 
@@ -1051,9 +1184,13 @@ watch(previewScenario, (scenario) => {
                 {{ t('license.trial_ends') }}: {{ fmtDate(status.trial_ends_at) }}
               </template>
               <template v-else-if="status.perpetual">{{ t('license.perpetual_validity') }}</template>
-              <template v-else>{{ t('hosting.paid_until', { date: fmtDate(paidUntil) }) }}</template>
+              <template v-else>{{ t('hosting.paid_until', { date: fmtDate(paidUntil, subscription?.one_time_annual ? locale : undefined) }) }}</template>
             </p>
-            <div v-if="subscription" class="mt-1 text-sm" :class="subscription.auto_renew ? 'text-neutral-600' : 'text-warning-600'">
+            <div v-if="subscription?.one_time_annual" class="mt-1 text-sm text-neutral-600">
+              <p class="font-medium">{{ t('license.one_time_annual_title') }}</p>
+              <p class="mt-1">{{ t('license.one_time_annual_desc') }}</p>
+            </div>
+            <div v-else-if="subscription" class="mt-1 text-sm" :class="subscription.auto_renew ? 'text-neutral-600' : 'text-warning-600'">
               {{ subscription.auto_renew ? t('license.renewal_on') : t('license.renewal_off') }}
             </div>
           </li>
@@ -1131,8 +1268,8 @@ watch(previewScenario, (scenario) => {
         >
           <p class="font-medium">{{ t('hosting.storage_provisioning_title') }}</p>
           <p class="mt-1">
-            {{ storage?.quota_gb_ordered
-              ? t('hosting.storage_provisioning_desc', { gb: storage.quota_gb_ordered })
+            {{ (awaitingStorageQuota ?? storage?.quota_gb_ordered)
+              ? t('hosting.storage_provisioning_desc', { gb: awaitingStorageQuota ?? storage?.quota_gb_ordered })
               : t('hosting.storage_provisioning_desc_nogb') }}
           </p>
         </div>
@@ -1181,7 +1318,7 @@ watch(previewScenario, (scenario) => {
               </p>
 
               <!-- Musí být jasné, odkud peníze odejdou. -->
-              <p class="mt-3 font-medium text-neutral-900">{{ t('hosting.storage_card_notice') }}</p>
+              <p class="mt-3 font-medium text-neutral-900">{{ t(paysOnce ? 'license.pay_once_notice' : 'hosting.storage_card_notice') }}</p>
 
               <button
                 type="button" :disabled="buyingStorage || previewing"
@@ -1206,7 +1343,7 @@ watch(previewScenario, (scenario) => {
         </div>
         <div v-if="storageError" class="mt-4 rounded-md border border-danger-500/40 bg-danger-50 p-3 text-sm text-danger-600" data-hosting-storage-error>
           {{ storageError }}
-          <PayAgainNotice v-if="payUrl" :href="payUrl" :card-required="payCardRequired" />
+          <PayAgainNotice v-if="payUrl" :href="payUrl" :saves-card="savesNewCard" :card-required="payCardRequired" :previous="payPrevious" />
         </div>
 
         <p v-if="!links?.subscription && !links?.expand_storage" class="mt-3 text-xs text-neutral-500">
@@ -1286,7 +1423,7 @@ watch(previewScenario, (scenario) => {
               {{ t('hosting.storage_period_end', { date: fmtPeriodEnd(performanceQuote.period_end) }) }}
             </p>
             <p class="mt-2 text-neutral-700">{{ t('hosting.performance_enable_note') }}</p>
-            <p class="mt-3 font-medium text-neutral-900">{{ t('hosting.storage_card_notice') }}</p>
+            <p class="mt-3 font-medium text-neutral-900">{{ t(paysOnce ? 'license.pay_once_notice' : 'hosting.storage_card_notice') }}</p>
           </template>
           <template v-else>
             <p class="text-neutral-700">
@@ -1315,7 +1452,7 @@ watch(previewScenario, (scenario) => {
         </div>
         <div v-if="performanceError" class="mt-4 rounded-md border border-danger-500/40 bg-danger-50 p-3 text-sm text-danger-600" data-hosting-performance-error>
           {{ performanceError }}
-          <PayAgainNotice v-if="payUrl" :href="payUrl" :card-required="payCardRequired" />
+          <PayAgainNotice v-if="payUrl" :href="payUrl" :saves-card="savesNewCard" :card-required="payCardRequired" :previous="payPrevious" />
         </div>
       </section>
 
@@ -1344,13 +1481,13 @@ watch(previewScenario, (scenario) => {
           <p v-if="tierQuote.effective_at" class="mt-1 text-neutral-600">{{ t('license.effective_at', { date: fmtPeriodEnd(tierQuote.effective_at) }) }}</p>
           <button type="button" :disabled="changingTier || previewing" :class="[btnFilled(tierQuote.scheduled ? 'warning' : 'success'), 'mt-3']" data-hosting-tier-apply @click="applyTierChange">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.coin" /></svg>
-            {{ tierQuote.scheduled ? t('license.schedule_change_cta') : t('license.upgrade_pay_cta') }}
+            {{ tierQuote.scheduled ? t('license.schedule_change_cta') : t(paysOnce ? 'license.pay_once_cta' : 'license.upgrade_pay_cta') }}
           </button>
         </div>
         <p v-if="tierMessage" class="mt-3 text-sm text-success-700">{{ tierMessage }}</p>
         <div v-if="tierError" class="mt-3 text-sm text-danger-600">
           {{ tierError }}
-          <PayAgainNotice v-if="payUrl" :href="payUrl" :card-required="payCardRequired" />
+          <PayAgainNotice v-if="payUrl" :href="payUrl" :saves-card="savesNewCard" :card-required="payCardRequired" :previous="payPrevious" />
         </div>
         <p v-if="previewing" class="mt-2 text-xs text-neutral-800">{{ t('hosting.preview_no_orders') }}</p>
       </section>
@@ -1385,7 +1522,7 @@ watch(previewScenario, (scenario) => {
           <p class="mt-1 text-neutral-700">
             {{ t('license.upgrade_from_to', { from: userQuote.current_users ?? '—', to: userQuote.new_users }) }}
           </p>
-          <p class="mt-3 font-medium text-neutral-900">{{ t('hosting.storage_card_notice') }}</p>
+          <p class="mt-3 font-medium text-neutral-900">{{ t(paysOnce ? 'license.pay_once_notice' : 'hosting.storage_card_notice') }}</p>
           <button
             type="button" :disabled="upgradingUsers || previewing"
             :class="[btnFilled('success'), 'mt-3']"
@@ -1393,7 +1530,7 @@ watch(previewScenario, (scenario) => {
             @click="buyUsers"
           >
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.coin" /></svg>
-            {{ upgradingUsers ? t('license.upgrading') : t(userQuote.scheduled ? 'license.schedule_change_cta' : 'license.upgrade_pay_cta') }}
+            {{ upgradingUsers ? t('license.upgrading') : t(userQuote.scheduled ? 'license.schedule_change_cta' : paysOnce ? 'license.pay_once_cta' : 'license.upgrade_pay_cta') }}
           </button>
           <p v-if="previewing" class="mt-2 text-xs text-neutral-800">{{ t('hosting.preview_no_orders') }}</p>
         </div>
@@ -1401,7 +1538,7 @@ watch(previewScenario, (scenario) => {
         <div v-if="userDone" class="mt-4 rounded-md border border-success-500/40 bg-success-50 p-3 text-sm text-success-700">{{ userDone }}</div>
         <div v-if="userError" class="mt-4 rounded-md border border-danger-500/40 bg-danger-50 p-3 text-sm text-danger-600">
           {{ userError }}
-          <PayAgainNotice v-if="payUrl" :href="payUrl" :card-required="payCardRequired" />
+          <PayAgainNotice v-if="payUrl" :href="payUrl" :saves-card="savesNewCard" :card-required="payCardRequired" :previous="payPrevious" />
         </div>
       </section>
 

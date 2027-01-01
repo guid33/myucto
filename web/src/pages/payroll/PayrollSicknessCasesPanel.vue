@@ -27,12 +27,23 @@
  * odeslání". Doložený kanál je datová schránka, takže tlačítko stojí přímo
  * u připraveného podání.
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import PayrollAmountError from '@/components/payroll/PayrollAmountError.vue'
+import { isInvalidPayrollAmount, parsePayrollAmountField } from '@/pages/payroll/payrollComponentsUi'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { formatDate } from '@/composables/useFormat'
+import { btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 import { navigateFullPage } from '@/workspace/fullPageNavigation'
 import { personalNumberLabel } from './employmentLifecycleUi'
 import { usePayrollServerMessage } from './payrollServerMessage'
-import { apiErrorCode } from '@/api/errors'
+import type { SicknessAbsenceContext } from './payrollSicknessCaseLinks'
+import {
+  sicknessErrorFix,
+  sicknessErrorProblems,
+  type SicknessErrorFix,
+  type SicknessErrorFixLink,
+  type SicknessErrorProblem,
+} from './sicknessErrorFix'
 import {
   payrollSicknessCasesApi,
   type PayrollSicknessBenefitKind,
@@ -43,6 +54,7 @@ import {
   type PayrollSicknessDocumentKind,
   type PayrollSicknessDocumentStatus,
   type PayrollSicknessReadySubmission,
+  type PayrollSicknessSentSubmission,
   type PayrollSicknessTransferReason,
   type PayrollSicknessTransport,
   type PayrollSicknessWorkInterval,
@@ -85,8 +97,24 @@ const creating = ref(false)
 const saving = ref(false)
 const busyId = ref<number | null>(null)
 const items = ref<PayrollSicknessCase[]>([])
-const environment = defineModel<PayrollRegzelEnvironment>('environment', {
+const environmentModel = defineModel<PayrollRegzelEnvironment>('environment', {
   default: 'production',
+})
+const props = defineProps<{ absenceContext?: SicknessAbsenceContext | null }>()
+const emit = defineEmits<{ 'clear-absence-context': [] }>()
+const environment = computed<PayrollRegzelEnvironment>({
+  get: () => props.absenceContext ? 'production' : environmentModel.value,
+  set: value => { environmentModel.value = value },
+})
+const displayedCases = computed(() => {
+  const context = props.absenceContext
+  if (!context) return items.value
+  const relationCases = items.value.filter(item => item.employment_id === context.employmentId && item.benefit_kind === context.benefitKind)
+  const exact = relationCases.find(item => context.caseId !== null && item.id === context.caseId)
+    ?? relationCases.find(item => item.absence_id === context.absenceId)
+  if (exact) return [exact]
+  return relationCases.filter(item => item.status !== 'cancelled'
+    && item.incapacity_from <= context.to && (item.incapacity_to ?? item.incapacity_from) >= context.from)
 })
 
 const personId = ref<number | null>(null)
@@ -117,6 +145,7 @@ const receiptReason = ref<Record<string, string>>({})
 const draftDloLeave = ref<PayrollSicknessWorkInterval[]>([])
 const draftDloShifts = ref<PayrollSicknessWorkInterval[]>([])
 const error = ref('')
+const errorSection = ref<HTMLElement | null>(null)
 const success = ref('')
 
 /**
@@ -128,6 +157,7 @@ const success = ref('')
 const transport = ref<PayrollSicknessTransport | null>(null)
 /** Připravená podání a jejich stav ve frontě, klíčované ID podání. */
 const readyBySubmission = ref<Record<number, PayrollSicknessReadySubmission>>({})
+const sentBySubmission = ref<Record<number, PayrollSicknessSentSubmission>>({})
 const dispatched = ref<Record<string, PayrollSicknessDispatched>>({})
 const gateways = ref<Record<string, GatewayStart>>({})
 const mobileKeySent = ref<Record<string, boolean>>({})
@@ -276,87 +306,73 @@ function suggestProbableIncome(): void {
 }
 
 /** Kč z textového pole („12 345,50“) na haléře; prázdné = `null`. */
-function czkToMinor(value: string): number | null {
-  const normalized = value.replace(/\s+/g, '').replace(',', '.')
-  if (normalized === '') return null
-  const amount = Number(normalized)
-  return Number.isFinite(amount) ? Math.round(amount * 100) : null
-}
+const czkToMinor = parsePayrollAmountField
 
 function minorToCzk(value: number | null | undefined): string {
   return typeof value === 'number' ? String(value / 100) : ''
 }
 
-/** Kód poslední chyby ze serveru a případ, u kterého vznikla — pro proklik. */
-const errorCode = ref<string | null>(null)
+/** Chyby posledního volání serveru a případ, u kterého vznikly — pro proklik. */
+const errorProblems = ref<SicknessErrorProblem[]>([])
 const errorCase = ref<PayrollSicknessCase | null>(null)
 
 /*
- * Chyba serveru: `{ error: { code, message } }`. Dřív se četlo `data.error`
- * jako text, takže se místo věty ukázalo „[object Object]". V jiném jazyce
- * se místo české věty serveru ukáže překlad kódu. Kód si panel drží pro
- * proklik na místo, kde se chyba opraví.
+ * Chyba serveru: `{ error: { code, message, problems } }`. Dřív se četlo
+ * `data.error` jako text, takže se místo věty ukázalo „[object Object]". V jiném
+ * jazyce se místo české věty serveru ukáže překlad kódu. Chyby si panel drží
+ * pro proklik na místo, kde se každá opraví.
  */
 function message(err: unknown): string {
-  errorCode.value = apiErrorCode(err) || null
+  errorProblems.value = sicknessErrorProblems(err)
   return serverErrorMessage(err, t('payroll.sicknessCases.errors.generic'))
 }
 
-/** Chyby, které se opravují na kartě osoby (identita, účet, adresa, vyživovaná osoba). */
-const PERSON_CARD_ERRORS = [
-  'nempri_payment_connection_missing',
-  'nempri_payment_connection_required',
-  'nempri_payment_connection_invalid',
-  'nempri_bank_code_unknown',
-  'nempri_payment_connection_partner_settlement',
-  'nempri_payment_address_invalid',
-  'nempri_birth_number_missing',
-  'sickness_identity_incomplete',
-  'nempri_cared_person_not_found',
-]
-/** Chybějící převzaté mzdy se doplňují v Kontrole převodu mezd. */
-const RECONCILIATION_ERRORS = ['nempri_decisive_month_missing']
-
-/**
- * Kam s chybou: karta osoby, kontrola převodu, nebo editor tohoto případu.
- * Blokátor bez místa, kde se opraví, by účetní nechal hádat.
- */
-const errorFix = computed<{ kind: 'person' | 'reconciliation' | 'edit', item: PayrollSicknessCase } | null>(() => {
+/** Kam s chybami: karta osoby, podmínky vztahu, mzdové běhy, kontrola převodu, nastavení, nebo editor případu. */
+const errorFix = computed<(SicknessErrorFix & { item: PayrollSicknessCase }) | null>(() => {
   const item = errorCase.value
-  const code = errorCode.value
-  if (item === null || code === null) return null
-  if (PERSON_CARD_ERRORS.includes(code)) return { kind: 'person', item }
-  if (RECONCILIATION_ERRORS.includes(code)) return { kind: 'reconciliation', item }
-  if (code.startsWith('nempri_') || code.startsWith('hzupn_') || code.startsWith('dlo_')) {
-    return { kind: 'edit', item }
-  }
-  // Událost po skončení vztahu: opravuje se den vzniku u případu, nebo konec
-  // vztahu na kartě osoby — editor případu nabídne první z obou.
-  if (code.startsWith('sickness_event_') || code === 'sickness_protection_period_excluded') {
-    return { kind: 'edit', item }
-  }
-  return null
+  if (item === null) return null
+  const fix = sicknessErrorFix(errorProblems.value, item)
+  return fix === null ? null : { ...fix, item }
 })
 
+const ERROR_FIX_LABELS: Record<SicknessErrorFixLink['kind'], string> = {
+  person: 'payroll.sicknessCases.errorFix.personCard',
+  employment_terms: 'payroll.sicknessCases.errorFix.employmentTerms',
+  runs: 'payroll.sicknessCases.errorFix.payrollRuns',
+  reconciliation: 'payroll.sicknessCases.errorFix.reconciliation',
+  settings: 'payroll.sicknessCases.errorFix.employerSettings',
+}
+
+let caseLoadSequence = 0
 async function load(): Promise<void> {
+  const sequence = ++caseLoadSequence
   loading.value = true
   error.value = ''
   try {
-    const result = await payrollSicknessCasesApi.list(environment.value)
+    const result = props.absenceContext
+      ? await payrollSicknessCasesApi.list(environment.value, props.absenceContext.employmentId)
+      : await payrollSicknessCasesApi.list(environment.value)
+    if (sequence !== caseLoadSequence) return
     items.value = result.items
     transport.value = result.transport
     readyBySubmission.value = Object.fromEntries(
       result.ready_submissions.map(ready => [ready.submission_id, ready]),
     )
+    sentBySubmission.value = Object.fromEntries(
+      (result.dispatched_submissions ?? []).map(sent => [sent.submission_id, sent]),
+    )
   } catch (err) {
     // Stav zůstává NEZNÁMÝ, ne „nejde to": kdyby se `transport` po selhání
     // načtení tvářil jako `manual_upload`, přečetla by to účetní jako doložený
     // stav kanálu a odeslala podání ručně podruhé.
+    if (sequence !== caseLoadSequence) return
+    items.value = []
     transport.value = null
     readyBySubmission.value = {}
+    sentBySubmission.value = {}
     error.value = message(err)
   } finally {
-    loading.value = false
+    if (sequence === caseLoadSequence) loading.value = false
   }
 }
 
@@ -553,6 +569,11 @@ function completeIntervals(intervals: PayrollSicknessWorkInterval[]): PayrollSic
 async function save(): Promise<void> {
   const item = editing.value
   if (!item || !canWrite.value) return
+  if (isInvalidPayrollAmount(draftSmallScopeIncomeCzk.value)
+    || draftDecisiveMonths.value.some(month => month.period !== '' && isInvalidPayrollAmount(month.income_czk))) {
+    error.value = t('payroll.quick_inputs.validation.amount_format')
+    return
+  }
   saving.value = true
   error.value = ''
   success.value = ''
@@ -632,6 +653,7 @@ async function preview(
     previewXml.value = null
     error.value = message(err)
     errorCase.value = item
+    void nextTick(() => errorSection.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }))
   } finally {
     busyId.value = null
   }
@@ -706,6 +728,26 @@ function readyFor(
   return id === null ? null : (readyBySubmission.value[id] ?? null)
 }
 
+function sentFor(
+  item: PayrollSicknessCase,
+  document: PayrollSicknessDocumentKind,
+): PayrollSicknessSentSubmission | null {
+  const id = submissionId(item, document)
+  return id === null ? null : (sentBySubmission.value[id] ?? null)
+}
+
+function outboxLink(outboxId: number | null): string {
+  const query = new URLSearchParams({ tab: 'outbox' })
+  if (outboxId !== null) query.set('outbox', String(outboxId))
+  if (environment.value === 'test') query.set('environment', 'test')
+  return `/admin/databox?${query.toString()}`
+}
+
+/** Výsledek z protokolu se vyplňuje až po odeslání, do té doby stojí sbalený. */
+function receiptExpected(item: PayrollSicknessCase, document: PayrollSicknessDocumentKind): boolean {
+  return sentFor(item, document) !== null || documentStatus(item, document) !== 'pending'
+}
+
 /**
  * Zařadí podání do fronty a hned navíže tou cestou, která je k dispozici:
  * u brány přesměrováním do perimetru ISDS, u Mobilního klíče tlačítkem
@@ -760,6 +802,7 @@ function continueGateway(key: string): void {
 
 function markMobileKeySent(key: string): void {
   mobileKeySent.value = { ...mobileKeySent.value, [key]: true }
+  void load()
 }
 
 /**
@@ -847,6 +890,12 @@ function documentStatusText(item: PayrollSicknessCase, document: PayrollSickness
     const reason = documentReceipt(item, document).reason
     return `${label}: ${t('payroll.sicknessCases.documentStatuses.rejected', { reason: reason ?? '' })}`
   }
+  const sent = sentFor(item, document)
+  if (status === 'pending' && sent !== null) {
+    return `${label}: ${t(`payroll.sicknessCases.documentStatuses.${sent.outbox_dispatch_state}`, {
+      date: formatDate(sent.outbox_delivered_at ?? sent.outbox_sent_at),
+    })}`
+  }
   if (status === 'pending' && submissionId(item, document) !== null) {
     return `${label}: ${t('payroll.sicknessCases.documentStatuses.prepared')}`
   }
@@ -871,6 +920,7 @@ function prepareDisabledReason(item: PayrollSicknessCase, document: PayrollSickn
   if (!canWrite.value) return t('payroll.sicknessCases.hints.readOnly')
   if (status === 'predecessor') return t('payroll.sicknessCases.hints.documentByPredecessor')
   if (status === 'accepted') return t('payroll.sicknessCases.hints.documentSettled')
+  if (sentFor(item, document) !== null) return t('payroll.sicknessCases.hints.alreadySent')
   return t('payroll.sicknessCases.hints.alreadyPrepared')
 }
 
@@ -948,6 +998,7 @@ function dispatchAction(
     key: `dispatch-${document}`,
     label: t(`payroll.sicknessCases.actions.dispatch${DOCUMENT_SUFFIX[document]}`),
     icon: 'send',
+    tier: 'primary',
     variant: 'primary',
     show: ready !== null && ready.outbox_id === null,
     disabled: !canWrite.value || dispatchingKey.value !== null,
@@ -968,14 +1019,15 @@ function actionsFor(item: PayrollSicknessCase): ActionItem[] {
   // Případ jde upravit, dokud není zrušený: vyřízené podání zamyká jen svoje
   // údaje (server to hlídá), HZUPN se po přijetí NEMPRI teprve doplňuje.
   const editable = item.status !== 'cancelled'
+  const sendable = documentsFor(item).some(document => readyFor(item, document)?.outbox_id === null)
 
   return [
     {
       key: 'edit',
       label: t('payroll.sicknessCases.actions.edit'),
       icon: 'edit',
-      tier: 'primary',
-      variant: 'primary',
+      tier: sendable ? 'secondary' : 'primary',
+      variant: sendable ? 'neutral' : 'primary',
       show: editable && editingId.value !== item.id,
       disabled: !canWrite.value,
       disabledReason: t('payroll.sicknessCases.hints.readOnly'),
@@ -1076,16 +1128,32 @@ watch(personId, value => {
     newEmploymentId.value = null
   }
 })
-watch(environment, () => {
-  cancelEdit()
+watch([environment, () => props.absenceContext?.employmentId], () => {
   void load()
+})
+watch([environment, () => props.absenceContext], () => {
+  cancelEdit()
 })
 onMounted(() => void load())
 </script>
 
 <template>
   <div class="space-y-4" data-test="sickness-cases-panel">
-    <div class="rounded-xl border border-neutral-200 bg-surface p-4">
+    <div v-if="absenceContext" class="flex flex-wrap items-center justify-between gap-2" data-test="sickness-case-absence-context">
+      <p class="text-sm text-neutral-700">
+        {{ t('payroll.sicknessCases.origin.relatedCases', {
+          from: formatDate(absenceContext.from),
+          to: formatDate(absenceContext.to),
+        }) }}
+      </p>
+      <button type="button" :class="btnOutlineSm('neutral')" @click="emit('clear-absence-context')">
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path :d="ICONS.folderOpen" />
+        </svg>
+        {{ t('payroll.sicknessCases.origin.allCases') }}
+      </button>
+    </div>
+    <div v-else class="rounded-xl border border-neutral-200 bg-surface p-4">
       <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
         <h3 class="text-sm font-semibold text-neutral-900">
           {{ t('payroll.sicknessCases.title') }}
@@ -1165,30 +1233,23 @@ onMounted(() => void load())
       />
     </div>
 
-    <div v-if="error" class="rounded-lg bg-red-50 p-3 text-sm text-red-700" data-test="sickness-case-error">
-      <p class="whitespace-pre-line">{{ error }}</p>
+    <div v-if="error" ref="errorSection" class="scroll-mt-24 rounded-lg bg-danger-50 p-3 text-sm text-danger-700" data-test="sickness-case-error-box">
+      <p class="whitespace-pre-line" data-test="sickness-case-error">{{ error }}</p>
       <div v-if="errorFix" class="mt-2 flex flex-wrap items-center gap-2" data-test="sickness-case-error-fix">
         <span class="text-xs">
           {{ t('payroll.sicknessCases.errorFix.where', { name: errorFix.item.full_name }) }}
         </span>
         <RouterLink
-          v-if="errorFix.kind === 'person'"
-          :to="{ name: 'payroll-people', query: { person: String(errorFix.item.employee_id) } }"
+          v-for="(link, index) in errorFix.links"
+          :key="`${link.kind}-${index}`"
+          :to="link.to"
           class="font-semibold underline"
-          data-test="sickness-case-error-fix-person"
+          :data-test="`sickness-case-error-fix-${link.kind}`"
         >
-          {{ t('payroll.sicknessCases.errorFix.personCard') }}
-        </RouterLink>
-        <RouterLink
-          v-else-if="errorFix.kind === 'reconciliation'"
-          :to="{ path: '/payroll/imports', query: { tab: 'reconciliation' } }"
-          class="font-semibold underline"
-          data-test="sickness-case-error-fix-reconciliation"
-        >
-          {{ t('payroll.sicknessCases.errorFix.reconciliation') }}
+          {{ t(ERROR_FIX_LABELS[link.kind]) }}
         </RouterLink>
         <ActionBar
-          v-if="errorFix.kind === 'edit' || errorFix.kind === 'reconciliation'"
+          v-if="errorFix.edit"
           :actions="[{
             key: 'error-fix-edit',
             label: t('payroll.sicknessCases.errorFix.editCase'),
@@ -1202,22 +1263,22 @@ onMounted(() => void load())
         />
       </div>
     </div>
-    <p v-if="success" class="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-700" data-test="sickness-case-success">
+    <p v-if="success" class="rounded-lg bg-success-50 p-3 text-sm text-success-800" data-test="sickness-case-success">
       {{ success }}
     </p>
 
     <div v-if="loading" class="h-48 animate-pulse rounded-xl bg-neutral-100" />
 
     <div
-      v-else-if="!items.length"
+      v-else-if="!error && !displayedCases.length"
       class="rounded-xl border border-neutral-200 bg-surface p-4 text-sm text-neutral-600"
     >
-      {{ t('payroll.sicknessCases.empty') }}
+      {{ t(absenceContext ? 'payroll.sicknessCases.origin.noRelatedCase' : 'payroll.sicknessCases.empty') }}
     </div>
 
-    <ul v-else class="space-y-3" data-test="sickness-cases-list">
+    <ul v-else-if="displayedCases.length" class="space-y-3" data-test="sickness-cases-list">
       <li
-        v-for="item in items"
+        v-for="item in displayedCases"
         :key="item.id"
         class="rounded-xl border border-neutral-200 bg-surface p-4 text-sm"
         :data-test="`sickness-case-${item.id}`"
@@ -1230,7 +1291,7 @@ onMounted(() => void load())
             </span>
           </div>
           <span class="text-xs text-neutral-500">
-            {{ item.incapacity_from }} – {{ item.incapacity_to || '…' }}
+            {{ formatDate(item.incapacity_from) }} – {{ item.incapacity_to ? formatDate(item.incapacity_to) : '…' }}
             · {{ t(`payroll.sicknessCases.statuses.${item.status}`) }}
           </span>
         </div>
@@ -1255,7 +1316,7 @@ onMounted(() => void load())
         >
           {{ t('payroll.sicknessCases.protectionPeriod.within', {
             end: item.protection_period.employment_end ?? '',
-            until: item.protection_period.protection_until ?? '',
+            until: item.protection_period.protection_until ? formatDate(item.protection_period.protection_until) : '',
           }) }}
         </p>
         <div
@@ -1277,11 +1338,18 @@ onMounted(() => void load())
           </RouterLink>
         </div>
         <p
+          v-if="item.status !== 'cancelled' && item.decisive_income && !item.decisive_income.required"
+          class="mt-2 rounded-lg bg-info-50 p-2 text-xs text-info-800"
+          :data-test="`sickness-case-decisive-jmhz-${item.id}`"
+        >
+          {{ t('payroll.sicknessCases.decisiveIncome.fromJmhz') }}
+        </p>
+        <p
           v-if="item.benefit_kind === 'DLO' && item.long_term_care_consent === 'refused'"
           class="mt-2 rounded-lg bg-warning-50 p-2 text-xs text-warning-800"
           :data-test="`sickness-case-ltc-refused-${item.id}`"
         >
-          {{ t('payroll.sicknessCases.longTermCare.refusedBadge', { date: item.long_term_care_consent_on ?? '' }) }}
+          {{ t('payroll.sicknessCases.longTermCare.refusedBadge', { date: formatDate(item.long_term_care_consent_on) }) }}
         </p>
         <p
           v-if="item.absence_id"
@@ -1423,7 +1491,8 @@ onMounted(() => void load())
               </label>
               <label class="block text-sm">
                 <span class="mb-1 block text-neutral-700">{{ t('payroll.sicknessCases.form.smallScopeIncome') }}</span>
-                <input v-model="draftSmallScopeIncomeCzk" type="text" inputmode="decimal" class="w-full rounded-lg border border-neutral-300 p-2 text-sm" data-test="sickness-case-small-scope-income">
+                <input v-model="draftSmallScopeIncomeCzk" type="text" inputmode="decimal" class="w-full rounded-lg border border-neutral-300 p-2 text-sm" data-test="sickness-case-small-scope-income" :aria-invalid="isInvalidPayrollAmount(draftSmallScopeIncomeCzk) || undefined">
+                <PayrollAmountError :value="draftSmallScopeIncomeCzk" />
               </label>
             </div>
             <p class="mt-2 text-xs text-neutral-500">
@@ -1764,7 +1833,8 @@ onMounted(() => void load())
               </label>
               <label class="block text-sm">
                 <span class="mb-1 block text-neutral-700">{{ t('payroll.sicknessCases.form.countableIncome') }}</span>
-                <input v-model="month.income_czk" type="text" inputmode="decimal" class="w-36 rounded-lg border border-neutral-300 p-2 text-sm">
+                <input v-model="month.income_czk" type="text" inputmode="decimal" class="w-36 rounded-lg border border-neutral-300 p-2 text-sm" data-test="sickness-case-decisive-income" :aria-invalid="isInvalidPayrollAmount(month.income_czk) || undefined">
+                <PayrollAmountError :value="month.income_czk" />
               </label>
               <label class="block text-sm">
                 <span class="mb-1 block text-neutral-700">{{ t('payroll.sicknessCases.form.excludedDays') }}</span>
@@ -1913,14 +1983,15 @@ onMounted(() => void load())
         -->
         <div v-else-if="item.status !== 'cancelled'" class="mt-3 space-y-3">
           <template v-for="document in documentsFor(item)" :key="document">
-            <div
+            <details
               v-if="!documentSettled(item, document) || item.correction || documentStatus(item, document) === 'predecessor'"
               class="rounded-lg border border-neutral-200 p-3"
+              :open="receiptExpected(item, document)"
               :data-test="`sickness-case-receipt-${item.id}-${document}`"
             >
-              <p class="mb-2 text-xs font-semibold uppercase text-neutral-500">
+              <summary class="cursor-pointer text-xs font-semibold uppercase text-neutral-500">
                 {{ t('payroll.sicknessCases.receipt.title', { document: t(`payroll.sicknessCases.documents.${document}`) }) }}
-              </p>
+              </summary>
               <p
                 v-if="documentStatus(item, document) === 'predecessor'"
                 class="text-xs text-neutral-500"
@@ -1928,7 +1999,7 @@ onMounted(() => void load())
               >
                 {{ t('payroll.sicknessCases.receipt.reopenHint', { document: t(`payroll.sicknessCases.documents.${document}`) }) }}
               </p>
-              <div v-else class="grid gap-3 md:grid-cols-2">
+              <div v-else class="mt-2 grid gap-3 md:grid-cols-2">
                 <label class="block text-sm">
                   <span class="mb-1 block text-neutral-700">{{ t('payroll.sicknessCases.acceptedOn') }}</span>
                   <DateInput
@@ -1951,11 +2022,24 @@ onMounted(() => void load())
                 {{ t('payroll.sicknessCases.receipt.predecessorHint') }}
               </p>
               <ActionBar class="mt-2" :actions="receiptActions(item, document)" />
-            </div>
+            </details>
           </template>
         </div>
 
         <ActionBar class="mt-3" :actions="actionsFor(item)" />
+
+        <template v-for="document in documentsFor(item)" :key="`sent-${document}`">
+          <p
+            v-if="documentStatus(item, document) === 'pending' && sentFor(item, document)"
+            class="mt-3 rounded-lg bg-info-50 p-3 text-xs text-info-800"
+            :data-test="`sickness-case-sent-${item.id}-${document}`"
+          >
+            {{ t('payroll.sicknessCases.dispatch.sent', { document: t(`payroll.sicknessCases.documents.${document}`) }) }}
+            <a :href="outboxLink(sentFor(item, document)!.outbox_id)" class="font-semibold underline">
+              {{ t('payroll.sicknessCases.dispatch.openOutbox') }}
+            </a>
+          </p>
+        </template>
 
         <!--
           Odesílací lišta připraveného podání. Právě jedna ze tří vět: appka
@@ -1984,7 +2068,7 @@ onMounted(() => void load())
               {{ t('payroll.sicknessCases.dispatch.inOutbox', {
                 id: readyFor(item, document)!.outbox_id,
               }) }}
-              <a href="/admin/databox?tab=outbox" class="font-semibold underline">
+              <a :href="outboxLink(readyFor(item, document)!.outbox_id)" class="font-semibold underline">
                 {{ t('payroll.sicknessCases.dispatch.openOutbox') }}
               </a>
             </p>

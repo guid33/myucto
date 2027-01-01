@@ -25,8 +25,10 @@ final class NonprofitFundingCloneScrubber
             if(!hash_equals($row['input_hash'],NonprofitTaxRules::hash($input))||($snapshot['input_hash']??null)!==$row['input_hash'])throw new \LogicException('Nonprofit clone source snapshot is corrupt.');
             $assessment=json_decode($row['assessment_json'],true,flags:JSON_THROW_ON_ERROR);$result=json_decode($row['result_json'],true,flags:JSON_THROW_ON_ERROR);
             if($row['ruleset']===NonprofitTaxRules::VERSION&&NonprofitTaxRules::hash(NonprofitTaxCalculator::forConnection($db)->calculate($snapshot,$assessment))!==NonprofitTaxRules::hash($result))throw new \LogicException('Nonprofit clone source result is corrupt.');
-            $supplier=(int)$row['supplier_id'];$period=(int)$row['period_id'];$key=$supplier.':'.$period;
-            try{$snapshots[$key]??=$sources->snapshot($supplier,$period);$flags[(int)$row['id']]=hash_equals($row['input_hash'],$snapshots[$key]['input_hash']);}
+            // Revize se ověřuje podle pravidel čtečky, se kterými vznikla (J6SourceRules).
+            $rules=\MyInvoice\Service\Tax\Nonprofit\Snapshot\J6SourceRules::of($snapshot);
+            $supplier=(int)$row['supplier_id'];$period=(int)$row['period_id'];$key=$supplier.':'.$period.':'.$rules;
+            try{$snapshots[$key]??=$sources->snapshot($supplier,$period,false,$rules);$flags[(int)$row['id']]=hash_equals($row['input_hash'],$snapshots[$key]['input_hash']);}
             catch(\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException){$flags[(int)$row['id']]=false;}
             if(!isset($reports[$supplier]))$reports[$supplier]=$funding->read($supplier);
         }
@@ -46,7 +48,7 @@ final class NonprofitFundingCloneScrubber
         foreach($rows as $row){
             $supplier=(int)$row['supplier_id'];$period=(int)$row['period_id'];$id=(int)$row['id'];
             $snapshot=$this->transform(json_decode($row['snapshot_json'],true,flags:JSON_THROW_ON_ERROR));
-            if($captured['flags'][$id]??false)$snapshot=$sources->snapshot($supplier,$period,true);
+            if($captured['flags'][$id]??false)$snapshot=$sources->snapshot($supplier,$period,true,\MyInvoice\Service\Tax\Nonprofit\Snapshot\J6SourceRules::of(json_decode($row['snapshot_json'],true,flags:JSON_THROW_ON_ERROR)));
             else{$input=$snapshot;unset($input['input_hash']);$snapshot['input_hash']=NonprofitTaxRules::hash($input);}
             $this->map($row['input_hash'],$snapshot['input_hash']);
             $assessment=$this->transform(json_decode($row['assessment_json'],true,flags:JSON_THROW_ON_ERROR));
@@ -72,9 +74,12 @@ final class NonprofitFundingCloneScrubber
                 ->execute([$row['source_key'],$row['parent_hash'],NonprofitTaxRules::canonicalJson($policy),NonprofitTaxRules::canonicalJson($basis),NonprofitTaxRules::canonicalJson($request),$row['reason'],$row['idempotency_key'],$row['request_hash'],$row['record_hash'],$supplier,$row['id']]);
             $previous[$oldKey]=$row;
         }
+        // Pracovní evidence čerpání odkazuje na potvrzený zdroj jeho klíčem; klon klíč přepsal, odkaz se přemapuje (neznámý zanikne).
+        foreach($pdo->query('SELECT id,supplier_id,legacy_source_key FROM nonprofit_funding_work_sources WHERE legacy_source_key IS NOT NULL FOR UPDATE')->fetchAll(PDO::FETCH_ASSOC) as $work)
+            $pdo->prepare('UPDATE nonprofit_funding_work_sources SET legacy_source_key=? WHERE id=?')->execute([$keys[$work['supplier_id'].':'.$work['legacy_source_key']]??null,$work['id']]);
         foreach($rows as $row){
             $supplier=(int)$row['supplier_id'];$period=(int)$row['period_id'];$q=$pdo->prepare('SELECT input_hash FROM nonprofit_tax_assessments WHERE supplier_id=? AND id=?');$q->execute([$supplier,$row['id']]);
-            try{$matches=hash_equals($q->fetchColumn(),$sources->snapshot($supplier,$period,true)['input_hash']);}
+            try{$matches=hash_equals($q->fetchColumn(),$sources->snapshot($supplier,$period,true,\MyInvoice\Service\Tax\Nonprofit\Snapshot\J6SourceRules::of(json_decode($row['snapshot_json'],true,flags:JSON_THROW_ON_ERROR)))['input_hash']);}
             catch(\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException){$matches=false;}
             if($matches!==($captured['flags'][(int)$row['id']]??false))throw new \LogicException('Nonprofit clone changed current assessment membership.');
         }
@@ -95,7 +100,7 @@ final class NonprofitFundingCloneScrubber
     }
     private function keys(array $data,string $parent=''):array
     {
-        $facts=['claim_exemption','qualifying_purpose','election_evidence','public_budget','domestic_bank_account','foundation_endowment','foundation_purpose_only','qualifying_membership','gross_interest_cents','withholding_cents','income_treatment','income_attribution_evidence','saving_qualified_purpose'];
+        $facts=['claim_exemption','qualifying_purpose','election_evidence','public_budget','domestic_bank_account','foundation_endowment','foundation_purpose_only','public_collection','public_collection_purpose','qualifying_membership','gross_interest_cents','withholding_cents','income_treatment','income_attribution_evidence','saving_qualified_purpose'];
         $out=[];
         foreach($data as$key=>$value){
             $free=$parent==='cohorts'||($parent==='facts'&&!in_array((string)$key,$facts,true))||(is_string($key)&&preg_match('/^(?:[a-z][a-z0-9_]*|line:[1-9][0-9]*)$/D',$key)!==1);
@@ -119,7 +124,7 @@ final class NonprofitFundingCloneScrubber
                     ||preg_match('/^line:[1-9][0-9]*$/D',$item)===1
                     ||str_ends_with((string)$key,'_hash')
                     ||($key==='title'&&$decision)
-                    ||in_array($key,['kind','owner','entity_type','reduction_band','schema','ruleset','regime','method','mode','scope','status','final_regime','final_method','tax_regime','activity','account_code','currency_code','fx_rate','assignment_origin','semantic_key','code','date','entry_date','document_date','starts_on','ends_on','valid_from','valid_to'],true)
+                    ||in_array($key,['kind','owner','entity_type','reduction_band','schema','ruleset','source_rules','regime','method','mode','scope','status','final_regime','final_method','tax_regime','activity','account_code','currency_code','fx_rate','assignment_origin','semantic_key','code','date','entry_date','document_date','starts_on','ends_on','valid_from','valid_to'],true)
                     ||($key==='legal_basis'&&preg_match('/^zdp_[a-z0-9_]+$/D',$item)===1))$after[$key]=$item;
             }
             return $after;

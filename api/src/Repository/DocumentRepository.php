@@ -209,6 +209,28 @@ final class DocumentRepository
         ];
     }
 
+    /**
+     * @param list<int> $documentIds
+     * @return array<int,string>
+     */
+    public function activeVersionsForSupplier(
+        int $supplierId,
+        array $documentIds,
+        DocumentViewerContext $viewer,
+        bool $lock,
+    ): array {
+        if ($documentIds === []) {
+            return [];
+        }
+        [$scopeSql, $scopeParams] = $this->scopeClause($viewer);
+        $in = implode(',', array_fill(0, count($documentIds), '?'));
+        $stmt = $this->db->pdo()->prepare('SELECT id, sha256 FROM documents
+            WHERE supplier_id = ? AND id IN (' . $in . ') AND deleted_at IS NULL'
+            . $scopeSql . ' ORDER BY id' . ($lock ? ' FOR UPDATE' : ''));
+        $stmt->execute([$supplierId, ...$documentIds, ...$scopeParams]);
+        return $stmt->fetchAll(PDO::FETCH_KEY_PAIR);
+    }
+
     /** @return array{id:int,sha256:string,filename:string,size_bytes:int,mime_type:string}|null */
     public function findActiveFileReferenceForUpdate(
         int $id,
@@ -470,6 +492,37 @@ final class DocumentRepository
         $stmt->execute([$thumbPath, $status, $id]);
     }
 
+    /** Přepíše název náhledu u všech dokumentů firmy se stejným obsahem, včetně koše. */
+    public function replaceThumb(int $supplierId, string $sha256, string $oldPath, string $newPath): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE documents SET thumb_path = ?
+              WHERE supplier_id = ? AND sha256 = ? AND thumb_path = ? AND thumb_status = 'generated'"
+        )->execute([$newPath, $supplierId, $sha256, $oldPath]);
+    }
+
+    /**
+     * Používá náhled dokument firmy s jiným obsahem? Původní název nese jen začátek otisku,
+     * takže se může shodovat; rozsah přes začátek otisku drží dotaz na idx_doc_sha.
+     */
+    public function isThumbUsedByOtherContent(int $supplierId, string $sha256, string $thumbPath): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT 1 FROM documents
+              WHERE supplier_id = ? AND sha256 LIKE ? AND sha256 <> ? AND thumb_path = ? LIMIT 1'
+        );
+        $stmt->execute([$supplierId, substr($sha256, 0, 8) . '%', $sha256, $thumbPath]);
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** Má firma dokument s tímto obsahem, včetně koše? */
+    public function hasContent(int $supplierId, string $sha256): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT 1 FROM documents WHERE supplier_id = ? AND sha256 = ? LIMIT 1');
+        $stmt->execute([$supplierId, $sha256]);
+        return $stmt->fetchColumn() !== false;
+    }
+
     public function move(int $id, int $supplierId, ?int $folderId): bool
     {
         $stmt = $this->db->pdo()->prepare(
@@ -727,6 +780,62 @@ final class DocumentRepository
         );
         $stmt->execute(array_merge([$supplierId, $entityType, $entityId], $scopeParams));
         return array_map([$this, 'hydrate'], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /**
+     * Dokumenty připojené k víc entitám jednoho typu jedním dotazem (balíček podkladů
+     * k vyúčtování): stejná viditelnost jako {@see listByEntity()}, k řádku `entity_id`.
+     * Odpojený podpis k dokumentu se vrací i bez vlastní vazby na entitu, aby podepsaný
+     * soubor nepřišel o svůj podpis. Vrací jen údaje o souboru, bez OCR textu a souhrnů
+     * (MEDIUMTEXT), a duplicity (podpis připojený i přímo) odstraní v PHP místo UNION DISTINCT.
+     * Podpisy se hledají od vazeb: téměř všechny dokumenty mají `signature_for_id` NULL a optimalizátor
+     * by jinak místo indexu četl všechny dokumenty firmy.
+     *
+     * @param list<int> $entityIds
+     * @return list<array{id:int, entity_id:int, original_name:string, filename:string, sha256:string, size_bytes:int, signature_for_id:?int}>
+     */
+    public function listByEntities(int $supplierId, string $entityType, array $entityIds, DocumentViewerContext $viewer): array
+    {
+        $entityIds = array_values(array_unique(array_filter(array_map('intval', $entityIds), static fn (int $id): bool => $id > 0)));
+        if ($entityIds === []) {
+            return [];
+        }
+        [$scopeSql, $scopeParams] = $this->scopeClause($viewer, 'd');
+        [$sigScopeSql, $sigScopeParams] = $this->scopeClause($viewer, 's');
+        $in = implode(',', array_fill(0, count($entityIds), '?'));
+        $columns = static fn (string $a): string =>
+            "{$a}.id, {$a}.original_name, {$a}.filename, {$a}.sha256, {$a}.size_bytes, {$a}.signature_for_id, {$a}.created_at";
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT ' . $columns('d') . ', l.entity_id AS linked_entity_id FROM documents d
+                JOIN document_links l ON l.document_id = d.id AND l.supplier_id = d.supplier_id
+              WHERE l.supplier_id = ? AND l.entity_type = ? AND l.entity_id IN (' . $in . ')
+                AND d.deleted_at IS NULL' . $scopeSql . '
+             UNION ALL
+             SELECT ' . $columns('s') . ', l.entity_id AS linked_entity_id FROM document_links l
+                STRAIGHT_JOIN documents d ON d.id = l.document_id AND d.supplier_id = l.supplier_id AND d.deleted_at IS NULL
+                STRAIGHT_JOIN documents s FORCE INDEX (fk_doc_sig) ON s.signature_for_id = d.id AND s.supplier_id = d.supplier_id
+              WHERE l.supplier_id = ? AND l.entity_type = ? AND l.entity_id IN (' . $in . ')
+                AND s.deleted_at IS NULL' . $scopeSql . $sigScopeSql . '
+             ORDER BY linked_entity_id, created_at, id'
+        );
+        $stmt->execute(array_merge(
+            [$supplierId, $entityType], $entityIds, $scopeParams,
+            [$supplierId, $entityType], $entityIds, $scopeParams, $sigScopeParams,
+        ));
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $r) {
+            $key = $r['id'] . ':' . $r['linked_entity_id'];
+            $out[$key] ??= [
+                'id'               => (int) $r['id'],
+                'entity_id'        => (int) $r['linked_entity_id'],
+                'original_name'    => (string) $r['original_name'],
+                'filename'         => (string) $r['filename'],
+                'sha256'           => (string) $r['sha256'],
+                'size_bytes'       => (int) $r['size_bytes'],
+                'signature_for_id' => $r['signature_for_id'] !== null ? (int) $r['signature_for_id'] : null,
+            ];
+        }
+        return array_values($out);
     }
 
     /** @param array<string,mixed> $r */

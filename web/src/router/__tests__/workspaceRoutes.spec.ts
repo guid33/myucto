@@ -38,6 +38,17 @@ describe('workspace route factory', () => {
     expect(new Set(first.map(route => route.name)).size).toBe(first.length)
   })
 
+  it('přesměruje kartu osoby na správný vztah a pole se zachováním povelu', () => {
+    const alias = createWorkspaceRoutes().find(route => route.name === 'payroll-person')
+    if (typeof alias?.redirect !== 'function') throw new Error('Chybí přesměrování karty osoby')
+    const location = router.resolve('/payroll/people/12?person=99&employment=44&panel=jmhz_profile&field=jmhz_deep_mining_work_applies')
+
+    expect(alias.redirect(location, router.currentRoute.value)).toEqual({
+      name: 'payroll-people',
+      query: { person: '12', employment: '44', panel: 'jmhz_profile', field: 'jmhz_deep_mining_work_applies' },
+    })
+  })
+
   it('obsahuje reprezentativní list/detail/editor a bezpečnostní metadata', () => {
     const routes = createWorkspaceRoutes()
     const byName = new Map(routes.map(route => [route.name, route]))
@@ -83,9 +94,33 @@ describe('workspace route factory', () => {
     const route = (records[0]!.children ?? []).find(item => item.name === 'property-registry')!
 
     expect(route.path).toBe('property/registry')
-    expect(route.meta).toMatchObject({ permission: 'property', access: 'read', requiresSupplier: true })
+    expect(route.meta).toMatchObject({ permission: 'property', access: 'read', requiresSupplier: true, commercialOnly: true })
+    for (const item of (records[0]!.children ?? []).filter(child => String(child.name).startsWith('property-'))) {
+      expect(item.meta?.commercialOnly, String(item.name)).toBe(true)
+    }
     for (const gate of ['requiresDoubleEntry', 'requiresAccountingMode', 'requiresTaxEvidence', 'requiresVat', 'adminPlusOnly', 'superadminOnly']) {
       expect(route.meta?.[gate], gate).toBeUndefined()
+    }
+  })
+
+  it('vyžaduje komerční licenci ve všech stránkách nabídek', () => {
+    const routes = createWorkspaceRoutes()
+    applyAuthorizationMeta(routes, true)
+    for (const name of ['sales-quotes', 'sales-quote-new', 'sales-quote-detail']) {
+      expect(routes.find(route => route.name === name)?.meta, name).toMatchObject({ commercialOnly: true })
+      expect(router.getRoutes().find(route => route.name === name)?.meta, name).toMatchObject({ commercialOnly: true })
+    }
+  })
+
+  it('otevře práh OSS s právem číst výkazy i mimo aktivní režim OSS', () => {
+    const routes = createWorkspaceRoutes()
+    applyAuthorizationMeta(routes, true)
+    for (const records of [routes, router.getRoutes()]) {
+      const threshold = records.find(route => route.name === 'reports-oss-threshold')
+      const filing = records.find(route => route.name === 'reports-oss')
+      expect(threshold?.meta).toMatchObject({ permission: 'reports', access: 'read', requiresSupplier: true, commercialOnly: true })
+      expect(threshold?.meta?.requiresOss).toBeUndefined()
+      expect(filing?.meta?.requiresOss).toBe(true)
     }
   })
 
@@ -143,6 +178,10 @@ describe('workspace route factory', () => {
     expect(byName.get('admin-bank-rule-templates')?.meta?.superadminOnly).not.toBe(true)
     expect(byName.get('admin-suppliers')?.meta).toMatchObject({ adminPlusOnly: true })
     expect(byName.get('admin-suppliers')?.meta?.superadminOnly).not.toBe(true)
+    expect(byName.get('admin-work-report-billing-templates')?.meta).toMatchObject({ permission: 'price_list', access: 'read', requiresSupplier: true })
+    expect(byName.get('admin-work-report-billing-templates')?.meta?.requiresNoStock).not.toBe(true)
+    expect(byName.get('admin-work-report-billing-templates')?.meta?.companyAdminOnly).not.toBe(true)
+    expect(byName.get('admin-work-report-billing-templates')?.meta?.superadminOnly).not.toBe(true)
     for (const name of ['admin-price-list', 'admin-price-list-view', 'admin-price-list-new', 'admin-price-list-edit']) {
       expect(byName.get(name)?.meta).toMatchObject({
         permission: 'price_list',

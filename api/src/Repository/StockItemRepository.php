@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
+use MyInvoice\Service\Stock\StockItemIntrastatValidator;
 use PDO;
 
 /**
@@ -19,6 +21,21 @@ final class StockItemRepository
      * Služba zásobu nevede, návratem na jiný typ se evidence zase zapne. Parametr = nový typ;
      * v UPDATE musí stát před `item_type`, přiřazení se vyhodnocují zleva.
      */
+    private const ACCOUNTING_TYPE_LOCKED_SQL = "EXISTS (
+        SELECT 1 FROM supplier s
+         WHERE s.id = stock_items.supplier_id
+           AND (s.stock_method = 'A' OR EXISTS (
+                SELECT 1 FROM stock_accounting_methods m WHERE m.supplier_id = s.id AND m.method = 'A'
+           ))
+           AND EXISTS (
+                SELECT 1 FROM stock_document_lines l
+                 JOIN stock_documents d ON d.supplier_id = l.supplier_id AND d.id = l.document_id
+                 WHERE l.supplier_id = s.id AND l.stock_item_id = stock_items.id
+                   AND d.status IN ('posted', 'reversed')
+                   AND NOT (d.doc_type = 'transfer' AND d.warehouse_id = d.warehouse_to_id)
+           )
+    )";
+
     private const IS_STOCKED_BY_TYPE_SQL = "CASE WHEN ? = 'service' THEN 0 WHEN item_type = 'service' THEN 1 ELSE is_stocked END";
 
     public const SORT_FIELDS = ['sku', 'name', 'type', 'qty', 'value'];
@@ -53,13 +70,39 @@ final class StockItemRepository
 
     private const COLUMNS =
         'id, supplier_id, sku, name, item_type, eet_item_kind, manufacturer_id, unit, default_sale_unit, tracking_mode, ean, vat_rate_id,
-         sale_price_without_vat, min_qty, warranty_months, delivery_days, export_eshop,
+         sale_price_without_vat, sale_price_with_vat, min_qty, warranty_months, delivery_days, export_eshop,
          is_stocked, weight_g, intrastat_cn8_code, intrastat_country_of_origin, intrastat_net_mass_kg,
          intrastat_supplementary_unit, intrastat_supplementary_unit_coefficient,
          pricing_base, revenue_account_code, expense_account_code,
          is_active, lifecycle_status, retired_at, note, row_version, created_at, updated_at';
 
+    /**
+     * Cena s DPH při úpravě karty (migrace 2470), musí stát v SET PŘED cenou bez DPH
+     * a sazbou: MariaDB vyhodnocuje přiřazení zleva, takže porovnává původní hodnoty.
+     * Volající s klíčem `sale_price_with_vat` ji nastaví (NULL = zadaná bez DPH).
+     * Bez klíče zůstane jen tehdy, když se cena bez DPH ani sazba nemění; jinak
+     * se zruší, protože by už neodpovídala ceně bez DPH ({@see \MyInvoice\Service\Stock\StockSalePrice}).
+     */
+    private const SALE_PRICE_WITH_VAT_SQL =
+        'sale_price_with_vat = CASE WHEN ? THEN ?
+            WHEN sale_price_without_vat <=> CAST(? AS DECIMAL(16,6)) AND vat_rate_id <=> ? THEN sale_price_with_vat
+            ELSE NULL END';
+
     public function __construct(private readonly Connection $db) {}
+
+    /**
+     * @param array<string,mixed> $data
+     * @return list<mixed>
+     */
+    private static function salePriceWithVatParams(array $data): array
+    {
+        return [
+            (int) array_key_exists('sale_price_with_vat', $data),
+            isset($data['sale_price_with_vat']) ? (string) $data['sale_price_with_vat'] : null,
+            isset($data['sale_price_without_vat']) ? (string) $data['sale_price_without_vat'] : null,
+            isset($data['vat_rate_id']) ? (int) $data['vat_rate_id'] : null,
+        ];
+    }
 
     public function find(int $supplierId, int $id): ?array
     {
@@ -215,6 +258,18 @@ final class StockItemRepository
             . implode(',', array_fill(0, count($ids), '?')) . ')');
         $stmt->execute([$supplierId, ...$ids]);
         return array_map('intval', $stmt->fetchAll(PDO::FETCH_KEY_PAIR));
+    }
+
+    /** @param list<int> $ids @return array<int,string> */
+    public function eansForIds(int $supplierId, array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $stmt = $this->db->pdo()->prepare('SELECT id, ean FROM stock_items WHERE supplier_id = ? AND id IN ('
+            . implode(',', array_fill(0, count($ids), '?')) . ')');
+        $stmt->execute([$supplierId, ...$ids]);
+        return array_filter($stmt->fetchAll(PDO::FETCH_KEY_PAIR), static fn (?string $ean): bool => $ean !== null && trim($ean) !== '');
     }
 
     public function facets(int $supplierId, array $filters, int $limit = 100): array
@@ -522,42 +577,127 @@ final class StockItemRepository
      * a textových parametrů.
      * @return list<array<string,mixed>>
      */
-    public function search(int $supplierId, string $q, int $limit = 50): array
-    {
+    public function search(
+        int $supplierId,
+        string $q,
+        int $limit = 50,
+        ?int $categoryId = null,
+        array $itemIds = [],
+        bool $pos = false,
+    ): array {
         $q = trim($q);
-        if ($q === '') {
-            return [];
-        }
+        if ($q === '' && !$pos) return [];
         $lim = max(1, min(200, $limit));
-        $like = '%' . addcslashes($q, '%_\\') . '%';
-
-        $identifiers = self::identifierSearchable($q);
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT si.id, si.sku, si.name, si.unit, si.default_sale_unit, si.tracking_mode, si.vat_rate_id, si.sale_price_without_vat, si.is_stocked, si.item_type
-               FROM stock_items si
-              WHERE si.supplier_id = ? AND si.is_active = 1 AND si.lifecycle_status = \'ready\'
-                AND (si.sku LIKE ? OR si.name LIKE ? OR si.ean LIKE ?
+        $where = ["si.supplier_id = ? AND si.is_active = 1 AND si.lifecycle_status = 'ready'"];
+        $params = [$supplierId];
+        if ($pos) {
+            $where[] = "si.tracking_mode NOT IN ('lot', 'serial')";
+        }
+        if ($categoryId !== null) {
+            $where[] = self::categorySubtreeSql('si');
+            $params[] = $categoryId;
+        }
+        if ($itemIds !== []) {
+            $where[] = 'si.id IN (' . implode(',', array_fill(0, count($itemIds), '?')) . ')';
+            array_push($params, ...$itemIds);
+        }
+        if ($q !== '') {
+            $like = '%' . addcslashes($q, '%_\\') . '%';
+            $identifiers = self::identifierSearchable($q);
+            $where[] = '(si.sku LIKE ? OR si.name LIKE ? OR si.ean LIKE ?
                      OR EXISTS (SELECT 1 FROM stock_item_units u
                                  WHERE u.supplier_id = si.supplier_id AND u.stock_item_id = si.id AND u.ean = ?)'
-                     . ($identifiers ? ' OR ' . self::IDENTIFIER_SEARCH_SQL : '') . ')
-              ORDER BY si.name ASC
+                     . ($identifiers ? ' OR ' . self::IDENTIFIER_SEARCH_SQL : '') . ')';
+            array_push($params, $like, $like, $like, $q, ...($identifiers ? [$like, $like, $like] : []));
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT si.id, si.sku, si.name, si.unit, si.default_sale_unit, si.tracking_mode, si.vat_rate_id, si.sale_price_without_vat, si.sale_price_with_vat, si.is_stocked, si.item_type
+               FROM stock_items si WHERE ' . implode(' AND ', $where) . '
+              ORDER BY si.name ASC, si.id ASC
               LIMIT ' . $lim
         );
-        $stmt->execute([$supplierId, $like, $like, $like, $q, ...($identifiers ? [$like, $like, $like] : [])]);
-        return array_map(static function (array $r): array {
-            return [
-                'id'                     => (int) $r['id'],
-                'sku'                    => (string) $r['sku'],
-                'name'                   => (string) $r['name'],
-                'unit'                   => (string) $r['unit'],
-                'default_sale_unit'      => $r['default_sale_unit'] !== null ? (string) $r['default_sale_unit'] : null,
-                'tracking_mode'          => (string) $r['tracking_mode'],
-                'vat_rate_id'            => $r['vat_rate_id'] !== null ? (int) $r['vat_rate_id'] : null,
-                'sale_price_without_vat' => $r['sale_price_without_vat'],
-                'is_stocked'             => (bool) $r['is_stocked'],
-                'item_type'              => (string) $r['item_type'],
-            ];
-        }, $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+        $stmt->execute($params);
+        return array_map(self::searchRow(...), $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /**
+     * Načtený kód ze čtečky — aktivní karty, jejichž kód, EAN, EAN balení, sériové
+     * číslo nebo šarže se kódu PŘESNĚ rovná. Každá větev jde po indexu
+     * (`uq_si_supplier_sku`, `idx_si_supplier_ean`, `ix_siu_ean`, `ix_stu_serial`,
+     * `ix_stu_lot`), takže dotaz nezávisí na velikosti katalogu (našeptávač
+     * {@see search()} hledá podřetězcem a vrací i podobné karty).
+     * `matched_tracking` = načtené sériové číslo nebo šarže, jinak null.
+     * @return list<array<string,mixed>> tvar jako {@see search()} + `matched_tracking`
+     */
+    public function scanMatches(int $supplierId, string $code, int $limit = 20): array
+    {
+        $code = trim($code);
+        if ($code === '') {
+            return [];
+        }
+        $columns = 'si.id, si.sku, si.name, si.unit, si.default_sale_unit, si.tracking_mode, si.vat_rate_id, si.sale_price_without_vat, si.sale_price_with_vat, si.is_stocked, si.item_type';
+        $noTracking = 'NULL AS t_type, NULL AS t_serial, NULL AS t_lot, NULL AS t_expires';
+        $tracking = 'stu.tracking_type AS t_type, stu.serial_number AS t_serial, stu.lot_code AS t_lot, stu.expires_on AS t_expires';
+        $active = "si.is_active = 1 AND si.lifecycle_status = 'ready'";
+        $trackingJoin = 'FROM stock_tracking_units stu JOIN stock_items si ON si.supplier_id = stu.supplier_id AND si.id = stu.stock_item_id';
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT {$columns}, {$noTracking} FROM stock_items si WHERE si.supplier_id = ? AND si.sku = ? AND {$active}
+             UNION
+             SELECT {$columns}, {$noTracking} FROM stock_items si WHERE si.supplier_id = ? AND si.ean = ? AND {$active}
+             UNION
+             SELECT {$columns}, {$noTracking} FROM stock_item_units u
+               JOIN stock_items si ON si.supplier_id = u.supplier_id AND si.id = u.stock_item_id
+              WHERE u.supplier_id = ? AND u.ean = ? AND {$active}
+             UNION
+             SELECT {$columns}, {$tracking} {$trackingJoin}
+              WHERE stu.supplier_id = ? AND stu.serial_number = ? AND stu.tracking_type = 'serial' AND {$active}
+             UNION
+             SELECT {$columns}, {$tracking} {$trackingJoin}
+              WHERE stu.supplier_id = ? AND stu.lot_code = ? AND stu.tracking_type = 'lot' AND {$active}
+             ORDER BY name ASC
+             LIMIT " . max(1, min(50, $limit))
+        );
+        $stmt->execute([$supplierId, $code, $supplierId, $code, $supplierId, $code, $supplierId, $code, $supplierId, $code]);
+        return array_map(static fn (array $r): array => self::searchRow($r) + [
+            'matched_tracking' => $r['t_type'] === null ? null : [
+                'tracking_type' => (string) $r['t_type'],
+                'serial_number' => $r['t_serial'] !== null ? (string) $r['t_serial'] : null,
+                'lot_code'      => $r['t_lot'] !== null ? (string) $r['t_lot'] : null,
+                'expires_on'    => $r['t_expires'] !== null ? (string) $r['t_expires'] : null,
+            ],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    public function searchRowById(int $supplierId, int $id): ?array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT id, sku, name, unit, default_sale_unit, tracking_mode, vat_rate_id, sale_price_without_vat, sale_price_with_vat, is_stocked, item_type
+             FROM stock_items WHERE supplier_id = ? AND id = ? AND is_active = 1 AND lifecycle_status = 'ready'",
+        );
+        $stmt->execute([$supplierId, $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row === false ? null : self::searchRow($row);
+    }
+
+    /**
+     * @param array<string,mixed> $r
+     * @return array<string,mixed>
+     */
+    private static function searchRow(array $r): array
+    {
+        return [
+            'id'                     => (int) $r['id'],
+            'sku'                    => (string) $r['sku'],
+            'name'                   => (string) $r['name'],
+            'unit'                   => (string) $r['unit'],
+            'default_sale_unit'      => $r['default_sale_unit'] !== null ? (string) $r['default_sale_unit'] : null,
+            'tracking_mode'          => (string) $r['tracking_mode'],
+            'vat_rate_id'            => $r['vat_rate_id'] !== null ? (int) $r['vat_rate_id'] : null,
+            'sale_price_without_vat' => UnitPricePrecision::toDecimalString($r['sale_price_without_vat']),
+            'sale_price_with_vat'    => UnitPricePrecision::toDecimalString($r['sale_price_with_vat'] ?? null),
+            'is_stocked'             => (bool) $r['is_stocked'],
+            'item_type'              => (string) $r['item_type'],
+        ];
     }
 
     /**
@@ -587,7 +727,7 @@ final class StockItemRepository
     /**
      * @param array{sku:string, name:string, item_type?:string, unit?:string, ean?:?string,
      *              vat_rate_id?:?int, sale_price_without_vat?:?string, min_qty?:?string,
-     *              is_active?:bool, note?:?string} $data
+     *              is_active?:bool, note?:?string, is_stocked?:bool} $data Služba je vždy neskladová.
      */
     public function insert(int $supplierId, array $data): int
     {
@@ -595,10 +735,10 @@ final class StockItemRepository
         $pdo->prepare(
             'INSERT INTO stock_items
                 (supplier_id, sku, name, item_type, unit, tracking_mode, ean, vat_rate_id,
-                 sale_price_without_vat, min_qty, intrastat_cn8_code, intrastat_country_of_origin,
+                 sale_price_without_vat, sale_price_with_vat, min_qty, intrastat_cn8_code, intrastat_country_of_origin,
                  intrastat_net_mass_kg, intrastat_supplementary_unit,
                  intrastat_supplementary_unit_coefficient, is_active, note, is_stocked)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         )->execute([
             $supplierId,
             (string) $data['sku'],
@@ -609,6 +749,7 @@ final class StockItemRepository
             $data['ean'] ?? null,
             isset($data['vat_rate_id']) ? (int) $data['vat_rate_id'] : null,
             isset($data['sale_price_without_vat']) ? (string) $data['sale_price_without_vat'] : null,
+            isset($data['sale_price_with_vat']) ? (string) $data['sale_price_with_vat'] : null,
             isset($data['min_qty']) ? (string) $data['min_qty'] : null,
             $data['intrastat_cn8_code'] ?? null,
             $data['intrastat_country_of_origin'] ?? null,
@@ -618,7 +759,7 @@ final class StockItemRepository
                 ? (string) $data['intrastat_supplementary_unit_coefficient'] : null,
             (int) ($data['is_active'] ?? true),
             $data['note'] ?? null,
-            (int) (($data['item_type'] ?? 'goods') !== 'service'),
+            (int) (($data['item_type'] ?? 'goods') !== 'service' && (bool) ($data['is_stocked'] ?? true)),
         ]);
         return (int) $pdo->lastInsertId();
     }
@@ -633,6 +774,7 @@ final class StockItemRepository
         $stmt = $this->db->pdo()->prepare(
             'UPDATE stock_items SET
                 is_stocked = ' . self::IS_STOCKED_BY_TYPE_SQL . ',
+                ' . self::SALE_PRICE_WITH_VAT_SQL . ',
                 sku = ?, name = ?, item_type = ?, unit = ?, tracking_mode = COALESCE(?, tracking_mode), ean = ?, vat_rate_id = ?,
                 sale_price_without_vat = ?, min_qty = ?,
                 intrastat_cn8_code = CASE WHEN ? THEN ? ELSE intrastat_cn8_code END,
@@ -642,10 +784,12 @@ final class StockItemRepository
                 intrastat_supplementary_unit_coefficient = CASE WHEN ? THEN ? ELSE intrastat_supplementary_unit_coefficient END,
                 is_active = CASE WHEN lifecycle_status = \'ready\' THEN ? ELSE 0 END, note = ?,
                 row_version = row_version + 1
-              WHERE id = ? AND supplier_id = ?' . ($expectedVersion === null ? '' : ' AND row_version = ?')
+              WHERE id = ? AND supplier_id = ? AND (item_type = ? OR NOT ' . self::ACCOUNTING_TYPE_LOCKED_SQL . ')'
+                . ($expectedVersion === null ? '' : ' AND row_version = ?')
         );
         $stmt->execute([
             (string) ($data['item_type'] ?? 'goods'),
+            ...self::salePriceWithVatParams($data),
             (string) $data['sku'],
             (string) $data['name'],
             (string) ($data['item_type'] ?? 'goods'),
@@ -670,6 +814,7 @@ final class StockItemRepository
             $data['note'] ?? null,
             $id,
             $supplierId,
+            (string) ($data['item_type'] ?? 'goods'),
             ...($expectedVersion === null ? [] : [$expectedVersion]),
         ]);
         return $stmt->rowCount() > 0;
@@ -711,49 +856,7 @@ final class StockItemRepository
     /** @param array<string,mixed> $data */
     public function updateVersioned(int $supplierId, int $id, int $expectedVersion, array $data): bool
     {
-        $stmt = $this->db->pdo()->prepare(
-            'UPDATE stock_items SET
-                is_stocked = ' . self::IS_STOCKED_BY_TYPE_SQL . ',
-                sku = ?, name = ?, item_type = ?, unit = ?, tracking_mode = COALESCE(?, tracking_mode), ean = ?, vat_rate_id = ?,
-                sale_price_without_vat = ?, min_qty = ?,
-                intrastat_cn8_code = CASE WHEN ? THEN ? ELSE intrastat_cn8_code END,
-                intrastat_country_of_origin = CASE WHEN ? THEN ? ELSE intrastat_country_of_origin END,
-                intrastat_net_mass_kg = CASE WHEN ? THEN ? ELSE intrastat_net_mass_kg END,
-                intrastat_supplementary_unit = CASE WHEN ? THEN ? ELSE intrastat_supplementary_unit END,
-                intrastat_supplementary_unit_coefficient = CASE WHEN ? THEN ? ELSE intrastat_supplementary_unit_coefficient END,
-                is_active = CASE WHEN lifecycle_status = \'ready\' THEN ? ELSE 0 END, note = ?,
-                row_version = row_version + 1
-              WHERE id = ? AND supplier_id = ? AND row_version = ?'
-        );
-        $stmt->execute([
-            (string) ($data['item_type'] ?? 'goods'),
-            (string) $data['sku'],
-            (string) $data['name'],
-            (string) ($data['item_type'] ?? 'goods'),
-            (string) ($data['unit'] ?? 'ks'),
-            isset($data['tracking_mode']) ? (string) $data['tracking_mode'] : null,
-            $data['ean'] ?? null,
-            isset($data['vat_rate_id']) ? (int) $data['vat_rate_id'] : null,
-            isset($data['sale_price_without_vat']) ? (string) $data['sale_price_without_vat'] : null,
-            isset($data['min_qty']) ? (string) $data['min_qty'] : null,
-            (int) array_key_exists('intrastat_cn8_code', $data),
-            $data['intrastat_cn8_code'] ?? null,
-            (int) array_key_exists('intrastat_country_of_origin', $data),
-            $data['intrastat_country_of_origin'] ?? null,
-            (int) array_key_exists('intrastat_net_mass_kg', $data),
-            isset($data['intrastat_net_mass_kg']) ? (string) $data['intrastat_net_mass_kg'] : null,
-            (int) array_key_exists('intrastat_supplementary_unit', $data),
-            $data['intrastat_supplementary_unit'] ?? null,
-            (int) array_key_exists('intrastat_supplementary_unit_coefficient', $data),
-            isset($data['intrastat_supplementary_unit_coefficient'])
-                ? (string) $data['intrastat_supplementary_unit_coefficient'] : null,
-            (int) ($data['is_active'] ?? true),
-            $data['note'] ?? null,
-            $id,
-            $supplierId,
-            $expectedVersion,
-        ]);
-        return $stmt->rowCount() > 0;
+        return $this->update($supplierId, $id, $data, $expectedVersion);
     }
 
     /**
@@ -832,11 +935,15 @@ final class StockItemRepository
      */
     public function setSalePrice(int $supplierId, int $id, ?string $price): bool
     {
+        // Cena s DPH zůstává jen u nezměněné ceny bez DPH (pořadí SET: porovnává se původní hodnota).
         $stmt = $this->db->pdo()->prepare(
-            'UPDATE stock_items SET sale_price_without_vat = ?, row_version = row_version + 1
+            'UPDATE stock_items SET
+                sale_price_with_vat = IF(sale_price_without_vat <=> CAST(? AS DECIMAL(16,6)), sale_price_with_vat, NULL),
+                sale_price_without_vat = ?, row_version = row_version + 1
               WHERE id = ? AND supplier_id = ?'
         );
-        $stmt->execute([$price !== null ? (string) $price : null, $id, $supplierId]);
+        $value = $price !== null ? (string) $price : null;
+        $stmt->execute([$value, $value, $id, $supplierId]);
         return $stmt->rowCount() > 0;
     }
 
@@ -848,6 +955,22 @@ final class StockItemRepository
         );
         $stmt->execute([$supplierId, $manufacturerId]);
         return (bool) $stmt->fetchColumn();
+    }
+
+    public function isAccountingTypeLocked(int $supplierId, int $id): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT ' . self::ACCOUNTING_TYPE_LOCKED_SQL . ' FROM stock_items WHERE supplier_id = ? AND id = ?');
+        $stmt->execute([$supplierId, $id]);
+        return (bool) $stmt->fetchColumn();
+    }
+
+    /** @param list<int> $ids */
+    public function lockAccountingTypes(int $supplierId, array $ids): void
+    {
+        $in = implode(', ', array_fill(0, count($ids), '?'));
+        $stmt = $this->db->pdo()->prepare("SELECT id FROM stock_items WHERE supplier_id = ? AND id IN ($in) ORDER BY id FOR UPDATE");
+        $stmt->execute([$supplierId, ...$ids]);
+        $stmt->fetchAll(PDO::FETCH_COLUMN);
     }
 
     /** Existuje aspoň jeden pohyb (stock_document_lines) na této kartě? */
@@ -896,6 +1019,11 @@ final class StockItemRepository
         $r['supplier_id'] = (int) $r['supplier_id'];
         $r['vat_rate_id'] = $r['vat_rate_id'] !== null ? (int) $r['vat_rate_id'] : null;
         $r['is_active'] = (bool) $r['is_active'];
+        foreach (['sale_price_without_vat', 'sale_price_with_vat'] as $priceColumn) {
+            if (array_key_exists($priceColumn, $r)) {
+                $r[$priceColumn] = UnitPricePrecision::toDecimalString($r[$priceColumn]);
+            }
+        }
         if (array_key_exists('row_version', $r)) {
             $r['row_version'] = (int) $r['row_version'];
         }
@@ -917,5 +1045,38 @@ final class StockItemRepository
             $r['weight_g'] = $r['weight_g'] !== null ? (int) $r['weight_g'] : null;
         }
         return $r;
+    }
+
+    /**
+     * Doplní Intrastat z dokladu jen tam, kde na kartě chybí; existující hodnota se nikdy nepřepíše.
+     * Neznámou zemi nezapíše: StockItemIntrastatValidator by pak odmítl každé uložení karty.
+     *
+     * @return array<string,array{old:?string,new:string}> co se změnilo, podle sloupce
+     */
+    public function fillMissingIntrastat(int $supplierId, int $id, ?string $cn8Code, ?string $originCountry): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT intrastat_cn8_code, intrastat_country_of_origin, (SELECT iso2 FROM countries WHERE iso2 = ?) AS known_country
+               FROM stock_items WHERE supplier_id = ? AND id = ? FOR UPDATE'
+        );
+        $stmt->execute([$originCountry, $supplierId, $id]);
+        $card = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($card === false) {
+            return [];
+        }
+        $changes = [];
+        $country = in_array($originCountry, StockItemIntrastatValidator::NON_ISO_ORIGIN_CODES, true) ? $originCountry : $card['known_country'];
+        foreach (['intrastat_cn8_code' => $cn8Code, 'intrastat_country_of_origin' => $country] as $column => $value) {
+            if ($value !== null && (string) $card[$column] === '') {
+                $changes[$column] = ['old' => $card[$column], 'new' => (string) $value];
+            }
+        }
+        if ($changes === []) {
+            return [];
+        }
+        $set = implode(', ', array_map(static fn (string $column): string => $column . ' = ?', array_keys($changes)));
+        $this->db->pdo()->prepare("UPDATE stock_items SET {$set}, row_version = row_version + 1 WHERE supplier_id = ? AND id = ?")
+            ->execute([...array_column($changes, 'new'), $supplierId, $id]);
+        return $changes;
     }
 }

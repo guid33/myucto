@@ -13,21 +13,33 @@ import {
   type StatementRowAccount,
   type StatementAccountsReport,
   type StatementParams,
+  type YearEndTaxEstimate as YearEndEstimate,
 } from '@/api/accounting'
 import Statement504Table from '@/components/accounting/Statement504Table.vue'
 import StatementAccountsTable from '@/components/accounting/StatementAccountsTable.vue'
 import YearEndTaxEstimate from '@/components/accounting/YearEndTaxEstimate.vue'
+import EntityCategoryEmployeesNotice from '@/components/accounting/EntityCategoryEmployeesNotice.vue'
+import StatementAccountsSummary from '@/components/accounting/StatementAccountsSummary.vue'
 import { useToast } from '@/composables/useToast'
 import { formatMoney } from '@/composables/useFormat'
 import { ICONS, btnOutline } from '@/components/ui/buttonStyles'
 import ActivationBanner from '@/components/settings/activation/ActivationBanner.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
-import { findAccountingPeriod } from '@/utils/accountingPeriod'
+import { findAccountingPeriod, fiscalPeriodLabel } from '@/utils/accountingPeriod'
 import DateInput from '@/components/ui/DateInput.vue'
-import DimensionReportFilter from '@/components/dimensions/DimensionReportFilter.vue'
+import DimensionReportFilters from '@/components/dimensions/DimensionReportFilters.vue'
+import { dimensionValueIdsParam } from '@/utils/dimensionFilter'
 import AccrualSpreadToggle from '@/components/accounting/AccrualSpreadToggle.vue'
 import AccrualSpreadNote from '@/components/accounting/AccrualSpreadNote.vue'
+import InventoryValuationToggle from '@/components/accounting/InventoryValuationToggle.vue'
+import InventoryValuationNote from '@/components/accounting/InventoryValuationNote.vue'
+import { useStatementPreview } from '@/composables/useStatementPreview'
+import StatementTurnoverNotice from '@/components/accounting/StatementTurnoverNotice.vue'
+import StatementChecksNote from '@/components/accounting/StatementChecksNote.vue'
 import { useAccrualSpread } from '@/composables/useAccrualSpread'
+import { useInventoryValuation } from '@/composables/useInventoryValuation'
+import { useStatementLayout } from '@/composables/useStatementLayout'
+import { initialStatementView, useDisplayDefault } from '@/composables/useDisplayPrefs'
 
 const { t, locale } = useI18n()
 const toast = useToast()
@@ -35,14 +47,24 @@ const route = useRoute()
 const router = useRouter()
 const accrualSpread = useAccrualSpread()
 const accrualSpreadOn = accrualSpread.enabled
+const { layout } = useStatementLayout()
 
 function onAccrualSpread(value: boolean) {
   accrualSpread.set(value)
   void load()
 }
 
+const inventoryValuation = useInventoryValuation()
+const inventoryValuationOn = inventoryValuation.enabled
+function onInventoryValuation(value: boolean) {
+  inventoryValuation.set(value)
+  void load()
+}
+
 // Klientský přepínač Kč / tis. Kč (F4 R17) — jen formátování při renderu, data beze změny.
-const unit = ref<'czk' | 'thousands'>('czk')
+// Výchozí jednotky a přepínače výkazu po účtech z Předvoleb zobrazení; přepnutí
+// na stránce platí jen pro tuto stránku.
+const unit = useDisplayDefault('statement_unit')
 function fm(value: number | null | undefined): string {
   if (unit.value === 'czk') return formatMoney(value)
   if (value === null || value === undefined || Number.isNaN(value)) return '—'
@@ -51,7 +73,7 @@ function fm(value: number | null | undefined): string {
       .format(Math.sign(value) * Math.round(Math.abs(value) / 1000))
   }
   return new Intl.NumberFormat(locale.value === 'en' ? 'en-US' : 'cs-CZ', { maximumFractionDigits: 0 })
-    .format(Math.round(value / 1000))
+    .format(Math.round(value / 1000) || 0)
 }
 
 const periods = ref<AccountingPeriod[]>([])
@@ -60,15 +82,26 @@ const report504 = ref<Statement504Report | null>(null)
 const accounts504 = ref<Statement504Report | null>(null)
 const view = ref<'statement' | 'accounts'>('statement')
 const accountsReport = ref<StatementAccountsReport | null>(null)
+// Odhad do konce roku načítá blok pod tabulkou; souhrn nad tabulkou a konec tabulky ho sdílí (jeden request).
+const yearEstimate = ref<YearEndEstimate | null>(null)
 const hasData = computed(() => view.value === 'accounts' ? !!(accountsReport.value || accounts504.value) : !!(report.value || report504.value))
+const shownReport = computed(() => view.value === 'accounts' ? (accountsReport.value || accounts504.value) : (report.value || report504.value))
+// Kontrola zařazení účtů a VH platí pro výkaz 500; ostatní pohledy ukazují jen pozdější zápisy.
+const shownChecks = computed(() => {
+  if (!shownReport.value) return null
+  if (view.value === 'statement' && report.value) return report.value.checks
+  return { later_entries: shownReport.value.checks.later_entries }
+})
+// Průběžné ocenění zásob: přepínač jen u firmy, které ho výkaz nabízí (sklad způsobem B).
+const shownInventory = computed(() => view.value === 'accounts' ? accountsReport.value?.inventory_valuation : report.value?.inventory_valuation)
 const category = ref<EntityCategory | null>(null)
-const loading = ref(false)
+const { loading, turnoverConflict, beginPreview } = useStatementPreview()
 
 const filters = reactive({
   period_id: '' as number | '',
   as_of: '',
   scope: 'auto' as StatementScope,
-  dimension_value_id: null as number | null,
+  dimension_value_ids: [] as number[],
   dimension_descendants: true,
 })
 
@@ -77,27 +110,50 @@ function queryParams() {
     period_id: Number(filters.period_id),
     as_of: filters.as_of || undefined,
     scope: filters.scope,
-    ...(filters.dimension_value_id
-      ? { dimension_value_id: filters.dimension_value_id, dimension_descendants: (filters.dimension_descendants ? 1 : 0) as 0 | 1 }
+    ...(filters.dimension_value_ids.length > 0
+      ? { dimension_value_id: dimensionValueIdsParam(filters.dimension_value_ids), dimension_descendants: (filters.dimension_descendants ? 1 : 0) as 0 | 1 }
       : {}),
     ...accrualSpread.param(),
+    ...inventoryValuation.param(),
   }
 }
 
+// Předvolby načtené až po prvním načtení výkazu ho přenačtou (pohled Po účtech podle nich filtruje).
+function reloadAccountsView() {
+  if (view.value === 'accounts' && filters.period_id) void load()
+}
+const hideZero = useDisplayDefault('statement_hide_zero', reloadAccountsView)
+const showAnalytics = useDisplayDefault('statement_analytics', reloadAccountsView)
+
 function accountsParams(): Omit<StatementParams, 'scope'> {
   const { period_id, as_of, dimension_value_id, dimension_descendants } = queryParams() as StatementParams
-  return { period_id, as_of, dimension_value_id, dimension_descendants }
+  return {
+    period_id, as_of, dimension_value_id, dimension_descendants,
+    columns: 1, hide_zero: hideZero.value ? 1 : 0, analytics: showAnalytics.value ? 1 : 0,
+    ...accrualSpread.param(),
+    ...inventoryValuation.param(),
+  }
+}
+
+function onHideZero(value: boolean) {
+  hideZero.value = value
+  void load()
+}
+
+function onShowAnalytics(value: boolean) {
+  showAnalytics.value = value
+  void load()
 }
 
 function switchView(next: 'statement' | 'accounts') {
   if (view.value === next) return
   view.value = next
-  void router.replace({ query: next === 'accounts' ? { ...route.query, view: 'accounts' } : { ...route.query, view: undefined } })
+  void router.replace({ query: { ...route.query, view: next } })
   void load()
 }
 
-function onDimensionValue(valueId: number | null) {
-  filters.dimension_value_id = valueId
+function onDimensionValues(valueIds: number[]) {
+  filters.dimension_value_ids = valueIds
   void load()
 }
 
@@ -108,36 +164,44 @@ function onDimensionDescendants(value: boolean) {
 
 async function load() {
   if (!filters.period_id) return
-  loading.value = true
+  const preview = beginPreview()
+  category.value = null
   expandedRowCode.value = null
+  yearEstimate.value = null
   try {
     if (view.value === 'accounts') {
       const result = await accountingApi.getStatementAccounts(accountsParams())
+      if (!preview.current()) return
       accounts504.value = isStatement504(result) ? result : null
       accountsReport.value = isStatement504(result) ? null : result
     } else {
-      const result = await accountingApi.getIncomeStatement(queryParams())
+      const result = await preview.fetch(accountingApi.getIncomeStatement, queryParams())
+      if (!preview.current()) return
       report504.value = isStatement504(result) ? result : null
       report.value = isStatement504(result) ? null : result
     }
-    if (view.value === 'statement' && filters.scope === 'auto') {
-      try {
-        category.value = await accountingApi.getEntityCategory(Number(filters.period_id))
-      } catch {
-        category.value = null
-      }
-    } else {
-      category.value = null
+    // Výchozí den výkazu určuje server; pole ho ukáže, aby bylo vidět, k jakému dni výkaz je.
+    if (!filters.as_of) filters.as_of = shownReport.value?.as_of ?? ''
+    if (view.value === 'statement' && filters.scope === 'auto' && !turnoverConflict.value) {
+      const resolved = await accountingApi.getEntityCategory(Number(filters.period_id)).catch(() => null)
+      if (!preview.current()) return
+      category.value = resolved
     }
   } catch (e: any) {
+    if (!preview.current()) return
     toast.error(e?.response?.data?.error?.message || t('common.error'))
     report504.value = null
     accounts504.value = null
     report.value = null
     accountsReport.value = null
   } finally {
-    loading.value = false
+    preview.finish()
   }
+}
+
+function showAsOf(date: string) {
+  filters.as_of = date
+  void load()
 }
 
 function onPeriodChange() {
@@ -163,12 +227,12 @@ function accountLink(acc: StatementRowAccount) {
 
 const exporting = ref(false)
 async function exportFile(format: 'pdf' | 'xlsx') {
-  if (!filters.period_id || !hasData.value) return
+  if (!filters.period_id || !hasData.value || loading.value || turnoverConflict.value) return
   exporting.value = true
   try {
     if (view.value === 'accounts' && (accountsReport.value || accounts504.value)) {
       const r = await accountingApi.exportReport('/accounting/reports/statement-accounts/export',
-        { ...accountsParams(), part: 'profit_loss', unit: unit.value, format })
+        { ...accountsParams(), part: 'profit_loss', unit: unit.value, layout: layout.value, format })
       downloadBlob(r.data as unknown as Blob, `vysledovka-po-uctech-${(accountsReport.value || accounts504.value)!.as_of}.${format}`)
     } else if (report.value || report504.value) {
       const r = await accountingApi.exportReport('/accounting/reports/income-statement/export', { ...queryParams(), format })
@@ -191,13 +255,13 @@ function downloadBlob(blob: Blob, filename: string) {
 }
 
 onMounted(async () => {
-  await accrualSpread.restore()
+  await Promise.all([accrualSpread.restore(), inventoryValuation.restore()])
   try { periods.value = await accountingApi.listPeriods() } catch { periods.value = [] }
   const open = periods.value.filter(p => p.status === 'open')
   const def = open.length
-    ? open.reduce((a, b) => (b.fiscal_year > a.fiscal_year ? b : a))
+    ? open.reduce((a, b) => (b.starts_on > a.starts_on ? b : a))
     : periods.value[0]
-  if (route.query.view === 'accounts') view.value = 'accounts'
+  view.value = await initialStatementView(route.query)
   if (def) {
     filters.period_id = def.id
     await load()
@@ -224,11 +288,11 @@ onMounted(async () => {
             {{ t('reports.unit_thousands') }}
           </button>
         </div>
-        <button :disabled="!hasData || exporting" @click="exportFile('pdf')" :class="btnOutline('primary')" class="whitespace-nowrap">
+        <button :disabled="!hasData || loading || !!turnoverConflict || exporting" @click="exportFile('pdf')" :class="btnOutline('primary')" class="whitespace-nowrap">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" /></svg>
           {{ t('accounting.income_statement.export_pdf') }}
         </button>
-        <button :disabled="!hasData || exporting" @click="exportFile('xlsx')" :class="btnOutline('primary')" class="whitespace-nowrap">
+        <button :disabled="!hasData || loading || !!turnoverConflict || exporting" @click="exportFile('xlsx')" :class="btnOutline('primary')" class="whitespace-nowrap">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.download" /></svg>
           {{ t('accounting.income_statement.export_xlsx') }}
         </button>
@@ -257,7 +321,7 @@ onMounted(async () => {
           <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.income_statement.filter_period') }}</label>
           <select v-model="filters.period_id" @change="onPeriodChange"
             class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface">
-            <option v-for="p in periods" :key="p.id" :value="p.id">{{ p.fiscal_year }}</option>
+            <option v-for="p in periods" :key="p.id" :value="p.id">{{ fiscalPeriodLabel(p.fiscal_year) }}</option>
           </select>
         </div>
         <div>
@@ -267,7 +331,7 @@ onMounted(async () => {
         </div>
         <div v-if="view === 'statement'">
           <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('accounting.income_statement.filter_scope') }}</label>
-          <select v-model="filters.scope" @change="load"
+          <select v-model="filters.scope" data-test="statement-scope" @change="load"
             class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface">
             <option value="auto">{{ t('accounting.income_statement.scope_auto') }}</option>
             <option value="full">{{ t('accounting.income_statement.scope_full') }}</option>
@@ -280,18 +344,28 @@ onMounted(async () => {
             {{ t(`accounting.income_statement.category_${category.category}`) }}
           </span>
         </div>
-        <div v-if="view === 'statement' && !report504" class="flex items-end pb-2">
+        <div v-if="view === 'statement' ? !report504 : !accounts504" class="flex items-end pb-2">
           <AccrualSpreadToggle :model-value="accrualSpreadOn" @update:model-value="onAccrualSpread" />
         </div>
+        <div v-if="shownInventory" class="flex items-end pb-2">
+          <InventoryValuationToggle :model-value="inventoryValuationOn" @update:model-value="onInventoryValuation" />
+        </div>
       </div>
-      <DimensionReportFilter class="mt-3"
-        :value-id="filters.dimension_value_id" :descendants="filters.dimension_descendants"
-        @update:value-id="onDimensionValue" @update:descendants="onDimensionDescendants" />
+      <DimensionReportFilters class="mt-3"
+        :value-ids="filters.dimension_value_ids" :descendants="filters.dimension_descendants"
+        @update:value-ids="onDimensionValues" @update:descendants="onDimensionDescendants" />
     </div>
+    <StatementTurnoverNotice v-if="turnoverConflict" :conflict="turnoverConflict" />
+    <EntityCategoryEmployeesNotice v-if="view === 'statement' && filters.scope === 'auto' && category" :category="category" :period-id="filters.period_id" />
     <p v-if="report?.dimension" class="mb-3 rounded-md border border-primary-200 bg-primary-50 px-3 py-2 text-xs text-primary-800">
       {{ t('dimensions.filter_active_note') }}
     </p>
     <AccrualSpreadNote v-if="view === 'statement' && report?.accrual_spread" :spread="report.accrual_spread" :format="fm" />
+    <AccrualSpreadNote v-else-if="view === 'accounts' && accountsReport?.accrual_spread" :spread="accountsReport.accrual_spread" :format="fm" />
+    <InventoryValuationNote v-if="shownInventory" :valuation="shownInventory" :format="fm" />
+
+    <StatementChecksNote v-if="!loading && shownReport && shownChecks" :checks="shownChecks" :as-of="shownReport.as_of"
+      :period-id="shownReport.period.id" statement-type="income_statement" :format="fm" @show-period-end="showAsOf" />
 
     <div v-if="loading" class="text-center text-neutral-500 py-12 text-sm">{{ t('common.loading') }}</div>
 
@@ -306,8 +380,14 @@ onMounted(async () => {
         · {{ t('accounting.income_statement.version') }}: {{ accountsReport.version_code }}
         <template v-if="unit === 'thousands'"> · {{ t('reports.unit_thousands_note') }}</template>
       </div>
-      <StatementAccountsTable :report="accountsReport" part="profit_loss" :format="fm" />
-      <YearEndTaxEstimate v-if="!accountsReport.closed && !accountsReport.dimension" :period-id="accountsReport.period.id" :format="fm" />
+      <StatementAccountsSummary v-if="yearEstimate && !accountsReport.closed && !accountsReport.dimension" :estimate="yearEstimate"
+        :as-of="accountsReport.as_of" :vh-table="accountsReport.profit_loss.profit_before_tax"
+        :accrual-applied="!!accountsReport.accrual_spread?.applied || !!accountsReport.inventory_valuation?.applied" :format="fm" />
+      <StatementAccountsTable :report="accountsReport" part="profit_loss" :format="fm"
+        :hide-zero="hideZero" :show-analytics="showAnalytics" :bridge="yearEstimate?.bridge ?? null"
+        @update:hide-zero="onHideZero" @update:show-analytics="onShowAnalytics" />
+      <YearEndTaxEstimate v-if="!accountsReport.closed && !accountsReport.dimension" :period-id="accountsReport.period.id" :as-of="accountsReport.as_of" :format="fm"
+        :accrual-spread="!!accountsReport.accrual_spread?.applied" :inventory-valuation="!!accountsReport.inventory_valuation?.applied" @loaded="yearEstimate = $event" />
     </template>
 
     <template v-else-if="report">

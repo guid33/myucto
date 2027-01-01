@@ -75,7 +75,7 @@ final class AbraSnapshotBuilderTest extends TestCase
         $client->rows['faktura-vydana'] = [
             ['id' => 30, 'kod' => 'CURRENT-2024', 'datUcto' => '2024-02-01'],
             ['id' => 31, 'kod' => 'CROSS-2023', 'datUcto' => '2023-12-20'],
-            ['id' => 32, 'kod' => 'OLD-2022', 'datUcto' => '2022-12-20'],
+            ['id' => 32, 'kod' => 'OLD-2022', 'datUcto' => '2022-12-20', 'stavUhrK' => 'stavUhr.uhrazeno'],
         ];
         $client->changes[11] = [
             '@globalVersion' => '12',
@@ -142,7 +142,8 @@ final class AbraSnapshotBuilderTest extends TestCase
             ['ico' => '88888888', 'base_currency' => 'CZK'],
             static function (): void {}, static fn (): bool => false);
 
-        self::assertSame(1, $client->listCalls['podklady-dph']);
+        self::assertCount(1, array_filter($client->queryCalls['podklady-dph'],
+            static fn (array $query): bool => !str_contains((string) ($query['filter'] ?? ''), 'duzpUcto')));
         self::assertCount(1, $snapshot['_meta']['vat_projection']);
         self::assertSame([['year' => 2026, 'month' => 5, 'class' => '07-08, 43-44',
             'base' => 100.0, 'vat' => 0.0, 'rows' => 2]],
@@ -226,6 +227,39 @@ final class AbraSnapshotBuilderTest extends TestCase
         self::assertSame([], $snapshot['vazba']);
     }
 
+    public function testNumericMovementLinkMatchesInternalIdNotYearInDocumentNumber(): void
+    {
+        $client = new FakeAbraReadOnlyClient();
+        $client->changesEnabled = false;
+        $client->rows['ucetni-obdobi'] = [
+            ['id' => 1, 'kod' => '2020', 'platiOdData' => '2020-01-01', 'platiDoData' => '2020-12-31'],
+            ['id' => 2, 'kod' => '2024', 'platiOdData' => '2024-01-01', 'platiDoData' => '2024-12-31'],
+            ['id' => 3, 'kod' => '2025', 'platiOdData' => '2025-01-01', 'platiDoData' => '2025-12-31'],
+            ['id' => 4, 'kod' => '2026', 'platiOdData' => '2026-01-01', 'platiDoData' => '2026-12-31'],
+        ];
+        $client->rows['faktura-vydana'] = [
+            ['id' => 501, 'datUcto' => '2024-12-15'],
+            ['id' => 502, 'datUcto' => '2020-03-01', 'stavUhrK' => 'stavUhr.uhrazeno'],
+        ];
+        $client->rows['banka'] = [
+            ['id' => 71, 'kod' => 'BANK-01/2025', 'datUcto' => '2025-01-10'],
+            ['id' => 2025, 'kod' => 'BANK-01/0042', 'datUcto' => '2020-03-05'],
+        ];
+        $client->rows['vazba'] = [
+            ['id' => 801, 'a@ref' => '/c/demo/faktura-vydana/501.json',
+                'b@ref' => '/c/demo/banka/71.json', 'castka' => '100', 'mena' => 'code:CZK'],
+            ['id' => 802, 'a@ref' => '/c/demo/faktura-vydana/502.json',
+                'b@ref' => '/c/demo/banka/2025.json', 'castka' => '100', 'mena' => 'code:CZK'],
+        ];
+
+        $snapshot = (new AbraSnapshotBuilder($client))->build(self::credentials(), [2025, 2026], 'initial', [],
+            ['ico' => '12345678'], static function (): void {}, static fn (): bool => false);
+
+        self::assertSame([71], array_column($snapshot['banka'], 'id'));
+        self::assertSame([801], array_column($snapshot['vazba'], 'id'));
+        self::assertSame([501], array_column($snapshot['faktura-vydana'], 'id'));
+    }
+
     public function testInitialImportExcludesPaymentLinkToCancelledMovement(): void
     {
         $client = new FakeAbraReadOnlyClient();
@@ -265,7 +299,7 @@ final class AbraSnapshotBuilderTest extends TestCase
             ['strategy' => 'last_update', 'watermark' => '2025-06-05T12:00:00+00:00', 'vazba_cursor' => 300],
             ['ico' => '12345678'], static function (): void {}, static fn (): bool => false);
 
-        self::assertSame('id > 300', $client->queries['vazba']['filter']);
+        self::assertSame('id > 300', $client->queryCalls['vazba'][0]['filter']);
         self::assertSame(301, $snapshot['_meta']['sync_state']['vazba_cursor']);
     }
 
@@ -337,8 +371,10 @@ final class AbraSnapshotBuilderTest extends TestCase
             ['ico' => '12345678'], static function (): void {}, static fn (): bool => false,
         );
 
-        self::assertCount(1, $client->queryCalls['faktura-vydana']);
-        self::assertStringContainsString('2026-01-01', (string) $client->queryCalls['faktura-vydana'][0]['filter']);
+        $yearQueries = array_values(array_filter($client->queryCalls['faktura-vydana'],
+            static fn (array $query): bool => !str_contains((string) ($query['filter'] ?? ''), 'stavUhrK')));
+        self::assertCount(1, $yearQueries);
+        self::assertStringContainsString('2026-01-01', (string) $yearQueries[0]['filter']);
         self::assertContains('faktura-vydana', $snapshot['_meta']['unavailable']);
     }
 
@@ -443,6 +479,127 @@ final class AbraSnapshotBuilderTest extends TestCase
             static fn (): bool => false);
         self::assertContains(['adresar', 2, 2], $events);
     }
+
+    public function testLastUpdateSyncRecoversJournalRowWithoutChangeDateAndReportsRemovedRows(): void
+    {
+        $client = new FakeAbraReadOnlyClient();
+        $client->changesEnabled = false;
+        $client->rows['ucetni-obdobi'] = [['id' => 1, 'kod' => '2025', 'platiOdData' => '2025-01-01', 'platiDoData' => '2025-12-31']];
+        $client->rows['ucetni-denik'] = [
+            ['idUcetniDenik' => '10', 'datUcto' => '2025-12-31', 'sumTuz' => '500.00', 'lastUpdate' => '', 'mdUcet' => 'code:551000', 'dalUcet' => 'code:082000'],
+            ['idUcetniDenik' => '11', 'datUcto' => '2025-06-01', 'sumTuz' => '100.00', 'lastUpdate' => '2025-06-01T10:00:00+02:00'],
+            ['idUcetniDenik' => '13', 'datUcto' => '2025-07-01', 'sumTuz' => '0.00', 'lastUpdate' => ''],
+        ];
+        $client->rows['pohyb-na-uctech'] = [
+            ['idUcetniDenik' => '10', 'datUcto' => '2025-12-31', 'ucet' => 'code:551000', 'sumTuzMd' => '500.00', 'sumTuzDal' => '0.0', 'lastUpdate' => ''],
+            ['idUcetniDenik' => '90', 'datUcto' => '2025-12-31', 'ucet' => 'code:082000', 'sumTuzMd' => '0.0', 'sumTuzDal' => '500.00', 'lastUpdate' => ''],
+        ];
+        $builder = new AbraSnapshotBuilder($client);
+        $builder->useImportedJournalKeys(['11' => true, '12' => true]);
+
+        $snapshot = $builder->build(self::credentials(), [2025], 'sync',
+            ['strategy' => 'last_update', 'watermark' => '2025-12-01T00:00:00+00:00', 'repair_version' => 1],
+            ['ico' => '12345678'], static function (): void {}, static fn (): bool => false);
+
+        self::assertSame(['10'], array_column($snapshot['ucetni-denik'], 'idUcetniDenik'));
+        self::assertSame(['10', '90'], array_column($snapshot['pohyb-na-uctech'], 'idUcetniDenik'));
+        self::assertSame(1, $snapshot['_meta']['journal_recovered']);
+        self::assertSame(['12'], $snapshot['_meta']['journal_deleted']);
+    }
+
+    public function testUnpaidDocumentOfPreviousYearIsKeptAsOpeningDocument(): void
+    {
+        $client = new FakeAbraReadOnlyClient();
+        $client->changesEnabled = false;
+        $client->rows['ucetni-obdobi'] = [['id' => 1, 'kod' => '2025', 'platiOdData' => '2025-01-01', 'platiDoData' => '2025-12-31']];
+        $client->rows['faktura-vydana'] = [
+            ['id' => 30, 'kod' => 'CURRENT', 'datUcto' => '2025-02-01'],
+            ['id' => 31, 'kod' => 'OPEN-2024', 'datUcto' => '2024-11-20', 'stavUhrK' => 'stavUhr.castUhr'],
+            ['id' => 32, 'kod' => 'PAID-2024', 'datUcto' => '2024-11-21', 'stavUhrK' => 'stavUhr.uhrazeno'],
+            ['id' => 33, 'kod' => 'STORNO-2024', 'datUcto' => '2024-11-22', 'storno' => true],
+        ];
+
+        $snapshot = (new AbraSnapshotBuilder($client))->build(self::credentials(), [2025], 'initial', [],
+            ['ico' => '12345678'], static function (): void {}, static fn (): bool => false);
+
+        self::assertSame([30, 31], array_column($snapshot['faktura-vydana'], 'id'));
+        self::assertSame([31 => true], $snapshot['_meta']['open_prior_documents']['faktura-vydana']);
+    }
+
+    public function testPreviousYearDocumentWithVatClaimedInSelectedYearIsKept(): void
+    {
+        $client = new FakeAbraReadOnlyClient();
+        $client->changesEnabled = false;
+        $client->rows['ucetni-obdobi'] = [['id' => 1, 'kod' => '2026', 'platiOdData' => '2026-01-01', 'platiDoData' => '2026-12-31']];
+        $client->rows['faktura-prijata'] = [
+            ['id' => 41, 'kod' => 'PF-2025-CLAIM-2026', 'datUcto' => '2025-12-30', 'stavUhrK' => 'stavUhr.uhrazeno'],
+            ['id' => 42, 'kod' => 'PF-2025-OTHER', 'datUcto' => '2025-11-30', 'stavUhrK' => 'stavUhr.uhrazeno'],
+        ];
+        $client->rows['podklady-dph'] = [['idDokl@evidencePath' => 'faktura-prijata', 'idDokl' => '41',
+            'duzpUcto' => '2026-01-04', 'datUcto' => '2025-12-30', 'sumDphTuz' => '21.0']];
+
+        $snapshot = (new AbraSnapshotBuilder($client))->build(self::credentials(), [2026], 'initial', [],
+            ['ico' => '12345678'], static function (): void {}, static fn (): bool => false);
+
+        self::assertSame([41], array_column($snapshot['faktura-prijata'], 'id'));
+        self::assertSame([41 => true], $snapshot['_meta']['open_prior_documents']['faktura-prijata']);
+    }
+
+    /**
+     * Zálohu a ZDD minulého roku čerpané konečnou fakturou vybraného roku převod převezme
+     * jako doklady počátečního stavu. Interní doklad s firmou, který k počátku roku tvoří
+     * otevřenou skupinu párovacího symbolu na 314, je zálohou počátečního stavu.
+     */
+    public function testPriorAdvancesDrawnInSelectedYearAndOpenTakenOverAdvanceAreKept(): void
+    {
+        $client = new FakeAbraReadOnlyClient();
+        $client->changesEnabled = false;
+        $client->rows['ucetni-obdobi'] = [['id' => 1, 'kod' => '2026', 'platiOdData' => '2026-01-01', 'platiDoData' => '2026-12-31']];
+        $link = static fn (string $type, int $id, string $date, array $extra = []): array => $extra + [
+            'typVazbyK' => 'typVazbyDokl.' . $type, 'idDokl' => (string) $id, 'idDokl@evidencePath' => 'faktura-prijata',
+            'datVyst' => $date, 'datUcto' => $type === 'uhradaZALOHY' ? '' : $date, 'storno' => 'false'];
+        $client->rows['faktura-prijata'] = [
+            ['id' => 50, 'kod' => 'PF-2026', 'datUcto' => '2026-03-01', 'stavUhrK' => 'stavUhr.uhrazeno', 'vazebni-doklady' => [
+                $link('uhradaZALOHY', 41, '2025-01-01'),
+                $link('odpocetZDD', 42, '2025-01-01'),
+                $link('odpocetZDD', 44, '2026-01-01'),
+                $link('odpocetZDD', 45, '2025-01-01', ['storno' => 'true']),
+                $link('uhrada', 46, '2025-01-01'),
+            ]],
+            ['id' => 41, 'kod' => 'Z-2025', 'datVyst' => '2025-01-01', 'stavUhrK' => 'stavUhr.uhrazeno'],
+            ['id' => 42, 'kod' => 'ZDD-2025', 'datUcto' => '2025-01-01', 'stavUhrK' => 'stavUhr.uhrazeno'],
+            ['id' => 44, 'kod' => 'ZDD-2026', 'datUcto' => '2025-12-31', 'lastUpdate' => '2026-01-02', 'stavUhrK' => 'stavUhr.uhrazeno'],
+            ['id' => 45, 'kod' => 'ZDD-STORNO', 'datUcto' => '2025-01-01', 'stavUhrK' => 'stavUhr.uhrazeno'],
+            ['id' => 46, 'kod' => 'PAYMENT', 'datUcto' => '2025-01-01', 'stavUhrK' => 'stavUhr.uhrazeno'],
+        ];
+        $row = static fn (string $debit, string $credit, string $amount, string $symbol, string $evidence, int $id): array => [
+            'mdUcet' => 'code:' . $debit, 'dalUcet' => 'code:' . $credit, 'sumTuz' => $amount, 'parSymbol' => $symbol,
+            'idDokl' => (string) $id, 'idDokl@evidencePath' => $evidence];
+        $client->getRows['ucetni-denik'] = [
+            $row('314900', '395200', '500.00', 'OPEN', 'interni-doklad', 60),
+            $row('314900', '395200', '100.00', 'CLOSED', 'interni-doklad', 61),
+            $row('321100', '314900', '100.00', 'CLOSED', 'faktura-prijata', 70),
+            $row('314100', '395200', '30.00', 'NOFIRM', 'interni-doklad', 62),
+            $row('314900', '314900', '80.00', 'SAME', 'interni-doklad', 63),
+        ];
+        $client->rows['interni-doklad'] = [
+            ['id' => 60, 'kod' => 'PRE-1', 'datUcto' => '2024-12-31', 'firma' => 'code:VENDOR'],
+            ['id' => 62, 'kod' => 'PRE-2', 'datUcto' => '2024-12-31'],
+        ];
+
+        $snapshot = (new AbraSnapshotBuilder($client))->build(self::credentials(), [2026], 'initial', [],
+            ['ico' => '12345678'], static function (): void {}, static fn (): bool => false);
+
+        $ids = array_column($snapshot['faktura-prijata'], 'id');
+        sort($ids);
+        self::assertSame([41, 42, 44, 50], $ids);
+        self::assertSame(['41', '42'], array_map('strval', array_keys($snapshot['_meta']['open_prior_documents']['faktura-prijata'])),
+            'Doklad vybraného roku se načte kvůli vazbám, dokladem počátečního stavu není.');
+        self::assertCount(1, $snapshot['_meta']['opening_advance_documents']);
+        self::assertSame(60, $snapshot['_meta']['opening_advance_documents'][0]['row']['id']);
+        self::assertSame('314900', $snapshot['_meta']['opening_advance_documents'][0]['account']);
+        self::assertSame(500.0, $snapshot['_meta']['opening_advance_documents'][0]['amount']);
+    }
 }
 
 final class FakeAbraReadOnlyClient extends AbraReadOnlyClient
@@ -463,9 +620,12 @@ final class FakeAbraReadOnlyClient extends AbraReadOnlyClient
 
     public function __construct() {}
 
+    /** @var array<string,list<array<string,mixed>>> odpovědi `get` (deník čtený bez kompaktování) */
+    public array $getRows = [];
+
     public function get(array $credentials, string $evidence, array $query = []): array
     {
-        return ['winstrom' => ['@globalVersion' => (string) $this->globalVersion, $evidence => []]];
+        return ['winstrom' => ['@globalVersion' => (string) $this->globalVersion, $evidence => $this->getRows[$evidence] ?? []]];
     }
 
     public function list(array $credentials, string $evidence, array $query = [],
@@ -484,6 +644,16 @@ final class FakeAbraReadOnlyClient extends AbraReadOnlyClient
                 => is_string($row['datUcto'] ?? null)
                     && $row['datUcto'] >= $match[1]
                     && $row['datUcto'] <= $match[2]));
+        }
+        if (preg_match("/^datUcto < '([^']+)' and \(stavUhrK is null or stavUhrK != 'stavUhr.uhrazeno'\) and storno = false$/", $filter, $match) === 1) {
+            $rows = array_values(array_filter($rows, static fn (array $row): bool
+                => is_string($row['datUcto'] ?? null) && $row['datUcto'] < $match[1]
+                    && ($row['stavUhrK'] ?? null) !== 'stavUhr.uhrazeno' && ($row['storno'] ?? false) !== true));
+        }
+        if (preg_match("/lastUpdate > '([^']+)'/", $filter, $match) === 1) {
+            $rows = array_values(array_filter($rows, static fn (array $row): bool
+                => !array_key_exists('lastUpdate', $row)
+                    || ((string) $row['lastUpdate'] !== '' && (string) $row['lastUpdate'] > $match[1])));
         }
         if (preg_match('/id in \(([0-9,]+)\)/', $filter, $match) === 1) {
             $ids = array_fill_keys(array_map('intval', explode(',', $match[1])), true);

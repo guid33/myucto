@@ -7,6 +7,7 @@ const m = vi.hoisted(() => ({
   route: { query: {} as Record<string, unknown> },
   dphPreview: vi.fn(), khPreview: vi.fn(), dphSettings: vi.fn(), openBeside: vi.fn(),
   canRead: vi.fn(), toastError: vi.fn(),
+  clearingStatus: vi.fn(),
 }))
 vi.mock('vue-router', async (original) => ({ ...await original<typeof import('vue-router')>(), useRoute: () => m.route }))
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: m.toastError }) }))
@@ -15,8 +16,8 @@ vi.mock('@/api/reports', () => ({ reportsApi: {
   dphSettings: m.dphSettings, dphPreview: m.dphPreview, khPreview: m.khPreview,
   dphTrend: vi.fn().mockResolvedValue([]), dphDraftsPrediction: vi.fn().mockResolvedValue(null),
 } }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 11 }, canRead: m.canRead }) }))
-vi.mock('@/api/vatClearing', () => ({ vatClearingApi: { status: vi.fn().mockResolvedValue(null) } }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 11 }, canRead: m.canRead, canWrite: () => false }) }))
+vi.mock('@/api/vatClearing', () => ({ vatClearingApi: { status: m.clearingStatus } }))
 vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplierId: 7 }) }))
 vi.mock('@/composables/useYearOptions', () => ({ useYearOptions: () => [2026, 2025] }))
 vi.mock('vue-i18n', async (original) => ({ ...await original<typeof import('vue-i18n')>(), useI18n: () => ({ t: (key: string) => key, locale: { value: 'cs' } }) }))
@@ -63,6 +64,91 @@ beforeEach(() => {
   m.dphSettings.mockResolvedValue({ vat_period: 'quarterly', taxpayer_type: 'fo' })
   m.dphPreview.mockResolvedValue(dphResult())
   m.khPreview.mockResolvedValue(khResult())
+  m.clearingStatus.mockResolvedValue(null)
+})
+
+it('zobrazí upozornění místo částek za jinou periodicitu', async () => {
+  m.canRead.mockReturnValue(true)
+  m.clearingStatus.mockResolvedValue({
+    period_type: 'monthly', period_label: '09/2025', writable: true, freshness: 'ok',
+  })
+  const wrapper = mount(DphReport, options)
+  await flushPromises()
+  expect(wrapper.text()).toContain('reports.dph.clearing.different_period')
+  expect(wrapper.text()).not.toContain('reports.dph.clearing.action_post')
+})
+
+it('rozepíše výstupní a vstupní DPH zúčtování po účtech', async () => {
+  m.canRead.mockReturnValue(true)
+  m.clearingStatus.mockResolvedValue({
+    period_type: 'quarterly', freshness: 'ok', output_vat: 330, input_vat: 100, settlement: 230,
+    accounts: { input: '343.100', output: '343.200', settlement: '343.900' },
+    accounts_detail: [
+      { account_code: '343.310', direction: 'output', amount: 210 },
+      { account_code: '343.320', direction: 'output', amount: 120 },
+      { account_code: '343.110', direction: 'input', amount: 100 },
+    ],
+    writable: true,
+  })
+  const wrapper = mount(DphReport, options)
+  await flushPromises()
+  const breakdown = wrapper.findAll('dl').filter(list => list.findAll('dt')[0]?.text().startsWith('343.'))
+  expect(breakdown.map(list => list.findAll('dt').map(code => code.text()))).toEqual([['343.310', '343.320'], ['343.110']])
+  expect(breakdown[0]!.text()).toContain('210')
+  expect(breakdown[0]!.text()).toContain('120')
+  wrapper.unmount()
+})
+
+describe('rozdíly proti podanému KH', () => {
+  it('ukáže rozdíl s částkami a bez rozdílu sekci skryje', async () => {
+    const empty = mount(KhReport, options)
+    await flushPromises()
+    expect(empty.find('[data-testid="kh-post-filing"]').exists()).toBe(false)
+    empty.unmount()
+
+    m.khPreview.mockResolvedValue({ ...khResult(), post_filing_changes: {
+      has_filing: true, snapshot_available: true, submission: { id: 1, generated_at: '2026-10-13 11:15:45', form_variant: 'B' },
+      documents: [{ section: 'A.4', status: 'only_current', doc_number: 'INV-1', is_aggregate: false,
+        kh_bad_debt: 'S', filed: null, current: { base: 100, vat: 21 } }],
+    } })
+    const wrapper = mount(KhReport, options)
+    await flushPromises()
+    const box = wrapper.get('[data-testid="kh-post-filing"]').text()
+    expect(box).toContain('A.4')
+    expect(box).toContain('INV-1')
+    expect(box).toContain('reports.kh.correction_code')
+    expect(box).toContain('reports.kh.post_filing.status.only_current')
+    expect(box).not.toContain('reports.kh.post_filing.filed')
+    expect(wrapper.get('[data-testid="kh-post-filing-evidence"]').attributes('href')).toBe('/reports/submissions/1/kh-evidence')
+    wrapper.unmount()
+  })
+
+  it('zobrazí souhrn příznaků vybraných oprav v oddílech A.4 a B.2', async () => {
+    m.khPreview.mockResolvedValue({
+      ...khResult(),
+      summary: { ...khResult().summary, correction_counts: { 'A.4': { F: 1, S: 2 }, 'B.2': { L: 3 } } },
+    })
+    const wrapper = mount(KhReport, options)
+    await flushPromises()
+    const sectionText = (code: string) => wrapper.findAll('tr').find(row => row.text().startsWith(code))!.text()
+    expect(sectionText('A.4')).toContain('reports.kh.correction_counts')
+    expect(sectionText('B.2')).toContain('reports.kh.correction_counts')
+    expect(sectionText('A.1')).not.toContain('reports.kh.correction_counts')
+    wrapper.unmount()
+  })
+
+  it('nabídne nápovědu k opravám po skončení registrace i bez dokladů v cílovém KH', async () => {
+    const wrapper = mount(KhReport, options)
+    await flushPromises()
+    const help = wrapper.get('details')
+    expect(help.get('summary').text()).toBe('reports.kh.post_registration.title')
+    expect(help.text()).toContain('reports.kh.post_registration.hint')
+
+    const variant = wrapper.findAll('select').find(select => select.find('option[value="vyzva_potvrzeni"]').exists())!
+    await variant.setValue('vyzva_potvrzeni')
+    expect(wrapper.text()).not.toContain('reports.kh.post_registration.title')
+    wrapper.unmount()
+  })
 })
 
 describe('links from VAT reports to the book', () => {

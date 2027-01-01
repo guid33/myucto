@@ -1,6 +1,7 @@
 import {
   createRouter,
   createWebHistory,
+  START_LOCATION,
   type RouteLocationNormalized,
   type RouteLocationRaw,
   type RouteRecordRaw,
@@ -19,6 +20,10 @@ import { createWorkspaceRoutes } from './workspaceRoutes'
 import { workspaceShellRoutes } from './workspaceShellRoutes'
 import { switchSupplierForDeepLink } from './supplierDeepLink'
 import { isInstanceAdminRouteName } from '@/security/instanceAdminRoutePolicy'
+import { beginSsoRenewal, ssoRenewalDue, ssoRenewalPending } from '@/security/ssoRenewal'
+import { isMobileAuthorizeReturn } from '@/security/oidc'
+import { isMyeetCheckoutReturn, isPosReturn } from '@/utils/returnPath'
+import { getWindowSupplierScope } from '@/workspace/supplierContext'
 import { payrollStartPeriodGuard } from './payrollStartPeriodGuard'
 import {
   canonicalDomainLoginHandoffPath,
@@ -26,6 +31,7 @@ import {
   clientDomainRedirect,
   isClientDomainAuthenticatedPath,
   isClientDomainRouteName,
+  usesClientNavigation,
 } from '@/security/clientRoutePolicy'
 
 declare module 'vue-router' {
@@ -36,6 +42,8 @@ declare module 'vue-router' {
     access?: AccessLevel
     staffOnly?: boolean
     superadminOnly?: boolean
+    /** Na ukázkové instanci (demo) se stránka nesmí otevřít vůbec, ani superadminovi. */
+    demoHidden?: boolean
     instanceAdminOnly?: boolean
     adminPlusOnly?: boolean
     companyAdminOnly?: boolean
@@ -46,6 +54,7 @@ declare module 'vue-router' {
     requiresAccountingMode?: boolean
     requiresStock?: boolean
     requiresPayroll?: boolean
+    requiresPayrollModule?: boolean
     commercialOnly?: boolean
     requiresNoStock?: boolean
     requiresOss?: boolean
@@ -73,8 +82,11 @@ const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: true },
     children: workspaceShellRoutes(createWorkspaceRoutes()),
   },
+  { path: '/pos/order', name: 'pos-public-order', component: () => import('@/pages/pos/PosPublicOrder.vue'), meta: { public: true } },
+  { path: '/pos', name: 'pos', component: () => import('@/pages/pos/PosCheckout.vue'), meta: { requiresAuth: true, requiresSupplier: true, staffOnly: true, commercialOnly: true } },
   { path: '/login',  name: 'login',  component: () => import('@/pages/Login.vue'),          meta: { public: true } },
   { path: '/oauth/continue', name: 'mcp-oauth-continue', component: () => import('@/pages/McpOAuthContinue.vue'), meta: { requiresAuth: true, canonicalOnly: true } },
+  { path: '/myeet/checkout', name: 'myeet-checkout', component: () => import('@/pages/MyeetCheckoutContinue.vue'), meta: { requiresAuth: true, canonicalOnly: true } },
   { path: '/domain-login/callback', name: 'domain-login-callback', component: () => import('@/pages/DomainLoginCallback.vue'), meta: { public: true } },
   { path: '/setup',  name: 'setup',  component: () => import('@/pages/Setup.vue'),          meta: { public: true } },
   { path: '/setup-mfa', name: 'setup-mfa', component: () => import('@/pages/ForcedMfaSetup.vue'), meta: { requiresAuth: true, mfaSetupOnly: true } },
@@ -89,7 +101,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/work-report/:token([a-f0-9]{32,128})', name: 'work-report-tracking',
     component: () => import('@/pages/WorkReportTrackingPublic.vue'), meta: { public: true } },
   { path: '/payroll-document/:token([a-f0-9]{64})', name: 'payroll-document-access',
-    component: () => import('@/pages/PayrollDocumentAccessPublic.vue'), meta: { public: true } },
+    component: () => import('@/pages/PayrollDocumentAccessPublic.vue'), meta: { public: true, requiresPayrollModule: true } },
   // Web faktura — veřejný náhled vystavené faktury (singular /invoice/…, interní UI je /invoices/…)
   { path: '/invoice/:token([a-f0-9]{32,128})', name: 'invoice-public',
     component: () => import('@/pages/InvoicePublic.vue'), meta: { public: true } },
@@ -104,13 +116,16 @@ const routes: RouteRecordRaw[] = [
 ]
 
 const routePermissions: Record<string, [PermissionKey | readonly PermissionKey[], AccessLevel?]> = {
+  pos: [['invoices.create', 'pos.gastro', 'pos.kitchen']],
+  'admin-work-report-billing-templates': ['price_list'],
   'admin-price-list': ['price_list'], 'admin-price-list-view': ['price_list'],
   'admin-price-list-new': ['price_list', 'write'], 'admin-price-list-edit': ['price_list', 'write'],
-  home: ['dashboard'], portal: ['profile'], 'portal-document-requests': ['documents.submit'],
-  'portal-purchase-invoice-submissions': ['documents.submit'], 'portal-company-settings': [OPERATIONAL_SETTINGS_KEYS, 'write'],
+  home: ['dashboard'], 'workspace-new-tab': ['dashboard'], portal: ['profile'], 'portal-document-requests': ['documents.submit'],
+  'portal-purchase-invoice-submissions': ['documents.submit', 'write'], 'portal-company-settings': [OPERATIONAL_SETTINGS_KEYS, 'write'],
   clients: ['clients'], 'client-new': ['clients.create', 'write'], 'client-detail': ['clients'], 'client-edit': ['clients', 'write'],
   projects: ['projects'], 'project-new': ['projects.create', 'write'], 'project-detail': ['projects'], 'project-edit': ['projects', 'write'],
   invoices: ['invoices'], 'invoice-new': ['invoices.create', 'write'], 'invoice-detail': ['invoices'], 'invoice-edit': ['invoices', 'write'],
+  'sales-quotes': ['sales_quotes'], 'sales-quote-new': ['sales_quotes.write', 'write'], 'sales-quote-detail': ['sales_quotes'],
   // AI import vydané faktury jede na invoices.create (write) — stejný klíč kontroluje BE AiExtractPdfIssuedAction.
   'invoice-ai-import': ['invoices.create', 'write'],
   // Export/Import vydaných (reorg UX 2026-07) — nav pod Prodej, viz AppLayout.vue.
@@ -118,7 +133,9 @@ const routePermissions: Record<string, [PermissionKey | readonly PermissionKey[]
   'purchase-invoices': ['purchase_invoices'], 'purchase-invoices-payment-orders': ['purchase_invoices.payment_orders'],
   'purchase-invoice-submissions': ['documents.inbox'],
   // Schvalovací schránka (F6): oprávnění lze přidělit i roli readonly, bez zápisu přijatých faktur.
-  'purchase-approvals': ['purchase_invoices.approve'],
+  'purchase-approvals': [['purchase_invoices.approve', 'purchase_invoices']],
+  procurement: ['purchase_invoices'], 'procurement-detail': [['purchase_invoices', 'purchase_invoices.approve']],
+  'procurement-new': ['purchase_invoices', 'write'], 'procurement-edit': ['purchase_invoices', 'write'],
   'purchase-invoice-new': ['purchase_invoices.create', 'write'], 'purchase-invoice-detail': ['purchase_invoices'], 'purchase-invoice-edit': ['purchase_invoices', 'write'],
   // Export/Import přijatých (reorg UX 2026-07) — nav pod Nákup, viz AppLayout.vue.
   'purchase-invoices-export': ['purchase_invoices'], 'purchase-invoices-import': ['purchase_invoices'],
@@ -126,6 +143,8 @@ const routePermissions: Record<string, [PermissionKey | readonly PermissionKey[]
   'imports-overview': ['utilities.import', 'write'],
   'imports-myucto': ['utilities.import', 'write'],
   'imports-money-s3': ['utilities.import', 'write'],
+  // Kontrola dat po převodu — stejné právo jako BE MigrationDataCheckAction (accounting, čtení).
+  'imports-checks': ['accounting'], 'imports-check-detail': ['accounting'],
   'imports-pohoda': ['utilities.import', 'write'],
   'imports-pamica': ['utilities.import', 'write'],
   'imports-premier': ['utilities.import', 'write'],
@@ -134,7 +153,11 @@ const routePermissions: Record<string, [PermissionKey | readonly PermissionKey[]
   // AI import má samostatné oprávnění (oddělené od skenování schránek).
   // Firemní povolení a připravenost AI pro klienty navíc ověřuje importní stránka i backend.
   'purchase-invoice-ai-import': ['purchase_invoices.extract', 'write'],
-  'purchase-invoices-renumber': ['purchase_invoices', 'write'],
+  // Záložky agend (přijaté, pokladna, OP/OZ, interní doklady): stačí zápis kterékoli
+  // z nich, stránka pak ukáže jen záložky s právem — stejným, jaké chce server.
+  'purchase-invoices-renumber': [['purchase_invoices', 'cash.document.write', 'other_items', 'accounting.journal.write'], 'write'],
+  'documents-messages': ['documents.messages'],
+  'documents-collection': [['documents.requests', 'documents.submit']],
   documents: ['documents'], 'document-detail': ['documents'], 'document-requests': ['documents.requests'],
   'other-items': ['other_items'], 'other-item-new': ['other_items', 'write'], 'other-item-detail': ['other_items'], 'other-item-edit': ['other_items', 'write'],
   'scan-attach': ['documents.upload', 'write'],
@@ -143,6 +166,9 @@ const routePermissions: Record<string, [PermissionKey | readonly PermissionKey[]
   // Interní doklady: čtení jako deník, koncept jako ruční zápis (zaúčtování hlídá server právem accounting.journal.post).
   'accounting-internal-documents': ['accounting'], 'accounting-internal-document-detail': ['accounting'],
   'accounting-internal-document-new': ['accounting.journal.write', 'write'], 'accounting-internal-document-edit': ['accounting.journal.write', 'write'],
+  'accounting-accruals': ['accounting.accruals'], 'accounting-accrual-detail': ['accounting.accruals'],
+  'accounting-accrual-new': ['accounting.accruals.write', 'write'], 'accounting-accrual-edit': ['accounting.accruals.write', 'write'],
+  'accounting-accruals-takeover': ['accounting.accruals.write', 'write'],
   // Čtení = zobrazení rozpadu mzdy; samotné zaúčtování hlídá server (accounting.journal.post).
   // Bez záznamu v téhle mapě guard route zahodí na homepage (deny-by-default, :327).
   'accounting-payroll': ['accounting'],
@@ -150,11 +176,14 @@ const routePermissions: Record<string, [PermissionKey | readonly PermissionKey[]
   // samotné spuštění hlídá server právem `accounting.journal.post` jako hromadné
   // zaúčtování z výběru — jedna operace, jedno právo.
   'accounting-posting-backfill': ['accounting'],
+  'accounting-journal-rebook': ['accounting'],
   'accounting-setup-assistant': ['accounting'],
   'payroll-dashboard': ['payroll'],
   'payroll-runs': ['payroll'],
+  'payroll-month-guide': ['payroll'],
   'payroll-payments': ['payroll.payments'],
   'payroll-posting-reconciliation': ['payroll.post'],
+  'payroll-posting-detail': ['payroll.reports'],
   'payroll-people': ['payroll'],
   // Adresa karty člověka jen přesměruje na seznam; práva musí být stejná, jinak
   // by odkaz končil na homepage dřív, než se přesměrování vůbec provede.
@@ -188,9 +217,9 @@ const routePermissions: Record<string, [PermissionKey | readonly PermissionKey[]
   'accounting-dimension-profit': ['accounting'], 'company-dimensions': ['accounting'],
   'accounting-joint-allocations': ['accounting'],
   'accounting-nonprofit-tax': ['accounting'], 'accounting-nonprofit-dppo': ['accounting'], 'accounting-nonprofit-funding': ['accounting'], 'accounting-nonprofit-capital': ['accounting'],
-  'accounting-nonprofit-membership': ['accounting'],
+  'accounting-nonprofit-membership': ['accounting'], 'accounting-nonprofit-member-detail': ['accounting'],
   'accounting-statement-mapping': ['accounting'],
-  'accounting-document-completeness': ['accounting'],
+  'accounting-document-completeness': ['accounting'], 'accounting-unsettled-advances': ['accounting'],
   'accounting-balance-inventory': ['accounting'],
   'accounting-section18-statements': ['accounting'],
   'accounting-periods': ['accounting'], 'accounting-securities-debt': ['accounting'], 'accounting-framework-conversion': ['accounting'],
@@ -227,15 +256,17 @@ const routePermissions: Record<string, [PermissionKey | readonly PermissionKey[]
   'eet-records': ['eet', 'read'], 'eet-record-detail': ['eet', 'read'],
   // Kreditní karty čte RoutePermissionMap jako bankovní data (`bank`).
   'credit-cards': ['bank'], 'credit-card-detail': ['bank'],
-  'reports-dph': ['reports'], 'reports-kh': ['reports'], 'reports-dph-book': ['reports'], 'reports-s74b': ['reports'], 'reports-related-parties': ['reports'], 'reports-vat-coefficient': ['reports'], 'reports-s46': ['reports'], 'reports-vat-corrections': ['reports'], 'reports-shv': ['reports'], 'reports-oss': ['reports'],
+  'reports-dph': ['reports'], 'reports-kh': ['reports'], 'reports-dph-book': ['reports'], 'reports-vat-by-dimension': ['reports'], 'reports-s74b': ['reports'], 'reports-related-parties': ['reports'], 'reports-vat-coefficient': ['reports'], 'reports-s46': ['reports'], 'reports-vat-corrections': ['reports'], 'reports-shv': ['reports'], 'reports-oss': ['reports'],
+  'reports-oss-threshold': ['reports'],
   'reports-income-tax': ['reports'], 'reports-cnb-rate-audit': ['reports'], 'reports-invoice-series-completeness': ['reports'], 'reports-foreign-income': ['reports'], 'reports-submissions': [['reports', 'reports.submissions']], 'reports-submissions-kh-evidence': ['reports'],'reports-monthly-export': ['reports.export'], 'tax-optimizer': ['reports'], recurring: ['recurring'], 'recurring-new': ['recurring.create', 'write'],
-  'recurring-detail': ['recurring'], 'recurring-edit': ['recurring', 'write'], 'profile-api-tokens': ['profile.tokens'], 'profile-mcp-server': ['profile.tokens'], 'mcp-oauth-continue': ['profile'], 'profile-shortcuts': ['profile', 'write'],
+  'recurring-detail': ['recurring'], 'recurring-edit': ['recurring', 'write'], 'profile-api-tokens': ['profile.tokens'], 'profile-mcp-server': ['profile.tokens'], 'mcp-oauth-continue': ['profile'], 'profile-shortcuts': ['profile', 'write'], 'profile-display': ['profile'],
+  'profile-subscription': ['profile'],
 }
 
 const superadminRouteNames = new Set([
   'activity-log', 'sent-emails', 'cron-jobs', 'admin-users', 'admin-roles',
   'admin-tax-constants', 'admin-email-templates', 'admin-emails', 'admin-update',
-  'admin-isds-gateway',
+  'admin-isds-gateway', 'admin-access-credentials', 'admin-instance',
   'activation-license', 'activation-terms', 'activation-purchase',
   'admin-diagnostics',
   // Obojí čte administrátorské endpointy (/api/admin/*, /api/license/status),
@@ -257,9 +288,10 @@ const companyAdminRouteNames = new Set([] as string[])
 // home → setup-mfa → home (#5). Deny-by-default to neoslabuje — routa je pořád za
 // `requiresAuth` a `mfaSetupOnly` je sama gate: koho MFA nečeká, toho guard níž
 // pošle z té stránky pryč.
-const selfServiceRouteNames = new Set(['profile-password', 'setup-totp', 'isds-gateway-callback', 'portal-mcp'])
+const selfServiceRouteNames = new Set(['profile-password', 'setup-totp', 'isds-gateway-callback', 'portal-mcp', 'myeet-checkout'])
 const commercialOnlyRouteNames = new Set([
   'accounting-activation',
+  'sales-quotes', 'sales-quote-new', 'sales-quote-detail',
   // GoPay vede podvojné účetnictví i daňová evidence (requiresAccountingMode), licence platí stejně.
   'gopay',
   // Majetek je dostupný i v daňové evidenci (requiresAccountingMode), licence platí stejně.
@@ -284,10 +316,10 @@ export function applyAuthorizationMeta(records: RouteRecordRaw[], inheritedRequi
     if (superadminRouteNames.has(name)) record.meta = { ...record.meta, superadminOnly: true }
     if (adminPlusRouteNames.has(name)) record.meta = { ...record.meta, adminPlusOnly: true }
     if (companyAdminRouteNames.has(name)) record.meta = { ...record.meta, companyAdminOnly: true }
-    if (record.meta?.requiresDoubleEntry || record.meta?.requiresStock || commercialOnlyRouteNames.has(name)) {
+    if (record.meta?.requiresDoubleEntry || record.meta?.requiresStock || record.meta?.frameworkScope === 'svj' || commercialOnlyRouteNames.has(name)) {
       record.meta = { ...record.meta, commercialOnly: true }
     }
-    if (name === 'admin-branding') record.meta = { ...record.meta, staffOnly: true }
+    if (name === 'admin-branding' || name === 'purchase-approvals') record.meta = { ...record.meta, staffOnly: true }
     if (name.startsWith('stock-') && !['stock-items', 'stock-item-new', 'stock-item-detail', 'stock-item-edit', 'stock-fulfillment'].includes(name)) {
       record.meta = { ...record.meta, staffOnly: true }
     }
@@ -353,8 +385,22 @@ export const router = createRouter({
  * stránku zobrazit prázdný stav / chybu z API než točit prohlížeč donekonečna.
  */
 function denyFallback(toName: unknown, auth: ReturnType<typeof useAuthStore>) {
-  const target = auth.isInstanceAdmin ? 'instance-admin' : auth.isClientRole ? 'portal' : 'home'
+  const target = auth.isInstanceAdmin ? 'instance-admin' : auth.isClientRole ? 'portal' : internalHome(auth)
   return toName === target ? true : { name: target }
+}
+
+/**
+ * Úvodní stránka interní role bez práva Přehled: první z hlavních seznamů v pořadí
+ * menu (Prodej, Nákup, Peníze, Dokumenty), který smí číst. Na `home` by dostala jen
+ * hlášku o chybějícím oprávnění. Do seznamu patří jen stránky, které nehlídá nic
+ * kromě práva: sklad, režim účetnictví, mzdy nebo licence vracejí na `home`, takže
+ * by se to zacyklilo. Na vlastní doméně klienta vede `home` na /portal jako dosud.
+ */
+const HOME_WITHOUT_DASHBOARD = ['invoices', 'purchase-invoices', 'bank-statements', 'documents']
+
+function internalHome(auth: ReturnType<typeof useAuthStore>): string {
+  if (auth.canRead('dashboard') || auth.domainContext?.locked || !useSupplierStore().hasSupplier) return 'home'
+  return HOME_WITHOUT_DASHBOARD.find(name => auth.canRead(routePermissions[name][0] as PermissionKey)) ?? 'home'
 }
 
 /**
@@ -421,9 +467,13 @@ export async function authorizationGuard(
 ): Promise<boolean | RouteLocationRaw> {
   const auth = useAuthStore()
 
-  if (auth.setupStatus === null) {
+  const fetchSetupStatus = auth.setupStatus === null
+    || (to.name === 'login' && from !== undefined && from !== START_LOCATION)
+  let loadedDomainContext = false
+  if (fetchSetupStatus) {
     try {
       await auth.fetchSetupStatus()
+      loadedDomainContext = auth.domainContext !== null
     } catch {
       // ignore
     }
@@ -477,8 +527,10 @@ export async function authorizationGuard(
   if (requiresAuth && !auth.isAuthenticated) {
     // Rozhoduje stav storu, ne návratová hodnota: refresh() při síťovém výpadku
     // vrací false, ale známou identitu si záměrně drží.
-    await auth.refresh()
+    await auth.refresh({ reuseDomainContext: loadedDomainContext, suppressLoginRedirect: true })
     if (!auth.isAuthenticated) {
+      // Prohlížeč už odchází k tichému obnovení přihlášení (api/client.ts).
+      if (ssoRenewalPending()) return false
       if (auth.domainContext?.mode === 'canonical' && hasPendingCanonicalDomainLogin()) {
         return { name: 'login', query: pendingCanonicalDomainLoginQuery() ?? {} }
       }
@@ -504,6 +556,17 @@ export async function authorizationGuard(
     }
   }
 
+  // Sezení z Entra ID brzy vyprší: obnoví se při přechodu na jinou stránku, ne
+  // až uprostřed rozpracovaného formuláře. Jen v hlavním okně, ne v panelech.
+  if (requiresAuth && auth.isAuthenticated && !auth.lockedSession && !auth.domainContext?.locked
+      && options.allowGlobalSideEffects !== false && getWindowSupplierScope() === null && ssoRenewalDue()) {
+    const renewal = beginSsoRenewal(to.fullPath)
+    if (renewal.action === 'renew') {
+      window.location.assign(renewal.url)
+      return false
+    }
+  }
+
   // Klientská role se z canonical kořene posílá na svůj přehled. Vlastní doména
   // řeší stejný vstup výše přes sdílenou route policy i pro staff náhled klienta.
   if (auth.isClientRole && to.name === 'home') {
@@ -515,7 +578,13 @@ export async function authorizationGuard(
     return { name: 'instance-admin' }
   }
   const instanceAdminOnly = to.matched.some(r => r.meta.instanceAdminOnly)
-  if (instanceAdminOnly && !auth.isInstanceAdmin && (!auth.isSuperadmin || auth.isManagedInstallation)) return denyFallback(to.name, auth)
+  if (instanceAdminOnly && auth.isSuperadmin && !auth.isInstanceAdmin && !auth.isManagedInstallation) {
+    // Superadmin používá běžné panely; oddělený shell patří technickému účtu.
+    return { name: to.name === 'instance-admin-profile' ? 'profile-password' : 'admin-instance', query: to.query, hash: to.hash }
+  }
+  if (instanceAdminOnly && !auth.isInstanceAdmin) return denyFallback(to.name, auth)
+  // Na spravované instalaci se o provoz stará provozovatel, API správy tam vrací 404.
+  if (to.name === 'admin-instance' && auth.isManagedInstallation) return denyFallback(to.name, auth)
   if (requiresAuth && auth.lockedSession) {
     useSessionSecurityStore().apply(auth.lockedSession)
     return true
@@ -534,7 +603,9 @@ export async function authorizationGuard(
   const mfaSetupRoute = to.matched.some((r) => r.meta.mfaSetupOnly)
   const mustSetupMfa = auth.mustSetupMfa || auth.mustSetupTotp
   if (auth.isAuthenticated && mustSetupMfa && !mfaSetupRoute && requiresAuth) {
-    return { name: 'setup-mfa' }
+    return isMobileAuthorizeReturn(to.fullPath) || isMyeetCheckoutReturn(to.fullPath) || isPosReturn(to.fullPath)
+      ? { name: 'setup-mfa', query: { return_to: to.fullPath } }
+      : { name: 'setup-mfa' }
   }
   // Dobrovolná nabídka (`should_offer_mfa`) stránku POUZE otevírá — sem uživatele
   // posílá jen Login/ResetPassword po přihlášení, guard nikdy. Kdyby nabídka
@@ -550,6 +621,19 @@ export async function authorizationGuard(
   if (instanceAdminOnly) return true
   if (auth.isInstanceAdmin && mfaSetupRoute) return true
 
+  if (auth.payrollModuleDisabled && to.matched.some(r => r.meta.requiresPayroll || r.meta.requiresPayrollModule)) {
+    return { name: 'home' }
+  }
+
+  if (to.name === 'profile-subscription') {
+    return auth.myeetCompanyBlocked ? true : { name: 'home' }
+  }
+  if (requiresAuth && auth.myeetCompanyBlocked && !useSupplierStore().hasSupplier && !mfaSetupRoute) {
+    if (to.name === 'profile-password' || to.name === 'profile-display') return true
+    if (to.name === 'profile-api-tokens' || to.name === 'profile-mcp-server') return true
+    if (to.name !== 'mcp-oauth-continue' && to.name !== 'myeet-checkout') return { name: 'profile-subscription' }
+  }
+
   // Odkaz na doklad jiné firmy, do které uživatel smí: přepnout firmu dřív, než
   // kontroly níž (režim účetnictví, sklad…) posoudí cíl podle špatné firmy.
   // Přepnutí přenačte stránku, v panelu pracovní plochy se nepřepíná.
@@ -559,6 +643,8 @@ export async function authorizationGuard(
   }
 
   if (auth.isClientRole && to.matched.some(r => r.meta.staffOnly)) return denyFallback(to.name, auth)
+
+  if (auth.isDemo && to.matched.some((r) => r.meta.demoHidden)) return denyFallback(to.name, auth)
 
   const superadminOnly = to.matched.some((r) => r.meta.superadminOnly)
   if (superadminOnly && !auth.isSuperadmin) {
@@ -584,6 +670,13 @@ export async function authorizationGuard(
     || (permissionMeta?.permissionAny && !permissionMeta.permissionAny.some(permission => auth.can(permission, permissionMeta.access ?? 'read')))
     || additionalPermissionDenied
   ) {
+    return denyFallback(to.name, auth)
+  }
+  // Přehled firmy ukazuje obrat celé firmy a `profile` má každý uživatel, interní role
+  // ho proto otevře jen s právem Přehled. Klientská navigace zůstává na `profile`: na
+  // vlastní doméně je /portal vstupní stránka (home vede na něj) a data hlídá API.
+  if (to.name === 'portal' && !usesClientNavigation(auth.isClientRole, auth.domainContext)
+    && !auth.can('dashboard', 'read')) {
     return denyFallback(to.name, auth)
   }
   const selfServiceRoute = mfaSetupRoute
@@ -654,7 +747,8 @@ export async function authorizationGuard(
   // Sklad (Epic SKLAD) je dostupný jen firmám s zapnutou skladovou evidencí.
   // Nav sekci gatuje AppLayout; tady tvrdě blokujeme i přímý přístup přes URL.
   const requiresStock = to.matched.some((r) => r.meta.requiresStock)
-  if (requiresStock && !useSupplierStore().currentSupplier?.stock_enabled) {
+  const stockEnabled = !auth.stockModuleDisabled && useSupplierStore().currentSupplier?.stock_enabled
+  if (requiresStock && !stockEnabled) {
     return { name: 'home' }
   }
 
@@ -666,7 +760,7 @@ export async function authorizationGuard(
   // Upstreamový ceník je fallback pro firmy bez našeho skladu/e-shopu. Jakmile je
   // stock_enabled aktivní, zdrojem položek jsou výhradně skladové karty.
   const requiresNoStock = to.matched.some((r) => r.meta.requiresNoStock)
-  if (requiresNoStock && useSupplierStore().currentSupplier?.stock_enabled) {
+  if (requiresNoStock && stockEnabled) {
     return { name: 'home' }
   }
 

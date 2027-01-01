@@ -152,6 +152,25 @@ final class SimplifiedDocumentForceEditTest extends TestCase
         )->fetch(PDO::FETCH_ASSOC);
     }
 
+    public function testForceEditRejectsNewSimplifiedTransferButKeepsHistoricalOne(): void
+    {
+        $pdo = $this->db->pdo();
+        $old = (int) $pdo->query("SELECT simplified_no_bank_transfer FROM supplier WHERE id = {$this->supplierId}")->fetchColumn();
+        $setting = $pdo->prepare('UPDATE supplier SET simplified_no_bank_transfer = ? WHERE id = ?');
+        $setting->execute([1, $this->supplierId]);
+        try {
+            $id = $this->issued('P7FE-TR', simplified: true);
+            $result = $this->forcePut($id, $this->body(101, ['payment_method' => 'bank_transfer']));
+            self::assertSame(200, $result['status'], $result['body']);
+            $pdo->prepare("UPDATE invoices SET payment_method = 'card' WHERE id = ?")->execute([$id]);
+            $result = $this->forcePut($id, $this->body(101, ['payment_method' => 'bank_transfer']));
+            self::assertSame([422, 'simplified_bank_transfer_not_allowed'], [$result['status'], $result['code']]);
+            self::assertSame('card', $pdo->query("SELECT payment_method FROM invoices WHERE id = {$id}")->fetchColumn());
+        } finally {
+            $setting->execute([$old, $this->supplierId]);
+        }
+    }
+
     public function testForceEditCannotTurnOverLimitDocumentIntoSimplified(): void
     {
         $id = $this->issued('P7FE-0001', simplified: false);
@@ -173,6 +192,24 @@ final class SimplifiedDocumentForceEditTest extends TestCase
         self::assertSame(422, $res['status'], $res['body']);
         self::assertSame('simplified_document_not_allowed', $res['code']);
         self::assertSame(121.0, (float) $this->row($id)['total_with_vat']);
+    }
+
+    public function testForceEditChecksNewExchangeRateAgainstCzkLimit(): void
+    {
+        $pdo = $this->db->pdo();
+        $eurId = (int) $pdo->query(
+            "SELECT id FROM currencies WHERE supplier_id = {$this->supplierId} AND code = 'EUR' LIMIT 1"
+        )->fetchColumn();
+        self::assertGreaterThan(0, $eurId, 'Test vyžaduje měnu EUR.');
+        $id = $this->issued('P7FE-FX', simplified: true);
+        $pdo->prepare('UPDATE invoices SET currency_id = ?, exchange_rate = 20 WHERE id = ?')->execute([$eurId, $id]);
+
+        $result = $this->forcePut($id, $this->body(340, ['currency_id' => $eurId, 'exchange_rate' => 25]));
+
+        self::assertSame(422, $result['status'], $result['body']);
+        self::assertSame('simplified_document_not_allowed', $result['code']);
+        self::assertSame(121.0, (float) $this->row($id)['total_with_vat']);
+        self::assertSame(20.0, (float) $pdo->query("SELECT exchange_rate FROM invoices WHERE id = {$id}")->fetchColumn());
     }
 
     public function testForceEditAllowsInvoiceBelowLimitAfterHeaderDiscount(): void
@@ -245,13 +282,27 @@ final class SimplifiedDocumentForceEditTest extends TestCase
     public function testForceEditUsesPersistedUnitPricePrecisionForSimplifiedLimit(): void
     {
         $id = $this->issued('P7FE-0009', simplified: false);
-        $body = $this->body(1652.893, ['is_simplified' => true]);
+        $body = $this->body(1652.89, ['is_simplified' => true]);
         $body['items'][0]['quantity'] = 5;
 
         $res = $this->forcePut($id, $body);
 
         self::assertSame(200, $res['status'], $res['code'] ?? '');
         self::assertSame(9999.98, (float) $this->row($id)['total_with_vat']);
+    }
+
+    public function testSubCentUnitPriceCountsTowardsSimplifiedLimit(): void
+    {
+        $id = $this->issued('P7FE-0010', simplified: false);
+        $before = (float) $this->row($id)['total_with_vat'];
+        $body = $this->body(1652.893, ['is_simplified' => true]);
+        $body['items'][0]['quantity'] = 5;
+
+        $res = $this->forcePut($id, $body);
+
+        self::assertSame(422, $res['status'], $res['body']);
+        self::assertSame('simplified_document_not_allowed', $res['code']);
+        self::assertSame($before, (float) $this->row($id)['total_with_vat']);
     }
 
     public function testForceEditCannotMakeSimplifiedDocumentReverseCharge(): void

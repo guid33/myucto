@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\ImportJobRepository;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Accounting\Reports\AccrualsReportService;
 use MyInvoice\Service\Accounting\Reports\AssetDepreciationCardReportService;
@@ -60,6 +61,8 @@ use ZipArchive;
  *   Inventarizace-majetku/dlouhodoby-majetek-<rok>.pdf(.xlsx) + drobny-majetek-<rok>.pdf(.xlsx)
  *   Inventarizace-majetku/karty/karta-<N>.pdf (inventární karta na majetek, §29–30 ZoÚ)
  *   Saldokonta-nad-1-rok/saldo-nad-1-rok-<rok>.pdf(.xlsx)
+ *   Inventarizace-uctu/inventarizace-uctu-<rok>.pdf(.xlsx) (vyplněný protokol s podpisy)
+ *   Inventarizace-uctu/otevrene-polozky-<rok>.pdf(.xlsx) (261, 335, 395 a zúčtovací účty)
  *   Casova-rozliseni/casove-rozliseni-<rok>.pdf(.xlsx)
  *   Priloha-k-zaverce/priloha-<rok>.pdf + .txt (§ 18/1/c ZoÚ)
  *   README.txt
@@ -74,7 +77,7 @@ final class ClosingPackageService
         'balance_sheet', 'income_statement', 'general_ledger',
         'trial_balance', 'journal', 'balance_inventory', 'dph_book', 'income_tax', 'income_tax_report', 'income_tax_advances',
         'asset_inventory', 'saldo_over_1y', 'accruals', 'statement_notes',
-        'cash_flow', 'equity_changes',
+        'cash_flow', 'equity_changes', 'open_items',
     ];
 
     /**
@@ -98,7 +101,7 @@ final class ClosingPackageService
     private const XLSX_CAPABLE = [
         'balance_sheet', 'income_statement', 'general_ledger', 'trial_balance', 'journal',
         'balance_inventory', 'asset_inventory', 'saldo_over_1y', 'accruals',
-        'cash_flow', 'equity_changes',
+        'cash_flow', 'equity_changes', 'open_items',
     ];
 
     public function __construct(
@@ -141,6 +144,12 @@ final class ClosingPackageService
         private readonly \MyInvoice\Service\Pdf\CashFlowPdfRenderer $cashFlowPdf,
         private readonly \MyInvoice\Service\Accounting\Reports\EquityChangesStatementService $equityService,
         private readonly \MyInvoice\Service\Pdf\EquityChangesPdfRenderer $equityPdf,
+        private readonly \MyInvoice\Service\Accounting\Reports\OpenItemsService $openItems,
+        private readonly \MyInvoice\Service\Pdf\OpenItemsListPdfRenderer $openItemsPdf,
+        // Rozpis agendy Časové rozlišení po položkách k rozvahovému dni (doložení 381–385).
+        private readonly \MyInvoice\Service\Accounting\Accrual\AccrualBookService $accrualBook,
+        private readonly \MyInvoice\Service\Pdf\AccrualBookPdfRenderer $accrualBookPdf,
+        private readonly \MyInvoice\Service\Accounting\Accrual\AccrualBookXlsxExporter $accrualBookXlsx,
     ) {}
 
     /** Verze generátoru balíčku (manifest.json, EP-6). */
@@ -237,6 +246,7 @@ final class ClosingPackageService
             'statement_notes'   => 1,
             'cash_flow'         => $is504 ? 0 : 1,
             'equity_changes'    => $is504 ? 0 : 1,
+            'open_items'        => 1,
         ];
     }
 
@@ -255,7 +265,7 @@ final class ClosingPackageService
      */
     private static function renderNotes(array $notes): string
     {
-        $out = ["PŘÍLOHA K ÚČETNÍ ZÁVĚRCE ZA ROK " . (int) $notes['fiscal_year'], ''];
+        $out = ["PŘÍLOHA K ÚČETNÍ ZÁVĚRCE ZA ROK " . FiscalPeriodKey::label($notes['fiscal_year']), ''];
         $out[] = $notes['legal_basis'] ?? '§ 18 odst. 1 písm. c) zákona č. 563/1991 Sb., § 39/39a/39b vyhlášky č. 500/2002 Sb.';
         if (isset($notes['period'])) $out[] = 'Účetní období: ' . $notes['period']['starts_on'] . ' - ' . $notes['period']['ends_on'];
         $out[] = 'Kategorie účetní jednotky: ' . (string) $notes['category'];
@@ -368,7 +378,7 @@ final class ClosingPackageService
             if (in_array('balance_sheet', $parts, true)) {
                 $this->ensureNotCancelled($jobId, $zip, $absPath);
                 try {
-                    $data = $this->statements->balanceSheet($supplierId, $periodId, $is504 ? $endsOn : null, 'auto');
+                    $data = $this->statements->balanceSheet($supplierId, $periodId, $endsOn, 'auto');
                     $put(sprintf('Rozvaha/rozvaha-%d.pdf', $fiscalYear), $this->balanceSheetPdf->render($data));
                     $added++; $summary['balance_sheet'] = 1;
                     if ($includeXlsx) {
@@ -383,7 +393,7 @@ final class ClosingPackageService
             if (in_array('income_statement', $parts, true)) {
                 $this->ensureNotCancelled($jobId, $zip, $absPath);
                 try {
-                    $data = $this->statements->incomeStatement($supplierId, $periodId, $is504 ? $endsOn : null, 'auto');
+                    $data = $this->statements->incomeStatement($supplierId, $periodId, $endsOn, 'auto');
                     $put(sprintf('Vysledovka/vysledovka-%d.pdf', $fiscalYear), $this->incomeStatementPdf->render($data));
                     $added++; $summary['income_statement'] = 1;
                     if ($includeXlsx) {
@@ -472,8 +482,36 @@ final class ClosingPackageService
                         $out = $this->xlsx->balanceInventory($data);
                         $put(sprintf('Inventarizace-uctu/inventarizace-uctu-%d.xlsx', $fiscalYear), $out['bytes']);
                     }
+                    // Balíček s nedokončeným protokolem nesmí vypadat hotově.
+                    $inventory = $data['inventory'];
+                    if ($inventory['status'] === 'not_started') {
+                        $warnings[] = 'Inventarizace rozvahových účtů: chybí uložená inventura. Skutečný stav doložte inventurním soupisem.';
+                    } elseif (!$inventory['can_close']) {
+                        $warnings[] = 'Inventarizace rozvahových účtů není dokončená: nevyřešených účtů ' . (int) $inventory['unresolved_count'] . '.';
+                    }
                 } catch (\Throwable $e) { $warnings[] = 'Inventarizace rozvahových účtů: ' . $e->getMessage(); }
                 $bump('Inventarizace rozvahových účtů');
+            }
+
+            // 5c) Soupis otevřených položek k rozvahovému dni jako podklad inventarizace
+            //     průběžných účtů. Doplňkový: firma takové účty mít nemusí.
+            if (in_array('open_items', $parts, true)) {
+                $this->ensureNotCancelled($jobId, $zip, $absPath);
+                try {
+                    $data = $this->openItems->listing($supplierId, $endsOn, [], 100000);
+                    if ($data['accounts'] !== []) {
+                        $put(sprintf('Inventarizace-uctu/otevrene-polozky-%d.pdf', $fiscalYear), $this->openItemsPdf->render($data));
+                        $added++; $summary['open_items'] = 1;
+                        if ($includeXlsx) {
+                            $out = $this->xlsx->openItemsList($data);
+                            $put(sprintf('Inventarizace-uctu/otevrene-polozky-%d.xlsx', $fiscalYear), $out['bytes']);
+                        }
+                        if ((int) $data['totals']['unmatched'] > 0) {
+                            $warnings[] = 'Soupis otevřených položek: součet nesedí na zůstatek u ' . (int) $data['totals']['unmatched'] . ' účtů.';
+                        }
+                    }
+                } catch (\Throwable $e) { $warnings[] = 'Soupis otevřených položek: ' . $e->getMessage(); }
+                $bump('Soupis otevřených položek');
             }
 
             // 6) Kniha DPH — per kalendářní měsíc období.
@@ -630,6 +668,16 @@ final class ClosingPackageService
                         $put(sprintf('Casova-rozliseni/casove-rozliseni-%d.xlsx', $fiscalYear), $out['bytes']);
                     }
                 } catch (\Throwable $e) { $warnings[] = 'Časové rozlišení: ' . $e->getMessage(); }
+                // Rozpis po položkách agendy, má-li firma položky (jinak by byl prázdný).
+                try {
+                    $book = $this->accrualBook->build($supplierId, ['as_of' => $endsOn, 'status' => 'active,completed,terminated'], []);
+                    if ($book['rows'] !== []) {
+                        $put(sprintf('Casova-rozliseni/rozpis-casoveho-rozliseni-%d.pdf', $fiscalYear), $this->accrualBookPdf->render($book));
+                        if ($includeXlsx) {
+                            $put(sprintf('Casova-rozliseni/rozpis-casoveho-rozliseni-%d.xlsx', $fiscalYear), $this->accrualBookXlsx->export($book)['bytes']);
+                        }
+                    }
+                } catch (\Throwable $e) { $warnings[] = 'Rozpis časového rozlišení: ' . $e->getMessage(); }
                 $bump('Časové rozlišení');
             }
 
@@ -660,13 +708,7 @@ final class ClosingPackageService
             }
 
             // 12) Přehledy podle § 18 odst. 2 ZoÚ (§ 40–44 vyhl. 500/2002 Sb.).
-            // Uměly se spočítat a zobrazit, ale nešly dostat ven — uzávěrka na to jen
-            // upozorňovala varováním „přiložte ručně". Velká a střední ÚJ (a každá
-            // s povinným auditem) je přitom má jako povinnou součást závěrky stejně jako
-            // rozvahu a výsledovku, takže balíček bez nich byl neúplný.
-            //
-            // Doplňkové, ne povinné: u mikro a malé ÚJ povinnost není a balíček by kvůli
-            // nim neměl padat na `failed`.
+            // U mikro a malé ÚJ jde o volitelné sestavy.
             if (in_array('cash_flow', $parts, true)) {
                 $this->ensureNotCancelled($jobId, $zip, $absPath);
                 try {
@@ -718,7 +760,7 @@ final class ClosingPackageService
                     $this->jobs->appendLog($jobId, 'Chyba části: ' . $w);
                 }
                 $reason = $added === 0
-                    ? "Za rok {$fiscalYear} se nepodařilo sestavit žádnou zvolenou sestavu."
+                    ? 'Za rok ' . FiscalPeriodKey::label($fiscalYear) . " se nepodařilo sestavit žádnou zvolenou sestavu."
                     : 'Povinné části balíčku se nepodařilo sestavit (' . implode(', ', $missingRequired) . ') — balíček není kompletní.';
                 $this->jobs->markFailed($jobId, $reason);
                 $this->logFinished($jobId, $userId, $supplierId, (string) $fiscalYear, 'failed', [
@@ -1018,7 +1060,8 @@ final class ClosingPackageService
             'general_ledger' => 'Hlavní kniha (PDF)',
             'trial_balance' => 'Obratová předvaha (PDF)',
             'journal' => 'Účetní deník (PDF)',
-            'balance_inventory' => 'Inventarizace rozvahových účtů (PDF, §29–30 ZoÚ)',
+            'balance_inventory' => 'Inventarizace rozvahových účtů, vyplněný protokol (PDF, §29–30 ZoÚ)',
+            'open_items' => 'Soupis otevřených položek k rozvahovému dni (PDF)',
             'dph_book' => 'Kniha DPH (PDF, počet měsíců)',
             'income_tax' => 'Přiznání k dani z příjmů (XML)',
             'income_tax_report' => 'Sestava přiznání k dani z příjmů (PDF, pracovní, není podáním; bez části XML i XML)',
@@ -1037,7 +1080,7 @@ final class ClosingPackageService
             $lines[] = 'Firma: ' . $companyName;
         }
         $lines = array_merge($lines, [
-            'Účetní období: ' . $fiscalYear . ' (' . $startsOn . ' – ' . $endsOn . ')',
+            'Účetní období: ' . FiscalPeriodKey::label($fiscalYear) . ' (' . $startsOn . ' – ' . $endsOn . ')',
             'Vygenerováno: ' . date('Y-m-d H:i:s'), '',
             'Obsah:',
         ]);

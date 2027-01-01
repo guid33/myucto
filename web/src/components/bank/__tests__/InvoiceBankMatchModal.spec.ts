@@ -10,13 +10,13 @@ const m = vi.hoisted(() => ({
   actions: null as null | { purchaseShortfall: Ref<unknown>; matchError: Ref<string> },
   reload: null as null | (() => void),
 }))
-vi.mock('@/api/bank', () => ({ bankApi: { paymentCandidates: m.paymentCandidates } }))
+vi.mock('@/api/bank', () => ({ BANK_BATCH_MATCH_LIMIT: 100, bankApi: { paymentCandidates: m.paymentCandidates } }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string, params?: Record<string, unknown>) => params ? `${key}:${JSON.stringify(params)}` : key }) }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => m.permissions!.read, canWrite: () => m.permissions!.write }) }))
 vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => m.supplier }))
 vi.mock('@/composables/useHotkey', () => ({ useHotkey: () => undefined }))
 vi.mock('@/composables/useFormat', () => ({ formatDate: (v: string) => v, formatMoney: (v: number, currency: string) => `${v} ${currency}` }))
-vi.mock('@/api/errors', () => ({ apiErrorMessage: (e: { message?: string }, fallback: string) => e.message || fallback }))
+vi.mock('@/api/errors', () => ({ apiErrorMessage: (e: { message?: string }, fallback: string) => e.message || fallback, apiErrorCode: () => undefined }))
 vi.mock('@/composables/useBankTransactionActions', async () => {
   const { ref } = await import('vue')
   return {
@@ -29,6 +29,9 @@ vi.mock('@/composables/useBankTransactionActions', async () => {
 })
 vi.mock('../BankMatchModal.vue', () => ({
   default: { props: ['actions'], template: '<div v-if="actions.purchaseShortfall.value" data-testid="shortfall">shortfall</div>' },
+}))
+vi.mock('../BankBatchMatchModal.vue', () => ({
+  default: { props: ['ids', 'document'], emits: ['close'], template: '<button data-test="batch-review" @click="$emit(\'close\', false)">{{ ids.join(",") }} {{ document.type }}</button>' },
 }))
 
 const candidate = {
@@ -52,8 +55,8 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function open(docType: 'invoice' | 'purchase_invoice' = 'invoice') {
-  wrapper = mount(InvoiceBankMatchModal, { props: { docType, docId: 19, docRef: 'TEST-DOC-19' } })
+async function open(docType: 'invoice' | 'purchase_invoice' = 'invoice', batchAvailable = false) {
+  wrapper = mount(InvoiceBankMatchModal, { props: { docType, docId: 19, docRef: 'TEST-DOC-19', batchAvailable } })
   await flushPromises()
   return wrapper
 }
@@ -72,6 +75,54 @@ describe('InvoiceBankMatchModal', () => {
     await flushPromises()
     expect(m.matchDocument).toHaveBeenCalledWith(31, { id: 19, type: 'purchase_invoice', ref: 'TEST-DOC-19' })
     expect(w.find('[role="dialog"]').exists()).toBe(true)
+  })
+
+  it('shows the document summary in the header and keeps the confirm bar outside the scrolling list', async () => {
+    m.paymentCandidates.mockResolvedValue({ ...result(), document: {
+      id: 19, type: 'invoice', number: 'TEST-DOC-19', variable_symbol: '2097019', currency: 'EUR',
+      issue_date: '2097-05-01', due_date: '2097-05-15', amount_to_pay: 1210, remaining: 1000, status: 'sent',
+    } })
+    const w = await open()
+    const summary = w.get('[data-test="invoice-bank-match-summary"]').text()
+    for (const text of ['1210 EUR', '1000 EUR', '2097019', 'EUR', '2097-05-01', 'bank.invoice_match.summary.remaining']) expect(summary).toContain(text)
+    const body = w.get('[data-test="invoice-bank-match-body"]')
+    const footer = w.get('[data-test="invoice-bank-match-footer"]')
+    expect(body.classes()).toContain('overflow-y-auto')
+    expect(body.find('[data-testid="confirm-match"]').exists()).toBe(false)
+    expect(footer.find('[data-testid="confirm-match"]').exists()).toBe(true)
+    expect(footer.classes()).toContain('shrink-0')
+    // Hledání summary nezahodí, i když nová stránka pohybů doklad nevrátí.
+    m.paymentCandidates.mockResolvedValueOnce(result([]))
+    await w.get('form').trigger('submit')
+    await flushPromises()
+    expect(w.find('[data-test="invoice-bank-match-summary"]').exists()).toBe(true)
+  })
+
+  it('confirms the selected payment with Enter outside the search field', async () => {
+    const w = await open()
+    await w.get('[role="dialog"]').trigger('keydown', { key: 'Enter' })
+    expect(m.matchDocument).not.toHaveBeenCalled()
+    await w.get('input[type="radio"]').setValue()
+    await w.get('input[type="search"]').trigger('keydown', { key: 'Enter' })
+    expect(m.matchDocument).not.toHaveBeenCalled()
+    await w.get('input[type="radio"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(m.matchDocument).toHaveBeenCalledWith(31, { id: 19, type: 'invoice', ref: 'TEST-DOC-19' })
+  })
+
+  it('confirms a candidate on double click, but not in batch mode', async () => {
+    const w = await open('purchase_invoice', true)
+    await w.get('[data-test="invoice-bank-match-candidate"]').trigger('dblclick')
+    await flushPromises()
+    expect(m.matchDocument).toHaveBeenCalledTimes(1)
+    expect(m.matchDocument).toHaveBeenCalledWith(31, { id: 19, type: 'purchase_invoice', ref: 'TEST-DOC-19' })
+    m.matchDocument.mockClear()
+    await w.get('[data-test="invoice-bank-batch-mode"]').trigger('click')
+    await flushPromises()
+    await w.get('[data-test="invoice-bank-match-candidate"]').trigger('dblclick')
+    await w.get('[role="dialog"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(m.matchDocument).not.toHaveBeenCalled()
   })
 
   it('ignores obsolete search responses and debounces a new search', async () => {
@@ -99,6 +150,27 @@ describe('InvoiceBankMatchModal', () => {
     await flushPromises()
     expect(m.paymentCandidates).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }))
     expect(w.get('[data-testid="confirm-match"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('keeps the explicit batch selection across pages and restores it from preview', async () => {
+    const w = await open('purchase_invoice', true)
+    expect(w.find('input[type="radio"]').exists()).toBe(true)
+    m.paymentCandidates.mockResolvedValueOnce(result([candidate], 1, 2))
+    await w.get('[data-test="invoice-bank-batch-mode"]').trigger('click')
+    await flushPromises()
+    expect(m.paymentCandidates).toHaveBeenLastCalledWith({ purchaseInvoiceId: 19, invoiceId: undefined, batch: true, search: undefined, page: 1 })
+    await w.get('input[type="checkbox"]').setValue(true)
+    expect(w.get('[data-test="review-invoice-bank-batch"]').attributes('disabled')).toBeDefined()
+    m.paymentCandidates.mockResolvedValueOnce(result([{ ...candidate, id: 32 }], 2, 2))
+    await w.findAll('button').find(button => button.text() === 'bank.invoice_match.next')!.trigger('click')
+    await flushPromises()
+    await w.get('input[type="checkbox"]').setValue(true)
+    await w.get('[data-test="review-invoice-bank-batch"]').trigger('click')
+    expect(w.get('[data-test="batch-review"]').text()).toBe('31,32 purchase_invoice')
+    expect(m.matchDocument).not.toHaveBeenCalled()
+    await w.get('[data-test="batch-review"]').trigger('click')
+    expect((w.get('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(true)
+    expect(w.get('[data-test="review-invoice-bank-batch"]').attributes('disabled')).toBeUndefined()
   })
 
   it('shows candidate loading errors and offers retry', async () => {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { parsePayrollAmountField as amountMinor } from '@/pages/payroll/payrollComponentsUi'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
@@ -6,6 +7,7 @@ import {
   type PayrollEmployment,
   type PayrollEmploymentTermsPayload,
   type PayrollPerson,
+  type PayrollPersonIdentityHistory,
   type PayrollPersonProfile,
   type PayrollPersonProfilePayload,
   type PayrollPersonIdentifierType,
@@ -16,10 +18,12 @@ import { apiErrorMessage } from '@/api/errors'
 import type { PayrollPersonSensitiveReveal } from '@/api/payroll'
 import RequiredMark from '@/components/ui/RequiredMark.vue'
 import { btnFilled, btnOutline, ICONS } from '@/components/ui/buttonStyles'
+import { formatMoneyMinor, formatNumber } from '@/composables/useFormat'
 import { useToast } from '@/composables/useToast'
 import { employmentCodeLabel, isValidPersonalNumber, personalNumberLabel, todayIso } from './employmentLifecycleUi'
 import PayrollPersonContactQuickFields from './PayrollPersonContactQuickFields.vue'
 import PayrollPersonIdentityQuickFields from './PayrollPersonIdentityQuickFields.vue'
+import PayrollPersonRegistrationQuickFields from './PayrollPersonRegistrationQuickFields.vue'
 import { addDaysIso } from '@/utils/date'
 import DateInput from '@/components/ui/DateInput.vue'
 import { usePersonCardSaveSection } from './personCardSave'
@@ -43,6 +47,12 @@ interface QuickEditForm {
   vcp: string
   foreign_tax_identifier: string
   health_insurance_number: string
+  birth_surname: string
+  birth_date: string
+  birth_place: string
+  birth_country_code: string
+  citizenship_country_code: string
+  sex: string
   street_line: string
   city: string
   postal_code: string
@@ -72,6 +82,7 @@ const saveError = ref('')
 const profile = ref<PayrollPersonProfile | null>(null)
 const person = ref<PayrollPerson | null>(null)
 const primaryEmployment = ref<PayrollEmployment | null>(null)
+const hourlyRemuneration = computed(() => primaryEmployment.value?.terms[0]?.remuneration_type === 'hourly')
 const originalWeeklyHours = ref('')
 const originalMonthlyGrossMinor = ref<number | null>(null)
 const originalEmploymentCode = ref('')
@@ -84,6 +95,12 @@ const form = reactive<QuickEditForm>({
   vcp: '',
   foreign_tax_identifier: '',
   health_insurance_number: '',
+  birth_surname: '',
+  birth_date: '',
+  birth_place: '',
+  birth_country_code: '',
+  citizenship_country_code: '',
+  sex: '',
   street_line: '',
   city: '',
   postal_code: '',
@@ -107,7 +124,7 @@ const writableEmployment = computed(() =>
 const employmentChanged = computed(() => {
   if (!writableEmployment.value) return false
   return normalizeHours(form.weekly_hours) !== normalizeHours(originalWeeklyHours.value)
-    || amountMinor(form.monthly_gross) !== originalMonthlyGrossMinor.value
+    || (!hourlyRemuneration.value && amountMinor(form.monthly_gross) !== originalMonthlyGrossMinor.value)
 })
 /**
  * Osobní číslo se mění přejmenováním vztahu, ne novou verzí podmínek, proto
@@ -127,6 +144,15 @@ const currentIdentity = computed(() => {
   const rows = profile.value?.identity_history ?? []
   return rows.find(row => row.effective_to === null) ?? null
 })
+const registrationIncomplete = computed(() => {
+  const identity = currentIdentity.value
+  return !identity?.birth_surname_masked
+    || !identity.birth_date
+    || !identity.birth_place
+    || !identity.birth_country_code
+    || !identity.citizenship_country_code
+    || !identity.sex
+})
 const residenceAddress = computed(() => {
   const rows = profile.value?.addresses.filter(row => row.address_type === 'residence') ?? []
   return rows.find(row => row.effective_to === null) ?? null
@@ -141,6 +167,11 @@ function identifierValue(type: PayrollPersonIdentifierType): string {
   const masked = profile.value?.identifiers.find(row => row.identifier_type === type)
   return masked?.value_masked ?? '—'
 }
+
+const shownIdentifier = computed<'birth_number' | 'ecp'>(() => {
+  const types = profile.value?.identifiers.map(row => row.identifier_type) ?? []
+  return !types.includes('birth_number') && types.includes('ecp') ? 'ecp' : 'birth_number'
+})
 
 function contactValue(type: 'email' | 'phone'): string {
   const contact = preferredContact(type)
@@ -211,12 +242,10 @@ function minorToInput(value: number | null): string {
   return fraction === 0 ? String(whole) : `${whole}.${String(fraction).padStart(2, '0')}`
 }
 
-function amountMinor(value: string): number | null {
-  const normalized = value.trim().replace(',', '.')
-  if (normalized === '') return null
-  const match = /^(\d{1,10})(?:\.(\d{1,2}))?$/.exec(normalized)
-  if (!match) return Number.NaN
-  return Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'))
+/** Týdenní úvazek v čtecím souhrnu podle jazyka („40", „37,5"), ne syrové „40.00" z databáze. */
+function weeklyHoursLabel(value: string): string {
+  const hours = Number(String(value).replace(',', '.'))
+  return Number.isFinite(hours) ? formatNumber(hours, { maximumFractionDigits: 2 }) : value
 }
 
 function normalizeHours(value: string): string {
@@ -246,6 +275,12 @@ function hydrate(
   form.vcp = ''
   form.foreign_tax_identifier = ''
   form.health_insurance_number = ''
+  form.birth_surname = ''
+  form.birth_date = identity?.birth_date ?? ''
+  form.birth_place = identity?.birth_place ?? ''
+  form.birth_country_code = identity?.birth_country_code ?? ''
+  form.citizenship_country_code = identity?.citizenship_country_code ?? ''
+  form.sex = identity?.sex ?? ''
   form.street_line = ''
   form.city = ''
   form.postal_code = ''
@@ -271,6 +306,7 @@ const { managed } = usePersonCardSaveSection({
   dirty: () => dirty.value,
   save,
   discard: cancelEdit,
+  problem: () => saveError.value,
   focus: () => root.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }),
 })
 
@@ -331,6 +367,16 @@ function profilePayload(): PayrollPersonProfilePayload {
     && identity.last_name !== null
     && identity.effective_from < changeDate
   const createIdentityVersion = identity === null || appendIdentityVersion
+  const birthSurname = optionalText(form.birth_surname)
+  // Oprava, ne nová skutečnost: platí i pro verzi, kterou změna jména ukončuje.
+  const registrationFields = {
+    ...(birthSurname !== undefined ? { birth_surname: birthSurname } : {}),
+    birth_date: optionalText(form.birth_date) ?? null,
+    birth_place: optionalText(form.birth_place) ?? null,
+    birth_country_code: optionalText(form.birth_country_code) ?? null,
+    citizenship_country_code: optionalText(form.citizenship_country_code) ?? null,
+    sex: (optionalText(form.sex) ?? null) as PayrollPersonIdentityHistory['sex'],
+  }
 
   return {
     row_version: value.row_version,
@@ -362,6 +408,7 @@ function profilePayload(): PayrollPersonProfilePayload {
           birth_country_code: row.birth_country_code,
           citizenship_country_code: row.citizenship_country_code,
           sex: row.sex,
+          ...(row.id === identity?.id ? registrationFields : {}),
           effective_from: row.effective_from,
           effective_to: row.id === identity?.id && appendIdentityVersion
             ? previousDayIso(changeDate)
@@ -374,14 +421,10 @@ function profilePayload(): PayrollPersonProfilePayload {
           last_name: form.last_name.trim(),
           title_prefix: identity?.title_prefix ?? null,
           title_suffix: identity?.title_suffix ?? null,
-          ...(identity?.birth_surname_masked
+          ...(identity?.birth_surname_masked && birthSurname === undefined
             ? { birth_surname_source_id: identity.id }
             : {}),
-          birth_date: identity?.birth_date ?? null,
-          birth_place: identity?.birth_place ?? null,
-          birth_country_code: identity?.birth_country_code ?? null,
-          citizenship_country_code: identity?.citizenship_country_code ?? null,
-          sex: identity?.sex ?? null,
+          ...registrationFields,
           effective_from: changeDate,
           effective_to: null,
         }]
@@ -494,6 +537,10 @@ function termsPayload(employment: PayrollEmployment): PayrollEmploymentTermsPayl
   const terms = employment.terms[0]
   if (!terms) throw new Error('employment_terms_missing')
   return {
+    remuneration_type: terms.remuneration_type ?? null,
+    remuneration_basis_kind: terms.remuneration_basis_kind ?? null,
+    hourly_rate_minor: terms.hourly_rate_minor ?? null,
+    remuneration_basis: terms.remuneration_basis ?? null,
     office_id: terms.office_id,
     effective_from: form.employment_effective_from,
     contract_signed_on: terms.contract_signed_on,
@@ -590,7 +637,7 @@ async function save(): Promise<boolean> {
         ? {
             id: employment.id,
             row_version: employment.row_version,
-            monthly_gross_minor: amountMinor(form.monthly_gross),
+            ...(!hourlyRemuneration.value ? { monthly_gross_minor: amountMinor(form.monthly_gross) } : {}),
             terms: termsPayload(employment),
           }
         : null,
@@ -620,8 +667,8 @@ onMounted(load)
 </script>
 
 <template>
-  <section ref="root" class="scroll-mt-24 rounded-xl border border-neutral-200 bg-surface shadow-sm" data-test="person-quick-edit">
-    <header class="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-200 px-4 py-4 sm:px-6">
+  <section ref="root" class="scroll-mt-40 rounded-xl border border-neutral-200 bg-surface shadow-sm" data-test="person-quick-edit">
+    <header class="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-200 px-4 py-3 sm:px-5">
       <div class="min-w-0">
         <h2 class="text-base font-semibold text-neutral-900">{{ t('payroll.people.quick_edit.title') }}</h2>
         <p class="mt-1 text-sm text-neutral-500">{{ t('payroll.people.quick_edit.subtitle') }}</p>
@@ -665,16 +712,16 @@ onMounted(load)
       Čtecí pohled. Maskovaná hodnota se dá odkrýt tlačítkem v hlavičce — dřív
       se odkrýt nedala vůbec, přestože backend to od začátku uměl.
     -->
-    <dl v-else-if="!editing" class="grid grid-cols-1 gap-x-6 gap-y-4 p-4 sm:grid-cols-2 sm:p-6" data-test="quick-edit-read">
+    <dl v-else-if="!editing" class="grid grid-cols-1 gap-x-6 gap-y-3 px-4 py-3 sm:grid-cols-2 sm:px-5 lg:grid-cols-3" data-test="quick-edit-read">
       <div>
         <dt class="text-xs font-medium text-neutral-500">{{ t('payroll.people.quick_edit.name') }}</dt>
         <dd class="mt-0.5 text-sm text-neutral-900">{{ profile.full_name || '—' }}</dd>
       </div>
       <div>
-        <dt class="text-xs font-medium text-neutral-500">{{ t('payroll.people.quick_edit.birth_number') }}</dt>
-        <dd class="mt-0.5 text-sm text-neutral-900" data-test="read-birth-number">{{ identifierValue('birth_number') }}</dd>
+        <dt class="text-xs font-medium text-neutral-500">{{ t(`payroll.people.quick_edit.${shownIdentifier}`) }}</dt>
+        <dd class="mt-0.5 text-sm text-neutral-900" data-test="read-birth-number">{{ identifierValue(shownIdentifier) }}</dd>
       </div>
-      <div class="sm:col-span-2">
+      <div class="sm:col-span-2 lg:col-span-1">
         <dt class="text-xs font-medium text-neutral-500">{{ t('payroll.people.quick_edit.residence') }}</dt>
         <dd class="mt-0.5 text-sm" :class="residenceValue ? 'text-neutral-900' : 'text-warning-700'" data-test="read-residence">
           {{ residenceValue ?? t('payroll.people.quick_edit.not_filled') }}
@@ -688,13 +735,14 @@ onMounted(load)
         <dt class="text-xs font-medium text-neutral-500">{{ t('payroll.people.quick_edit.phone') }}</dt>
         <dd class="mt-0.5 text-sm text-neutral-900">{{ contactValue('phone') }}</dd>
       </div>
-      <div v-if="primaryEmployment" class="sm:col-span-2 border-t border-neutral-200 pt-4">
+      <div v-if="primaryEmployment" class="border-t border-neutral-200 pt-3 sm:col-span-2 lg:col-span-3">
         <dt class="text-xs font-medium text-neutral-500">{{ t('payroll.people.quick_edit.employment_title') }}</dt>
         <dd class="mt-0.5 text-sm text-neutral-900" data-test="read-employment">
           {{ t(`payroll.people.relations.${primaryEmployment.relation_type}`) }}
           <template v-if="personalNumberLabel(t, primaryEmployment.code)"> · {{ personalNumberLabel(t, primaryEmployment.code) }}</template>
-          <template v-if="form.weekly_hours"> · {{ form.weekly_hours }} {{ t('payroll.people.quick_edit.hours_unit') }}</template>
-          <template v-if="form.monthly_gross"> · {{ form.monthly_gross }} Kč</template>
+          <template v-if="form.weekly_hours"> · {{ weeklyHoursLabel(form.weekly_hours) }} {{ t('payroll.people.quick_edit.hours_unit') }}</template>
+          <template v-if="hourlyRemuneration"> · {{ t(`payroll.people.remuneration.hourly_${['dpp', 'dpc'].includes(primaryEmployment.relation_type) ? 'reward' : 'wage'}`) }}: {{ formatMoneyMinor(primaryEmployment.terms[0]?.hourly_rate_minor ?? null) }}{{ t('payroll.people.remuneration.per_hour') }}</template>
+          <template v-else-if="form.monthly_gross"> · {{ formatMoneyMinor(amountMinor(form.monthly_gross)) }}</template>
         </dd>
       </div>
     </dl>
@@ -727,6 +775,18 @@ onMounted(load)
         v-model:foreign-tax-identifier="form.foreign_tax_identifier"
         v-model:health-insurance-number="form.health_insurance_number"
         :identifiers="profile.identifiers"
+        :disabled="!canWrite || saving"
+      />
+
+      <PayrollPersonRegistrationQuickFields
+        v-model:birth-surname="form.birth_surname"
+        v-model:birth-date="form.birth_date"
+        v-model:birth-place="form.birth_place"
+        v-model:birth-country="form.birth_country_code"
+        v-model:citizenship="form.citizenship_country_code"
+        v-model:sex="form.sex"
+        :birth-surname-masked="currentIdentity?.birth_surname_masked ?? null"
+        :incomplete="registrationIncomplete"
         :disabled="!canWrite || saving"
       />
 
@@ -794,10 +854,12 @@ onMounted(load)
                 min="0"
                 :class="[inputClass, 'pr-10']"
                 data-test="monthly-gross"
+                :disabled="hourlyRemuneration"
               >
               <span class="pointer-events-none absolute right-3 top-1/2 mt-0.5 -translate-y-1/2 text-sm text-neutral-500">Kč</span>
             </div>
           </label>
+          <p v-if="hourlyRemuneration" class="text-xs text-neutral-500" data-test="hourly-edit-guidance">{{ t('payroll.people.remuneration.edit_on_card') }}</p>
           <!--
             Datum účinnosti řeší jen ten, kdo úvazek nebo mzdu opravdu mění.
             Trvale viditelné pole nutilo přemýšlet o verzování podmínek i toho,

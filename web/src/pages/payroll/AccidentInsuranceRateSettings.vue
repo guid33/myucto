@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatDate } from '@/composables/useFormat'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { isAxiosError } from 'axios'
 import { useI18n } from 'vue-i18n'
@@ -144,7 +145,7 @@ onMounted(load)
         {{ t('payroll.employer.accident_insurance.current', {
           rate: current.rate_per_mille,
           institution: current.institution_code,
-          date: current.effective_from,
+          date: formatDate(current.effective_from),
         }) }}
       </p>
       <p v-else class="mb-4 text-sm text-warning-700">{{ t('payroll.employer.accident_insurance.not_set') }}</p>
@@ -160,7 +161,7 @@ onMounted(load)
           </thead>
           <tbody class="divide-y divide-neutral-100">
             <tr v-for="rate in rates" :key="rate.id">
-              <td class="px-3 py-2 font-mono">{{ rate.effective_from }}</td>
+              <td class="px-3 py-2 font-mono">{{ formatDate(rate.effective_from) }}</td>
               <td class="px-3 py-2 font-mono">{{ rate.institution_code }}</td>
               <td class="px-3 py-2">{{ rate.rate_per_mille }} ‰</td>
             </tr>

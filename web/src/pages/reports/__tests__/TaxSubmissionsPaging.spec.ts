@@ -17,6 +17,7 @@ const m = vi.hoisted(() => ({
   settings: vi.fn(),
 }))
 
+vi.mock('@/components/submission/ExternalVatFilingDialog.vue', () => ({ default: { name: 'ExternalVatFilingDialog', render: () => null } }))
 vi.mock('@/api/epoSubmissions', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/epoSubmissions')>()
   return {
@@ -26,6 +27,7 @@ vi.mock('@/api/epoSubmissions', async (importOriginal) => {
       credentials: m.credentials,
       settings: m.settings,
       xmlUrl: (id: number) => `/api/reports/submissions/${id}/xml`,
+      pdfUrl: (id: number) => `/api/reports/submissions/${id}/pdf`,
       artifactDownloadUrl: (id: number) => `/api/documents/${id}`,
     },
   }

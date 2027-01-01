@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Accounting;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Support\Sql\NothingToPostSql;
 use PDO;
 
 /**
@@ -30,11 +31,9 @@ use PDO;
  *   - `documents_outside` … existují doklady k zaúčtování s datem mimo jakékoli
  *                           období (typicky import historie).
  *
- * Poslední dva stavy si {@see AccountingPeriodProvisioner} umí spravit sám ve chvíli,
- * kdy se doklad účtuje nebo importuje. Diagnostika je tu proto, že to uživatel má
- * vidět DŘÍV, než na to narazí — a proto, že provisioner odmítá případy, které
- * jednoznačné nejsou (nepravidelná řada s překryvem, nesmyslný rok, daňová evidence);
- * ty zůstanou svítit tady.
+ * Při zaúčtování může {@see AccountingPeriodProvisioner} založit období po konci
+ * řady. Data před prvním obdobím a v mezerách vyžadují opravu data nebo vědomé
+ * doplnění období. Diagnostika na ně upozorní ještě před zaúčtováním.
  */
 final class AccountingPeriodHealthService
 {
@@ -166,7 +165,7 @@ final class AccountingPeriodHealthService
             'SELECT COUNT(*) AS cnt, MIN(d.issue_date) AS min_date, MAX(d.issue_date) AS max_date
                FROM (
                     SELECT issue_date FROM invoices
-                     WHERE supplier_id = :sid AND ' . self::INVOICE_SCOPE . '
+                     WHERE supplier_id = :sid AND ' . self::INVOICE_SCOPE . ' AND NOT ' . NothingToPostSql::issued('invoices') . '
                     UNION ALL
                     SELECT issue_date FROM purchase_invoices
                      WHERE supplier_id = :sid2 AND ' . self::PURCHASE_SCOPE . '

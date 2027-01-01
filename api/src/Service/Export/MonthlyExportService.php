@@ -18,6 +18,7 @@ use MyInvoice\Service\Report\DphBookBuilder;
 use MyInvoice\Service\Report\KontrolniHlaseniBuilder;
 use MyInvoice\Service\Report\VatLedgerService;
 use MyInvoice\Service\Signing\Pdf\PdfSigningService;
+use MyInvoice\Service\Vat\VatStatusService;
 use ZipArchive;
 
 /**
@@ -69,9 +70,14 @@ final class MonthlyExportService
     /** Absolutní základ úložiště ZIPů (pod data_dir, jinak repo root). */
     public function storageBaseDir(): string
     {
-        $base = ($this->config->dataDir() ?? \MyInvoice\Bootstrap::rootDir())
+        return self::storageBaseFor($this->config->dataDir());
+    }
+
+    /** Základ úložiště pro daný data_dir; volá ho i úklid cronem (RetainedExportCleaner). */
+    public static function storageBaseFor(?string $dataDir): string
+    {
+        return ($dataDir ?? \MyInvoice\Bootstrap::rootDir())
             . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'monthly-exports';
-        return $base;
     }
 
     /** Absolutní cesta k souboru z relativního result_path (sup-N/file.zip). */
@@ -209,7 +215,7 @@ final class MonthlyExportService
                 $this->ensureNotCancelled($jobId, $zip, $absPath);
                 $this->jobs->appendLog($jobId, 'Vystavené faktury: ' . count($salesIds) . ' ks');
                 foreach ($salesIds as $id) {
-                    $inv = $this->invoiceRepo->find($id);
+                    $inv = $this->invoiceRepo->find($id, includeImportedCzk: true);
                     if ($inv === null) continue;
                     $typeLabel = match ($inv['invoice_type'] ?? 'invoice') {
                         'proforma' => 'Proforma', 'credit_note' => 'Dobropis',
@@ -348,22 +354,27 @@ final class MonthlyExportService
             // 6) Kontrolní hlášení, měsíční nebo čtvrtletní XML podle zvoleného
             // ExportPeriod. Nearchivuje se jako podání (to je vedlejší efekt ručního
             // downloadu); tady jde o reprodukovatelný podklad uvnitř hromadného ZIPu.
+            // KH podává jen plátce (§ 101c ZDPH): neplátce ani identifikovaná osoba ho za
+            // období, ve kterém plátcem nebyli ani zčásti, nedostanou.
             if (in_array('vat_control_statement', $parts, true)) {
-                try {
-                    $khPeriod = $period->type === 'quarterly' ? 'quarterly' : 'monthly';
-                    $kh = $this->vatControlStatement->build(
-                        $supplierId,
-                        $period->year,
-                        $period->type === 'quarterly' ? (((int) $period->quarter - 1) * 3) + 1 : (int) $period->month,
-                        $khPeriod,
-                    );
-                    $zip->addFromString(
-                        sprintf('Kontrolni-hlaseni/dphkh1-%s.xml', $period->label),
-                        (string) $kh['xml'],
-                    );
-                    $added++; $summary['vat_control_statement'] = 1;
-                } catch (\Throwable $e) {
-                    $warnings[] = 'Kontrolní hlášení: ' . $e->getMessage();
+                $lastDay = (new \DateTimeImmutable($period->dateToExclusive))->modify('-1 day')->format('Y-m-d');
+                if (VatStatusService::payerDuring($this->db->pdo(), $supplierId, $period->dateFrom, $lastDay)) {
+                    try {
+                        $khPeriod = $period->type === 'quarterly' ? 'quarterly' : 'monthly';
+                        $kh = $this->vatControlStatement->build(
+                            $supplierId,
+                            $period->year,
+                            $period->type === 'quarterly' ? (((int) $period->quarter - 1) * 3) + 1 : (int) $period->month,
+                            $khPeriod,
+                        );
+                        $zip->addFromString(
+                            sprintf('Kontrolni-hlaseni/dphkh1-%s.xml', $period->label),
+                            (string) $kh['xml'],
+                        );
+                        $added++; $summary['vat_control_statement'] = 1;
+                    } catch (\Throwable $e) {
+                        $warnings[] = 'Kontrolní hlášení: ' . $e->getMessage();
+                    }
                 }
                 $bump('Kontrolní hlášení');
             }

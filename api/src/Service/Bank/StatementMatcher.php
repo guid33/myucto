@@ -4,17 +4,24 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Bank;
 
+use MyInvoice\Service\Integration\InvoiceWebhookEvents;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\ClientBankAccountRepository;
+use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Import\ImportedPaidInvoicePayment;
+use MyInvoice\Service\Invoice\AdvanceDrawLinks;
 use MyInvoice\Service\Invoice\FinalFromProformaCreator;
 use MyInvoice\Service\Invoice\ProformaPaymentDocuments;
+use MyInvoice\Service\Invoice\InvoiceOtherItemPayments;
 use MyInvoice\Service\Invoice\InvoicePaymentService;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Invoice\PaymentTaxDocumentCreator;
 use MyInvoice\Service\Invoice\RefundDocument;
 use MyInvoice\Service\Mail\PaymentThanksMailer;
 use MyInvoice\Service\Bank\Match\MatchSuggestionService;
+use MyInvoice\Service\Nonprofit\Membership\MembershipBankPaymentGuard;
 use MyInvoice\Service\Payroll\Payment\PayrollBankEvidenceGuard;
 use MyInvoice\Support\Sql\PurchaseSettledExpr;
 use PDO;
@@ -87,6 +94,12 @@ final class StatementMatcher
         // Jistý převod mezi vlastními účty se spáruje dřív, než by se pohyb nabídl
         // k úhradě dokladu (i bez VS). Nullable kvůli izolovaným konstrukcím v testech.
         private readonly ?\MyInvoice\Service\Accounting\Bank\TransferPairService $ownTransfers = null,
+        // Ostatní pohledávky a závazky se zkouší až po fakturách, jen u firmy se zapnutým
+        // automatickým párováním. Nullable kvůli izolovaným konstrukcím v testech.
+        private readonly ?\MyInvoice\Service\Accounting\OtherItemAutoMatcher $otherItems = null,
+        // Pravidlo účtování s předností před párováním si pohyb vezme dřív, než by se
+        // spároval s dokladem. Nullable kvůli izolovaným konstrukcím v testech.
+        private readonly ?\MyInvoice\Service\Accounting\Bank\DocumentMatchingRulePrecedence $rulePrecedence = null,
     ) {}
 
     /**
@@ -105,6 +118,7 @@ final class StatementMatcher
         string $vs,
         int $transactionId,
         bool $alreadyPaid = false,
+        ?string $endToEndReference = null,
     ): void {
         if ($this->activityLogger === null) {
             return;
@@ -122,7 +136,7 @@ final class StatementMatcher
                     'bank_transaction_id' => $transactionId,
                     'source'              => 'bank',
                     'already_paid'        => $alreadyPaid ?: null,
-                ],
+                ] + ($endToEndReference === null ? [] : ['end_to_end_reference' => $endToEndReference]),
                 null,
                 null,
                 // purchase_invoice ActivityLogger sám neresolvuje → předáváme supplier
@@ -223,13 +237,14 @@ final class StatementMatcher
      * dotaz vrátí obě — to ale není nejednoznačnost, jen dva pohledy na týž obchodní případ.
      * Vrací proformu; kam platbu navázat, rozhodne až logika přesměrování v doMatch().
      *
-     * Zúží jen PRÁVĚ pár 1 proforma + 1 finál s parent_invoice_id na ni. Tři a víc shod, dvě
+     * Zúží jen PRÁVĚ pár 1 proforma + 1 finál, který ji čerpá (parent_invoice_id, nebo u faktury
+     * čerpající víc záloh odpočtový řádek, {@see AdvanceDrawLinks}). Tři a víc shod, dvě
      * proformy nebo dva nepříbuzné doklady zůstanou nedotčené → dál `ambiguous_vs` (správně).
      *
      * @param list<array<string,mixed>> $matches
      * @return list<array<string,mixed>>
      */
-    private function collapseProformaFinalPair(array $matches): array
+    private function collapseProformaFinalPair(array $matches, int $supplierId): array
     {
         if (count($matches) !== 2) {
             return $matches;
@@ -239,7 +254,9 @@ final class StatementMatcher
             $final    = $matches[$f];
             if (($proforma['invoice_type'] ?? '') === 'proforma'
                 && ($final['invoice_type'] ?? '') === 'invoice'
-                && (int) ($final['parent_invoice_id'] ?? 0) === (int) $proforma['id']
+                && ((int) ($final['parent_invoice_id'] ?? 0) === (int) $proforma['id']
+                    || ((int) ($final['parent_invoice_id'] ?? 0) === 0
+                        && AdvanceDrawLinks::finalDrawsAdvance($this->db->pdo(), $supplierId, (int) $final['id'], (int) $proforma['id'])))
             ) {
                 return [$proforma];
             }
@@ -276,7 +293,7 @@ final class StatementMatcher
             if ($remaining <= 0.005) {
                 continue;
             }
-            $expected = $this->expectedMatch($remaining, (string) $m['currency'], (float) ($m['exchange_rate'] ?: 0), $txCurrency, $exactTolerance);
+            $expected = $this->expectedMatch($remaining, (string) $m['currency'], IssuedCzkAmounts::settlementRate($m), $txCurrency, $exactTolerance);
             if ($expected === null) {
                 continue;
             }
@@ -304,7 +321,10 @@ final class StatementMatcher
 
     public function match(int $transactionId): array
     {
-        return $this->rememberReason($transactionId, $this->afterMatch($transactionId, $this->doMatch($transactionId, false)));
+        return $this->rememberReason($transactionId, $this->matchOtherItem(
+            $transactionId,
+            $this->afterMatch($transactionId, $this->doMatch($transactionId, false)),
+        ));
     }
 
     /**
@@ -321,6 +341,18 @@ final class StatementMatcher
             array_map('intval', $transactionIds),
             static fn (int $id): bool => $id > 0,
         )));
+        // Pravidla s předností před párováním se načtou jednou za dávku, ne za každý pohyb.
+        return $this->rulePrecedence === null
+            ? $this->matchBatchIds($ids)
+            : $this->rulePrecedence->withinBatch(fn (): array => $this->matchBatchIds($ids));
+    }
+
+    /**
+     * @param list<int> $ids
+     * @return array<int,array<string,mixed>>
+     */
+    private function matchBatchIds(array $ids): array
+    {
         $results = [];
         foreach ($ids as $transactionId) {
             $results[$transactionId] = $this->doMatch($transactionId, false);
@@ -345,10 +377,48 @@ final class StatementMatcher
                 $results[$transactionId] = $fallback;
             }
         }
+        // Ostatní položky až po všech průchodech: pohyb, který si nárokuje faktura (i až
+        // shodou částky a data), jim nepřipadne.
         foreach ($results as $transactionId => $result) {
-            $results[$transactionId] = $this->rememberReason($transactionId, $result);
+            $results[$transactionId] = $this->rememberReason($transactionId, $this->matchOtherItem($transactionId, $result));
         }
         return $results;
+    }
+
+    /**
+     * Pohyb, který fakturační párování nespárovalo ani nenavrhlo, zkusí přiřadit ostatní
+     * pohledávce nebo závazku ({@see \MyInvoice\Service\Accounting\OtherItemAutoMatcher}).
+     * Přiřazení běží v savepointu: odmítnuté (přeplatek, uzavřené období, pohyb zaúčtovaný
+     * jinam) se celé vrátí a pohyb zůstane k ručnímu výběru v dialogu Spárovat.
+     *
+     * @param array<string,mixed> $result
+     * @return array<string,mixed>
+     */
+    private function matchOtherItem(int $transactionId, array $result): array
+    {
+        if ($this->otherItems === null || !\MyInvoice\Service\Accounting\OtherItemAutoMatcher::eligible($result)) {
+            return $result;
+        }
+        $pdo = $this->db->pdo();
+        try {
+            $other = TransactionFailure::retrying($pdo, function () use ($pdo, $transactionId): ?array {
+                $this->begin($pdo);
+                try {
+                    $found = $this->otherItems?->matchTransaction($transactionId);
+                    $this->commit($pdo);
+                    return $found;
+                } catch (\Throwable $e) {
+                    $this->rollBackIfOpen($pdo, $e);
+                    throw $e;
+                }
+            });
+        } catch (\MyInvoice\Service\Accounting\OtherItemException
+            | PostingException
+            | \MyInvoice\Service\Accounting\Closing\ClosingException) {
+            return ['status' => 'unmatched', 'reason' => \MyInvoice\Service\Accounting\OtherItemAutoMatcher::RESULT_CANDIDATES]
+                + array_diff_key($result, ['reason' => true]);
+        }
+        return $other === null ? $result : $other + array_diff_key($result, ['reason' => true, 'status' => true]);
     }
 
     /**
@@ -372,7 +442,9 @@ final class StatementMatcher
             if ($supplierId === 0) $supplierId = $this->discoverSupplier($row);
             try {
                 if ($supplierId > 0) (new BankTransactionContext($this->db))->mutableTransaction($supplierId, $transactionId);
-            } catch (\MyInvoice\Service\Accounting\PostingException $e) {
+            } catch (PostingException $e) {
+                // Členskou vazbu ukazuje řádek pohybu sám; důvod se k neměnnému pohybu nezapisuje.
+                if ($e->errorCode === 'nonprofit_membership_payment_in_use') return ['status' => 'unmatched', 'reason' => 'membership_settled'];
                 if ($e->errorCode !== 'property_payment_source_immutable') throw $e;
                 return self::propertyPaymentResult();
             }
@@ -540,7 +612,11 @@ final class StatementMatcher
                 return $result;
             } catch (\Throwable $e) {
                 $this->rollBackIfOpen($pdo, $e);
-                if ($e instanceof \MyInvoice\Service\Accounting\PostingException && $e->errorCode === 'property_payment_source_immutable') return self::propertyPaymentResult();
+                if ($e instanceof PostingException && $e->errorCode === 'property_payment_source_immutable') return self::propertyPaymentResult();
+                // Pohyb uhradil členský předpis: jeden takový nesmí shodit přepárování celého výpisu.
+                if ($e instanceof PostingException && $e->errorCode === 'nonprofit_membership_payment_in_use') {
+                    return ['status' => 'unmatched', 'reason' => 'membership_settled'];
+                }
                 throw $e;
             }
         });
@@ -684,10 +760,24 @@ final class StatementMatcher
             return ['status' => 'unmatched', 'reason' => 'own_transfer_matched'];
         }
 
+        // Pravidlo účtování s předností (faktoring, inkasní agentura, leasing s VS naší
+        // faktury): pohyb se s doklady automaticky nepáruje a zaúčtuje ho pravidlo. Důvod
+        // není mezi důvody návrhů párování ani automatiky ostatních položek.
+        if ($this->rulePrecedence?->skipsDocumentMatching($supplierId, $row) === true) {
+            return ['status' => 'unmatched', 'reason' => \MyInvoice\Service\Accounting\Bank\DocumentMatchingRulePrecedence::REASON];
+        }
+
         // ── Outgoing → purchase_invoice (přijaté faktury) ────────────────
         if ($isOutgoing) {
+            $invoiceVs = $vs && !\MyInvoice\Service\Bank\Card\CardNumberMask::isFioCardSymbol($row);
+            $endToEndReference = (string) ($row['end_to_end_reference'] ?? '');
+            if (!$vs && $endToEndReference !== '' && ($row['card_last4'] ?? null) === null) {
+                return $this->matchPurchaseByEndToEnd(
+                    $pdo, $supplierId, $endToEndReference, abs($amount), (string) $row['posted_at'], $transactionId, $txCurrency,
+                );
+            }
             // Vrácení peněz odběrateli k dokladu k vyplacení (dobropis, záporná faktura): 311/221.
-            if ($vs) {
+            if ($invoiceVs) {
                 $refund = $this->matchIssuedCreditRefund(
                     $pdo,
                     $supplierId,
@@ -702,7 +792,7 @@ final class StatementMatcher
                 }
             }
             // 1) přesný match dle VS dodavatele (vendor_invoice_number / varsymbol)
-            if ($vs) {
+            if ($invoiceVs) {
                 $res = $this->matchPurchase($pdo, $supplierId, (string) $vs, abs($amount), (string) $row['posted_at'], $transactionId, $txCurrency);
                 if (($res['status'] ?? 'unmatched') !== 'unmatched' || !empty($res['requires_review'])) {
                     return $res;
@@ -802,7 +892,8 @@ final class StatementMatcher
         $vsKey = VariableSymbolNormalizer::matchKey((string) $vs);
         $paymentVsMatch = $this->vsKeyMatches('invoices', 'i', 'payment_variable_symbol');
         [$candidateSql, $candidateParams] = $this->vsCandidates('invoices', 'i', (string) $vs, $supplierId, ['varsymbol'], ['varsymbol', 'payment_variable_symbol']);
-        $sql = "SELECT i.id, i.varsymbol, i.amount_to_pay, i.paid_total, i.exchange_rate, i.status, i.invoice_type, i.parent_invoice_id, i.calendar_id, i.due_date, cur.code AS currency,
+        $sql = "SELECT i.id, i.varsymbol, i.amount_to_pay, i.paid_total, i.exchange_rate, i.import_amount_to_pay_czk,
+                       i.status, i.invoice_type, i.parent_invoice_id, i.calendar_id, i.due_date, cur.code AS currency,
                        CASE WHEN i.varsymbol = ? OR i.payment_variable_symbol = ? THEN 2 ELSE 1 END AS vs_match_rank,
                        {$paymentVsMatch} AS payment_vs_match
                   FROM invoices i
@@ -811,6 +902,7 @@ final class StatementMatcher
                    AND {$candidateSql}
                    AND i.status IN ('issued', 'sent', 'reminded', 'paid')
                    AND i.invoice_type IN ('invoice', 'proforma')
+                   AND " . InvoiceOtherItemPayments::notLinkedSql('i') . "
                  ORDER BY vs_match_rank DESC, i.id LIMIT 100";
         $stmt = $pdo->prepare($sql);
         $stmt->execute([$vs, $vs, $vsKey, $supplierId, ...$candidateParams]);
@@ -818,7 +910,7 @@ final class StatementMatcher
         // Pořadí je podstatné: pár „proforma + její finál" se zúží DŘÍV, než se sáhne po
         // doslovné shodě — jinak by přednost dostal finál („2408001") před proformou
         // („Z2408001") a přesměrování platby proforma→finál by se nikdy nespustilo.
-        $matches = $this->preferExactVsMatches($this->collapseProformaFinalPair($matches));
+        $matches = $this->preferExactVsMatches($this->collapseProformaFinalPair($matches, $supplierId));
         if (count($matches) > 1) {
             $matches = $this->resolveSharedPaymentVs($matches, $amount, $txCurrency, $exactTolerance);
             if (count($matches) !== 1) {
@@ -844,17 +936,8 @@ final class StatementMatcher
         // by spustila daňový doklad k platbě, který už finál nikdy neodečte (§ 37a).
         if (($inv['invoice_type'] ?? '') === 'proforma') {
             $proformaPaid = ($inv['status'] === 'paid');
-            $fin = $pdo->prepare(
-                "SELECT i.id, i.varsymbol, i.amount_to_pay, i.paid_total, i.exchange_rate, i.status, i.invoice_type,
-                        i.parent_invoice_id, cur.code AS currency
-                   FROM invoices i
-                   JOIN currencies cur ON cur.id = i.currency_id
-                  WHERE i.parent_invoice_id = ? AND i.invoice_type = 'invoice'
-                    AND i.status IN ('issued', 'sent', 'reminded', 'paid')
-                  ORDER BY i.id LIMIT 1"
-            );
-            $fin->execute([(int) $inv['id']]);
-            $finRow = $fin->fetch(PDO::FETCH_ASSOC);
+            // Finál = vazba dokladu i faktura čerpající zálohu odpočtovým řádkem (víc záloh).
+            $finRow = AdvanceDrawLinks::firstFinalOf($pdo, $supplierId, (int) $inv['id'], ['issued', 'sent', 'reminded', 'paid']);
             if ($finRow) {
                 // Přesměruj na finál JEN když je co vybrat — finál nese otevřenou pohledávku
                 // NEBO proforma sama ještě není uhrazená (finál je doklad k úhradě). Když je
@@ -874,16 +957,18 @@ final class StatementMatcher
         // Zrcadlo přijaté strany ({@see AdvanceFinalMatchGuard}): platba, která odpovídá
         // neuhrazené proformě a ne zbytku vyúčtovací faktury, patří na PROFORMU — i když
         // VS (nebo přesměrování výš) míří na vyúčtovací fakturu.
-        if (($inv['invoice_type'] ?? '') === 'invoice' && !empty($inv['parent_invoice_id'])
-            && $this->advanceGuard()->issuedViolation($supplierId, (int) $inv['id'], $amount) !== null) {
+        // Faktura čerpající víc záloh vazbu dokladu nemá: zálohu, na kterou platba patří, určí strážce.
+        if (($inv['invoice_type'] ?? '') === 'invoice'
+            && (!empty($inv['parent_invoice_id']) || AdvanceDrawLinks::drawingByLines($pdo, [(int) $inv['id']]) !== [])
+            && ($advanceViolation = $this->advanceGuard()->issuedViolation($supplierId, (int) $inv['id'], $amount)) !== null) {
             $proforma = $pdo->prepare(
-                "SELECT i.id, i.varsymbol, i.amount_to_pay, i.paid_total, i.exchange_rate, i.status, i.invoice_type,
+                "SELECT i.id, i.varsymbol, i.amount_to_pay, i.paid_total, i.exchange_rate, i.import_amount_to_pay_czk, i.status, i.invoice_type,
                         i.parent_invoice_id, cur.code AS currency
                    FROM invoices i
                    JOIN currencies cur ON cur.id = i.currency_id
                   WHERE i.id = ? AND i.supplier_id = ? AND i.invoice_type = 'proforma'"
             );
-            $proforma->execute([(int) $inv['parent_invoice_id'], $supplierId]);
+            $proforma->execute([$advanceViolation['advance_id'], $supplierId]);
             $proformaRow = $proforma->fetch(PDO::FETCH_ASSOC);
             if ($proformaRow !== false) {
                 $inv = $proformaRow;
@@ -908,6 +993,10 @@ final class StatementMatcher
         // Porovnáváme proti ZBÝVAJÍCÍ částce (amount_to_pay - paid_total) — dřívější
         // částečné úhrady (jiné transakce, ruční záznamy) match nesmí rozbít (#89).
         $alreadyPaid = ($inv['status'] === 'paid');
+        if (!$alreadyPaid && (float) ($inv['paid_total'] ?? 0) > 0
+            && ImportedPaidInvoicePayment::hasUnlinkedPartialOn($pdo, (int) $inv['id'], (string) $row['posted_at'])) {
+            return ['status' => 'unmatched', 'reason' => 'idoklad_partial_verify', 'tx_currency' => $txCurrency];
+        }
         $remaining = round((float) $inv['amount_to_pay'] - (float) ($inv['paid_total'] ?? 0), 2);
         // Už zaplacená faktura má remaining = 0 (paid_total pokrývá celou částku), takže
         // porovnání plné bankovní platby proti 0 by vždy selhalo a paid faktura by ve
@@ -921,7 +1010,8 @@ final class StatementMatcher
         $compareBase = $alreadyPaid
             ? round(max((float) $inv['amount_to_pay'], (float) ($inv['paid_total'] ?? 0)) - $settledElsewhere, 2)
             : $remaining;
-        $m = $this->expectedMatch($compareBase, (string) $inv['currency'], (float) ($inv['exchange_rate'] ?: 0), $txCurrency, $exactTolerance);
+        $rate = IssuedCzkAmounts::settlementRate($inv);
+        $m = $this->expectedMatch($compareBase, (string) $inv['currency'], $rate, $txCurrency, $exactTolerance);
         if ($m === null) {
             return ['status' => 'unmatched', 'reason' => 'currency_mismatch',
                     'tx_currency' => $txCurrency, 'invoice_currency' => $inv['currency']];
@@ -931,7 +1021,7 @@ final class StatementMatcher
         if (!$alreadyPaid && $amount - $m['expected'] > $m['exact']) {
             $offsetTotal = $this->creditNoteOffsetTotal($pdo, (int) $inv['id']);
             if ($offsetTotal > 0) {
-                $full = $this->expectedMatch(round($remaining + $offsetTotal, 2), (string) $inv['currency'], (float) ($inv['exchange_rate'] ?: 0), $txCurrency, $exactTolerance);
+                $full = $this->expectedMatch(round($remaining + $offsetTotal, 2), (string) $inv['currency'], $rate, $txCurrency, $exactTolerance);
                 if ($full !== null && abs($amount - $full['expected']) <= $full['exact']) {
                     $m = $full;
                     $remaining = round($remaining + $offsetTotal, 2);
@@ -980,9 +1070,13 @@ final class StatementMatcher
                         );
                     } else {
                         // Legacy fallback (izolované konstrukce bez payment service).
-                        $pdo->prepare(
-                            "UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ?"
-                        )->execute([$row['posted_at'], $inv['id']]);
+                        $update = $pdo->prepare(
+                            "UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ? AND status IN ('issued', 'sent', 'reminded')"
+                        );
+                        $update->execute([$row['posted_at'], $inv['id']]);
+                        if ($update->rowCount() === 1) {
+                            InvoiceWebhookEvents::publish($pdo, (int) $inv['id'], InvoiceWebhookEvents::PAID, InvoiceWebhookEvents::PAYMENT);
+                        }
                     }
                 }
                 $pdo->prepare(
@@ -1148,7 +1242,7 @@ final class StatementMatcher
         return FxPaymentSettlement::amountInInvoiceCurrency(
             $txAmount,
             (string) $inv['currency'],
-            (float) ($inv['exchange_rate'] ?: 0),
+            IssuedCzkAmounts::settlementRate($inv),
             $txCurrency,
             $fallback,
             $settleRemaining,
@@ -1315,34 +1409,9 @@ final class StatementMatcher
                     'purchase_invoice_id' => (int) $pi['id'],
                 ];
             }
-            $this->begin($pdo);
-            try {
-                if (!$this->claimTransaction($pdo, $transactionId)) {
-                    $this->rollBack($pdo);
-                    return ['status' => 'unmatched', 'reason' => 'transaction_not_free'];
-                }
-                if (!$alreadyPaid) {
-                    $pdo->prepare(
-                        "UPDATE purchase_invoices SET status = 'paid', paid_at = ? WHERE id = ?"
-                    )->execute([$postedAt, $pi['id']]);
-                }
-                // Pohyb z auto_partial už řádek pro tuto dvojici má — přesná shoda ho povýší.
-                PurchasePaymentMatchWriter::record($pdo, $supplierId, $transactionId, (int) $pi['id'], $absAmount, 'auto', 95);
-                $pdo->prepare(
-                    "UPDATE bank_transactions
-                        SET match_status = 'auto_exact', matched_at = NOW()
-                      WHERE id = ?"
-                )->execute([$transactionId]);
-                $this->commit($pdo);
-            } catch (\Throwable $e) {
-                $this->rollBackIfOpen($pdo, $e);
-                throw $e;
-            }
-            $this->clientBankAccounts?->captureForPurchaseInvoiceTransaction((int) $pi['id'], $transactionId);
-            $this->logPaymentMatch('purchase_invoice', (int) $pi['id'], $supplierId, 'auto_exact', $absAmount, (string) $vs, $transactionId, $alreadyPaid);
-
-            $result = ['status' => 'auto_exact', 'purchase_invoice_id' => (int) $pi['id'], 'varsymbol' => $vs];
-            return $result;
+            return $this->recordExactPurchaseMatch(
+                $pdo, $supplierId, (int) $pi['id'], $transactionId, $postedAt, $absAmount, $alreadyPaid, $vs,
+            );
         }
         if ($diff <= $m['partial']) {
             // Partial: zaznam do payment_matches + status na tx, ať UI vidí link
@@ -1387,6 +1456,65 @@ final class StatementMatcher
         return ['status' => 'unmatched', 'reason' => 'amount_mismatch_purchase', 'expected' => $m['expected'], 'got' => $absAmount];
     }
 
+    private function matchPurchaseByEndToEnd(
+        PDO $pdo, int $supplierId, string $reference, float $amount, string $postedAt, int $transactionId, ?string $currency,
+    ): array {
+        $matches = $currency === null ? [] : PurchaseEndToEndCandidates::find($pdo, $supplierId, $reference, $currency, $amount, lock: true);
+        if (count($matches) !== 1) {
+            return ['status' => 'unmatched', 'reason' => $matches === [] ? 'no_purchase_with_end_to_end' : 'ambiguous_end_to_end'];
+        }
+        $invoice = $matches[0];
+        $invoiceId = (int) $invoice['id'];
+        if (!PurchaseEndToEndCandidates::canAllocate($invoice, $postedAt)) {
+            return ['status' => 'unmatched', 'reason' => 'already_paid_verify', 'requires_review' => true, 'purchase_invoice_id' => $invoiceId];
+        }
+        $previous = $pdo->prepare('SELECT 1 FROM payment_matches WHERE bank_transaction_id = ? LIMIT 1');
+        $previous->execute([$transactionId]);
+        if ($previous->fetchColumn() !== false) {
+            return ['status' => 'unmatched', 'reason' => 'transaction_not_free'];
+        }
+        $advance = $this->advanceGuard()->purchaseViolation($supplierId, $invoiceId, $amount);
+        if ($advance !== null) {
+            return [
+                'status' => 'unmatched', 'reason' => 'advance_payment_for_final', 'requires_review' => true,
+                'purchase_invoice_id' => $invoiceId, 'advance_purchase_invoice_id' => $advance['advance_id'],
+            ];
+        }
+        return $this->recordExactPurchaseMatch(
+            $pdo, $supplierId, $invoiceId, $transactionId, $postedAt, $amount, $invoice['status'] === 'paid', '', $reference,
+        );
+    }
+
+    private function recordExactPurchaseMatch(
+        PDO $pdo, int $supplierId, int $invoiceId, int $transactionId, string $postedAt, float $amount, bool $alreadyPaid,
+        string $vs, ?string $endToEndReference = null,
+    ): array {
+        $this->begin($pdo);
+        try {
+            if (!$this->claimTransaction($pdo, $transactionId)) {
+                $this->rollBack($pdo);
+                return ['status' => 'unmatched', 'reason' => 'transaction_not_free'];
+            }
+            if (!$alreadyPaid) {
+                $pdo->prepare(
+                    "UPDATE purchase_invoices SET status = 'paid', paid_at = ? WHERE id = ?"
+                )->execute([$postedAt, $invoiceId]);
+            }
+            PurchasePaymentMatchWriter::record($pdo, $supplierId, $transactionId, $invoiceId, $amount, 'auto', 95);
+            $pdo->prepare(
+                "UPDATE bank_transactions SET match_status = 'auto_exact', matched_at = NOW() WHERE id = ?"
+            )->execute([$transactionId]);
+            $this->commit($pdo);
+        } catch (\Throwable $e) {
+            $this->rollBackIfOpen($pdo, $e);
+            throw $e;
+        }
+        $this->clientBankAccounts?->captureForPurchaseInvoiceTransaction($invoiceId, $transactionId);
+        $this->logPaymentMatch('purchase_invoice', $invoiceId, $supplierId, 'auto_exact', $amount, $vs, $transactionId, $alreadyPaid, $endToEndReference);
+        return ['status' => 'auto_exact', 'purchase_invoice_id' => $invoiceId]
+            + ($endToEndReference === null ? ['varsymbol' => $vs] : ['end_to_end_reference' => $endToEndReference]);
+    }
+
     /**
      * Fuzzy párování ODCHOZÍ platby na přijatou fakturu — pro karetní platby (bez VS),
      * kde název protistrany ve výpisu (obchodník) bývá odlišný od jména dodavatele.
@@ -1422,8 +1550,8 @@ final class StatementMatcher
             if ($remaining <= 0.005) {
                 continue;
             }
-            if (\MyInvoice\Service\Bank\Card\CardPaymentCandidates::isOtherCard($cardLast4, $r['card_last4'] ?? null)) {
-                continue; // doklad jiné karty — koncovka přebíjí podobnost názvu
+            if ($this->cardCandidates()->isOtherCard($supplierId, $cardLast4, $r['card_last4'] ?? null)) {
+                continue; // doklad jiné karty firmy — koncovka přebíjí podobnost názvu
             }
             $m = $this->expectedMatch($remaining, (string) ($r['currency'] ?? self::LOCAL_CURRENCY), (float) ($r['exchange_rate'] ?: 0), $txCurrency, null, $cardLast4 !== null, $original);
             if ($m === null || abs($absAmount - $m['expected']) > $m['exact']) {
@@ -1496,7 +1624,28 @@ final class StatementMatcher
             'SELECT 1 FROM bank_transfer_matches WHERE out_transaction_id = ? OR in_transaction_id = ? LIMIT 1'
         );
         $stmt->execute([$transactionId, $transactionId]);
-        return $stmt->fetchColumn() !== false ? 'own_transfer_matched' : null;
+        if ($stmt->fetchColumn() !== false) {
+            return 'own_transfer_matched';
+        }
+        // Členská úhrada nechává pohyb `unmatched` (vazba je jen v párování deníku), proto ji
+        // matcher musí poznat sám, jinak by tutéž platbu podle VS použil ještě na fakturu.
+        // SSOT podmínky je MembershipBankPaymentGuard::entryUsedSql (sdílí ji NonInvoiceBankTransactionScope).
+        // Firmu volající neznají. Hledá se jen ve firmách s členskými předpisy (volné čtení indexu
+        // předpisů), u každé po idx_je_supplier_source; instance bez členství tak nečte deník vůbec.
+        // Platí pro příchozí úhrady i pro odchozí vratku spárovanou v členském okruhu; TAKEN_ELSEWHERE_SQL
+        // členský okruh nezná, proto tato kontrola běží v takenElsewhereReason pro každý pohyb.
+        // Jednotkové testy nad SQLite (viz claimTransaction) členský modul ani deník nemají.
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'mysql') {
+            return null;
+        }
+        $stmt = $pdo->prepare(
+            "SELECT STRAIGHT_JOIN 1 FROM (SELECT DISTINCT supplier_id FROM nonprofit_membership_charge_claims) ms
+               JOIN journal_entries je FORCE INDEX(idx_je_supplier_source) ON je.supplier_id = ms.supplier_id AND je.source_type = 'bank'
+                AND je.source_id = ? AND je.reversed_by IS NULL
+              WHERE " . MembershipBankPaymentGuard::entryUsedSql('je') . ' LIMIT 1'
+        );
+        $stmt->execute([$transactionId]);
+        return $stmt->fetchColumn() !== false ? 'membership_settled' : null;
     }
 
     private ?\MyInvoice\Service\Bank\Card\CardPaymentCandidates $cardCandidatesInstance = null;
@@ -1528,9 +1677,10 @@ final class StatementMatcher
      * Jediný doklad se STEJNOU koncovkou, sedící částkou a datem se spáruje
      * automaticky. Doklad placený kartou bez koncovky je jen návrh ke kontrole, a to
      * pouze tehdy, když si ho nemůže nárokovat pohyb jiné karty se stejnou částkou.
-     * Doklad s jinou koncovkou kandidátem není nikdy (viz CardPaymentCandidates).
-     */
-    /**
+     * Doklad s koncovkou, kterou banka firmy nezná (platba telefonem), se páruje jen při
+     * shodě obchodníka nebo naučeného čísla zařízení, jinak jde ke kontrole. Doklad jiné
+     * karty firmy kandidátem není nikdy (viz CardPaymentCandidates).
+     *
      * @param list<string> $merchantNames
      * @param array{amount: float, currency: string, tx_amount: float}|null $original
      */
@@ -1553,7 +1703,7 @@ final class StatementMatcher
             if ($this->isAdvancePaymentForFinal($supplierId, (int) $r['id'], $absAmount)) {
                 continue;
             }
-            if (($r['card_last4'] ?? null) === $last4) {
+            if (($r['card_last4'] ?? null) === $last4 || $cards->isAliasOf($supplierId, $last4, $r['card_last4'] ?? null)) {
                 $strong[] = $r;
             } else {
                 $weak[] = $r;
@@ -1577,13 +1727,25 @@ final class StatementMatcher
             }
             return $this->pairCardDocument($pdo, $supplierId, $transactionId, $pi, $absAmount, $postedAt, $last4, 90);
         }
+        $foreignNumber = false;
+        foreach ($weak as $r) {
+            $foreignNumber = $foreignNumber || ($r['card_last4'] ?? null) !== null;
+        }
+        if ($foreignNumber) {
+            // Na účtence je číslo, které firma z banky nezná: může jít o zařízení, ale i o cizí
+            // kartu. Rozhoduje obchodník, samotná částka a datum stačí jen na návrh.
+            $named = $this->matchPurchaseByCardMerchant($pdo, $supplierId, $last4, $absAmount, $postedAt, $transactionId, $txCurrency, $merchantNames, $original, $merchantKey);
+            if ($named !== null) {
+                return $named;
+            }
+        }
         if (count($weak) === 1
             && $cards->competingTransactions($supplierId, $transactionId, $last4, $absAmount, $postedAt, false) === 0
             && $cards->competingTransactions($supplierId, $transactionId, $last4, $absAmount, $postedAt, true) === 0) {
             // Doklad placený kartou bez koncovky, částka sedí na haléř ve stejné měně a o tutéž
             // částku nesoupeří žádný jiný volný pohyb kartou: není co hádat, páruje se.
             // Doklad si zároveň zapamatuje koncovku, příště jde silnou větví.
-            if ($weak[0]['exact_amount']) {
+            if ($weak[0]['exact_amount'] && !$foreignNumber) {
                 return $this->pairCardDocument($pdo, $supplierId, $transactionId, $weak[0], $absAmount, $postedAt, $last4, 70, true);
             }
             return [
@@ -1604,7 +1766,7 @@ final class StatementMatcher
     }
 
     /**
-     * Pohyb kartou → doklad bez koncovky karty, jehož dodavatel je obchodník z pohybu.
+     * Pohyb kartou → doklad bez koncovky známé karty, jehož dodavatel je obchodník z pohybu.
      *
      * Doklad, na kterém karta nestojí (Google Pay přečtený jako jiný způsob úhrady), se
      * spáruje automaticky, jen když sedí všechno ostatní: název dodavatele sdílí významné
@@ -1631,7 +1793,7 @@ final class StatementMatcher
             ? (new \MyInvoice\Service\Bank\Card\CardMerchantMap($this->db))->clientsFor($supplierId, $merchantKey)
             : [];
         $named = [];
-        foreach ($cards->merchantDocuments($supplierId, $postedAt) as $r) {
+        foreach ($cards->merchantDocuments($supplierId, $last4, $postedAt) as $r) {
             $remaining = round((float) $r['amount_to_pay'] - (float) ($r['settled_amount'] ?? 0.0), 2);
             if ($remaining <= 0.005) {
                 continue;
@@ -1863,8 +2025,8 @@ final class StatementMatcher
                    JOIN currencies cur ON cur.id = pi.currency_id
                   WHERE pi.supplier_id = ?
                     AND pi.status IN ('received', 'booked', 'paid')
-                    -- Zálohová faktura zaplacená kartou nemá na pohybu VS, jinak se chová jako faktura.
-                    AND pi.document_kind IN ('invoice', 'advance')
+                    -- Zálohová faktura i účtenka zaplacená kartou nemá na pohybu VS, jinak se chová jako faktura.
+                    AND " . PurchasePaymentKinds::bankPayableSql('pi') . "
                     AND pi.cash_register_id IS NULL
                     AND pi.payment_method IN ('bank_transfer', 'card', 'direct_debit')
                     AND (ABS(DATEDIFF(pi.due_date, ?)) <= ? OR ABS(DATEDIFF(pi.issue_date, ?)) <= ?)
@@ -1877,7 +2039,7 @@ final class StatementMatcher
                 if (strtoupper((string) $candidate['currency']) !== $currency) {
                     continue;
                 }
-                if (\MyInvoice\Service\Bank\Card\CardPaymentCandidates::isOtherCard($cardLast4, $candidate['card_last4'] ?? null)) {
+                if ($this->cardCandidates()->isOtherCard($supplierId, $cardLast4, $candidate['card_last4'] ?? null)) {
                     continue;
                 }
                 $settledAmount = round((float) $candidate['settled_amount'], 2);
@@ -1910,10 +2072,9 @@ final class StatementMatcher
                 return ['status' => 'unmatched', 'reason' => 'ambiguous_amount_date_match'];
             }
             $alreadyPaid = (string) $pi['status'] === 'paid';
-            if ($alreadyPaid && (
-                (string) ($pi['paid_at'] ?? '') !== $postedAt
-                || $this->nameSimilarity($counterpartyName, (string) $pi['vendor_name']) <= 0.0
-            )) {
+            $unknownCard = $this->cardCandidates()->hasUnknownNumber($supplierId, $cardLast4, $pi['card_last4'] ?? null);
+            if (($alreadyPaid && (string) ($pi['paid_at'] ?? '') !== $postedAt)
+                || (($alreadyPaid || $unknownCard) && $this->nameSimilarity($counterpartyName, (string) $pi['vendor_name']) <= 0.0)) {
                 $this->rollBack($pdo);
                 return [
                     'status' => 'unmatched',
@@ -1969,12 +2130,9 @@ final class StatementMatcher
         int $transactionId,
         ?string $txCurrency,
     ): array {
-        if ($txCurrency !== null && strtoupper($txCurrency) !== self::LOCAL_CURRENCY) {
-            return ['status' => 'unmatched', 'reason' => 'fx_credit_refund_requires_manual'];
-        }
         [$candidateSql, $candidateParams] = $this->vsCandidates('invoices', 'i', $vs, $supplierId, ['varsymbol'], ['varsymbol']);
         $stmt = $pdo->prepare(
-            "SELECT i.id, i.amount_to_pay, i.exchange_rate, cur.code AS currency,
+            "SELECT i.id, i.amount_to_pay, i.exchange_rate, i.import_amount_to_pay_czk, cur.code AS currency,
                     CASE WHEN i.varsymbol = ? THEN 2 ELSE 1 END AS vs_match_rank
                FROM invoices i JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ? AND " . RefundDocument::openRefundSql('i') . "
@@ -1983,7 +2141,9 @@ final class StatementMatcher
         $stmt->execute([$vs, $supplierId, ...$candidateParams]);
         $matches = [];
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            if ((string) $row['currency'] !== self::LOCAL_CURRENCY) continue;
+            $currency = (string) $row['currency'];
+            if ($currency !== strtoupper($txCurrency ?? self::LOCAL_CURRENCY)
+                || ($currency !== self::LOCAL_CURRENCY && $row['import_amount_to_pay_czk'] === null)) continue;
             $remaining = CreditRefundAllocation::issuedRemaining($pdo, $supplierId, (int) $row['id'], $transactionId);
             if ($remaining === null || $remaining <= InvoicePaymentService::TOLERANCE) continue;
             $m = $this->expectedMatch($remaining, (string) $row['currency'], (float) ($row['exchange_rate'] ?: 0), $txCurrency);
@@ -2047,7 +2207,8 @@ final class StatementMatcher
                     pi.exchange_rate, cur.code AS currency,
                     CASE WHEN pi.payment_variable_symbol = ? OR pi.varsymbol = ? OR pi.vendor_invoice_number = ? THEN 2 ELSE 1 END AS vs_match_rank
                FROM purchase_invoices pi LEFT JOIN currencies cur ON cur.id = pi.currency_id
-              WHERE pi.supplier_id = ? AND pi.document_kind = 'credit_note'
+              WHERE pi.supplier_id = ? AND " . \MyInvoice\Service\PurchaseInvoice\PurchaseRefundDocument::refundDocumentSql('pi') . "
+                -- Vratka dobropisu i přeplatku konečné faktury (vyúčtování záloh s přeplatkem).
                 -- 'paid' v setu ze stejného důvodu jako v matchPurchase(): dobropis bývá
                 -- označený za uhrazený ručně dřív, než dorazí výpis. Bez něj transakce
                 -- visí ve výpisu nespárovaná a úhrada se nezaúčtuje (221/321), takže

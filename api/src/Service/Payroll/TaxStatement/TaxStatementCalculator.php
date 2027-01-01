@@ -85,7 +85,7 @@ final class TaxStatementCalculator
             $warnings[] = sprintf(
                 'V roce byl(o) evidován(o) %d daňový(ch) nerezident(ů). '
                 . 'Příloha č. 2 vyžaduje číslo a typ dokladu totožnosti a typ '
-                . 'zahraničního daňového identifikátoru, které aplikace nevede — '
+                . 'zahraničního daňového identifikátoru, které aplikace nevede; '
                 . 'doplňte ji ručně v EPO.',
                 $basis->nonResidentCount,
             );
@@ -94,7 +94,7 @@ final class TaxStatementCalculator
             if (!$place->isComplete() && $place->headcount > 0) {
                 $warnings[] = sprintf(
                     '%d zaměstnanc(ů) nemá u vztahu vyplněnou obec místa výkonu '
-                    . 'práce — do přílohy č. 1 se nedostali.',
+                    . 'práce; do přílohy č. 1 se nedostali.',
                     $place->headcount,
                 );
             }
@@ -127,19 +127,16 @@ final class TaxStatementCalculator
         TaxStatementBasis $basis,
         array $meta = [],
     ): WithholdingTaxStatement {
-        $warnings = $basis->warnings;
+        $warnings = [...$basis->warnings, ...$basis->withholdingWarnings];
         $variant = (string) ($meta['variant'] ?? DependentActivityStatement::TYP_RADNE);
 
         $months = [];
         foreach ($basis->months as $month) {
-            if (!$month->hasSource()) {
-                continue;
-            }
             $row = new WithholdingTaxRow(
                 $month->withholdingTaxMinor,
                 $month->withholdingTaxMinor,
                 0,
-                0,
+                $month->declarationLinkedMinor,
                 0,
                 0,
                 $month->remittedWithholdingMinor,
@@ -152,7 +149,7 @@ final class TaxStatementCalculator
             }
         }
 
-        $this->appendCoverageWarnings($basis, $warnings);
+        $this->appendCoverageWarnings($basis, $warnings, $months);
 
         return new WithholdingTaxStatement(
             $basis->year,
@@ -166,7 +163,7 @@ final class TaxStatementCalculator
     }
 
     /** @param list<string> $warnings */
-    private function appendCoverageWarnings(TaxStatementBasis $basis, array &$warnings): void
+    private function appendCoverageWarnings(TaxStatementBasis $basis, array &$warnings, array $withholding = []): void
     {
         // Nulové vyúčtování je řádné podání, ne chyba. Plátce daně, který se
         // registroval, podává podle § 38j odst. 4 ZDP vyúčtování i za rok, kdy
@@ -174,9 +171,9 @@ final class TaxStatementCalculator
         // než stihne schválit poslední běh. Dokud tady stál `throw`, obojí
         // znamenalo, že se sestava nedala vygenerovat vůbec a účetní musela
         // z aplikace ven. Chybějící podklad se proto pojmenuje, ale neblokuje.
-        if (!$basis->hasApprovedRun()) {
+        if (!$basis->hasApprovedRun() && $withholding === []) {
             $warnings[] = sprintf(
-                'Za rok %d není žádný schválený mzdový běh — vyúčtování je '
+                'Za rok %d není žádný schválený mzdový běh; vyúčtování je '
                 . 'sestavené jako nulové. Pokud v roce mzdy byly, schvalte '
                 . 'nejdřív mzdové běhy a sestavu vygenerujte znovu.',
                 $basis->year,
@@ -189,7 +186,7 @@ final class TaxStatementCalculator
             // Měsíc před začátkem vedení mezd se neschvaluje — jeho podklad jsou
             // převzaté počáteční stavy a chybějící převzetí hlásí překážka,
             // ne výzva ke schválení běhu, který za něj založit nejde.
-            if (!$month->hasSource() && !in_array($month->month, $basis->monthsBeforeStart, true)) {
+            if (!$month->hasSource() && !isset($withholding[$month->month]) && !in_array($month->month, $basis->monthsBeforeStart, true)) {
                 $missing[] = $month->month;
             }
         }
@@ -210,7 +207,7 @@ final class TaxStatementCalculator
                 . 'z počátečních stavů převzatých z předchozího programu (tytéž, ze kterých '
                 . 'počítá roční zúčtování i potvrzení o zdanitelných příjmech). Skutečně '
                 . 'odvedenou daň za ně aplikace odvodila jako sražené zálohy snížené '
-                . 'o vyplacené bonusy — ověřte ji proti osobnímu daňovému účtu. Přeplatky '
+                . 'o vyplacené bonusy; ověřte ji proti osobnímu daňovému účtu. Přeplatky '
                 . 'z ročního zúčtování za předchozí rok, které v těchto měsících vyplatil '
                 . 'předchozí program, v převzatých datech nejsou; pokud nějaké byly, doplňte je '
                 . 'po stažení XML ručně v EPO podle výplatních listin předchozího programu.',
@@ -231,7 +228,7 @@ final class TaxStatementCalculator
     {
         if ($minor % 100 !== 0) {
             $warnings[] = sprintf(
-                '%s není v celých korunách (%d h) — do vyúčtování se zaokrouhlil.',
+                '%s není v celých korunách (%d h); do vyúčtování se zaokrouhlil.',
                 ucfirst($label),
                 $minor,
             );

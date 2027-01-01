@@ -9,7 +9,10 @@ use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Repository\PostingRuleRepository;
+use MyInvoice\Service\Accounting\DocumentRoundingAccounts;
 use MyInvoice\Service\Accounting\PostingRuleChartAlignmentService;
+use MyInvoice\Service\Accounting\PostingRuleLineScope;
+use MyInvoice\Service\Accounting\Vat\VatPostingAccounts;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -46,6 +49,11 @@ final class PostingRuleAction
         $supplierId = $this->currentSupplierId($request);
         if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
         $map = $this->rules->effectiveMap($supplierId);
+        foreach ($map as $key => $rule) {
+            $scope = PostingRuleLineScope::forRule((string) $key, $rule['debit_account_code'] ?? null, $rule['credit_account_code'] ?? null);
+            $map[$key]['line_purchase'] = $scope['purchase'];
+            $map[$key]['line_sale'] = $scope['sale'];
+        }
         // Objekt keyed rule_key → pravidlo (JSON object). Prázdné → {}.
         return Json::ok($response, (object) $map);
     }
@@ -59,6 +67,10 @@ final class PostingRuleAction
         if ($ruleKey === '') {
             return Json::error($response, 'validation_failed', 'Chybí rule_key.', 422);
         }
+        $rateRule = VatPostingAccounts::parseRateRule($ruleKey);
+        if ($rateRule === null && preg_match('/^invoice\.vat\.(input|output)\./i', $ruleKey) === 1) {
+            return Json::error($response, 'validation_failed', 'Neplatný klíč sazby DPH.', 422);
+        }
 
         $body = (array) ($request->getParsedBody() ?? []);
         // Chybějící strana = beze změny vůči efektivnímu pravidlu, explicitní null = vyprázdnit.
@@ -69,13 +81,29 @@ final class PostingRuleAction
         $credit = array_key_exists('credit_account_code', $body)
             ? $this->nullableString($body['credit_account_code'])
             : $this->nullableString($existing['credit_account_code'] ?? null);
-        if ($debit === null && $credit === null) {
+        $roundingError = DocumentRoundingAccounts::validationError($ruleKey, $debit, $credit);
+        if ($roundingError !== null) {
+            return Json::error($response, 'validation_failed', $roundingError, 422);
+        }
+        if ($rateRule !== null) {
+            $error = VatPostingAccounts::validationError(
+                $this->accounts->listForTenant($supplierId, true),
+                $this->rules->effectiveMap($supplierId),
+                $rateRule[0], $debit, $credit,
+            );
+            if ($error !== null) {
+                return Json::error($response, 'validation_failed', $error, 422);
+            }
+        } elseif ($debit === null && $credit === null) {
             return Json::error($response, 'validation_failed', 'Zadej alespoň debit_account_code nebo credit_account_code.', 422);
         }
 
         // Účty musí existovat v osnově firmy (jinak by pravidlo bylo nezaúčtovatelné).
         $codeMap = $this->accounts->codeToIdMap($supplierId);
         foreach (['debit_account_code' => $debit, 'credit_account_code' => $credit] as $field => $code) {
+            if ($code !== null && str_starts_with(strtolower($ruleKey), 'invoice.rounding.') && empty($codeMap[$code]['is_active'])) {
+                return Json::error($response, 'unknown_account', "Účet {$code} není v aktivní osnově firmy.", 422);
+            }
             if ($code !== null && !isset($codeMap[$code])) {
                 return Json::error($response, 'unknown_account', "Účet {$code} není v účtové osnově firmy — nejdřív ho založ.", 422);
             }

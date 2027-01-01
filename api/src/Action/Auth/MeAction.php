@@ -18,17 +18,23 @@ use MyInvoice\Middleware\TenantDomainMiddleware;
 use MyInvoice\Repository\PasskeyCredentialRepository;
 use MyInvoice\Security\PermissionCatalog;
 use MyInvoice\Security\PermissionResolver;
+use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Security\InstanceAdminRoutePolicy;
 use MyInvoice\Service\Auth\MfaOfferService;
 use MyInvoice\Service\Invoice\DefaultInvoiceNote;
 use MyInvoice\Service\Invoice\InvoiceRounding;
+use MyInvoice\Service\Export\ScheduledPohodaExportFeature;
 use MyInvoice\Service\Invoice\InvoicePublicLinkFeature;
 use MyInvoice\Service\Auth\MfaPolicyService;
+use MyInvoice\Service\Auth\SessionAuthContext;
 use MyInvoice\Service\Auth\SessionLockPolicy;
 use MyInvoice\Service\Tenant\TenantDomainContext;
 use MyInvoice\Service\License\LicenseService;
 use MyInvoice\Service\Submission\SubmissionEnvironmentPolicy;
 use Psr\Clock\ClockInterface;
+use MyInvoice\Service\Payroll\PayrollInstanceAvailability;
+use MyInvoice\Service\Stock\StockInstanceAvailability;
+use MyInvoice\Service\Tenant\CrossSupplierCopyPolicy;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -47,8 +53,11 @@ final class MeAction
         private readonly MfaOfferService $mfaOffers,
         private readonly SessionLockPolicy $lockPolicy,
         private readonly ClockInterface $clock,
+        private readonly \MyInvoice\Service\Tenant\SupplierAccessResolver $supplierAccess,
         ?EntityCache $cache = null,
         private readonly ?\MyInvoice\Service\Import\ClientAiExtractionPolicy $clientAi = null,
+        private readonly ?\MyInvoice\Service\Auth\MfaRecoveryInsight $recoveryInsight = null,
+        private readonly ?\MyInvoice\Service\Auth\MyeetRenewal $myeetRenewal = null,
     ) {
         // Volitelná a na konci, ať se nerozbijí volající, kteří akci staví
         // pozičně (unit testy). Produkci ji předává explicitní bind v Bootstrapu —
@@ -82,10 +91,35 @@ final class MeAction
             $simplifiedSelect = $this->db->hasColumn('supplier', 'simplified_hide_customer_default')
                 ? 'simplified_hide_customer_default'
                 : '0 AS simplified_hide_customer_default';
+            // Zjednodušený doklad bez převodu (migrace 2538), bez migrace vypnuto.
+            $simplifiedSelect .= ', ' . ($this->db->hasColumn('supplier', 'simplified_no_bank_transfer')
+                ? 'simplified_no_bank_transfer' : '0 AS simplified_no_bank_transfer');
             // Rozpis slevy z ceníku na PDF (migrace 2035), stejná pojistka pro instalaci pozadu s migrací.
             $lineDiscountSelect = $this->db->hasColumn('supplier', 'invoice_pdf_show_line_discount')
                 ? 'invoice_pdf_show_line_discount'
                 : '0 AS invoice_pdf_show_line_discount';
+            $workReportSelect = $this->db->hasColumn('supplier', 'work_report_display_options')
+                ? 'work_report_display_options' : 'NULL AS work_report_display_options';
+            $hourlyRateSelect = $this->db->hasColumn('supplier', 'default_hourly_rate')
+                ? 'default_hourly_rate' : '0 AS default_hourly_rate';
+            // Výkazy práce na úvodní stránce (migrace 2312), výchozí zapnuto i bez migrace.
+            $dashboardWorkReportsSelect = $this->db->hasColumn('supplier', 'dashboard_work_reports')
+                ? 'dashboard_work_reports' : '1 AS dashboard_work_reports';
+            // Interní štítky (migrace 2349), výchozí vypnuto i bez migrace.
+            $tagsSelect = $this->db->hasColumn('supplier', 'tags_enabled')
+                ? 'tags_enabled' : '0 AS tags_enabled';
+            // Interní poznámka vydané faktury (migrace 2479, #389), výchozí vypnuto i bez migrace.
+            $tagsSelect .= ', ' . ($this->db->hasColumn('supplier', 'invoice_internal_note_enabled')
+                ? 'invoice_internal_note_enabled' : '0 AS invoice_internal_note_enabled');
+            // Našeptávač popisů položek v editoru faktury (migrace 2480), výchozí vypnuto i bez migrace.
+            $descriptionSuggestSelect = $this->db->hasColumn('supplier', 'invoice_item_description_suggest')
+                ? 'invoice_item_description_suggest' : '0 AS invoice_item_description_suggest';
+            $stockFifoSelect = $this->db->hasColumn('supplier', 'stock_fifo_from')
+                ? 'stock_fifo_from' : 'NULL AS stock_fifo_from';
+            $stockFifoAccountingSelect = $this->db->hasColumn('supplier', 'stock_fifo_accounting_from')
+                ? 'stock_fifo_accounting_from' : 'NULL AS stock_fifo_accounting_from';
+            $gatewaySelect = $this->db->hasColumn('supplier', 'payment_gateway_name')
+                ? 'payment_gateway_name' : 'NULL AS payment_gateway_name';
             $where  = '';
             $params = [];
             if ($allowed !== []) {
@@ -99,24 +133,32 @@ final class MeAction
             // vede na jiný klíč a starou odpověď nemůže vrátit.
             $cacheKey = 'me:suppliers:' . ($allowed === [] ? 'all' : implode(',', $allowed))
                 . ':' . ($ossSelect === 'oss_enabled' ? '1' : '0') . ':client-ai'
-                . ':' . ($simplifiedSelect === 'simplified_hide_customer_default' ? '1' : '0')
-                . ':legal-form'
+                . ':simplified:' . $simplifiedSelect
+                . ':legal-form:work-report-display:' . $workReportSelect
+                . ':hourly-rate:' . $hourlyRateSelect
+                . ':dashboard-work-reports:' . $dashboardWorkReportsSelect
+                . ':tags:' . $tagsSelect
+                . ':description-suggest:' . $descriptionSuggestSelect
+                . ':stock-fifo:' . $stockFifoSelect
+                . ':stock-fifo-accounting:' . $stockFifoAccountingSelect
+                . ':gateway:' . $gatewaySelect
                 . ':' . ($lineDiscountSelect === 'invoice_pdf_show_line_discount' ? '1' : '0');
             $suppliers = (array) $this->cache->remember(
                 EntityCache::GROUP_SUPPLIER,
                 $cacheKey,
-                function () use ($where, $params, $ossSelect, $simplifiedSelect, $lineDiscountSelect): array {
+                function () use ($where, $params, $ossSelect, $simplifiedSelect, $lineDiscountSelect, $workReportSelect, $hourlyRateSelect, $dashboardWorkReportsSelect, $tagsSelect, $descriptionSuggestSelect, $stockFifoSelect, $stockFifoAccountingSelect, $gatewaySelect): array {
                     $stmt = $this->db->pdo()->prepare(
                         // dic + adresa: dashboard pod názvem firmy vypisuje identifikaci
                         // (IČ · DIČ · adresa) na jeden řádek — bez nich by musel dělat
                         // druhý dotaz jen kvůli hlavičce stránky.
                         'SELECT id, company_name, ic, dic, street, city, zip, legal_form,
                                 is_vat_payer, is_identified, taxpayer_type,
-                                default_payment_due_days, default_payment_due_unit, default_prices_include_vat, default_rounding_mode,
+                                default_payment_due_days, default_payment_due_unit, default_prices_include_vat, default_rounding_mode, ' . $gatewaySelect . ',
                                 allow_refund_invoices, auto_send_reminders, payment_thanks_enabled, payment_thanks_default_checked,
-                                ' . $lineDiscountSelect . ',
+                                ' . $lineDiscountSelect . ', ' . $workReportSelect . ', ' . $hourlyRateSelect . ', ' . $dashboardWorkReportsSelect . ', ' . $tagsSelect . ', ' . $descriptionSuggestSelect . ',
                                 ' . $simplifiedSelect . ',
-                                accounting_mode, accounting_enabled, payroll_enabled, stock_enabled, dimensions_enabled, fiscal_year_start_month, ' . $ossSelect . ',
+                                accounting_mode, accounting_enabled, payroll_enabled, stock_enabled, ' . $stockFifoSelect . ', ' . $stockFifoAccountingSelect . ',
+                                dimensions_enabled, fiscal_year_start_month, ' . $ossSelect . ',
                                 ai_provider, ai_data_region, ai_eu_residency_required, client_ai_extraction_enabled, '
                         // Výchozí poznámka pod položkami (#79) — editor faktury ji
                         // předvyplní, a ten běží i pod rolí bez `settings.company.write`,
@@ -138,6 +180,41 @@ final class MeAction
             ));
         }
 
+        $candidateIds = array_map('intval', array_column($suppliers, 'id'));
+        $bound = RequestAuthorization::boundSupplierId($request);
+        if ($bound !== null) {
+            $candidateIds = in_array($bound, $candidateIds, true) ? [$bound] : [];
+        }
+        $blockedIds = $this->supplierAccess->expiredMyeetSupplierIds($request, $candidateIds);
+        $visibleIds = array_values(array_diff($candidateIds, $blockedIds));
+        // Firmy v ochranné lhůtě MyEET jen pro čtení: čtení a export běží, zápis vrací 402
+        // `myeet_license_readonly`. Plátce tu má cestu k úhradě stejně jako u zablokované firmy.
+        $readonlyIds = array_values(array_diff(
+            $this->supplierAccess->renewableMyeetSupplierIds($request, $candidateIds), $blockedIds,
+        ));
+        $renewalCompanies = [];
+        if ($blockedIds !== [] || $readonlyIds !== []) {
+            $orders = $this->myeetRenewal?->orders($request, [...$blockedIds, ...$readonlyIds]) ?? [];
+            foreach ($suppliers as $supplier) {
+                $id = (int) $supplier['id'];
+                if (isset($orders[$id])) {
+                    $renewalCompanies[] = [
+                        'id' => $id,
+                        'name' => (string) $supplier['company_name'],
+                        'ic' => (string) $supplier['ic'],
+                        'expired' => in_array($id, $blockedIds, true),
+                    ];
+                }
+            }
+        }
+        $visibleSet = array_fill_keys($visibleIds, true);
+        $suppliers = array_values(array_filter($suppliers, static fn (array $s): bool => isset($visibleSet[(int) $s['id']])));
+        if (!isset($visibleSet[$currentSupplierId])) $currentSupplierId = $visibleIds[0] ?? 0;
+        $roleRequest = $request->withHeader(SupplierScopeMiddleware::HEADER_NAME, (string) $currentSupplierId)
+            ->withQueryParams([])->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $currentSupplierId);
+
+        $payrollAvailable = PayrollInstanceAvailability::allows($this->config);
+        $stockAvailable = StockInstanceAvailability::allows($this->config);
         $frameworks = new AccountingFrameworkService($this->db, new AccountingFrameworkRepository($this->db));
         $effectiveFrameworks = $frameworks->forDateForSuppliers(array_map(static fn (array $supplier): int => (int) $supplier['id'], $suppliers), date('Y-m-d'));
         foreach ($suppliers as &$s) {
@@ -168,10 +245,12 @@ final class MeAction
             $s['accounting_enabled']       = (bool) ($s['accounting_enabled'] ?? true);
             // „Vést mzdy" (migrace 1187, opt-in od 1290) — narozdíl od účetnictví výš je
             // to samostatná agenda, kterou většina firem nevede, takže se zapíná vědomě.
-            $s['payroll_enabled']          = (bool) ($s['payroll_enabled'] ?? false);
+            $s['payroll_enabled']          = $payrollAvailable && (bool) ($s['payroll_enabled'] ?? false);
             // Sklad (Epic SKLAD, migrace 1023) — opt-in modul; nav sekce Sklad se řídí
             // touto hodnotou (stejný vzor jako accounting_mode výše).
-            $s['stock_enabled']            = (bool) ($s['stock_enabled'] ?? false);
+            $s['stock_enabled']            = $stockAvailable && (bool) ($s['stock_enabled'] ?? false);
+            $s['stock_fifo_from']          = $s['stock_enabled'] ? ($s['stock_fifo_from'] ?? null) : null;
+            $s['stock_fifo_accounting_from'] = $s['stock_enabled'] ? ($s['stock_fifo_accounting_from'] ?? null) : null;
             // Firma → Dimenze (migrace 1860) — opt-in; vypnuté schová sekci i výběr dimenzí na dokladech.
             $s['dimensions_enabled']       = (bool) ($s['dimensions_enabled'] ?? false);
             $s['oss_enabled']              = (bool) ($s['oss_enabled'] ?? false);
@@ -180,6 +259,7 @@ final class MeAction
             $s['is_identified']            = (bool) ($s['is_identified'] ?? false);
             // 'fo' = OSVČ (fyzická osoba), 'po' = s.r.o. (právnická osoba), null = nenastaveno.
             $s['taxpayer_type']            = $s['taxpayer_type'] !== null ? (string) $s['taxpayer_type'] : null;
+            $s['default_hourly_rate']      = (float) ($s['default_hourly_rate'] ?? 0);
             $s['default_payment_due_days'] = (int) $s['default_payment_due_days'];
             $s['default_payment_due_unit'] = (string) ($s['default_payment_due_unit'] ?? 'days');
             // Výchozí režim cen u nových faktur (0 = bez DPH, 1 = ceny s DPH) — předvyplní editor.
@@ -191,7 +271,17 @@ final class MeAction
             // Zjednodušený doklad (migrace 2037), editor podle ní předvyplní „netisknout
             // odběratele" při zaškrtnutí zjednodušeného dokladu.
             $s['simplified_hide_customer_default'] = (bool) ($s['simplified_hide_customer_default'] ?? false);
+            $s['simplified_no_bank_transfer'] = (bool) ($s['simplified_no_bank_transfer'] ?? false);
             // Rozpis slevy z ceníku na PDF (migrace 2035), editor podle ní ukáže u řádku pole „Sleva %".
+            $s['work_report_display_options'] = \MyInvoice\Service\WorkReport\WorkReportDisplayOptions::resolve($s['work_report_display_options'] ?? null);
+            // Výkazy práce na úvodní stránce (migrace 2312), výchozí zapnuto.
+            $s['dashboard_work_reports'] = (bool) ($s['dashboard_work_reports'] ?? true);
+            // Interní štítky (migrace 2349): vypnuto skryje štítky v editoru, detailu i seznamech.
+            $s['tags_enabled'] = (bool) ($s['tags_enabled'] ?? false);
+            // Interní poznámka vydané faktury (#389): editor, detail i seznam ji ukážou jen se zapnutou volbou.
+            $s['invoice_internal_note_enabled'] = (bool) ($s['invoice_internal_note_enabled'] ?? false);
+            // Našeptávač dříve použitých popisů položek v editoru vystavené faktury (migrace 2480).
+            $s['invoice_item_description_suggest'] = (bool) ($s['invoice_item_description_suggest'] ?? false);
             $s['invoice_pdf_show_line_discount'] = (bool) ($s['invoice_pdf_show_line_discount'] ?? false);
             // Per-faktura přepínač upomínek v editoru se skryje, když dodavatel auto-upomínky nemá.
             $s['auto_send_reminders']      = (bool) ($s['auto_send_reminders'] ?? true);
@@ -213,13 +303,17 @@ final class MeAction
             $s['ai_provider']                    = (string) ($s['ai_provider'] ?? 'anthropic');
             $s['ai_data_region']                 = (string) ($s['ai_data_region'] ?? 'us');
             $s['ai_eu_residency_required']       = (bool) ($s['ai_eu_residency_required'] ?? false);
+            // Konec ochranné lhůty MyEET jen pro čtení (unix čas), null = firma není v lhůtě.
+            $s['myeet_readonly_until'] = in_array($s['id'], $readonlyIds, true)
+                ? (int) ($this->supplierAccess->myeetLicense($request, $s['id'])['readonly_until'] ?? 0)
+                : null;
         }
 
         $totpEnabled  = (bool) ($user['totp_enabled'] ?? false);
         $requireTotp  = (bool) $this->config->get('auth.require_totp', false);
         $mustSetupTotp = $requireTotp && !$totpEnabled;
-        $effectiveRole = $this->permissions->resolve($request);
         $defaultRole = $this->permissions->resolveDefault($request);
+        $effectiveRole = $currentSupplierId > 0 ? $this->permissions->resolve($roleRequest) : $defaultRole;
         $roleSummary = $effectiveRole->id > 0 ? [
             'id' => $effectiveRole->id,
             'name' => $effectiveRole->name,
@@ -263,6 +357,29 @@ final class MeAction
                 : null;
         }
 
+        // Sezení z poskytovatele, který nahrazuje celé přihlášení, má pevnou
+        // platnost (SessionManager::externalSessionLifetimeSeconds). Frontend podle
+        // toho po vypršení přihlášení u poskytovatele tiše obnoví.
+        $authMethod = (string) ($session['auth_method'] ?? '');
+        $ssoSession = null;
+        if ($assurance === 'strong' && SessionAuthContext::isExternalMethod($authMethod)
+            && (int) ($session['expires_at'] ?? 0) > 0
+        ) {
+            $ssoSession = [
+                'provider' => substr($authMethod, strlen(SessionAuthContext::EXTERNAL_PREFIX)),
+                'expires_at' => self::isoUtc((new \DateTimeImmutable('@' . (int) $session['expires_at']))),
+            ];
+        }
+
+        // Obnova faktoru po přihlášení záložním kódem a docházející sada kódů.
+        // Banner po přihlášení i varování v profilu stojí jen na těchhle polích.
+        $recovery = $this->recoveryInsight?->sessionSummary($userId, $session, $mfaMethods !== [], $totpEnabled) ?? [
+            'auth_method' => $authMethod !== '' ? $authMethod : null,
+            'recovery_codes_remaining' => null,
+            'recovery_codes_low' => false,
+            'recovery_login' => null,
+        ];
+
         $licenseSummary = $isInstanceAdmin ? null
             : (LicenseMiddleware::state($request) ?? $this->license->current())->toMeSummary();
         if ($effectiveRole->isClientType()) {
@@ -286,11 +403,22 @@ final class MeAction
                 'passkey_count'   => $passkeyCount,
                 'must_setup_mfa'  => $mustSetupMfa,
                 'should_offer_mfa' => $shouldOfferMfa,
+                'auth_method'     => $recovery['auth_method'],
+                'recovery_codes_remaining' => $recovery['recovery_codes_remaining'],
+                'recovery_codes_low' => $recovery['recovery_codes_low'],
+                'recovery_login'  => $recovery['recovery_login'],
             ],
             'csrf_token'          => $session['csrf_token'] ?? '',
             'current_supplier_id' => $currentSupplierId,
             'suppliers'           => $suppliers,
+            'payroll_module_available' => $payrollAvailable,
+            'stock_module_available' => $stockAvailable,
+            'cross_supplier_copy_available' => CrossSupplierCopyPolicy::allows($this->config),
+            'myeet_company_blocked' => $blockedIds !== [],
+            'myeet_renewal_available' => $renewalCompanies !== [],
+            'myeet_renewal_companies' => $renewalCompanies,
             'domain_context'      => !$isInstanceAdmin && $domainContext instanceof TenantDomainContext
+                && !in_array($domainContext->supplierId, $blockedIds, true)
                 ? $domainContext->toArray()
                 : null,
             'permissions'         => $effectiveRole->isSuperadmin() ? [] : $effectiveRole->permissions,
@@ -302,6 +430,7 @@ final class MeAction
             'lock_after_minutes'  => $effectiveTimeout,
             'server_time'         => self::isoUtc($now),
             'idle_expires_at'     => $idleExpiresAt,
+            'sso_session'         => $ssoSession,
             // Stav licence (E4) pro FE bannery (trial odpočet, overage, degraded).
             'license'             => $licenseSummary,
             // Výběr testovacího prostředí podání úřadům (ČSSZ, ZP, ISDS). Mimo
@@ -309,6 +438,12 @@ final class MeAction
             'submission_test_environment_allowed' => !$isInstanceAdmin && (new SubmissionEnvironmentPolicy($this->config))->testAllowed(),
             // Web faktura (veřejný odkaz) — vypnutá instalace UI tlačítko skryje.
             'invoice_public_links_enabled' => !$isInstanceAdmin && (new InvoicePublicLinkFeature($this->config))->isEnabled(),
+            // Tlačítko „Uložit a zaúčtovat“ v editorech faktur (volba instalace, výchozí vypnuto).
+            'save_and_post_enabled' => !$isInstanceAdmin
+                && filter_var($this->config->get('accounting.save_and_post', false), FILTER_VALIDATE_BOOL),
+            // Automatický export do Pohody (volba instalace, výchozí vypnuto) — vypnutá panel skryje.
+            'scheduled_pohoda_export_enabled' => !$isInstanceAdmin
+                && (new ScheduledPohodaExportFeature($this->config))->isEnabled(),
         ]);
     }
 

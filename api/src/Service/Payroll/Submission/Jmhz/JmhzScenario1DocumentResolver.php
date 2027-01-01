@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Payroll\Submission\Jmhz;
 
 use MyInvoice\Service\Payroll\Absence\PayrollSicknessInputMaterializer;
 use MyInvoice\Service\Payroll\Calculation\PayrollRounding;
+use MyInvoice\Service\Payroll\Component\PayrollWholeCrowns;
 use MyInvoice\Service\Payroll\PayrollEmploymentJmhzActivityFamily;
 use MyInvoice\Service\Payroll\IncomeTax\SeparateTaxBaseRegime;
 use MyInvoice\Service\Payroll\IncomeTax\StudentTaxCredit;
@@ -96,6 +97,8 @@ final class JmhzScenario1DocumentResolver
 
     private ?JmhzScenario1Xml2027Serializer $probeSerializer2027 = null;
 
+    private ?JmhzExternalCodebookCatalog $externalCodebooks = null;
+
     private const NEGATIVE_INCOME_REPORTED_AS_ZERO = [
         '10286',
         '10328',
@@ -112,15 +115,13 @@ final class JmhzScenario1DocumentResolver
 
     /**
      * Ořez záporu na nulu ve verzi 2027: jen atributy, které datový slovník
-     * 1.5.0.3 vede jako celé číslo BEZ „zápornost" (10286 úhrn příjmů, 10328
-     * mzda zúčtovaná, 10344 čistý příjem). 10329 až 10331, 10337 a 10338 se
+     * 1.5.0.4 vede bez zápornosti (10286 úhrn příjmů, 10344 čistý příjem). 10328 až 10331, 10337 a 10338 se
      * vykazují se znaménkem. Shodu se slovníkem hlídá test.
      *
      * @var list<string>
      */
     public const NEGATIVE_INCOME_REPORTED_AS_ZERO_2027 = [
         '10286',
-        '10328',
         '10344',
     ];
 
@@ -201,7 +202,6 @@ final class JmhzScenario1DocumentResolver
             $scenarioSet = $scope['scenario_set'] ?? null;
             if (!is_array($scenarioSet)
                 || !array_is_list($scenarioSet)
-                || $scenarioSet === []
                 || array_values(array_unique($scenarioSet)) !== $scenarioSet
                 || array_diff($scenarioSet, JmhzScenarioFormProfile::ordinaryDocumentScenarios()) !== []
             ) {
@@ -270,7 +270,7 @@ final class JmhzScenario1DocumentResolver
             }
             foreach ($scopedReadinessIssues as $issue) {
                 $attributeIds = $issue['attribute_ids'] ?? [];
-                $blockers[] = $this->blocker(
+                $blocker = $this->blocker(
                     is_string($issue['code'] ?? null)
                         ? $issue['code']
                         : 'jmhz_preparation_issue_invalid',
@@ -284,7 +284,34 @@ final class JmhzScenario1DocumentResolver
                         ? array_values(array_filter($attributeIds, 'is_string'))
                         : [],
                 );
+                $workplaceMessage = $blocker->code === 'jmhz_workplace_codebooks_unverified'
+                    && $blocker->entityType === 'employment' && $blocker->entityId !== null
+                    ? $this->workplaceMismatchMessage($people, $blocker->entityId, $preparation->periodStart)
+                    : null;
+                $blockers[] = $workplaceMessage === null ? $blocker : new JmhzScenario1Blocker(
+                    $blocker->code,
+                    $blocker->entityType,
+                    $blocker->entityId,
+                    $blocker->attributeIds,
+                    $workplaceMessage,
+                );
             }
+        }
+
+        if ($scenarioSet === []) {
+            $missingActivity = array_values(array_filter(
+                $blockers,
+                static fn (JmhzScenario1Blocker $issue): bool =>
+                    $issue->code === 'jmhz_scenario_activity_code_missing'
+                    && $issue->entityType === 'employment' && $issue->entityId !== null,
+            ));
+            return new JmhzScenario1Resolution(
+                null,
+                $missingActivity !== [] ? $this->normalizeBlockers($missingActivity) : [
+                    $this->blocker('jmhz_scenario1_scope_unsupported', 'preparation', $preparation->id),
+                ],
+                blockedPeriodStart: $preparation->periodStart,
+            );
         }
 
         $registration = $this->registration(
@@ -322,6 +349,7 @@ final class JmhzScenario1DocumentResolver
                 ? $person['employee_id']
                 : null;
             $employments = $this->rows($person['employments'] ?? null);
+            $primaryFlags = JmhzPrimaryEmployment::flags($employments);
             /*
              * Ordinary evidence se zmrazuje per pracovní vztah a úplná musí být
              * u KAŽDÉHO vztahu osoby, protože každý vztah je samostatný
@@ -333,7 +361,7 @@ final class JmhzScenario1DocumentResolver
              */
             $personEvidence = [];
             $ozpWageEmployments = [];
-            foreach ($employments as $employmentRow) {
+            foreach ($employments as $employmentIndex => $employmentRow) {
                 $employmentKey = $employmentRow['employment_id'] ?? null;
                 $evidence = is_int($employmentKey)
                     ? ($ordinaryEvidence[$employmentKey] ?? null)
@@ -346,7 +374,7 @@ final class JmhzScenario1DocumentResolver
                     $ozpWageEmployments[] = $employmentKey;
                 }
                 if ($personEvidence === []
-                    || ($this->object($employmentRow['employment'] ?? null)['is_primary'] ?? null) === true
+                    || ($primaryFlags[$employmentIndex] ?? null) === true
                 ) {
                     $personEvidence = $evidence;
                 }
@@ -364,7 +392,7 @@ final class JmhzScenario1DocumentResolver
             if ($employments === []) {
                 $ordinaryEvidenceComplete = false;
             } else {
-                $this->inspectPrimaryEmployment($employments, $employeeId, $blockers);
+                $this->inspectPrimaryEmployment($primaryFlags, $employeeId, $blockers);
             }
             $personSummary = $this->object($person['person_summary'] ?? null);
             $annual = $this->annualSummary(
@@ -449,7 +477,7 @@ final class JmhzScenario1DocumentResolver
             // než odvozování osvobozených příjmů ho nemá a element se vynechá.
             $exemptIncomeMinor = null;
             $employerContributions = [];
-            foreach ($employments as $employment) {
+            foreach ($employments as $employmentIndex => $employment) {
                 if (is_int($employment['exempt_income_minor'] ?? null)) {
                     $exemptIncomeMinor = ($exemptIncomeMinor ?? 0)
                         + $employment['exempt_income_minor'];
@@ -480,7 +508,7 @@ final class JmhzScenario1DocumentResolver
                         ['10239', '10502'],
                     );
                 }
-                if (($employmentSource['is_primary'] ?? null) === true) {
+                if (($primaryFlags[$employmentIndex] ?? null) === true) {
                     // 10419 nese SDZ, a ta se vyplňuje jednou za zaměstnance na
                     // primárním PPV. Proto se prohlášení čte z účinného termu
                     // právě toho vztahu, ne z prvního v pořadí.
@@ -615,7 +643,7 @@ final class JmhzScenario1DocumentResolver
                                 && ($this->object($row['insurance'] ?? null)['kind'] ?? null) === 'employment',
                         )),
                     ),
-                    'primary' => $employmentSource['is_primary'] ?? null,
+                    'primary' => $primaryFlags[$employmentIndex] ?? null,
                     // 10535 za TENTO vztah; viz relationshipTaxableIncomeCzk().
                     'taxable_income_czk' => is_int($employmentId)
                         ? ($taxableIncomeCzk[$employmentId] ?? null)
@@ -731,10 +759,9 @@ final class JmhzScenario1DocumentResolver
             $normalizedPeople[] = [
                 'employee_id' => $employeeId,
                 'summary' => [
-                    'income_total_czk' => $this->wholeCzk(
+                    'income_total_czk' => $this->incomeTotalCzk(
                         $this->nestedInt($personSummary, ['totals', 'jmhz_amount_minor']),
-                        '10286',
-                        'person',
+                        $exemptIncomeMinor,
                         $employeeId,
                         $blockers,
                     ),
@@ -751,15 +778,12 @@ final class JmhzScenario1DocumentResolver
                     // nepřispívá nebo složku nemá zavedenou; blok se pak
                     // nevykazuje vůbec.
                     'employer_contributions_czk' => $employerContributions,
+                    // Haléře osvobozené části pocházejí ze zákonného limitu
+                    // (129,50 Kč za směnu, polovina průměrné mzdy) a vykazují
+                    // se dolů, viz PayrollWholeCrowns::reportedExemptCzk().
                     'exempt_income_czk' => $exemptIncomeMinor === null
                         ? null
-                        : $this->wholeCzk(
-                            $exemptIncomeMinor,
-                            '10289',
-                            'person',
-                            $employeeId,
-                            $blockers,
-                        ),
+                        : PayrollWholeCrowns::reportedExemptCzk($exemptIncomeMinor),
                     'net_income_czk' => $this->wholeCzk(
                         $this->netIncomeMinor($tax, $social, $health, $net, $employments),
                         '10344',
@@ -918,12 +942,16 @@ final class JmhzScenario1DocumentResolver
             );
             // EDV ID 10221 (C_COKR + Luhn) jako u registrací: ČSSZ by hlášení
             // s takovým symbolem odmítla, takže se dokument nesestaví.
-            if (CsszEmployerVariableSymbol::invalidReason($variableSymbol) !== null) {
-                $blockers[] = $this->blocker(
+            $invalidReason = CsszEmployerVariableSymbol::invalidReason($variableSymbol);
+            if ($invalidReason !== null) {
+                // Symbol je vyplněný, jen neplatný: hláška to musí říct i s důvodem,
+                // ne „chybí údaj", jinak účetní hledá prázdné pole.
+                $blockers[] = new JmhzScenario1Blocker(
                     'jmhz_office_variable_symbol_invalid',
                     'office',
                     $registration['id'],
                     ['10221'],
+                    self::invalidVariableSymbolMessage($variableSymbol, $invalidReason),
                 );
             }
         }
@@ -1005,7 +1033,7 @@ final class JmhzScenario1DocumentResolver
             'employer' => [
                 'source' => $preparation->payload['employer_summary']['employer'] ?? null,
                 'pvpoj' => $pvpojPayload,
-                'summary_totals' => $this->employerTaxTotals($normalizedPeople),
+                'summary_totals' => $this->employerTaxTotals($normalizedPeople, $is2027),
                 'annual' => $employerAnnual,
                 ...$employerSpecExtension,
             ],
@@ -1129,13 +1157,37 @@ final class JmhzScenario1DocumentResolver
             }
         }
         $excluded = [];
+        $absent = [];
         foreach ($exclusion->employmentIds as $employmentId) {
             if (isset($officeEmploymentIds[$employmentId])) {
                 $excluded[$employmentId] = true;
+            } elseif ($exclusion->purpose === JmhzFormExclusion::PURPOSE_DEFERRAL) {
+                $absent[$employmentId] = true;
             }
         }
         if ($excluded === []) {
-            return $full;
+            if ($absent === []) {
+                return $full;
+            }
+            $payload = $full->candidate->payload;
+            $absentIds = array_keys($absent);
+            sort($absentIds, SORT_NUMERIC);
+            $provenance = $this->object($payload['provenance'] ?? null);
+            $provenance['form_exclusion'] = [
+                'purpose' => $exclusion->purpose,
+                'employment_ids' => $absentIds,
+                'employee_ids' => [],
+                'deferral_ids' => $exclusion->deferralIds,
+                'summary_excluded_employee_ids' => [],
+            ];
+            $payload['provenance'] = $provenance;
+
+            return new JmhzScenario1Resolution(
+                new JmhzScenario1NormalizedDocument($payload),
+                $full->blockers,
+                $full->excludedBlockers,
+                $exclusion,
+            );
         }
 
         $guards = [];
@@ -1195,18 +1247,16 @@ final class JmhzScenario1DocumentResolver
         ));
 
         $payload = $partial->candidate->payload;
-        $keptPeople = $this->rows($payload['people'] ?? null);
-        $summaryPeople = $keptPeople;
+        $is2027 = ($payload['spec_version'] ?? null) === JmhzSpecVersion::V2027->value;
+        $summaryPeople = $this->rows($payload['people'] ?? null);
         $summaryExcluded = [];
         foreach ($this->rows($full->candidate->payload['people'] ?? null) as $person) {
             $employeeId = $person['employee_id'] ?? null;
             if (!is_int($employeeId) || !isset($excludedEmployees[$employeeId])) {
                 continue;
             }
-            $advance = $this->object(
-                $this->object($person['summary'] ?? null)['advance_tax_czk'] ?? null,
-            );
-            if (is_int($advance['after_credits'] ?? null) && is_int($advance['bonus'] ?? null)) {
+            $tax = $this->personTaxTotals($person, $is2027);
+            if ($tax['advance_tax_after_credits'] !== null && $tax['tax_bonus'] !== null) {
                 $summaryPeople[] = $person;
             } else {
                 $summaryExcluded[] = $employeeId;
@@ -1225,9 +1275,9 @@ final class JmhzScenario1DocumentResolver
             }
         }
         $employer = $this->object($payload['employer'] ?? null);
-        $employer['summary_totals'] = $this->employerTaxTotals($summaryPeople);
+        $employer['summary_totals'] = $this->employerTaxTotals($summaryPeople, $is2027);
         $payload['employer'] = $employer;
-        $excludedIds = array_keys($excluded);
+        $excludedIds = array_keys($excluded + $absent);
         sort($excludedIds, SORT_NUMERIC);
         $excludedEmployeeIds = array_keys($excludedEmployees);
         sort($excludedEmployeeIds, SORT_NUMERIC);
@@ -1379,6 +1429,36 @@ final class JmhzScenario1DocumentResolver
         }
 
         return $found;
+    }
+
+    /**
+     * Konkrétní nesoulad pracoviště zmrazených podmínek s CISOB. Obecné
+     * „chybí ověřené číselníkové údaje" účetní neřekne, že stačí opravit
+     * název obce na úřední — a místo výkonu práce se ukládá i s holým
+     * „Praha" (uložení ho jen varuje).
+     *
+     * @param list<array<string,mixed>> $people
+     */
+    private function workplaceMismatchMessage(array $people, int $employmentId, string $periodStart): ?string
+    {
+        foreach ($people as $person) {
+            foreach ($this->rows($person['employments'] ?? null) as $employment) {
+                if (($employment['employment_id'] ?? null) !== $employmentId) {
+                    continue;
+                }
+                $term = $this->object($employment['term'] ?? null);
+                $this->externalCodebooks ??= new JmhzExternalCodebookCatalog(new JmhzSpecPackageCatalog());
+
+                return $this->externalCodebooks->workplaceMismatchMessage(
+                    is_string($term['jmhz_workplace_municipality_code'] ?? null) ? $term['jmhz_workplace_municipality_code'] : null,
+                    is_string($term['work_place'] ?? null) ? $term['work_place'] : null,
+                    $periodStart,
+                    is_string($term['jmhz_workplace_country_code'] ?? null) ? $term['jmhz_workplace_country_code'] : null,
+                );
+            }
+        }
+
+        return null;
     }
 
     private function probeSerializer(): JmhzScenario1XmlSerializer
@@ -1598,20 +1678,20 @@ final class JmhzScenario1DocumentResolver
      * Souhrnná data zaměstnance se vyplňují jednou za osobu, a to právě na
      * formuláři primárního vztahu (kontrola 248). Osoba proto musí mít PRÁVĚ
      * JEDEN vztah s `true`. Vedlejší vztah (`false`) je legitimní souběh;
-     * blokuje jen nerozhodnutý údaj nebo jiný počet primárních vztahů.
+     * blokuje jen nerozhodnutý údaj nebo jiný počet primárních vztahů. Účinný
+     * příznak (jediný vykázaný vztah je primární) určuje JmhzPrimaryEmployment.
      *
-     * @param list<array<string,mixed>> $employments
+     * @param array<array-key,?bool> $primaryFlags
      * @param list<JmhzScenario1Blocker> $blockers
      */
     private function inspectPrimaryEmployment(
-        array $employments,
+        array $primaryFlags,
         ?int $employeeId,
         array &$blockers,
     ): void {
         $primaryCount = 0;
         $resolved = true;
-        foreach ($employments as $employment) {
-            $flag = $this->object($employment['employment'] ?? null)['is_primary'] ?? null;
+        foreach ($primaryFlags as $flag) {
             if (!is_bool($flag)) {
                 $resolved = false;
             } elseif ($flag) {
@@ -2695,18 +2775,12 @@ final class JmhzScenario1DocumentResolver
         }
 
         $status = $frozen['other_household_caregiver_status'] ?? null;
-        if (!in_array($status, ['none', 'present'], true)) {
-            // 10453 je povinná položka bloku. `unknown` = otázku nikdo
-            // nezodpověděl, `inconsistent` = nároky si u téže domácnosti
-            // odporují; obojí musí rozhodnout účetní na kartě osoby.
-            $blockers[] = $this->blocker(
-                $status === 'inconsistent'
-                    ? 'jmhz_scenario1_child_credit_caregiver_inconsistent'
-                    : 'jmhz_scenario1_child_credit_caregiver_unknown',
-                'person',
-                $employeeId,
-                ['10453'],
-            );
+        // 10453 je povinná položka bloku. Pravidlo sdílí s kontrolou před
+        // během ({@see JmhzPreparationSnapshotBuilder::childCaregiverIssueCode()}),
+        // aby nezodpovězenou otázku ohlásila už před schválením mzdy.
+        $caregiverIssue = JmhzPreparationSnapshotBuilder::childCaregiverIssueCode($frozen);
+        if ($caregiverIssue !== null) {
+            $blockers[] = $this->blocker($caregiverIssue, 'person', $employeeId, ['10453']);
 
             return null;
         }
@@ -3202,28 +3276,42 @@ final class JmhzScenario1DocumentResolver
      * @param list<array<string,mixed>> $people
      * @return array{advance_tax_after_credits:?int,tax_bonus:?int}
      */
-    private function employerTaxTotals(array $people): array
+    private function employerTaxTotals(array $people, bool $is2027): array
     {
         $totals = ['advance_tax_after_credits' => 0, 'tax_bonus' => 0];
         foreach ($people as $person) {
-            $advance = $this->object(
-                $this->object($person['summary'] ?? null)['advance_tax_czk'] ?? null,
-            );
-            foreach ([
-                'advance_tax_after_credits' => 'after_credits',
-                'tax_bonus' => 'bonus',
-            ] as $totalKey => $personKey) {
-                if ($totals[$totalKey] === null) {
-                    continue;
-                }
-                $value = $advance[$personKey] ?? null;
-                $totals[$totalKey] = is_int($value)
-                    ? $totals[$totalKey] + $value
+            foreach ($this->personTaxTotals($person, $is2027) as $key => $value) {
+                $totals[$key] = $totals[$key] !== null && $value !== null
+                    ? $totals[$key] + $value
                     : null;
             }
         }
 
         return $totals;
+    }
+
+    /**
+     * @param array<string,mixed> $person
+     * @return array{advance_tax_after_credits:?int,tax_bonus:?int}
+     */
+    private function personTaxTotals(array $person, bool $is2027): array
+    {
+        $summary = $this->object($person['summary'] ?? null);
+        $advance = $this->object($summary['advance_tax_czk'] ?? null);
+        $afterCredits = $advance['after_credits'] ?? null;
+        $bonus = $advance['bonus'] ?? null;
+        $paragraph6 = $summary[Jmhz2027DocumentContract::SUMMARY_PARAGRAPH6_TAX] ?? null;
+        if ($is2027 && $paragraph6 !== null) {
+            $withheld = $this->object($paragraph6)['withheld'] ?? null;
+            $afterCredits = is_int($afterCredits) && is_int($withheld)
+                ? $afterCredits + $withheld
+                : null;
+        }
+
+        return [
+            'advance_tax_after_credits' => is_int($afterCredits) ? $afterCredits : null,
+            'tax_bonus' => is_int($bonus) ? $bonus : null,
+        ];
     }
 
     /**
@@ -3269,6 +3357,12 @@ final class JmhzScenario1DocumentResolver
     ): ?array {
         if ($month !== 12) {
             return null;
+        }
+        // Tutéž příčinu už po jednotlivých údajích jmenují nálezy přípravy.
+        foreach ($blockers as $existing) {
+            if ($existing->code === 'jmhz_employer_annual_ownership_missing') {
+                return null;
+            }
         }
         $evidence = $this->object($value);
         $types = $evidence['collective_agreement_types'] ?? null;
@@ -3394,21 +3488,18 @@ final class JmhzScenario1DocumentResolver
                 === JmhzAnnualEvidenceService::PROOF_NO_EMPLOYMENT_IN_TAX_YEAR
             && ($requestEvidence['tax_year'] ?? null) === $expectedTaxYear;
         $requested = null;
-        if ($month <= 2) {
-            $requested = match (true) {
-                $requestLocked => match ($requestStatus) {
-                    'requested' => true,
-                    'not_requested' => false,
-                    default => null,
-                },
-                $requestImpossible => false,
-                default => null,
-            };
-            if ($requested === null) {
+        if (JmhzAnnualEvidenceService::requestStatusReported($periodStart)) {
+            // Pravidlo sdílí kontrola před zahájením běhu, proto žije jinde.
+            $requestIssue = JmhzAnnualEvidenceService::requestIssueCode(
+                $request !== [],
+                $requestLocked ? $requestStatus : null,
+                $requestImpossible,
+            );
+            if ($requestIssue === null) {
+                $requested = $requestLocked && $requestStatus === 'requested';
+            } else {
                 $blockers[] = $this->blocker(
-                    $request === []
-                        ? 'jmhz_annual_request_source_missing'
-                        : 'jmhz_annual_request_status_unresolved',
+                    $requestIssue,
                     'person',
                     $employeeId,
                     ['10319'],
@@ -3805,7 +3896,7 @@ final class JmhzScenario1DocumentResolver
      *   stejný jako u 10476 ve verzi 2026.
      * - `risk_work.categories` (10273, 10274, 10580): kategorie rizika
      *   s odpracovanými hodinami vztahu po odečtu náhradního volna
-     *   ({@see JmhzReportedWorkHours}, kontrola 57). Počet směn 10580 (IN42)
+     *   ({@see JmhzReportedWorkHours}). Počet směn 10580 (IN42)
      *   mzdové jádro neeviduje.
      * - {@see Jmhz2027DocumentContract::EMPLOYMENT_STATE_PROSECUTOR} (10587):
      *   jen formulář K až S; příznak jádro neeviduje.
@@ -3864,19 +3955,11 @@ final class JmhzScenario1DocumentResolver
                 $categories = [];
                 $shifts = $evidence['risk_shift_count'] ?? null;
                 foreach ($codes as $code) {
-                    $required = Jmhz2027DocumentContract::riskShiftCountRequired($code, $worked);
-                    if ($required && !is_int($shifts)) {
-                        $blockers[] = $this->blocker(
-                            self::SOURCE_MISSING_2027,
-                            'employment',
-                            $employmentId,
-                            ['10580'],
-                        );
-                    }
+                    $allowed = Jmhz2027DocumentContract::riskShiftCountAllowed($code, $worked);
                     $categories[] = [
                         'code' => $code,
-                        'worked_millihours' => $worked,
-                        'shift_count' => $required && is_int($shifts) ? $shifts : null,
+                        'worked_millihours' => max(0, $worked),
+                        'shift_count' => $allowed && is_int($shifts) ? $shifts : null,
                     ];
                 }
                 $risk[Jmhz2027DocumentContract::RISK_CATEGORIES] = $categories;
@@ -3893,18 +3976,9 @@ final class JmhzScenario1DocumentResolver
                 $blockers[] = $this->blocker(self::SOURCE_MISSING_2027, 'employment', $employmentId, ['10587']);
             }
         }
-        // Adresa jde do snímku vztahu celá, jakmile je zadaná aspoň jedna část
-        // (PayrollRunSnapshotBuilder); chybějící klíče = adresa nezadaná.
-        if (Jmhz2027DocumentContract::workplaceAddressRequired($employment)
-            && (!array_key_exists(Jmhz2027DocumentContract::TERM_HOUSE_NUMBER, $term)
-                || !array_key_exists(Jmhz2027DocumentContract::TERM_POSTAL_CODE, $term))
-        ) {
-            $blockers[] = $this->blocker(
-                self::SOURCE_MISSING_2027,
-                'employment',
-                $employmentId,
-                ['10550', '10551', '10552', '10553', '10554'],
-            );
+        $missingAddress = Jmhz2027DocumentContract::missingWorkplaceAddress($employment);
+        if ($missingAddress !== []) {
+            $blockers[] = $this->blocker(self::SOURCE_MISSING_2027, 'employment', $employmentId, $missingAddress);
         }
 
         return $employment;
@@ -4013,7 +4087,15 @@ final class JmhzScenario1DocumentResolver
             ) {
                 $summary[Jmhz2027DocumentContract::SUMMARY_DECLARATION_SIGNED_ON] = $declarationSignedOn;
             } else {
-                $blockers[] = $this->blocker(self::SOURCE_MISSING_2027, 'person', $employeeId, ['10575']);
+                $blockers[] = new JmhzScenario1Blocker(
+                    self::SOURCE_MISSING_2027,
+                    'person',
+                    $employeeId,
+                    ['10575'],
+                    self::isoDate($declarationSignedOn)
+                        ? 'Prohlášení poplatníka bylo podepsáno až po vykazovaném měsíci a za tento měsíc ho nelze vykázat jako podepsané.'
+                        : null,
+                );
             }
             $breakdown = $tax['claimed_non_refundable_credit_breakdown'] ?? null;
             $student = is_array($breakdown) ? StudentTaxCredit::fromCreditBreakdown($breakdown) : null;
@@ -4096,6 +4178,15 @@ final class JmhzScenario1DocumentResolver
         if (($evidence['report_year'] ?? null) !== $reportYear
             || !self::validCollectiveAgreementTypes($types)
         ) {
+            // Tutéž příčinu už jmenuje nález přípravy i s místem opravy (roční
+            // údaje zaměstnavatele). Druhý, obecný nález na revizi by vedle něj
+            // stál jako další krok s radou „dokončete zvýrazněný krok" v běhu,
+            // kde se nic takového nedoplňuje.
+            foreach ($blockers as $existing) {
+                if ($existing->code === 'jmhz_employer_annual_collective_agreement_missing') {
+                    return [];
+                }
+            }
             $blockers[] = $this->blocker(self::SOURCE_MISSING_2027, 'revision', $revisionId, ['10214']);
 
             return [];
@@ -4166,6 +4257,33 @@ final class JmhzScenario1DocumentResolver
         return $annual;
     }
 
+    /**
+     * Zúčtovaný příjem celkem (10286). Haléře smí nést jen osvobozená část
+     * benefitu v koši § 6 odst. 9 ZDP; jiné haléře jsou chyba vstupu a hlásí
+     * se jako dosud. Pravidlo drží {@see PayrollWholeCrowns::reportedIncomeTotalCzk()}.
+     *
+     * @param list<JmhzScenario1Blocker> $blockers
+     */
+    private function incomeTotalCzk(
+        ?int $totalMinor,
+        ?int $exemptMinor,
+        ?int $employeeId,
+        array &$blockers,
+    ): ?int {
+        if ($totalMinor === null) {
+            return null;
+        }
+        $czk = PayrollWholeCrowns::reportedIncomeTotalCzk($totalMinor, $exemptMinor ?? 0);
+        if ($czk === null) {
+            return $this->wholeCzk($totalMinor, '10286', 'person', $employeeId, $blockers);
+        }
+        if ($czk < 0 && in_array('10286', $this->negativeIncomeClamp, true)) {
+            return 0;
+        }
+
+        return $czk;
+    }
+
     private function wholeCzk(
         ?int $minor,
         string $attributeId,
@@ -4177,13 +4295,19 @@ final class JmhzScenario1DocumentResolver
             return null;
         }
         if ($minor % 100 !== 0) {
-            $blockers[] = $this->blocker(
-                'jmhz_scenario1_whole_czk_required',
-                $entityType,
-                $entityId,
-                [$attributeId],
-            );
-            return null;
+            if (!in_array($attributeId, PayrollWholeCrowns::REPORTED_ROUNDED_UP, true)) {
+                $blockers[] = $this->blocker(
+                    'jmhz_scenario1_whole_czk_required',
+                    $entityType,
+                    $entityId,
+                    [$attributeId],
+                );
+                return null;
+            }
+            // Základy a čistý příjem s haléři z nadlimitní části benefitu:
+            // nahoru, viz PayrollWholeCrowns::REPORTED_ROUNDED_UP. Haléř ve
+            // mzdě dál zastaví úhrn 10286 a výdělek po složkách.
+            $minor = PayrollWholeCrowns::roundUpMinor($minor);
         }
         $whole = intdiv($minor, 100);
         if ($whole < 0 && in_array($attributeId, $this->negativeIncomeClamp, true)) {
@@ -4327,6 +4451,16 @@ final class JmhzScenario1DocumentResolver
     }
 
     /** @param list<string> $attributeIds */
+    /**
+     * Věta o neplatném variabilním symbolu registrace. Sdílí ji příprava
+     * hlášení i kontrola před během, aby obě místa říkala totéž.
+     */
+    public static function invalidVariableSymbolMessage(string $variableSymbol, string $reason): string
+    {
+        return 'Variabilní symbol zaměstnavatele u ČSSZ „' . $variableSymbol . '" u mzdové účtárny je vyplněný, '
+            . 'ale neplatný: ' . $reason . '. ČSSZ by hlášení s ním odmítla.';
+    }
+
     private function blocker(
         string $code,
         string $entityType,

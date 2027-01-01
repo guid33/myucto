@@ -18,6 +18,7 @@ use MyInvoice\Service\Import\IsdocToPurchaseInvoiceMapper;
 use MyInvoice\Service\Import\ImageToPdfConverter;
 use MyInvoice\Service\Import\LlmGatewayInterface;
 use MyInvoice\Service\Import\PdfIsdocExtractor;
+use MyInvoice\Service\Import\PdfTotalExtractor;
 use MyInvoice\Service\Import\PurchaseInvoicePdfArchiver;
 use MyInvoice\Service\Invoice\PurchaseInvoiceCalculator;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
@@ -99,6 +100,7 @@ final class AiPdfExtractorUnitTest extends TestCase
             null, // uložení vytěžení importu — helpery ho nepotřebují
             null, // automatika plateb kartou — helpery ji nepotřebují
             null, // automatické pravidlo nákladů — helpery ho nepotřebují
+            new PdfTotalExtractor(new PdfIsdocExtractor()),
             new NullLogger(),
         );
     }
@@ -254,7 +256,7 @@ final class AiPdfExtractorUnitTest extends TestCase
         $this->anthropic->expects($allowUpgrade ? self::once() : self::never())->method('strongerModel')
             ->with(42, 'synthetic-default')->willReturn('synthetic-stronger');
         $statement = $this->createStub(\PDOStatement::class);
-        $statement->method('fetchColumn')->willReturn('12345679');
+        $statement->method('fetch')->willReturn(['ic' => '12345679']);
         $pdo = $this->createStub(\PDO::class);
         $pdo->method('prepare')->willReturn($statement);
         $this->conn->method('pdo')->willReturn($pdo);
@@ -266,6 +268,46 @@ final class AiPdfExtractorUnitTest extends TestCase
     {
         yield 'client keeps company default' => [false];
         yield 'staff keeps automatic upgrade' => [true];
+    }
+
+    public function testChecksDatesAgainstOriginalUploadUsingPdfText(): void
+    {
+        $pdf = new \Mpdf\Mpdf(['tempDir' => sys_get_temp_dir(), 'default_font' => 'dejavusans']);
+        $pdf->WriteHTML('Datum vystaveni: 17.11.20<br>23 12:01:03<br>Terminal: 17.11.2023 12:01:01');
+        $pdfBytes = $pdf->Output('', \Mpdf\Output\Destination::STRING_RETURN);
+        $this->anthropic->expects(self::once())->method('extractInvoice')->willReturn([
+            'ok' => true,
+            'data' => [
+                'vendor' => ['company_name' => 'Testovací dodavatel'],
+                'currency' => 'CZK',
+                'items' => [['description' => 'Testovací položka', 'quantity' => 1, 'unit_price_without_vat' => 10]],
+                'issue_date' => '2020-11-17',
+                'tax_date' => '2020-11-17',
+                'due_date' => '2020-11-17',
+                'customer' => ['ic' => '10000010'],
+            ],
+        ]);
+        $pdo = $this->createStub(\PDO::class);
+        $pdo->method('prepare')->willReturnCallback(function (string $sql): \PDOStatement {
+            $stmt = $this->createStub(\PDOStatement::class);
+            $stmt->method('fetchColumn')->willReturn(match (true) {
+                str_contains($sql, 'accounting_starts_on') => '2023-01-01',
+                default => false,
+            });
+            $stmt->method('fetch')->willReturn(match (true) {
+                str_contains($sql, 'SELECT ic, dic, company_name FROM supplier') => ['ic' => '12345679'],
+                default => false,
+            });
+            return $stmt;
+        });
+        $this->conn->method('pdo')->willReturn($pdo);
+
+        $result = $this->extractor->extractAndCreate(42, 1, $pdfBytes, originalFilename: 'uctenka.pdf', uploadedOn: '2023-11-19');
+
+        self::assertSame('wrong_tenant', $result['source']);
+        self::assertSame('2023-11-17', $result['ai_data']['issue_date']);
+        self::assertSame('2023-11-17', $result['ai_data']['tax_date']);
+        self::assertSame('2023-11-17', $result['ai_data']['due_date']);
     }
 
     // ── detectWeakExtraction ────────────────────────────────────────────────
@@ -694,6 +736,17 @@ final class AiPdfExtractorUnitTest extends TestCase
         self::assertNull(\MyInvoice\Service\Import\AiPdfExtractor::collapseToSummaryBaseLine($items, ['total_without_vat' => 149.99], false));
     }
 
+    public function testCollapse_multipleLinesWithCentDrift_keepsLines(): void
+    {
+        // E-shop: součet řádků 192,05, doklad celkem 192,08 (drift v dokladu samém). Sloučení
+        // by nechalo jedinou položku s popisem první; řádky zůstávají, haléře dorovná zaokrouhlení.
+        $items = [];
+        foreach ([18.19, 18.19, 18.19, 9.58, 9.58, 9.58, 9.58, 20.16, 20.16, 20.16, 29.40, 9.28] as $i => $price) {
+            $items[] = ['description' => 'Položka ' . $i, 'quantity' => 1.0, 'unit' => 'ks', 'unit_price_without_vat' => $price, 'vat_rate_id' => 7, 'order_index' => $i];
+        }
+        self::assertNull(\MyInvoice\Service\Import\AiPdfExtractor::collapseToSummaryBaseLine($items, ['total_without_vat' => 192.08], false));
+    }
+
     public function testCollapse_creditNote_keepsLines(): void
     {
         $items = [['description' => 'X', 'quantity' => 34.29, 'unit' => 'l', 'unit_price_without_vat' => 33.71, 'vat_rate_id' => 7, 'order_index' => 0]];
@@ -955,6 +1008,18 @@ final class AiPdfExtractorUnitTest extends TestCase
         );
     }
 
+    public function testReverseChargeClassification_mixedFromEuIsGoodsAcquisition(): void
+    {
+        $classify = \MyInvoice\Service\Import\AiPdfExtractor::reverseChargeClassification(...);
+        self::assertSame('23', $classify('goods', true));
+        self::assertSame('23', $classify('mixed', true), 'Zboží s vedlejší dopravou z JČS = pořízení zboží.');
+        self::assertSame('24e', $classify('services', true));
+        self::assertSame('24e', $classify('', true));
+        self::assertSame('25', $classify('goods', false));
+        self::assertSame('24', $classify('mixed', false), 'Dovoz ze 3. země se z faktury nesamovyměřuje jako zboží.');
+        self::assertSame('24', $classify('services', false));
+    }
+
     public function testLinesAreGross_noRecap_false(): void
     {
         $items = $this->grossEshopItems();
@@ -1006,6 +1071,19 @@ final class AiPdfExtractorUnitTest extends TestCase
         // na řádkovou částku (jinak by součet řádků rozhodil základ a spustil collapse).
         self::assertSame([1.0, 117.52],
             \MyInvoice\Service\Import\AiPdfExtractor::reconcileLineAmount(0.5, 235.05, 117.52));
+    }
+
+    public function testReconcile_unitPricePrintedInCents_keepsQuantityWithExactPrice(): void
+    {
+        // Doklad tiskne 0,01 EUR/ks, řádek 2 700,00 za 250 000 ks → přesná cena 0,0108.
+        self::assertSame([250000.0, 0.0108],
+            \MyInvoice\Service\Import\AiPdfExtractor::reconcileLineAmount(250000.0, 0.01, 2700.0));
+        // 0,00 EUR/ks a řádek 1 000,00 → 0,004, ne 1 ks × 1 000.
+        self::assertSame([250000.0, 0.004],
+            \MyInvoice\Service\Import\AiPdfExtractor::reconcileLineAmount(250000.0, 0.0, 1000.0));
+        // Sleva: záporná cena zaokrouhlená na haléře drží znaménko.
+        self::assertSame([3.0, -0.333333],
+            \MyInvoice\Service\Import\AiPdfExtractor::reconcileLineAmount(3.0, -0.33, -1.0));
     }
 
     public function testReconcile_negativeLineTotal_preservesSign(): void

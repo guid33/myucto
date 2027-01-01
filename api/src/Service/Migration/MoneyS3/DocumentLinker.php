@@ -7,9 +7,13 @@ namespace MyInvoice\Service\Migration\MoneyS3;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\MoneyS3ImportRepository;
 use MyInvoice\Service\Accounting\TakenOverRecord;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyTakeover;
+use MyInvoice\Service\Migration\Shared\ImportedTaxDocumentSettlement;
 use MyInvoice\Service\Migration\Shared\JournalEntryLinker;
 use MyInvoice\Service\Migration\Shared\ReconciliationTolerance;
+use MyInvoice\Service\PurchaseInvoice\LinkedAdvanceAmount;
+use MyInvoice\Support\Sql\IssuedSettledExpr;
 use PDO;
 
 /**
@@ -31,9 +35,14 @@ final class DocumentLinker
 
     private readonly JournalEntryLinker $entries;
 
+    private ?\PDOStatement $markIssuedPaid = null;
+
+    private ?\PDOStatement $markPurchasePaid = null;
+
     public function __construct(
         private readonly Connection $db,
         private readonly MoneyS3ImportRepository $map,
+        private readonly ImportedTaxDocumentSettlement $taxDocumentSettlement,
     ) {
         $this->entries = new JournalEntryLinker($db, 'Money S3');
     }
@@ -51,6 +60,14 @@ final class DocumentLinker
             'invoice' => $this->draftIds('invoices', $ctx->supplierId),
         ];
         $orphans = [];
+        $evidence = null;
+        $evidential = [];
+        // Zápisy navázané v tomto běhu: jen jim se přepíše popis (vlastní zápisy firmy ani
+        // zápisy uzavřených let převod nemění).
+        $linkedEntries = [];
+        // Řádný převod mění vazby jen v obdobích, do kterých zapisuje; uzavřené roky a roky
+        // pod zámkem k datu projde jen opravný převod vazeb.
+        $relink = $ctx->options->relinkOnly;
         // Mapa převodu může ukazovat na záznam smazaný (zápis stornovaný) v MyÚčtu.
         $live = $this->liveRecords($ctx->supplierId);
         // Ostatní pohledávky vede Money v deníku pod zdrojem KP (převod ho čte jako ruční
@@ -65,6 +82,10 @@ final class DocumentLinker
         ] as [$sourceType, $docType, $docs, $retype]) {
             foreach ($docs as $key => $docId) {
                 [$year, $docNo] = explode('|', (string) $key, 3);
+                if (!$relink && !$ctx->yearWritable((int) $year)) {
+                    $p->count(self::STEP_LINK, 'closed_period_skipped');
+                    continue;
+                }
                 if ($indexYear !== (int) $year) {
                     $indexYear = (int) $year;
                     $index = $this->journalIndex($ctx->supplierId, $indexYear);
@@ -86,6 +107,14 @@ final class DocumentLinker
                         $p->count(self::STEP_LINK, 'review_unlinked');
                         continue;
                     }
+                    if ($retype === null && in_array($docType, ['invoice', 'purchase_invoice'], true)) {
+                        $evidence ??= $this->evidencePostings($ctx);
+                        $neutral = $evidence['neutral'][$year . '|' . ($docType === 'invoice' ? 'FV' : 'FP') . '|' . $docNo] ?? null;
+                        if ($neutral !== null) {
+                            $evidential[] = ['type' => $docType, 'year' => (int) $year, 'document_no' => $docNo, 'id' => $docId] + $neutral;
+                            continue;
+                        }
+                    }
                     if (count($orphans) < ImportProtocol::LIST_LIMIT) {
                         $orphans[] = ['type' => $docType, 'year' => (int) $year, 'document_no' => $docNo, 'id' => $docId];
                     }
@@ -93,15 +122,28 @@ final class DocumentLinker
                     continue;
                 }
                 $new = $this->entries->attach($ctx->supplierId, $ctx->userId > 0 ? $ctx->userId : null, $retype ?? $sourceType, $sourceType, $docType, $docId, $entries);
+                foreach ($entries as $entryId) {
+                    if ($docType === 'bank') {
+                        $ctx->linkedBankEntries[$entryId] = true;
+                    } else {
+                        $linkedEntries[$entryId] = true;
+                    }
+                }
                 $p->count(self::STEP_LINK, $new ? 'linked' : 'existing');
             }
         }
+        if ($evidential !== []) {
+            foreach ($this->linkEvidential($ctx, $evidential, $evidence ?? [], $live) as $entryId) {
+                $linkedEntries[$entryId] = true;
+            }
+        }
+        $this->linkOpeningDocuments($ctx);
         $p->set('orphans', $orphans);
         if ($orphans !== []) {
             $p->warn(self::STEP_LINK, 'orphan_documents', count($orphans) . ' dokladů nemá v deníku Money zápis se stejným číslem. '
                 . 'Nejsou zaúčtované; zaúčtujte je ručně nebo v Účetnictví → Doúčtovat doklady.');
         }
-        $this->entries->refreshDescriptions($ctx->supplierId, $p, self::STEP_LINK);
+        $this->entries->refreshDescriptions($ctx->supplierId, $p, self::STEP_LINK, entryIds: array_keys($linkedEntries));
         $p->finish(self::STEP_LINK);
     }
 
@@ -135,17 +177,6 @@ final class DocumentLinker
             $cashByDoc[$docNo][] = self::candidate($cashRow, $id, (int) $year, $ctx->supplierId);
         }
         $existing = $this->map->all($ctx->supplierId, MoneyS3ImportRepository::KIND_PAYMENT);
-        // Doklad převedený dřív jako neuhrazený: spárováním se stane uhrazeným. Koncept
-        // k ruční kontrole zůstává konceptem, jeho stav určí účetní. Převod zakládá jen
-        // běžné faktury (document_kind = 'invoice'), DDKP se sem dostat nemůže.
-        $markPurchasePaid = $pdo->prepare(
-            "UPDATE purchase_invoices SET status = 'paid', paid_at = COALESCE(paid_at, ?)
-              WHERE id = ? AND supplier_id = ? AND document_kind = 'invoice' AND status IN ('received', 'booked')"
-        );
-        $markIssuedPaid = $pdo->prepare(
-            "UPDATE invoices SET status = 'paid', paid_at = COALESCE(paid_at, ?), paid_total = total_with_vat
-              WHERE id = ? AND supplier_id = ? AND status IN ('issued', 'sent', 'reminded')"
-        );
         $insertMatch = $pdo->prepare(
             'INSERT INTO payment_matches
                 (supplier_id, bank_transaction_id, invoice_id, purchase_invoice_id, amount, match_type, matched_by_user_id)
@@ -170,10 +201,10 @@ final class DocumentLinker
         $relink = $ctx->options->relinkOnly;
         $docState = $this->documentState($ctx->supplierId);
 
-        foreach ([['PFaktury', $ctx->purchaseInvoices, false], ['VFaktury', $ctx->issuedInvoices, true]] as [$table, $docs, $isIssued]) {
+        foreach ([['PFaktury', $ctx->purchaseInvoices + $ctx->openingPurchases, false], ['VFaktury', $ctx->issuedInvoices + $ctx->openingIssued, true]] as [$table, $docs, $isIssued]) {
             $type = $isIssued ? 'invoice' : 'purchase_invoice';
             foreach ($ctx->backup->rowsAcrossYears($table) as $r) {
-                $year = $ctx->yearOf($r);
+                [$year, $opening] = self::documentYear($ctx, $r);
                 $docNo = trim((string) ($r['Doklad'] ?? ''));
                 $settledBy = trim((string) ($r['UDoklad'] ?? ''));
                 $docId = $docs[$year . '|' . $docNo] ?? null;
@@ -216,11 +247,32 @@ final class DocumentLinker
                 }
                 $paidAt = InvoiceImporter::date($r, ['Uhrazeno']);
                 $docTotal = $this->documentTotal($ctx->supplierId, $isIssued, $docId);
-                $txId = self::choosePayment($bankCandidates, $year, $docTotal, $paidAt);
+                $paymentYear = $year;
+                if ($opening) {
+                    // Doklad počátečního stavu: úhrada z převedených let, jen doklad z data úhrady
+                    // Money (číslo úhrady se v Money každý rok opakuje).
+                    $onDay = static fn (array $c): bool => $paidAt !== null && $c['date'] === $paidAt;
+                    $bankCandidates = array_values(array_filter($bankCandidates, $onDay));
+                    $cashCandidates = array_values(array_filter($cashCandidates, $onDay));
+                    $paymentYear = $paidAt !== null ? (int) substr($paidAt, 0, 4) : $year;
+                    if ($bankCandidates === [] && $cashCandidates === []) {
+                        $p->count(self::STEP_PAYMENTS, 'opening_not_found');
+                        continue;
+                    }
+                }
+                $txId = self::choosePayment($bankCandidates, $paymentYear, $docTotal, $paidAt);
                 if ($txId !== null) {
                     $movement = $movements[$txId] ?? null;
                     if (!self::movementEditable($movement, $relink)) {
                         $p->count(self::STEP_PAYMENTS, 'movement_kept');
+                        continue;
+                    }
+                    if (!$relink && !$opening && !$ctx->writable($movement['date'])) {
+                        // Nové párování v uzavřeném roce (nebo pod zámkem k datu) by zpětně
+                        // měnilo saldokonto uzavřených knih; dělá ho jen opravný převod vazeb.
+                        // Doklad počátečního stavu je nový: bez své úhrady by v saldokontu
+                        // uzavřených let visel otevřený, ačkoli ho deník (pohyb) vyrovnává.
+                        $p->count(self::STEP_PAYMENTS, 'closed_period_skipped');
                         continue;
                     }
                     $txAmount = 0.0;
@@ -264,9 +316,7 @@ final class DocumentLinker
                         }
                     }
                     $markTx->execute([$ctx->userId > 0 ? $ctx->userId : null, $isIssued ? $docId : null, $txId, $ctx->supplierId]);
-                    if ($paidAt !== null) {
-                        ($isIssued ? $markIssuedPaid : $markPurchasePaid)->execute([$paidAt, $docId, $ctx->supplierId]);
-                    }
+                    $this->markPaid($ctx, $isIssued, $docId, $paidAt);
                     $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_PAYMENT, $mapKey, $matchId, $ctx->runId);
                     if ($isIssued) {
                         $this->recordIssuedBank($ctx, $issuedPayments, $docId, $txId, $movements, $settledBy);
@@ -274,7 +324,11 @@ final class DocumentLinker
                     $p->count(self::STEP_PAYMENTS, 'bank');
                     continue;
                 }
-                $cashId = self::choosePayment($cashCandidates, $year, $docTotal, $paidAt);
+                $cashId = self::choosePayment($cashCandidates, $paymentYear, $docTotal, $paidAt);
+                if ($cashId !== null && !$relink && !$opening && !$ctx->writable(self::candidateDate($cashCandidates, $cashId))) {
+                    $p->count(self::STEP_PAYMENTS, 'closed_period_skipped');
+                    continue;
+                }
                 if ($cashId !== null) {
                     // Pokladní doklad nese vazbu jen na jeden doklad. Hradí-li víc faktur, zůstane
                     // vazba na první a další ji nepřepíše; faktury jsou uhrazené podle Money.
@@ -294,9 +348,7 @@ final class DocumentLinker
                         $pdo->prepare("UPDATE purchase_invoices SET payment_method = 'cash' WHERE id = ? AND supplier_id = ?")
                             ->execute([$docId, $ctx->supplierId]);
                     }
-                    if ($paidAt !== null) {
-                        ($isIssued ? $markIssuedPaid : $markPurchasePaid)->execute([$paidAt, $docId, $ctx->supplierId]);
-                    }
+                    $this->markPaid($ctx, $isIssued, $docId, $paidAt);
                     $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_PAYMENT, $mapKey, $cashId, $ctx->runId);
                     if ($isIssued) {
                         $this->recordIssuedCash($ctx, $issuedPayments, $docId, $cashId, $cashCandidates, $settledBy);
@@ -318,11 +370,171 @@ final class DocumentLinker
         $this->recordMissingIssuedPayments($ctx, $issuedPayments, $movements);
         (new AdvanceLinker($this->db, $this->map))->link($ctx);
         $this->markBookedWithoutInvoice($ctx);
+        $this->recordSettledWithoutDocument($ctx);
+        if ((new AdvanceReceiptMatcher($this->db))->match($ctx, $issuedPayments) > 0) {
+            // Záloha spárovaná s příjmem na 324: výplň bez dokladu úhrady se zmenší.
+            $this->recordSettledWithoutDocument($ctx, true);
+        }
+        $this->restorePurchaseSettlements($ctx);
+        (new AdvanceLinker($this->db, $this->map))->linkTaxDocumentPayments($ctx->supplierId, $ctx->protocol);
+        $advances = (new LinkedAdvanceAmount($this->db))->fillTakenOver($ctx->supplierId);
+        if ($advances > 0) {
+            $p->count(self::STEP_PAYMENTS, 'advance_amount_filled', $advances);
+        }
+        if (!$ctx->options->relinkOnly) {
+            $settled = $this->taxDocumentSettlement->settle($ctx->supplierId, array_values($ctx->issuedInvoices));
+            if ($settled !== []) {
+                $ctx->refreshedInvoices = array_merge($ctx->refreshedInvoices, array_keys($settled));
+                $ctx->statsClients = array_merge($ctx->statsClients, array_values($settled));
+                $p->count(self::STEP_PAYMENTS, 'tax_documents_settled_by_advance', count($settled));
+            }
+        }
         if ($cashMulti !== []) {
             $p->info(self::STEP_PAYMENTS, 'cash_multi_invoice', count($cashMulti) . ' pokladních dokladů hradí víc faktur; pokladní doklad ukazuje vazbu jen na první, faktury jsou uhrazené podle Money.',
                 ['documents' => array_slice(array_keys($cashMulti), 0, 50)]);
         }
+        $this->entries->refreshDescriptions($ctx->supplierId, $p, self::STEP_PAYMENTS, entryIds: array_keys($ctx->linkedBankEntries));
         $p->finish(self::STEP_PAYMENTS);
+    }
+
+    /**
+     * Úhrady vydaných dokladů, které Money vede jen datem úhrady a převedená data k nim doklad
+     * úhrady nemají ({@see MoneyS3SettledPayments}): zápočet interním dokladem navázaným na
+     * doklad, zbytek jedna platba bez dokladu úhrady s číslem úhrady z Money v poznámce. Jen
+     * do konce posledního převáděného období.
+     */
+    private function recordSettledWithoutDocument(ImportContext $ctx, bool $quiet = false): void
+    {
+        $payments = new MoneyS3SettledPayments($this->db);
+        $lastEnd = $payments->lastTransferredPeriodEnd($ctx->supplierId, $ctx);
+        if ($lastEnd === null) {
+            return;
+        }
+        // Úhrada dokladem banky či pokladny: v převedených datech ji má párování (i nejednoznačnou,
+        // ohlášenou k ručnímu spárování), výplň by ji zakryla. Doklad úhrady mimo převedená data
+        // (pozdější rok) do poznámky výplně nepatří - „bez dokladu úhrady" by nebyla pravda.
+        $transferred = [];
+        foreach ([$ctx->bankTransactions, $ctx->cashDocuments] as $docs) {
+            foreach (array_keys($docs) as $key) {
+                $transferred[explode('|', (string) $key, 3)[1] ?? ''] = true;
+            }
+        }
+        $movementNos = [];
+        foreach (['BankKnih', 'PoklKnih'] as $table) {
+            foreach ($ctx->backup->rowsAcrossYears($table) as $r) {
+                $movementNos[trim((string) ($r['Doklad'] ?? ''))] = true;
+            }
+        }
+        // Úhrada, kterou párování už zaevidovalo (platba s číslem úhrady v poznámce), výplň
+        // nebrání: zbytek uhrazené částky nese jiný (interní) doklad.
+        $recorded = [];
+        $stmt = $this->db->pdo()->prepare("SELECT invoice_id, note FROM invoice_payments WHERE supplier_id = ? AND source IN ('bank', 'cash') AND note LIKE ?");
+        $stmt->execute([$ctx->supplierId, IssuedPaymentRecorder::NOTE_PREFIX . '%']);
+        while ($p = $stmt->fetch(PDO::FETCH_NUM)) {
+            $recorded[(int) $p[0]][(string) $p[1]] = true;
+        }
+        $paymentNos = [];
+        $left = [];
+        $issued = $ctx->issuedInvoices + $ctx->openingIssued;
+        foreach ($ctx->backup->rowsAcrossYears('VFaktury') as $r) {
+            $docId = $issued[self::documentYear($ctx, $r)[0] . '|' . trim((string) ($r['Doklad'] ?? ''))] ?? null;
+            $settledBy = trim((string) ($r['UDoklad'] ?? ''));
+            if ($docId === null || $settledBy === '') {
+                continue;
+            }
+            if (isset($transferred[$settledBy])) {
+                if (!isset($recorded[$docId][IssuedPaymentRecorder::note('bank', $settledBy)])) {
+                    $left[$docId] = true;
+                }
+            } elseif (!isset($movementNos[$settledBy])) {
+                $paymentNos[$docId] = $settledBy;
+            }
+        }
+        $out = $payments->recordIssued($ctx->supplierId, $ctx->userId > 0 ? $ctx->userId : null, $lastEnd, $paymentNos, $left);
+        if ($quiet) {
+            return;
+        }
+        foreach (['settlements' => 'settled_internal_document', 'inserted' => 'settled_without_document', 'updated' => 'settled_without_document_updated',
+            'deleted' => 'settled_without_document_removed'] as $key => $counter) {
+            if ($out[$key] > 0) {
+                $ctx->protocol->count(self::STEP_PAYMENTS, $counter, $out[$key]);
+            }
+        }
+        if ($out['left_for_matching'] !== []) {
+            $ctx->protocol->count(self::STEP_PAYMENTS, 'settled_left_for_matching', count($out['left_for_matching']));
+            $ctx->protocol->warn(self::STEP_PAYMENTS, 'settled_left_for_matching', count($out['left_for_matching'])
+                . ' uhrazených dokladů má úhradu v převedené bance či pokladně, ale evidovanou platbu nedostaly (nejednoznačná úhrada). '
+                . 'Spárujte ji ručně, jinak přepočet plateb doklad vrátí mezi neuhrazené.',
+                ['documents' => array_slice(array_column($out['left_for_matching'], 'document_no'), 0, 50)]);
+        }
+    }
+
+    /**
+     * Přijaté doklady uhrazené podle Money, které evidované úhrady nepokrývají (zápočet mimo
+     * párovací symbol, úhrada bez dokladu), dostanou zápočet interním dokladem navázaným na
+     * doklad a zbytek do `settled_outside_amount` ({@see MoneyS3SettledPayments::restorePurchaseSettlements()}).
+     * Bez nich je párování banky bere jako nekryté a spáruje s platbou se stejným symbolem
+     * v dalším roce.
+     */
+    private function restorePurchaseSettlements(ImportContext $ctx): void
+    {
+        $payments = new MoneyS3SettledPayments($this->db);
+        $lastEnd = $payments->lastTransferredPeriodEnd($ctx->supplierId, $ctx);
+        if ($lastEnd === null) {
+            return;
+        }
+        $paymentNos = [];
+        $purchases = $ctx->purchaseInvoices + $ctx->openingPurchases;
+        foreach ($ctx->backup->rowsAcrossYears('PFaktury') as $r) {
+            $docId = $purchases[self::documentYear($ctx, $r)[0] . '|' . trim((string) ($r['Doklad'] ?? ''))] ?? null;
+            $settledBy = trim((string) ($r['UDoklad'] ?? ''));
+            if ($docId !== null && $settledBy !== '') {
+                $paymentNos[$docId] = $settledBy;
+            }
+        }
+        $out = $payments->restorePurchaseSettlements($ctx->supplierId, $ctx->userId > 0 ? $ctx->userId : null, $lastEnd, $paymentNos);
+        if ($out['settlements'] > 0) {
+            $ctx->protocol->count(self::STEP_PAYMENTS, 'purchase_settled_internal_document', $out['settlements']);
+        }
+        if ($out['updated'] > 0) {
+            $ctx->protocol->count(self::STEP_PAYMENTS, 'purchase_settled_outside', $out['updated']);
+        }
+    }
+
+    /**
+     * Rok dokladu Money: rok převáděného adresáře, nebo rok adresáře z let před prvním
+     * převáděným rokem, odkud převod bere doklady počátečního stavu ({@see OpeningDocuments}).
+     *
+     * @param array<string,mixed> $r
+     * @return array{0:?int,1:bool} rok a zda jde o doklad počátečního stavu
+     */
+    private static function documentYear(ImportContext $ctx, array $r): array
+    {
+        $year = $ctx->yearOf($r);
+        if ($year !== null) {
+            return [$year, false];
+        }
+        $opening = $ctx->openingDocumentDirs[(string) ($r['__dir'] ?? '')] ?? null;
+        return [$opening, $opening !== null];
+    }
+
+    /**
+     * Doklady počátečního stavu ({@see OpeningDocuments}) navázané na otevírací zápis prvního
+     * převáděného období: zápis vlastní nemají, jejich částku nese počáteční stav.
+     */
+    private function linkOpeningDocuments(ImportContext $ctx): void
+    {
+        if (($ctx->openingIssued === [] && $ctx->openingPurchases === []) || $ctx->periods === []) {
+            return;
+        }
+        $periodId = (int) $ctx->periods[min(array_keys($ctx->periods))]['id'];
+        foreach ([['invoice', $ctx->openingIssued], ['purchase_invoice', $ctx->openingPurchases]] as [$docType, $docs]) {
+            foreach ($docs as $docId) {
+                if ($this->entries->linkOpening($ctx->supplierId, $ctx->userId > 0 ? $ctx->userId : null, $periodId, $docType, (int) $docId)) {
+                    $ctx->protocol->count(self::STEP_LINK, 'opening_linked');
+                }
+            }
+        }
     }
 
     /**
@@ -411,7 +623,8 @@ final class DocumentLinker
     /**
      * Doklady firmy jedním dotazem na tabulku: které existují (mapa převodu může ukazovat
      * na doklad smazaný v MyÚčtu), které jsou v cizí měně, které mají evidovanou úhradu
-     * (platba, párování, pokladna, zápočet) a kolik mají spárováno korunovými pohyby.
+     * (platba, párování, pokladna, zápočet) a kolik mají spárováno korunovými pohyby (vratka
+     * snižuje).
      *
      * @return array{exists:array<string,array<int,true>>,foreign:array<string,array<int,true>>,paid:array<string,array<int,true>>,matchedCzk:array<string,array<int,float>>}
      */
@@ -432,8 +645,10 @@ final class DocumentLinker
                 }
             }
         }
+        // Výplň bez dokladu úhrady ({@see MoneyS3SettledPayments}) evidovanou úhradou není: nese
+        // jen uhrazenou částku z Money a po spárování úhrady z banky se zmenší, i v opravném převodu.
         $paid = $pdo->prepare(
-            "SELECT 'invoice', invoice_id FROM invoice_payments WHERE supplier_id = ?
+            "SELECT 'invoice', invoice_id FROM invoice_payments WHERE supplier_id = ? AND NOT " . MoneyS3SettledPayments::fillerSql('invoice_payments') . "
              UNION SELECT 'purchase_invoice', purchase_invoice_id FROM payment_matches WHERE supplier_id = ? AND purchase_invoice_id IS NOT NULL
              UNION SELECT 'purchase_invoice', purchase_invoice_id FROM cash_documents WHERE supplier_id = ? AND purchase_invoice_id IS NOT NULL
              UNION SELECT doc_type, doc_id FROM invoice_settlements WHERE supplier_id = ? AND status = 'confirmed'
@@ -445,8 +660,12 @@ final class DocumentLinker
             $out['paid'][(string) $r[0]][(int) $r[1]] = true;
         }
         $matched = $pdo->prepare(
-            "SELECT pm.invoice_id, pm.purchase_invoice_id, SUM(pm.amount)
+            "SELECT pm.invoice_id, pm.purchase_invoice_id,
+                    SUM(CASE WHEN COALESCE((bt.amount < 0) <> (i.total_with_vat < 0), (bt.amount > 0) <> (pi.total_with_vat < 0))
+                              AND NOT " . IssuedSettledExpr::nettedSql('bt.id') . " THEN -pm.amount ELSE pm.amount END)
                FROM payment_matches pm JOIN bank_transactions bt ON bt.id = pm.bank_transaction_id AND bt.currency = 'CZK'
+               LEFT JOIN invoices i ON i.id = pm.invoice_id AND i.supplier_id = pm.supplier_id
+               LEFT JOIN purchase_invoices pi ON pi.id = pm.purchase_invoice_id AND pi.supplier_id = pm.supplier_id
               WHERE pm.supplier_id = ? GROUP BY pm.invoice_id, pm.purchase_invoice_id"
         );
         $matched->execute([$supplierId]);
@@ -624,6 +843,227 @@ final class DocumentLinker
     }
 
     /**
+     * Faktura, kterou Money zaúčtovalo jen evidenčně (řádky deníku MD = D, bez účinku),
+     * protože výnos či náklad nese ostatní pohledávka (KP) nebo závazek (KZ) se stejným
+     * párovacím symbolem — typicky prodej pozemku: pohledávka PPS 311/641, k ní vystavená
+     * faktura pro odběratele 311/311. Převod evidenční řádky vynechává, faktura by tak
+     * zůstala „zaúčtovaná" bez zápisu v deníku.
+     *
+     * Jediná pohledávka (závazek) se shodným symbolem i částkou ze stejného nebo předchozího
+     * roku, kterou nečerpá jiná faktura, se navěsí jako zápis faktury (stejně jako KP
+     * převedená do přiznání). Úhradu pohledávky z Money pak faktura převezme. Faktura bez
+     * takového protějšku zůstane zaúčtovaná jen evidenčně; v Doúčtování dokladů se
+     * nenabídne, protože by výnos zdvojila.
+     *
+     * @param list<array{type:string,year:int,document_no:string,id:int,par:string,amount:float}> $docs
+     * @param array{neutral:array<string,array{par:string,amount:float}>,claims:array<string,array<string,array{year:int,doc:string,amounts:list<float>}>>} $evidence
+     * @param array<string,array<int,true>> $live
+     * @return list<int> navázané zápisy (přepis popisu)
+     */
+    private function linkEvidential(ImportContext $ctx, array $docs, array $evidence, array $live): array
+    {
+        $p = $ctx->protocol;
+        $pdo = $this->db->pdo();
+        $matches = [];
+        $claimUse = [];
+        foreach ($docs as $i => $doc) {
+            $source = $doc['type'] === 'invoice' ? 'KP' : 'KZ';
+            $found = [];
+            foreach ($evidence['claims'][$source . '|' . $doc['par']] ?? [] as $claimKey => $claim) {
+                if ($doc['par'] === '' || ($claim['year'] !== $doc['year'] && $claim['year'] !== $doc['year'] - 1)
+                    || isset($ctx->otherReceivables[$claimKey])) {
+                    continue;
+                }
+                foreach ($claim['amounts'] as $amount) {
+                    if (ReconciliationTolerance::sameCent($amount, $doc['amount'])) {
+                        $found[$claimKey] = $claim;
+                        break;
+                    }
+                }
+            }
+            if (count($found) === 1) {
+                $matches[$i] = array_key_first($found);
+                $claimUse[$matches[$i]] = ($claimUse[$matches[$i]] ?? 0) + 1;
+            }
+        }
+
+        $owners = $pdo->prepare(
+            'SELECT e.id FROM journal_entries e
+              WHERE e.supplier_id = ? AND e.id = ?
+                AND ((e.source_type = \'manual\' AND e.source_id IS NULL) OR (e.source_type = ? AND e.source_id = ?))
+                AND NOT EXISTS (SELECT 1 FROM journal_document_postings g
+                                 WHERE g.supplier_id = e.supplier_id AND g.entry_id = e.id AND NOT (g.doc_type = ? AND g.doc_id = ?))'
+        );
+        $settlements = null;
+        $attached = [];
+        $indexes = [];
+        $linked = 0;
+        $evidentialOnly = 0;
+        foreach ($docs as $i => $doc) {
+            $claimKey = $matches[$i] ?? null;
+            if ($claimKey === null || $claimUse[$claimKey] !== 1) {
+                $evidentialOnly++;
+                continue;
+            }
+            [$claimYear, $claimDoc] = explode('|', $claimKey, 2);
+            $indexes[$claimYear] ??= $this->journalIndex($ctx->supplierId, (int) $claimYear);
+            $entries = [];
+            foreach ($indexes[$claimYear]['manual'][$claimDoc] ?? [] as $entry) {
+                if (!isset($live['entry'][$entry['id']])) {
+                    continue;
+                }
+                $owners->execute([$ctx->supplierId, $entry['id'], $doc['type'], $doc['id'], $doc['type'], $doc['id']]);
+                if ($owners->fetchColumn() !== false) {
+                    $entries[] = $entry['id'];
+                }
+            }
+            if ($entries === []) {
+                $evidentialOnly++;
+                continue;
+            }
+            $this->entries->attach($ctx->supplierId, $ctx->userId > 0 ? $ctx->userId : null, $doc['type'], 'manual', $doc['type'], $doc['id'], $entries);
+            array_push($attached, ...$entries);
+            $linked++;
+            $settlements ??= $this->claimSettlements($ctx);
+            $paidAt = $settlements[($doc['type'] === 'invoice' ? 'KP|' : 'KZ|') . $claimKey] ?? null;
+            if ($this->markPaid($ctx, $doc['type'] === 'invoice', $doc['id'], $paidAt)) {
+                $p->count(self::STEP_LINK, 'evidential_paid_by_claim');
+            }
+        }
+        if ($linked > 0) {
+            $p->count(self::STEP_LINK, 'evidential_linked_claim', $linked);
+            $p->info(self::STEP_LINK, 'evidential_linked_claim', $linked . ' faktur Money zaúčtovalo jen evidenčně (MD = D); '
+                . 'zápisem faktury je ostatní pohledávka nebo závazek se stejným párovacím symbolem a částkou.');
+        }
+        if ($evidentialOnly > 0) {
+            $p->count(self::STEP_LINK, 'evidential_only', $evidentialOnly);
+            $p->info(self::STEP_LINK, 'evidential_only', $evidentialOnly . ' faktur Money zaúčtovalo jen evidenčně (MD = D) bez dohledatelného '
+                . 'protějšku. Zůstávají zaúčtované bez vlastního zápisu; účetní účinek je v deníku pod jiným dokladem.');
+        }
+        return $attached;
+    }
+
+    /**
+     * Doklad, který Money vede jako uhrazený (`Uhrazeno`, u ostatních pohledávek `UhDatum`),
+     * označí jako uhrazený - jen když datum úhrady padne do převáděných období
+     * ({@see ImportContext::paidWithin()}). Pozdější úhrada (v Money už zaúčtovaná v roce,
+     * který se nepřevádí) doklad neuhradí; stav vydaného dokladu pak určí jen převzaté
+     * platby ({@see IssuedPaymentRecorder}: uhrazený, až když ho platby pokryjí).
+     *
+     * Kontrakt uhrazené částky vydaného dokladu (`paid_total`): úhrada z Money do konce
+     * převáděných období znamená doklad uhrazený celý, `paid_total` = částka k úhradě a převod
+     * ji nesnižuje na součet převzatých plateb. Rozdíl, který Money uhradilo jinak než
+     * převzatým pohybem (interní doklad, zápočet, úhrada bez čísla dokladu), doplní evidovaná
+     * platba `settlement` jen do konce převáděných období (krok úhrad, převzatá úhrada bez
+     * dokladu úhrady). `paid_total` se nikdy nenastavuje nad částku k úhradě dokladu
+     * (`amount_to_pay`) a jen zvyšuje, uhrazenou částku z plateb zadaných v MyÚčtu nepřepíše.
+     *
+     * Koncept k ruční kontrole zůstává konceptem, jeho stav určí účetní. Převod zakládá jen
+     * běžné přijaté faktury (`document_kind = 'invoice'`), DDKP se sem dostat nemůže.
+     *
+     * @return bool doklad se právě označil jako uhrazený
+     */
+    private function markPaid(ImportContext $ctx, bool $issued, int $docId, ?string $paidAt): bool
+    {
+        $paidAt = $ctx->paidWithin($paidAt);
+        if ($paidAt === null) {
+            return false;
+        }
+        $stmt = $issued
+            ? ($this->markIssuedPaid ??= $this->db->pdo()->prepare(
+                "UPDATE invoices SET status = 'paid', paid_at = COALESCE(paid_at, ?), paid_total = GREATEST(paid_total, amount_to_pay)
+                  WHERE id = ? AND supplier_id = ? AND status IN ('issued', 'sent', 'reminded')"
+            ))
+            : ($this->markPurchasePaid ??= $this->db->pdo()->prepare(
+                "UPDATE purchase_invoices SET status = 'paid', paid_at = COALESCE(paid_at, ?)
+                  WHERE id = ? AND supplier_id = ? AND document_kind = 'invoice' AND status IN ('received', 'booked')"
+            ));
+        $stmt->execute([$paidAt, $docId, $ctx->supplierId]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /** @param list<array{id:int,date:?string}> $candidates */
+    private static function candidateDate(array $candidates, int $id): ?string
+    {
+        foreach ($candidates as $c) {
+            if ($c['id'] === $id) {
+                return $c['date'];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Evidenční zaúčtování faktur v deníku Money a ostatní pohledávky/závazky podle
+     * párovacího symbolu. `neutral`: „rok|FV|číslo" faktury, jejíž všechny řádky jsou
+     * bez účinku (MD = D nebo nulová částka); `claims`: „KP|symbol" → „rok|číslo" → částky.
+     *
+     * @return array{neutral:array<string,array{par:string,amount:float}>,claims:array<string,array<string,array{year:int,doc:string,amounts:list<float>}>>}
+     */
+    private function evidencePostings(ImportContext $ctx): array
+    {
+        $docs = [];
+        $claims = [];
+        foreach ($ctx->backup->rowsAcrossYears('UcDenik', ['Zdroj', 'Doklad', 'Castka', 'UcMD', 'UcD', 'ParSym']) as $row) {
+            $source = strtoupper(trim((string) ($row['Zdroj'] ?? '')));
+            $docNo = trim((string) ($row['Doklad'] ?? ''));
+            $year = $ctx->yearOf($row);
+            if ($year === null || $docNo === '' || !in_array($source, ['FV', 'FP', 'KP', 'KZ'], true)) {
+                continue;
+            }
+            $par = trim((string) ($row['ParSym'] ?? ''));
+            $amount = abs(round((float) ($row['Castka'] ?? 0), 2));
+            $effect = Ms3Journal::effect($row) !== null;
+            if ($source === 'FV' || $source === 'FP') {
+                $key = $year . '|' . $source . '|' . $docNo;
+                $docs[$key] ??= ['par' => $par, 'amount' => 0.0, 'effect' => false];
+                $docs[$key]['effect'] = $docs[$key]['effect'] || $effect;
+                $docs[$key]['amount'] = max($docs[$key]['amount'], $amount);
+                if ($docs[$key]['par'] === '') {
+                    $docs[$key]['par'] = $par;
+                }
+                continue;
+            }
+            if ($effect && $par !== '') {
+                $claims[$source . '|' . $par][$year . '|' . $docNo]['year'] = $year;
+                $claims[$source . '|' . $par][$year . '|' . $docNo]['doc'] = $docNo;
+                $claims[$source . '|' . $par][$year . '|' . $docNo]['amounts'][] = $amount;
+            }
+        }
+        $neutral = [];
+        foreach ($docs as $key => $doc) {
+            if (!$doc['effect']) {
+                $neutral[$key] = ['par' => $doc['par'], 'amount' => $doc['amount']];
+            }
+        }
+        return ['neutral' => $neutral, 'claims' => $claims];
+    }
+
+    /**
+     * Datum úhrady ostatních pohledávek a závazků z Money (`UhDatum`), jen plně uhrazené
+     * (bez zbytku k úhradě). Klíč „KP|rok|číslo", resp. „KZ|rok|číslo".
+     *
+     * @return array<string,string>
+     */
+    private function claimSettlements(ImportContext $ctx): array
+    {
+        $out = [];
+        foreach (['KP' => 'KnihPohl', 'KZ' => 'KnihZav'] as $source => $table) {
+            foreach ($ctx->backup->rowsAcrossYears($table) as $r) {
+                $year = $ctx->yearOf($r);
+                $docNo = trim((string) ($r['Doklad'] ?? ''));
+                $paidAt = trim((string) ($r['UhDatum'] ?? ''));
+                if ($year === null || $docNo === '' || preg_match('/^\d{4}-\d{2}-\d{2}$/', $paidAt) !== 1
+                    || (int) ($r['Storno'] ?? 0) === 1 || abs(round((float) ($r['UhZbyva'] ?? 0), 2)) >= 0.005) {
+                    continue;
+                }
+                $out[$source . '|' . $year . '|' . $docNo] = $paidAt;
+            }
+        }
+        return $out;
+    }
+
+    /**
      * Zápisy deníku roku převedené z Money: typ zdroje → číslo dokladu → id zápisů
      * (v pořadí data). Staví se z mapy převodu, takže funguje i pro zápisy z dřívějšího
      * běhu. Klíč zápisu v mapě je `rok|zdroj|číslo|datum`.
@@ -681,11 +1121,11 @@ final class DocumentLinker
     /** Celkem dokladu v Kč - úhrady se porovnávají v Kč, doklad v cizí měně se přepočte kurzem dokladu. */
     private function documentTotal(int $supplierId, bool $issued, int $id): float
     {
-        $total = ForeignCurrencyTakeover::homeAmountSql('total_with_vat', 'exchange_rate');
+        $total = ForeignCurrencyTakeover::homeAmountSql('d.total_with_vat', 'd.exchange_rate');
         $stmt = $this->db->pdo()->prepare(
             $issued
-                ? "SELECT {$total} FROM invoices WHERE id = ? AND supplier_id = ?"
-                : "SELECT {$total} FROM purchase_invoices WHERE id = ? AND supplier_id = ?"
+                ? 'SELECT ' . IssuedCzkAmounts::grossSql('d', $total) . ' FROM invoices d WHERE id = ? AND supplier_id = ?'
+                : "SELECT {$total} FROM purchase_invoices d WHERE id = ? AND supplier_id = ?"
         );
         $stmt->execute([$id, $supplierId]);
         return (float) $stmt->fetchColumn();

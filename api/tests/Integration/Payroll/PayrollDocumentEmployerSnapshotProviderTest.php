@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Payroll\Document\PayrollDocumentEmployerDataMissingException;
 use MyInvoice\Service\Payroll\Document\PayrollDocumentEmployerSnapshotProvider;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PHPUnit\Framework\Attributes\Group;
@@ -27,7 +27,7 @@ final class PayrollDocumentEmployerSnapshotProviderTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $this->db = Bootstrap::buildContainer()->get(Connection::class);
+            $this->db = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(Connection::class);
         } catch (\Throwable $exception) {
             $this->markTestSkipped('DI/DB nedostupné: ' . $exception->getMessage());
         }
@@ -126,9 +126,31 @@ final class PayrollDocumentEmployerSnapshotProviderTest extends TestCase
             'UPDATE supplier SET dic = NULL WHERE id = ?'
         )->execute([$this->supplierId]);
 
-        $this->expectException(\DomainException::class);
-        $this->expectExceptionMessage('tax_identification_number');
+        $this->expectException(PayrollDocumentEmployerDataMissingException::class);
+        $this->expectExceptionMessage('DIČ firmy (Firma → Nastavení firmy)');
         ($this->provider)($this->supplierId);
+    }
+
+    /**
+     * Firma bez telefonu i bez telefonu kontaktu pro mzdy: hláška musí říct,
+     * co a kde doplnit, ne jen vypsat název sloupce.
+     */
+    public function testMissingContactPhoneSaysWhereToFillIt(): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employer_settings SET payroll_contact_phone = NULL WHERE supplier_id = ?'
+        )->execute([$this->supplierId]);
+        $this->db->pdo()->prepare(
+            'UPDATE supplier SET phone = NULL WHERE id = ?'
+        )->execute([$this->supplierId]);
+
+        try {
+            ($this->provider)($this->supplierId);
+            self::fail('Bez telefonu vystavitele nesmí snapshot vzniknout.');
+        } catch (\DomainException $exception) {
+            self::assertStringContainsString('telefon kontaktu pro mzdy v Mzdy → Nastavení zaměstnavatele', $exception->getMessage());
+            self::assertStringStartsWith('Pro mzdový dokument chybí kontaktní telefon', $exception->getMessage());
+        }
     }
 
     public function testRequiresTransaction(): void
@@ -137,7 +159,7 @@ final class PayrollDocumentEmployerSnapshotProviderTest extends TestCase
 
         $this->expectException(\LogicException::class);
         $this->expectExceptionMessage(
-            'Snapshot zaměstnavatele vyžaduje aktivní transakci.',
+            'Podklad zaměstnavatele vyžaduje aktivní transakci.',
         );
         ($this->provider)($this->supplierId);
     }

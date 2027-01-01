@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Bank\EmailNotice;
 
+use MyInvoice\Repository\PurchaseManagedIntakeRepository;
 use MyInvoice\Repository\BankEmailNoticeRepository;
 use MyInvoice\Security\CrossSupplierAuthorization;
 use MyInvoice\Service\Bank\StatementMatcher;
+use MyInvoice\Service\Mail\Imap\ImapAuthSettings;
 use MyInvoice\Service\Payroll\Payment\PayrollPaymentSettlementRecognizer;
 use MyInvoice\Service\Bank\EmailNotice\Parser\BankEmailNoticeProvider;
 use MyInvoice\Service\Bank\EmailNotice\Parser\BankEmailNoticeParserRepository;
@@ -40,6 +42,7 @@ final class BankEmailNoticeScanner
          * zpracuje jen firmu schránky, i když má účet rozdělování zapnuté.
          */
         private readonly ?CrossSupplierAuthorization $crossSupplier = null,
+        private readonly ?PurchaseManagedIntakeRepository $intake = null,
     ) {}
 
     /**
@@ -62,6 +65,8 @@ final class BankEmailNoticeScanner
             'matched' => 0,
             'known_skipped' => 0,
             'old_skipped' => 0,
+            'oversized_skipped' => 0,
+            'oversized_new' => 0,
             'security_rejected' => 0,
             'errors' => 0,
             'postprocess_errors' => 0,
@@ -83,7 +88,7 @@ final class BankEmailNoticeScanner
             }
             $summary['accounts'][] = $accountSummary;
             foreach ([
-                'fetched', 'processed', 'matched', 'known_skipped', 'old_skipped', 'security_rejected',
+                'fetched', 'processed', 'matched', 'known_skipped', 'old_skipped', 'oversized_skipped', 'oversized_new', 'security_rejected',
                 'errors', 'postprocess_errors',
                 'attachments_considered', 'attachments_imported', 'attachments_skipped',
             ] as $key) {
@@ -140,9 +145,15 @@ final class BankEmailNoticeScanner
      */
     private function scanAccount(int $supplierId, array $settings, ?int $limitOverride, ?EmailDistributionScope $scope = null): array
     {
+        if (!empty($settings['ingest_pdf_invoices']) && $this->intake?->enabled($supplierId)) {
+            $settings['managed_invoice_intake'] = true;
+        }
         $accountId = (int) ($settings['id'] ?? 0);
         $accountName = (string) ($settings['name'] ?? ('IMAP #' . $accountId));
-        foreach (['host', 'username', 'password'] as $required) {
+        $requiredSettings = ($settings['auth_mode'] ?? null) === ImapAuthSettings::MICROSOFT
+            ? ['host', 'username', 'oauth_client_secret_enc']
+            : ['host', 'username', 'password'];
+        foreach ($requiredSettings as $required) {
             if (trim((string) ($settings[$required] ?? '')) === '') {
                 $msg = "IMAP není nakonfigurován: chybí {$required}.";
                 $this->repo->updateScanStatus($supplierId, $accountId, 'error', $msg);
@@ -156,6 +167,8 @@ final class BankEmailNoticeScanner
                     'matched' => 0,
                     'known_skipped' => 0,
                     'old_skipped' => 0,
+                    'oversized_skipped' => 0,
+            'oversized_new' => 0,
                     'security_rejected' => 0,
                     'errors' => 1,
                     'postprocess_errors' => 0,
@@ -180,6 +193,8 @@ final class BankEmailNoticeScanner
             'matched' => 0,
             'known_skipped' => 0,
             'old_skipped' => 0,
+            'oversized_skipped' => 0,
+            'oversized_new' => 0,
             'security_rejected' => 0,
             'errors' => 0,
             'postprocess_errors' => 0,
@@ -190,10 +205,26 @@ final class BankEmailNoticeScanner
         ];
 
         try {
-            $messages = $this->imap->latest($settings, $limit);
-            $summary['fetched'] = count($messages);
-            foreach ($messages as $message) {
+            foreach ($this->imap->latest($settings, $limit) as $message) {
+                if ($message instanceof ImapMessageReadFailure) {
+                    $skipped = $message->tooLarge ? $this->rememberOversized($supplierId, $settings, $message) : null;
+                    if ($skipped !== null) {
+                        $summary[match ($skipped) {
+                            'skipped_old' => 'old_skipped',
+                            'too_large_new' => 'oversized_new',
+                            default => 'oversized_skipped',
+                        }]++;
+                        $summary['details'][] = ['status' => $skipped, 'uid' => $message->uid];
+                        continue;
+                    }
+                    $summary['errors']++;
+                    $summary['error'] ??= $message->reason;
+                    $summary['details'][] = ['status' => 'read_failed', 'uid' => $message->uid, 'reason' => $message->reason];
+                    continue;
+                }
+                $summary['fetched']++;
                 $result = $this->processMessage($supplierId, $settings, $message, $scope);
+                unset($message);
                 $summary['details'][] = $result;
                 $attachments = (array) ($result['attachments'] ?? []);
                 $summary['attachments_considered'] += (int) ($attachments['considered'] ?? 0);
@@ -227,7 +258,8 @@ final class BankEmailNoticeScanner
                     $summary['postprocess_errors']++;
                 }
             }
-            $this->repo->updateScanStatus($supplierId, $accountId, 'ok', null);
+            $scanError = $summary['error'] ?? null;
+            $this->repo->updateScanStatus($supplierId, $accountId, $scanError === null ? 'ok' : 'error', $scanError);
         } catch (\Throwable $e) {
             $summary['errors']++;
             $summary['error'] = $e->getMessage();
@@ -274,6 +306,9 @@ final class BankEmailNoticeScanner
                 'imap_account_id' => $imapAccountId,
                 'known_id' => (int) $known['id'],
             ];
+        }
+        if (empty($settings['distribute_to_suppliers'])) {
+            $base['preview_text'] = BankEmailTextPreview::fromBody($message->previewText ?? $message->text, $message->previewHtml ?? '');
         }
 
         // Možnost A: ověření autenticity z hlavičky Authentication-Results (DKIM/DMARC).
@@ -359,14 +394,28 @@ final class BankEmailNoticeScanner
                 return $attachmentSummary + ['status' => 'match_failed', 'message_id' => $messageId, 'reason' => 'account_mapping_missing'];
             }
 
-            $tx = $this->repo->createTransactionFromNotice(
-                $targetSupplierId,
-                $notice,
-                'imap-' . $imapAccountId . ':' . ($messageId ?: $hash),
-                (float) ($mapping['amount_tolerance'] ?? 0.05),
-                $this->matcher,
-                isset($mapping['currency_code']) ? (string) $mapping['currency_code'] : null,
-            );
+            try {
+                $tx = $this->repo->createTransactionFromNotice(
+                    $targetSupplierId,
+                    $notice,
+                    'imap-' . $imapAccountId . ':' . ($messageId ?: $hash),
+                    (float) ($mapping['amount_tolerance'] ?? 0.05),
+                    $this->matcher,
+                    isset($mapping['currency_code']) ? (string) $mapping['currency_code'] : null,
+                );
+            } catch (ForeignCurrencyNoticeException $e) {
+                // Avízo přečtené správně, jen bez částky v měně účtu (#390). Není to chyba
+                // parseru, a proto ani položka v „Akcích pro tebe": pohyb doplní výpis.
+                $this->repo->recordMessage($base + [
+                    'provider_id' => $provider->id,
+                    'provider_code' => $provider->code,
+                    'status' => 'match_failed',
+                    'parsed_payload' => $notice->toArray(),
+                    'error_message' => $e->getMessage(),
+                ]);
+                $this->safePostProcess($settings, $message, 'failure');
+                return $attachmentSummary + ['status' => 'match_failed', 'message_id' => $messageId, 'reason' => 'foreign_currency_without_account_amount'];
+            }
             $match = $tx['match_result'];
             $matchedInvoiceId = isset($match['invoice_id']) ? (int) $match['invoice_id'] : null;
             // Spárování je úspěšné i u ODCHOZÍ platby na přijatou fakturu — matcher v tom
@@ -429,6 +478,44 @@ final class BankEmailNoticeScanner
                 'postprocess_error' => $postError,
             ];
         }
+    }
+
+    /**
+     * Příliš velkou zprávu si skener zapamatuje (bez těla) a nehlásí ji jako chybu
+     * skenu: uživatel ji vidí v seznamu přeskočených zpráv u stavu schránky
+     * a zpracuje ručně. Schránka zůstává v pořádku.
+     *
+     * Vrací `too_large_new` pro nově zapamatovanou zprávu, `too_large_known` pro už
+     * zapamatovanou, `skipped_old` pro zprávu starší než `process_from_date` a `null`,
+     * když ji nejde bezpečně poznat (bez UIDVALIDITY i Message-ID) a je to chyba skenu.
+     *
+     * @param array<string,mixed> $settings
+     */
+    private function rememberOversized(int $supplierId, array $settings, ImapMessageReadFailure $failure): ?string
+    {
+        $processFrom = trim((string) ($settings['process_from_date'] ?? ''));
+        if ($processFrom !== '' && $failure->date !== null
+            && $failure->date < new \DateTimeImmutable($processFrom . ' 00:00:00')) {
+            return 'skipped_old';
+        }
+        $accountId = (int) ($settings['id'] ?? 0);
+        // Samotné UID bez UIDVALIDITY by po přestavbě schránky ukázalo na jinou zprávu.
+        if ($accountId <= 0 || ($failure->uidValidity === null && $failure->messageId === null)) {
+            return null;
+        }
+        $known = $this->repo->rememberOversizedMessage([
+            'supplier_id' => $supplierId,
+            'imap_account_id' => $accountId,
+            'imap_uid' => $failure->uid,
+            'imap_uidvalidity' => $failure->uidValidity,
+            'message_size' => $failure->size,
+            'message_id' => $failure->messageId,
+            'message_date' => $failure->date?->setTimezone(new \DateTimeZone(date_default_timezone_get()))->format('Y-m-d H:i:s'),
+            'sender' => $failure->sender,
+            'subject' => $failure->subject,
+            'error_message' => $failure->reason,
+        ]);
+        return $known ? 'too_large_known' : 'too_large_new';
     }
 
     /**

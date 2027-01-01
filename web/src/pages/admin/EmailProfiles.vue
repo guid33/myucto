@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch, useId } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   settingsApi,
@@ -8,10 +8,13 @@ import {
   type EmailProfilePayload,
   type SigningProfile,
 } from '@/api/settings'
+import { apiErrorCode } from '@/api/errors'
 import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import ImapOAuthFields from '@/components/settings/ImapOAuthFields.vue'
+import { imapFolderDisplayName } from '@/utils/imapFolderDisplayName'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -54,6 +57,14 @@ const configureDkim = ref(false)
 const configureImapSent = ref(false)
 const validationErrors = ref<string[]>([])
 const validationScope = ref<'profile' | 'imap' | null>(null)
+/**
+ * Server odmítl použít uložené heslo, protože se mění cíl (server, port,
+ * šifrování, uživatel) nebo se vypíná kontrola certifikátu. Hláška se ukáže
+ * přímo u pole, které je potřeba vyplnit znovu.
+ */
+const secretRequired = ref<{ field: 'smtp_password' | 'imap_password'; message: string } | null>(null)
+const smtpPasswordInput = ref<HTMLInputElement | null>(null)
+const imapPasswordInput = ref<HTMLInputElement | null>(null)
 const draftTestFeedback = ref<{
   status: 'success' | 'error'
   title: string
@@ -95,11 +106,16 @@ const draft = reactive<EmailProfilePayload>({
   imap_validate_cert: true,
   imap_username: '',
   imap_password: '',
+  imap_auth_mode: 'password',
+  imap_oauth_tenant_id: '',
+  imap_oauth_client_id: '',
+  imap_oauth_client_secret: '',
   imap_folder: 'Sent',
   imap_create_folder: false,
   imap_mark_seen: true,
   imap_timeout: 30,
   imap_on_failure: 'log_only',
+  invoice_sender_by_login: false,
   is_default: false,
   is_active: true,
 })
@@ -170,12 +186,23 @@ const smimeIdentityClass = computed(() => {
 const smtpPasswordRequired = computed(() =>
   draft.transport_type === 'smtp'
   && draft.smtp_auth_enabled
-  && (editingId.value === null || !editingHasSmtpPassword.value),
+  && (editingId.value === null || !editingHasSmtpPassword.value || secretRequired.value?.field === 'smtp_password'),
 )
+const imapUsesMicrosoft = computed(() => draft.imap_auth_mode === 'microsoft365')
 const imapPasswordRequired = computed(() =>
-  configureImapSent.value
-  && (editingId.value === null || !editingHasImapPassword.value),
+  configureImapSent.value && !imapUsesMicrosoft.value
+  && (editingId.value === null || !editingHasImapPassword.value || secretRequired.value?.field === 'imap_password'),
 )
+// Výchozí profil nese upomínky a automatické e-maily firmy, na osobní ho přepnout nelze.
+const editingCompanyDefault = computed(() =>
+  editingId.value !== null && profiles.value.some(row => row.id === editingId.value && row.is_default))
+const imapOAuthSecretSaved = computed(() => {
+  const profile = profiles.value.find(row => row.id === editingId.value)
+  return profile?.has_imap_oauth_client_secret === true
+    && normalizeEmail(draft.imap_username) === normalizeEmail(profile.imap_username)
+    && normalizeEmail(draft.imap_oauth_tenant_id) === normalizeEmail(profile.imap_oauth_tenant_id)
+    && normalizeEmail(draft.imap_oauth_client_id) === normalizeEmail(profile.imap_oauth_client_id)
+})
 
 onMounted(load)
 
@@ -199,6 +226,10 @@ watch(
     draft.imap_host,
     draft.imap_username,
     draft.imap_password,
+    draft.imap_auth_mode,
+    draft.imap_oauth_tenant_id,
+    draft.imap_oauth_client_id,
+    draft.imap_oauth_client_secret,
     draft.imap_folder,
     imapPasswordRequired.value,
   ],
@@ -214,6 +245,14 @@ watch(
 )
 
 watch(
+  () => [draft.smtp_password, draft.imap_password],
+  () => {
+    const field = secretRequired.value?.field
+    if (field !== undefined && String(draft[field] || '').trim() !== '') secretRequired.value = null
+  },
+)
+
+watch(
   () => [
     configureImapSent.value,
     draft.imap_host,
@@ -222,6 +261,10 @@ watch(
     draft.imap_validate_cert,
     draft.imap_username,
     draft.imap_password,
+    draft.imap_auth_mode,
+    draft.imap_oauth_tenant_id,
+    draft.imap_oauth_client_id,
+    draft.imap_oauth_client_secret,
     draft.imap_timeout,
   ],
   () => {
@@ -246,6 +289,7 @@ async function load() {
 }
 
 function resetDraft() {
+  secretRequired.value = null
   editingId.value = null
   editingHasSmtpPassword.value = false
   editingHasImapPassword.value = false
@@ -285,11 +329,16 @@ function resetDraft() {
   draft.imap_validate_cert = true
   draft.imap_username = ''
   draft.imap_password = ''
+  draft.imap_auth_mode = 'password'
+  draft.imap_oauth_tenant_id = ''
+  draft.imap_oauth_client_id = ''
+  draft.imap_oauth_client_secret = ''
   draft.imap_folder = 'Sent'
   draft.imap_create_folder = false
   draft.imap_mark_seen = true
   draft.imap_timeout = 30
   draft.imap_on_failure = 'log_only'
+  draft.invoice_sender_by_login = false
   draft.is_default = profiles.value.length === 0
   draft.is_active = true
   configureReplyTo.value = false
@@ -303,6 +352,7 @@ function newProfile() {
 }
 
 function editProfile(profile: EmailProfile) {
+  secretRequired.value = null
   draftTestFeedback.value = null
   validationErrors.value = []
   validationScope.value = null
@@ -342,11 +392,16 @@ function editProfile(profile: EmailProfile) {
   draft.imap_validate_cert = profile.imap_validate_cert
   draft.imap_username = profile.imap_username || ''
   draft.imap_password = ''
+  draft.imap_auth_mode = profile.imap_auth_mode ?? 'password'
+  draft.imap_oauth_tenant_id = profile.imap_oauth_tenant_id ?? ''
+  draft.imap_oauth_client_id = profile.imap_oauth_client_id ?? ''
+  draft.imap_oauth_client_secret = ''
   draft.imap_folder = profile.imap_folder || 'Sent'
   draft.imap_create_folder = profile.imap_create_folder
   draft.imap_mark_seen = profile.imap_mark_seen
   draft.imap_timeout = profile.imap_timeout || 30
   draft.imap_on_failure = profile.imap_on_failure || 'log_only'
+  draft.invoice_sender_by_login = profile.invoice_sender_by_login ?? false
   draft.is_default = profile.is_default
   draft.is_active = profile.is_active
   configureReplyTo.value = profile.reply_to_enabled
@@ -388,12 +443,17 @@ function payload(): EmailProfilePayload {
     imap_encryption: configureImapSent.value ? (draft.imap_encryption || 'ssl') : 'ssl',
     imap_validate_cert: configureImapSent.value ? Boolean(draft.imap_validate_cert) : true,
     imap_username: configureImapSent.value ? (draft.imap_username || null) : null,
-    imap_password: configureImapSent.value && draft.imap_password ? draft.imap_password : null,
+    imap_password: configureImapSent.value && !imapUsesMicrosoft.value ? draft.imap_password || null : null,
+    imap_auth_mode: configureImapSent.value ? draft.imap_auth_mode : 'password',
+    imap_oauth_tenant_id: configureImapSent.value && imapUsesMicrosoft.value ? draft.imap_oauth_tenant_id : null,
+    imap_oauth_client_id: configureImapSent.value && imapUsesMicrosoft.value ? draft.imap_oauth_client_id : null,
+    imap_oauth_client_secret: configureImapSent.value && imapUsesMicrosoft.value ? draft.imap_oauth_client_secret : null,
     imap_folder: configureImapSent.value ? (draft.imap_folder || 'Sent') : null,
     imap_create_folder: configureImapSent.value ? Boolean(draft.imap_create_folder) : false,
     imap_mark_seen: configureImapSent.value ? Boolean(draft.imap_mark_seen) : true,
     imap_timeout: configureImapSent.value ? (Number(draft.imap_timeout) || 30) : 30,
     imap_on_failure: configureImapSent.value ? (draft.imap_on_failure || 'log_only') : 'log_only',
+    ...(!props.clientScoped && { invoice_sender_by_login: draft.invoice_sender_by_login }),
     is_default: draft.is_default,
     is_active: draft.is_active,
   }
@@ -412,7 +472,11 @@ function imapBrowsePayload(): Partial<EmailProfilePayload> {
     imap_encryption: draft.imap_encryption || 'ssl',
     imap_validate_cert: Boolean(draft.imap_validate_cert),
     imap_username: draft.imap_username || null,
-    imap_password: draft.imap_password || null,
+    imap_password: imapUsesMicrosoft.value ? null : draft.imap_password || null,
+    imap_auth_mode: draft.imap_auth_mode,
+    imap_oauth_tenant_id: imapUsesMicrosoft.value ? draft.imap_oauth_tenant_id : null,
+    imap_oauth_client_id: imapUsesMicrosoft.value ? draft.imap_oauth_client_id : null,
+    imap_oauth_client_secret: imapUsesMicrosoft.value ? draft.imap_oauth_client_secret : null,
     imap_folder: draft.imap_folder || 'Sent',
     imap_create_folder: Boolean(draft.imap_create_folder),
     imap_mark_seen: Boolean(draft.imap_mark_seen),
@@ -450,6 +514,7 @@ async function saveProfile() {
     resetDraft()
     toast.success(t('settings.email_profile_saved'))
   } catch (e: any) {
+    showSecretRequired(e)
     toast.error(e?.response?.data?.error?.message || t('common.error'))
     return
   } finally {
@@ -510,6 +575,7 @@ async function testDraftProfile() {
     }
     toast.success(t('settings.email_profile_test_sent', { email: recipients }))
   } catch (e: any) {
+    showSecretRequired(e)
     const message = e?.response?.data?.error?.message || t('settings.email_profile_test_failed')
     draftTestFeedback.value = {
       status: 'error',
@@ -539,6 +605,7 @@ async function browseImapFolders() {
       toast.info(t('settings.email_profile_imap_folders_none'))
     }
   } catch (e: any) {
+    showSecretRequired(e)
     toast.error(
       e?.response?.data?.message
       || e?.response?.data?.error?.message
@@ -558,8 +625,9 @@ async function testImapSettings() {
   testingImapSettings.value = true
   try {
     await settingsApi.testEmailProfileImapSettings(imapBrowsePayload(), editingId.value, props.clientScoped)
-    toast.success(t('settings.email_profile_imap_test_ok', { folder: draft.imap_folder || 'Sent' }))
+    toast.success(t('settings.email_profile_imap_test_ok', { folder: imapFolderDisplayName(draft.imap_folder || 'Sent') }))
   } catch (e: any) {
+    showSecretRequired(e)
     toast.error(
       e?.response?.data?.message
       || e?.response?.data?.error?.message
@@ -568,6 +636,16 @@ async function testImapSettings() {
   } finally {
     testingImapSettings.value = false
   }
+}
+
+function showSecretRequired(e: any) {
+  if (apiErrorCode(e) !== 'secret_required') return
+  const field = e?.response?.data?.error?.field === 'imap_password' ? 'imap_password' : 'smtp_password'
+  secretRequired.value = {
+    field,
+    message: e?.response?.data?.error?.message || t('settings.email_profile_secret_required'),
+  }
+  void nextTick(() => (field === 'imap_password' ? imapPasswordInput : smtpPasswordInput).value?.focus())
 }
 
 function selectImapFolder(folder: string) {
@@ -580,7 +658,7 @@ function imapFolderLabel(folder: EmailProfileImapFolder): string {
   if (folder.sent) labels.push(t('settings.email_profile_imap_folder_sent_badge'))
   if (!folder.writable) labels.push(t('settings.email_profile_imap_folder_readonly_badge'))
   const suffix = labels.length > 0 ? ` (${labels.join(', ')})` : ''
-  return `${folder.full_name || folder.path}${suffix}`
+  return `${folder.full_name || imapFolderDisplayName(folder.path)}${suffix}`
 }
 
 function smtpResponseText(value: string | null | undefined): string {
@@ -593,7 +671,7 @@ function imapAppendText(value: { status: 'skipped' | 'saved' | 'failed'; folder:
     return t('settings.email_profile_test_imap_skipped')
   }
   if (value.status === 'saved') {
-    return t('settings.email_profile_test_imap_saved', { folder: value.folder || 'Sent' })
+    return t('settings.email_profile_test_imap_saved', { folder: imapFolderDisplayName(value.folder || 'Sent') })
   }
   return t('settings.email_profile_test_imap_failed', { error: value.error || t('common.error') })
 }
@@ -624,18 +702,7 @@ function validateDraft(): boolean {
       ? 'settings.email_profile_validation_smtp_access_token'
       : 'settings.email_profile_validation_smtp_password'))
   }
-  if (configureImapSent.value && isBlank(draft.imap_host)) {
-    errors.push(t('settings.email_profile_validation_imap_host'))
-  }
-  if (configureImapSent.value && isBlank(draft.imap_username)) {
-    errors.push(t('settings.email_profile_validation_imap_username'))
-  }
-  if (imapPasswordRequired.value && isBlank(draft.imap_password)) {
-    errors.push(t('settings.email_profile_validation_imap_password'))
-  }
-  if (configureImapSent.value && isBlank(draft.imap_folder)) {
-    errors.push(t('settings.email_profile_validation_imap_folder'))
-  }
+  if (configureImapSent.value) validateImapFields(errors)
 
   validationErrors.value = errors
   return errors.length === 0
@@ -644,11 +711,24 @@ function validateDraft(): boolean {
 function validateImapSettings(): boolean {
   validationScope.value = 'imap'
   const errors: string[] = []
-  if (isBlank(draft.imap_host)) {
+  validateImapFields(errors)
+  validationErrors.value = errors
+  return errors.length === 0
+}
+
+function validateImapFields(errors: string[]) {
+  if (imapUsesMicrosoft.value) {
+    if (isBlank(draft.imap_oauth_tenant_id) || isBlank(draft.imap_oauth_client_id)) {
+      errors.push(t('settings.imap_oauth_ids_required'))
+    }
+    if (!imapOAuthSecretSaved.value && isBlank(draft.imap_oauth_client_secret)) {
+      errors.push(t('settings.imap_oauth_secret_required'))
+    }
+  } else if (isBlank(draft.imap_host)) {
     errors.push(t('settings.email_profile_validation_imap_host'))
   }
   if (isBlank(draft.imap_username)) {
-    errors.push(t('settings.email_profile_validation_imap_username'))
+    errors.push(t(imapUsesMicrosoft.value ? 'settings.imap_oauth_mailbox_required' : 'settings.email_profile_validation_imap_username'))
   }
   if (imapPasswordRequired.value && isBlank(draft.imap_password)) {
     errors.push(t('settings.email_profile_validation_imap_password'))
@@ -656,9 +736,6 @@ function validateImapSettings(): boolean {
   if (isBlank(draft.imap_folder)) {
     errors.push(t('settings.email_profile_validation_imap_folder'))
   }
-
-  validationErrors.value = errors
-  return errors.length === 0
 }
 
 function isBlank(value: unknown): boolean {
@@ -736,6 +813,14 @@ function certificateCommonName(subject: string | null | undefined): string | nul
           <span class="sr-only">{{ t('common.required') }}</span>
           <input v-model="draft.code" required class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
         </label>
+        <div v-if="transportLocked" role="note" data-testid="managed-sender-warning"
+          class="flex gap-2 rounded-md border border-warning-200 bg-warning-50 p-3 text-sm text-warning-800 md:col-span-2">
+          <svg class="mt-0.5 h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.lock" /></svg>
+          <div>
+            <p class="font-semibold">{{ t('settings.email_profile_managed_sender_title') }}</p>
+            <p class="mt-1">{{ t('settings.email_profile_managed_sender_warning') }}</p>
+          </div>
+        </div>
         <label class="block text-xs font-medium text-neutral-600">
           {{ t('settings.email_profile_from_email') }}
           <span class="ml-0.5 text-danger-600" :title="t('common.required')" aria-hidden="true">*</span>
@@ -895,9 +980,12 @@ function certificateCommonName(subject: string | null | undefined): string | nul
                 {{ draft.smtp_auth_type === 'XOAUTH2' ? t('settings.email_profile_smtp_access_token') : t('settings.email_profile_smtp_password') }}
                 <span v-if="smtpPasswordRequired" class="ml-0.5 text-danger-600" :title="t('common.required')" aria-hidden="true">*</span>
                 <span v-if="smtpPasswordRequired" class="sr-only">{{ t('common.required') }}</span>
-                <input v-model="draft.smtp_password" type="password" autocomplete="new-password" :required="smtpPasswordRequired"
-                  :placeholder="editingId === null ? '' : t('settings.email_profile_smtp_password_keep')"
-                  class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
+                <input ref="smtpPasswordInput" v-model="draft.smtp_password" type="password" autocomplete="new-password" :required="smtpPasswordRequired"
+                  :placeholder="secretRequired?.field === 'smtp_password' ? t('settings.email_profile_secret_retype') : editingId === null ? '' : t('settings.email_profile_smtp_password_keep')"
+                  :aria-invalid="secretRequired?.field === 'smtp_password' ? 'true' : undefined"
+                  :class="['mt-1 w-full rounded-md border bg-surface px-3 py-2 text-sm', secretRequired?.field === 'smtp_password' ? 'border-danger-400' : 'border-neutral-300']" />
+                <span v-if="secretRequired?.field === 'smtp_password'" role="alert" data-testid="smtp-secret-required"
+                  class="mt-1 block text-xs font-normal text-danger-700">{{ secretRequired.message }}</span>
               </label>
             </div>
           </div>
@@ -916,16 +1004,23 @@ function certificateCommonName(subject: string | null | undefined): string | nul
           </label>
           <div v-if="configureImapSent" class="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
             <label class="block text-xs font-medium text-neutral-600">
+              {{ t('settings.imap_auth_mode') }}
+              <select v-model="draft.imap_auth_mode" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm">
+                <option value="password">{{ t('settings.imap_auth_password') }}</option>
+                <option value="microsoft365">{{ t('settings.imap_auth_microsoft365') }}</option>
+              </select>
+            </label>
+            <label v-if="!imapUsesMicrosoft" class="block text-xs font-medium text-neutral-600">
               {{ t('settings.email_profile_imap_host') }}
               <span class="ml-0.5 text-danger-600" :title="t('common.required')" aria-hidden="true">*</span>
               <span class="sr-only">{{ t('common.required') }}</span>
               <input v-model="draft.imap_host" required class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
             </label>
-            <label class="block text-xs font-medium text-neutral-600">
+            <label v-if="!imapUsesMicrosoft" class="block text-xs font-medium text-neutral-600">
               {{ t('settings.email_profile_imap_port') }}
               <input v-model.number="draft.imap_port" type="number" min="1" max="65535" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
             </label>
-            <label class="block text-xs font-medium text-neutral-600">
+            <label v-if="!imapUsesMicrosoft" class="block text-xs font-medium text-neutral-600">
               {{ t('settings.email_profile_imap_encryption') }}
               <select v-model="draft.imap_encryption" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm">
                 <option value="ssl">{{ t('settings.email_profile_smtp_encryption_ssl') }}</option>
@@ -940,7 +1035,8 @@ function certificateCommonName(subject: string | null | undefined): string | nul
                 <span class="sr-only">{{ t('common.required') }}</span>
               </label>
               <div class="mt-1 flex flex-col gap-2 sm:flex-row">
-                <input :id="`${pageId}-email-profile-imap-folder`" v-model="draft.imap_folder" required class="min-w-0 flex-1 rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
+                <input :id="`${pageId}-email-profile-imap-folder`" :value="imapFolderDisplayName(draft.imap_folder ?? '')"
+                  @input="draft.imap_folder = ($event.target as HTMLInputElement).value" required class="min-w-0 flex-1 rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
                 <button type="button" @click="browseImapFolders" :disabled="browsingImapFolders || testingImapSettings"
                   :class="[btnOutline('neutral'), 'shrink-0']">
                   <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.inbox" /></svg>
@@ -961,18 +1057,24 @@ function certificateCommonName(subject: string | null | undefined): string | nul
             </div>
             <div class="grid grid-cols-1 gap-4 md:col-span-2 md:grid-cols-2">
               <label class="block text-xs font-medium text-neutral-600">
-                {{ t('settings.email_profile_imap_username') }}
+                {{ t(imapUsesMicrosoft ? 'settings.imap_oauth_mailbox' : 'settings.email_profile_imap_username') }}
                 <span class="ml-0.5 text-danger-600" :title="t('common.required')" aria-hidden="true">*</span>
                 <span class="sr-only">{{ t('common.required') }}</span>
-                <input v-model="draft.imap_username" required class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
+                <input v-model="draft.imap_username" :type="imapUsesMicrosoft ? 'email' : 'text'" required class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
               </label>
-              <label class="block text-xs font-medium text-neutral-600">
+              <ImapOAuthFields v-if="imapUsesMicrosoft"
+                v-model:tenant-id="draft.imap_oauth_tenant_id" v-model:client-id="draft.imap_oauth_client_id"
+                v-model:client-secret="draft.imap_oauth_client_secret" :secret-saved="imapOAuthSecretSaved" />
+              <label v-else class="block text-xs font-medium text-neutral-600">
                 {{ t('settings.email_profile_imap_password') }}
                 <span v-if="imapPasswordRequired" class="ml-0.5 text-danger-600" :title="t('common.required')" aria-hidden="true">*</span>
                 <span v-if="imapPasswordRequired" class="sr-only">{{ t('common.required') }}</span>
-                <input v-model="draft.imap_password" type="password" autocomplete="new-password" :required="imapPasswordRequired"
-                  :placeholder="editingId === null ? '' : t('settings.email_profile_smtp_password_keep')"
-                  class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" />
+                <input ref="imapPasswordInput" v-model="draft.imap_password" type="password" autocomplete="new-password" :required="imapPasswordRequired"
+                  :placeholder="secretRequired?.field === 'imap_password' ? t('settings.email_profile_secret_retype') : editingId === null ? '' : t('settings.email_profile_smtp_password_keep')"
+                  :aria-invalid="secretRequired?.field === 'imap_password' ? 'true' : undefined"
+                  :class="['mt-1 w-full rounded-md border bg-surface px-3 py-2 text-sm', secretRequired?.field === 'imap_password' ? 'border-danger-400' : 'border-neutral-300']" />
+                <span v-if="secretRequired?.field === 'imap_password'" role="alert" data-testid="imap-secret-required"
+                  class="mt-1 block text-xs font-normal text-danger-700">{{ secretRequired.message }}</span>
               </label>
             </div>
             <label class="block text-xs font-medium text-neutral-600">
@@ -986,7 +1088,7 @@ function certificateCommonName(subject: string | null | undefined): string | nul
                 <option value="fail_send">{{ t('settings.email_profile_imap_on_failure_fail_send') }}</option>
               </select>
             </label>
-            <label class="inline-flex items-center gap-2 text-sm text-neutral-700">
+            <label v-if="!imapUsesMicrosoft" class="inline-flex items-center gap-2 text-sm text-neutral-700">
               <input v-model="draft.imap_validate_cert" type="checkbox" class="h-4 w-4 accent-primary-600" />
               {{ t('settings.email_profile_imap_validate_cert') }}
             </label>
@@ -1001,9 +1103,21 @@ function certificateCommonName(subject: string | null | undefined): string | nul
           </div>
         </div>
         <label class="inline-flex items-center gap-2 text-sm text-neutral-700">
-          <input v-model="draft.is_default" type="checkbox" class="h-4 w-4 accent-primary-600" />
+          <input v-model="draft.is_default" type="checkbox" :disabled="draft.invoice_sender_by_login" class="h-4 w-4 accent-primary-600" />
           {{ t('settings.email_profile_default') }}
         </label>
+        <div v-if="!props.clientScoped">
+          <label class="inline-flex items-center gap-2 text-sm text-neutral-700">
+            <input v-model="draft.invoice_sender_by_login" type="checkbox" class="h-4 w-4 accent-primary-600"
+              :disabled="editingCompanyDefault && !draft.invoice_sender_by_login"
+              @change="draft.invoice_sender_by_login && (draft.is_default = false)" />
+            {{ t('settings.email_profile_invoice_sender') }}
+          </label>
+          <p v-if="editingCompanyDefault" class="mt-1.5 flex gap-1.5 text-xs text-warning-700" data-test="invoice-sender-default-blocked">
+            <svg class="mt-0.5 h-3.5 w-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.lock" /></svg>
+            <span>{{ t('settings.email_profile_invoice_sender_default_blocked') }}</span>
+          </p>
+        </div>
         <label class="inline-flex items-center gap-2 text-sm text-neutral-700">
           <input v-model="draft.is_active" type="checkbox" class="h-4 w-4 accent-primary-600" />
           {{ t('common.active') }}
@@ -1104,7 +1218,7 @@ function certificateCommonName(subject: string | null | undefined): string | nul
               </td>
               <td class="px-3 py-2">
                 <template v-if="profile.imap_sent_enabled">
-                  <div>{{ profile.imap_folder || 'Sent' }}</div>
+                  <div>{{ imapFolderDisplayName(profile.imap_folder || 'Sent') }}</div>
                   <div class="text-neutral-500">{{ profile.imap_host }}:{{ profile.imap_port || 993 }}</div>
                 </template>
                 <span v-else class="text-neutral-400">{{ t('settings.email_profile_imap_sent_disabled') }}</span>
@@ -1113,6 +1227,9 @@ function certificateCommonName(subject: string | null | undefined): string | nul
                 <div class="flex flex-wrap gap-1">
                   <span v-if="profile.is_default" class="rounded border border-primary-200 bg-primary-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-primary-700">
                     {{ t('settings.email_profile_default_badge') }}
+                  </span>
+                  <span v-if="profile.invoice_sender_by_login" class="rounded border border-warning-200 bg-warning-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-warning-700">
+                    {{ t('settings.email_profile_invoice_sender_badge') }}
                   </span>
                   <span class="rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase"
                     :class="profile.is_active ? 'border-success-200 bg-success-50 text-success-700' : 'border-neutral-200 bg-neutral-50 text-neutral-500'">

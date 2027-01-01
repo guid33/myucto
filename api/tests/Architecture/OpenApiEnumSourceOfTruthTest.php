@@ -27,7 +27,11 @@ final class OpenApiEnumSourceOfTruthTest extends TestCase
 {
     public function testPaymentMethodEnumsCoverWholeDomain(): void
     {
-        $this->assertEveryEnumNamed('payment_method', PaymentMethods::ALL);
+        $this->assertEveryEnumNamed('payment_method', PaymentMethods::PURCHASE);
+        // Vydané doklady navíc rozlišují kartu online.
+        foreach (['Invoice', 'InvoiceFields', 'InvoiceImportInput'] as $schema) {
+            self::assertSame([], array_values(array_diff(PaymentMethods::ALL, $this->enumAfter("    $schema:", 'payment_method'))), $schema);
+        }
     }
 
     public function testDocumentLinkEntityTypesCoverWholeDomain(): void
@@ -39,6 +43,13 @@ final class OpenApiEnumSourceOfTruthTest extends TestCase
             DocumentLinkRepository::ENTITY_TYPES,
             static fn (array $values): bool => in_array('client', $values, true),
         );
+    }
+
+    /** Verze pravidel podkladů J6 v hlavičce zachycení (BASE klíč nezapisuje). */
+    public function testJ6SourceRulesCoverAllStampedVersions(): void
+    {
+        $this->assertEveryEnumNamed('source_rules', array_values(array_diff(
+            \MyInvoice\Service\Tax\Nonprofit\Snapshot\J6SourceRules::VERSIONS, [\MyInvoice\Service\Tax\Nonprofit\Snapshot\J6SourceRules::BASE])));
     }
 
     public function testPurchaseDocumentKindsCoverWholeDomain(): void

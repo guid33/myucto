@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollRegzelAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -14,8 +13,10 @@ use MyInvoice\Security\EffectiveRole;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
 use Slim\Psr7\Factory\ServerRequestFactory;
 use Slim\Psr7\Response;
+use Symfony\Component\Clock\MockClock;
 
 #[Group('integration')]
 final class PayrollRegzelActionTest extends TestCase
@@ -24,6 +25,7 @@ final class PayrollRegzelActionTest extends TestCase
 
     private Connection $db;
     private PayrollRegzelAction $action;
+    private MockClock $clock;
     private int $supplierId;
     private int $otherSupplierId;
     private int $officeId;
@@ -31,8 +33,10 @@ final class PayrollRegzelActionTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $this->db = $container->get(Connection::class);
+        $this->clock = new MockClock('2026-12-31 22:59:59 UTC');
+        $container->set(ClockInterface::class, $this->clock);
         $this->action = $container->get(PayrollRegzelAction::class);
         if (!$this->db->hasTable('payroll_regzel_employer_profiles')) {
             $this->markTestSkipped('Migrace 1284 neproběhla.');
@@ -92,6 +96,7 @@ final class PayrollRegzelActionTest extends TestCase
         self::assertSame(200, $missing->getStatusCode());
         $missingData = $this->json($missing);
         self::assertNull($missingData['profile']);
+        self::assertTrue($missingData['supplemental_preparation_available']);
         self::assertSame('3001', $missingData['suggested_tax_office_workplace_code']);
 
         $unconfirmed = $this->action->saveProfile(
@@ -222,19 +227,31 @@ final class PayrollRegzelActionTest extends TestCase
     public function testPrepareListsAndDownloadsOnlyWithinTenantAndEnvironment(): void
     {
         $this->saveConfirmedProfile();
-        $prepared = $this->action->prepare(
-            $this->request('POST', '/api/payroll/submissions/regzel/prepare', [
-                'office_id' => $this->officeId,
-                'environment' => 'production',
-                'evidence_confirmed' => true,
-                'idempotency_key' => 'regzel-action-production',
-            ]),
-            new Response(),
-        );
+        $prepareUri = '/api/payroll/submissions/regzel/prepare';
+        $preparePayload = [
+            'office_id' => $this->officeId,
+            'environment' => 'production',
+            'evidence_confirmed' => true,
+            'idempotency_key' => 'regzel-action-production',
+        ];
+        $prepared = $this->action->prepare($this->request('POST', $prepareUri, $preparePayload), new Response());
         self::assertSame(201, $prepared->getStatusCode());
         $snapshot = $this->json($prepared)['snapshot'];
         self::assertSame('production', $snapshot['environment']);
         self::assertArrayNotHasKey('xml', $snapshot);
+
+        $this->clock->sleep(1);
+        $profile = $this->action->profile(
+            $this->request('GET', '/api/payroll/submissions/regzel/profile'),
+            new Response(),
+        );
+        self::assertFalse($this->json($profile)['supplemental_preparation_available']);
+        self::assertTrue($this->json($profile)['profile']['is_complete']);
+
+        $preparePayload['idempotency_key'] = 'regzel-action-after-cutoff';
+        $closed = $this->action->prepare($this->request('POST', $prepareUri, $preparePayload), new Response());
+        self::assertSame(422, $closed->getStatusCode());
+        self::assertSame('regzel_supplemental_discontinued', $this->json($closed)['error']['code']);
 
         $listed = $this->action->snapshots(
             $this->request(
@@ -262,6 +279,7 @@ final class PayrollRegzelActionTest extends TestCase
         );
         self::assertStringContainsString('REGZELDOPL25-', $download->getHeaderLine('Content-Disposition'));
         self::assertStringContainsString('<REGZELDOPL', (string) $download->getBody());
+        self::assertSame($snapshot['xml_sha256'], hash('sha256', (string) $download->getBody()));
 
         $foreign = $this->action->download(
             $this->request(

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\PurchaseInvoice;
 
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Http\GuardsDocumentLock;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SessionOnlyAccountingAct;
@@ -22,6 +23,7 @@ use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\PurchaseInvoice\PurchaseVatTreatment;
 use MyInvoice\Service\PurchaseInvoice\PurchaseVatTreatmentConflict;
 use MyInvoice\Service\Report\VatLedgerService;
+use MyInvoice\Service\Stock\StockReturnMatchGuard;
 use MyInvoice\Service\Vat\PurchaseFiledVatPeriod;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -154,6 +156,9 @@ final class ChangePurchaseInvoiceVatTreatmentAction
             $pdo->exec('RELEASE SAVEPOINT ' . $savepoint);
         };
         try {
+            if (($existing['document_kind'] ?? '') === 'credit_note') {
+                StockReturnMatchGuard::purchase($pdo, $supplierId, $id, lockInvoice: true);
+            }
             $this->apply($supplierId, $id, $changes);
             $after = $this->ledger->documentRows($supplierId, 'purchase', $id, $periodStart, $periodEnd, true);
             $vatChanged = self::rowsSignature($before) !== self::rowsSignature($after);
@@ -176,6 +181,9 @@ final class ChangePurchaseInvoiceVatTreatmentAction
                 }
             }
             $ownTransaction ? $pdo->commit() : $pdo->exec('RELEASE SAVEPOINT ' . $savepoint);
+        } catch (PostingException $e) {
+            $undo();
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
             if (!TransactionFailure::rollbackIfAborted($pdo, $e)) {
                 $undo();
@@ -276,6 +284,9 @@ final class ChangePurchaseInvoiceVatTreatmentAction
         if (PurchaseVatTreatment::deductionKey($newMode, $newPercent) !== PurchaseVatTreatment::deductionKey($oldMode, $oldPercent)) {
             $header['vat_deduction'] = $newMode;
             $header['vat_deduction_percent'] = $newPercent;
+            if (!empty($existing['stock_vat_reduced']) && $newMode !== 'proportional') {
+                $header['stock_vat_reduced'] = 0;
+            }
         }
 
         if (array_key_exists('vat_classification_code', $body)) {
@@ -290,7 +301,7 @@ final class ChangePurchaseInvoiceVatTreatmentAction
 
         $items = [];
         $storedItems = [];
-        foreach ((array) ($existing['items'] ?? []) as $it) {
+        foreach (InvoiceItemKind::amountLines((array) ($existing['items'] ?? [])) as $it) {
             $storedItems[(int) $it['id']] = ($it['vat_classification_code'] ?? null) ?: null;
         }
         if (array_key_exists('items', $body)) {

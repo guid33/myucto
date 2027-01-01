@@ -13,7 +13,12 @@ use MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard;
 use MyInvoice\Service\Tax\Nonprofit\Authoritative\DraftJ6DecisionProvider;
 use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6AssessmentDraftService;
 use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6AssessmentDraftQueryService;
+use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6CurrentProviderFactory;
 use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6DraftContext;
+use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6DraftGate;
+use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6DraftRestorePlanner;
+use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6LegalProfileMatch;
+use MyInvoice\Service\Tax\Nonprofit\Authoritative\J6RestorePreviewCache;
 use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException;
 use MyInvoice\Service\Tax\Nonprofit\Snapshot\NonprofitTaxSnapshotHasher;
 use MyInvoice\Service\Tax\Nonprofit\Snapshot\NonprofitTaxSnapshotMaterializer;
@@ -48,7 +53,13 @@ final class J6AssessmentDraftServiceTest extends TestCase
         $this->sourceHash = hash('sha256', 'synthetic-j6-source');
         $this->repository = new NonprofitTaxDraftRepository($this->db);
         $this->service = new J6AssessmentDraftService($this->repository, new DimensionPeriodGuard($this->db),
-            $container->get(NonprofitTaxSnapshotMaterializer::class), new NonprofitTaxSnapshotManifestRepository($this->db, new NonprofitTaxSnapshotHasher()));
+            $container->get(NonprofitTaxSnapshotMaterializer::class), new NonprofitTaxSnapshotManifestRepository($this->db, new NonprofitTaxSnapshotHasher()),
+            $container->get(J6LegalProfileMatch::class),
+            new J6DraftGate($this->db, new DimensionPeriodGuard($this->db), $this->repository, $container->get(J6LegalProfileMatch::class),
+                new NonprofitTaxSnapshotManifestRepository($this->db, new NonprofitTaxSnapshotHasher()),
+                $container->get(\MyInvoice\Service\Tax\Nonprofit\Snapshot\J6RevisionRules::class)),
+            $container->get(J6DraftRestorePlanner::class), $container->get(J6RestorePreviewCache::class),
+            $container->get(J6CurrentProviderFactory::class));
     }
 
     protected function tearDown(): void
@@ -73,9 +84,10 @@ final class J6AssessmentDraftServiceTest extends TestCase
         $members = array_map(static fn (int $id): string => 'line:' . $id, range(1, 500));
         $draft = $this->service->patchFundingMembers($this->supplier, $this->period, $draft['id'], $draft['revision_no'],
             'revenue', 'line:1', $members, [], $this->actor);
-        $draft = $this->service->patchFundingMembers($this->supplier, $this->period, $draft['id'], $draft['revision_no'],
+        self::assertSame(4, $draft['revision_no']);
+        $repeated = $this->service->patchFundingMembers($this->supplier, $this->period, $draft['id'], $draft['revision_no'],
             'revenue', 'line:501', ['line:501'], [], $this->actor);
-        self::assertSame(5, $draft['revision_no']);
+        self::assertSame($draft['revision_no'], $repeated['revision_no'], 'Opětovný výběr kotvy nemění členy fondu.');
 
         $provider = new DraftJ6DecisionProvider($this->repository,
             new J6DraftContext($this->supplier, $this->period, $draft['id'], $draft['revision_no'], $this->actor, $this->sourceHash));

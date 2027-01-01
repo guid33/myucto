@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Supplier;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
+use MyInvoice\Service\Bank\CurrencyBankAccountFields;
 use MyInvoice\Service\License\LicenseCapacityGate;
 
 /**
@@ -37,7 +38,7 @@ final class SupplierCreator
      * @return int id nové firmy
      * @throws \MyInvoice\Service\License\LicenseCompanyLimitExceeded
      */
-    public function create(array $b, int $creatorUserId, bool $assignCreator): int
+    public function create(array $b, int $creatorUserId, bool $assignCreator, bool $nonprofit = false): int
     {
         $b['person_title'] = SupplierPersonTitle::normalize($b['person_title'] ?? null);
         $pdo = $this->db->pdo();
@@ -55,7 +56,7 @@ final class SupplierCreator
         $isIdentified = !empty($b['is_identified']);
         $isVatPayer = self::isVatPayer($b);
         // Režim účetnictví a zdaňovací období stejně jako prvotní setup.
-        $taxpayerType = SupplierInitializer::taxpayerType($b);
+        $taxpayerType = $nonprofit ? 'po' : SupplierInitializer::taxpayerType($b);
         $accountingMode = SupplierInitializer::accountingMode($taxpayerType);
         $vatPeriod = SupplierInitializer::vatPeriod($isVatPayer, $b['vat_period'] ?? null);
 
@@ -67,6 +68,7 @@ final class SupplierCreator
             $defaultVatId,
             $creatorUserId,
             $assignCreator,
+            $nonprofit,
             $isIdentified,
             $isVatPayer,
             $taxpayerType,
@@ -148,11 +150,11 @@ final class SupplierCreator
                     $pdo->prepare(
                         'UPDATE currencies SET account_number = ?, bank_code = ?, bank_name = ?, iban = ?, bic = ? WHERE id = ?'
                     )->execute([
-                        self::nullable($bank, 'account_number'),
-                        self::nullable($bank, 'bank_code'),
-                        self::nullable($bank, 'bank_name'),
-                        self::nullable($bank, 'iban'),
-                        self::nullable($bank, 'bic'),
+                        CurrencyBankAccountFields::normalizedField('account_number', $bank['account_number'] ?? null),
+                        CurrencyBankAccountFields::normalizedField('bank_code', $bank['bank_code'] ?? null),
+                        CurrencyBankAccountFields::normalizedField('bank_name', $bank['bank_name'] ?? null),
+                        CurrencyBankAccountFields::normalizedField('iban', $bank['iban'] ?? null),
+                        CurrencyBankAccountFields::normalizedField('bic', $bank['bic'] ?? null),
                         $targetCurId,
                     ]);
                 }
@@ -176,6 +178,7 @@ final class SupplierCreator
                     $isVatPayer,
                     $isIdentified,
                     $creatorUserId > 0 ? $creatorUserId : null,
+                    $nonprofit,
                 );
                 if ($assignCreator) {
                     $pdo->prepare(

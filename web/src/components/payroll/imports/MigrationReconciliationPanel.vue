@@ -34,6 +34,7 @@ import { btnOutline, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 import { formatMoneyMinor, formatPeriod } from '@/composables/useFormat'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import TakeoverCheckSection from '@/components/payroll/takeover/TakeoverCheckSection.vue'
+import TakeoverAccountingCheckSection from '@/components/payroll/takeover/TakeoverAccountingCheckSection.vue'
 import MigrationYearFilter from './MigrationYearFilter.vue'
 import { useMigrationWorkspace } from './migrationWorkspace'
 
@@ -232,6 +233,10 @@ onMounted(() => { void load() })
 
     <template v-else-if="report">
       <TakeoverCheckSection v-if="report.takeover_check" :check="report.takeover_check" />
+      <TakeoverAccountingCheckSection
+        v-if="report.accounting_check?.months.length"
+        :check="report.accounting_check"
+      />
 
       <section class="grid grid-cols-1 gap-3 sm:grid-cols-4">
         <div class="rounded-lg bg-payroll-50 p-3">
@@ -402,7 +407,7 @@ onMounted(() => { void load() })
                           <span class="whitespace-nowrap">
                             {{ isFullBreakdown(month.period)
                               ? t('payroll.migration_reconciliation.hide_full_breakdown')
-                              : t('payroll.migration_reconciliation.show_full_breakdown', { count: month.row_count }) }}
+                              : t('payroll.migration_reconciliation.show_full_breakdown', { count: month.row_count }, month.row_count) }}
                           </span>
                         </button>
                       </div>

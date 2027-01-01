@@ -36,6 +36,22 @@ function mountMenu(props: Record<string, unknown> = {}) {
 }
 
 describe('RowActionsMenu', () => {
+  it('skupinu akcí ukáže pod nadpisem a oddělí čárou od ostatních', async () => {
+    const wrapper = mountMenu({ inlineCount: 0, actions: [
+      { key: 'a', label: 'První' },
+      { key: 'g1', label: 'Konverzace', group: 'Zprávy' },
+      { key: 'g2', label: 'Vyžádat', group: 'Zprávy' },
+    ] })
+    await wrapper.find('button[aria-haspopup="menu"]').trigger('click')
+    await flushPromises()
+    const heads = document.body.querySelectorAll('[data-test="row-actions-group"]')
+    expect(heads).toHaveLength(1)
+    expect(heads[0].textContent).toBe('Zprávy')
+    expect(document.body.querySelectorAll('[data-test="row-actions-group-rule"]')).toHaveLength(1)
+    expect(document.body.querySelectorAll('[role="group"] [data-menu-item]')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
   it('po otevření odkazu v jiném panelu zavře původní nabídku i při návratu', async () => {
     const active = ref(true)
     const portal = document.createElement('div')
@@ -108,7 +124,7 @@ describe('RowActionsMenu', () => {
     await flushPromises()
     expect((document.activeElement as HTMLElement).textContent).toContain('Druhá')
 
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     await flushPromises()
     expect(document.querySelector('[role="menu"]')).toBeNull()
     expect(document.activeElement).toBe(trigger.element)
@@ -131,5 +147,46 @@ describe('RowActionsMenu', () => {
     expect(inline.attributes('aria-label')).toBe('První')
     expect(inline.attributes('title')).toBe('První')
     expect(inline.get('span').classes()).toContain('sr-only')
+  })
+
+  /*
+   * Na nízkém okně přesahuje delší nabídka dolní hranu. Kdyby ji scroll zavřel, ke spodním
+   * položkám se nedá dostat; scroll vyvolá i ohnisko na položce v posouvatelné nabídce.
+   */
+  it('scroll nabídku nezavře, posune ji s tlačítkem a nechá ohnisko na položce', async () => {
+    const wrapper = mountMenu()
+    let triggerTop = window.innerHeight - 80
+    const trigger = wrapper.get('button[aria-haspopup="menu"]')
+    ;(trigger.element as HTMLElement).getBoundingClientRect = () => ({
+      top: triggerTop, bottom: triggerTop + 28, left: 472, right: 500, width: 28, height: 28, x: 472, y: triggerTop, toJSON: () => ({}),
+    })
+    const menu = () => document.querySelector<HTMLElement>('[role="menu"]')
+    await trigger.trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    Object.defineProperty(menu(), 'offsetHeight', { value: 120 })
+    await trigger.trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    const offset = parseFloat(menu()!.style.top) - triggerTop
+    const focused = document.activeElement
+
+    triggerTop = 250
+    window.dispatchEvent(new Event('scroll'))
+    await flushPromises()
+
+    expect(menu()).not.toBeNull()
+    expect(parseFloat(menu()!.style.top)).toBe(triggerTop + offset)
+    expect(document.activeElement).toBe(focused)
+
+    triggerTop = 50
+    window.dispatchEvent(new Event('scroll'))
+    await flushPromises()
+    expect(parseFloat(menu()!.style.top)).toBe(8)
+
+    triggerTop = -29
+    window.dispatchEvent(new Event('scroll'))
+    await flushPromises()
+    expect(menu()).toBeNull()
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    wrapper.unmount()
   })
 })

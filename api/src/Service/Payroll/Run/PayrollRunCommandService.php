@@ -14,14 +14,18 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Run;
 
+use MyInvoice\Service\Payroll\PayrollPeriodLabel;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
+use MyInvoice\Repository\Payroll\PayrollAnnualSettlementRepository;
 use MyInvoice\Repository\Payroll\PayrollRunConflictException;
 use MyInvoice\Repository\Payroll\PayrollRunDeletionException;
 use MyInvoice\Repository\Payroll\PayrollRunIdempotencyException;
 use MyInvoice\Repository\Payroll\PayrollRunRepository;
+use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
 use MyInvoice\Service\Payroll\PayrollModuleActivationService;
 use MyInvoice\Service\Payroll\PayrollPeriodOwnershipService;
+use MyInvoice\Service\Payroll\PayrollHourlyWageMaterializer;
 use MyInvoice\Service\Payroll\PayrollYearCloseGuard;
 use MyInvoice\Service\Payroll\Document\ApprovedRevisionPayslipBatchService;
 use MyInvoice\Service\Payroll\Document\PayrollDocumentBatchQueueService;
@@ -60,6 +64,7 @@ final class PayrollRunCommandService
             $moduleActivation = null,
         private readonly ?PayrollDocumentBatchQueueService
             $documentQueue = null,
+        private readonly ?PayrollHourlyWageMaterializer $hourlyWages = null,
     ) {
         $this->yearClose = new PayrollYearCloseGuard($db);
         $this->environment = new EnvironmentGuard($db);
@@ -86,10 +91,14 @@ final class PayrollRunCommandService
         }
         try {
             $this->assertModuleAvailable($supplierId, $periodStart);
+            $this->snapshotBuilder->assertRulesetCoverage($periodStart);
             // Nový běh je placená operace mzdového doplňku. Opravy, uzavření,
             // platby ani podání už založených běhů tuhle kontrolu nevolají.
             if (!$this->environment->allowsPayroll()) {
-                throw new \DomainException('Nový mzdový běh vyžaduje aktivní mzdový doplněk.');
+                throw new \DomainException(
+                    'Nový mzdový běh vyžaduje aktivní mzdový doplněk. Aktivujte ho na obrazovce '
+                    . 'Licence a hosting; už založené běhy dokončíte i bez něj.',
+                );
             }
             $this->assertYearOpen($supplierId, $periodStart);
             $run = $this->runs->createOrGet(
@@ -116,9 +125,7 @@ final class PayrollRunCommandService
              * Druhý běh za totéž období není zakázaný — rozdělení na účtárny
              * je legitimní. Ale musí se o něm vědět HNED: běh je klíčovaný
              * i na rozsah účtárny, takže s jiným `office_id` vznikne za jeden
-             * měsíc druhý a rezervace období tomu nebrání. Uzávěrka roku se
-             * pak dívá jen na to, jestli existuje aspoň jeden uzavřený, takže
-             * druhý, rozdělaný, projde bez povšimnutí.
+             * měsíc druhý a rezervace období tomu nebrání.
              */
             $run['warnings'] = $this->duplicatePeriodWarnings(
                 $supplierId,
@@ -159,10 +166,10 @@ final class PayrollRunCommandService
             'message' => sprintf(
                 'Za období %s už existuje jiný mzdový běh (%s) s jiným '
                 . 'rozsahem účtárny. Pokud jste nechtěla vést měsíc po '
-                . 'účtárnách zvlášť, jeden z běhů zrušte — uzávěrka roku se '
+                . 'účtárnách zvlášť, jeden z běhů zrušte; uzávěrka roku se '
                 . 'dívá jen na to, jestli je aspoň jeden uzavřený, takže '
                 . 'rozdělaný druhý běh by si nikdo nevšiml.',
-                substr($periodStart, 0, 7),
+                PayrollPeriodLabel::monthYear($periodStart),
                 $ids,
             ),
         ]];
@@ -376,6 +383,10 @@ final class PayrollRunCommandService
      * (`supersedeAbandonedRevisions()`) a běh vrátí k přepočtu. Stejné
      * záruky jako ostatní příkazy: `row_version`, Idempotency-Key, auditní
      * událost i potvrzenka.
+     *
+     * Když se podklady od zmrazení nezměnily (stejný otisk vstupů i nálezy
+     * snímku), revize zůstává, stav běhu i `row_version` se nemění a výsledek
+     * nese `inputs_unchanged`.
      */
     public function refreshInputs(
         int $supplierId,
@@ -383,6 +394,7 @@ final class PayrollRunCommandService
         int $expectedVersion,
         string $idempotencyKey,
         int $actorUserId,
+        mixed $socialCapAllocation = null,
     ): PayrollRunCommandResult {
         return $this->execute(
             $supplierId,
@@ -391,6 +403,7 @@ final class PayrollRunCommandService
             PayrollRunCommand::REFRESH_INPUTS,
             $idempotencyKey,
             $actorUserId,
+            socialCapAllocation: $socialCapAllocation,
         );
     }
 
@@ -553,6 +566,156 @@ final class PayrollRunCommandService
         );
     }
 
+    /**
+     * „Vzít žádost o opravu zpět" — běh se vrátí do stavu, ze kterého se o opravu
+     * žádalo. Dřív vedla ze stavu „čeká na opravu" jediná cesta, otevřít opravu;
+     * omylem vyžádaná oprava tak držela běh i roční uzávěrku.
+     */
+    public function withdrawCorrection(
+        int $supplierId,
+        int $runId,
+        int $expectedVersion,
+        string $idempotencyKey,
+        int $actorUserId,
+        string $reason = '',
+    ): PayrollRunCommandResult {
+        return $this->execute(
+            $supplierId,
+            $runId,
+            $expectedVersion,
+            PayrollRunCommand::WITHDRAW_CORRECTION,
+            $idempotencyKey,
+            $actorUserId,
+            $reason === '' ? null : $reason,
+        );
+    }
+
+    /**
+     * „Zahodit opravu" — otevřená opravná revize se zahodí a běh se vrátí na
+     * schválenou revizi i do stavu, ze kterého se o opravu žádalo. Schválená
+     * revize, zaúčtování, platby ani podání se nemění. „Zrušit běh" tak
+     * zůstává jen pro skutečné zrušení.
+     */
+    public function discardCorrection(
+        int $supplierId,
+        int $runId,
+        int $expectedVersion,
+        string $idempotencyKey,
+        int $actorUserId,
+        string $reason = '',
+    ): PayrollRunCommandResult {
+        return $this->execute(
+            $supplierId,
+            $runId,
+            $expectedVersion,
+            PayrollRunCommand::DISCARD_CORRECTION,
+            $idempotencyKey,
+            $actorUserId,
+            $reason === '' ? null : $reason,
+        );
+    }
+
+    /**
+     * Schválená revize, na kterou se dá vrátit zahozením opravy, nebo `null`.
+     *
+     * Jen když je aktuální revize otevřená OPRAVNÁ revize a pod ní leží
+     * revize ve stavu `approved` (odsunutá `superseded` platit nemůže).
+     *
+     * @param array<string,mixed>|null $current
+     * @return array<string,mixed>|null
+     */
+    private function discardBaseline(int $supplierId, int $runId, ?array $current): ?array
+    {
+        if ($current === null
+            || ($current['revision_kind'] ?? null) !== 'correction'
+            || !in_array($current['status'] ?? null, ['snapshot', 'calculated', 'reviewed'], true)
+        ) {
+            return null;
+        }
+        $approved = $this->runs->latestApprovedRevision($supplierId, $runId);
+
+        return $approved !== null
+            && $approved['status'] === 'approved'
+            && (int) $approved['revision_no'] < (int) $current['revision_no']
+                ? $approved
+                : null;
+    }
+
+    /**
+     * Opraví datum výplaty běhu, který ještě není schválený. Dřív šlo datum
+     * zadat jen při založení: po zamknutí vstupů nešlo změnit, zrušený běh se
+     * smazat nedal a nový běh skončil hláškou „existuje s jiným datem výplaty".
+     */
+    public function changePaymentDate(
+        int $supplierId,
+        int $runId,
+        int $expectedVersion,
+        string $idempotencyKey,
+        int $actorUserId,
+        string $paymentDate,
+    ): PayrollRunCommandResult {
+        return $this->execute(
+            $supplierId,
+            $runId,
+            $expectedVersion,
+            PayrollRunCommand::CHANGE_PAYMENT_DATE,
+            $idempotencyKey,
+            $actorUserId,
+            null,
+            trim($paymentDate),
+        );
+    }
+
+    /**
+     * Vyřadí osobu z otevřené revize běhu: nová revize bez ní, důvod v auditu.
+     * Osoba v ruční kontrole tak nezastaví výplatu ostatním; doplatek jde
+     * opravou běhu za stejné období („Vyžádat opravu" a „Otevřít opravu"),
+     * jejíž revize osobu zase obsahuje.
+     */
+    public function excludeEmployee(
+        int $supplierId,
+        int $runId,
+        int $expectedVersion,
+        string $idempotencyKey,
+        int $actorUserId,
+        int $employeeId,
+        string $reason,
+    ): PayrollRunCommandResult {
+        return $this->execute(
+            $supplierId,
+            $runId,
+            $expectedVersion,
+            PayrollRunCommand::EXCLUDE_EMPLOYEE,
+            $idempotencyKey,
+            $actorUserId,
+            $reason,
+            null,
+            $employeeId,
+        );
+    }
+
+    /** Vrátí vyřazenou osobu do běhu (nová revize s ní). */
+    public function includeEmployee(
+        int $supplierId,
+        int $runId,
+        int $expectedVersion,
+        string $idempotencyKey,
+        int $actorUserId,
+        int $employeeId,
+    ): PayrollRunCommandResult {
+        return $this->execute(
+            $supplierId,
+            $runId,
+            $expectedVersion,
+            PayrollRunCommand::INCLUDE_EMPLOYEE,
+            $idempotencyKey,
+            $actorUserId,
+            null,
+            null,
+            $employeeId,
+        );
+    }
+
     public function deleteRun(
         int $supplierId,
         int $runId,
@@ -688,10 +851,19 @@ final class PayrollRunCommandService
         string $idempotencyKey,
         int $actorUserId,
         ?string $reason = null,
+        ?string $paymentDate = null,
+        ?int $employeeId = null,
+        mixed $socialCapAllocation = null,
     ): PayrollRunCommandResult {
         $this->assertActor($actorUserId);
         if ($supplierId <= 0 || $runId <= 0 || $expectedVersion <= 0) {
             throw new \InvalidArgumentException('Identifikace mzdového příkazu není platná.');
+        }
+        if (in_array($command, [
+            PayrollRunCommand::EXCLUDE_EMPLOYEE,
+            PayrollRunCommand::INCLUDE_EMPLOYEE,
+        ], true) && ($employeeId === null || $employeeId <= 0)) {
+            throw new \InvalidArgumentException('Vyberte osobu, které se příkaz týká.');
         }
         $normalizedKey = trim($idempotencyKey);
         if (mb_strlen($normalizedKey) < 8 || mb_strlen($normalizedKey) > 190) {
@@ -709,6 +881,9 @@ final class PayrollRunCommandService
             'reason' => $reason,
             'run_id' => $runId,
             'supplier_id' => $supplierId,
+            ...($paymentDate === null ? [] : ['payment_date' => $paymentDate]),
+            ...($employeeId === null ? [] : ['employee_id' => $employeeId]),
+            ...($socialCapAllocation === null ? [] : [PayrollRunSocialCapAllocation::FIELD => $socialCapAllocation]),
         ]));
 
         $pdo = $this->db->pdo();
@@ -749,10 +924,19 @@ final class PayrollRunCommandService
             if ($currentVersion !== $expectedVersion) {
                 throw new PayrollRunConflictException($currentVersion);
             }
+            if ($this->runs->activeEmploymentRepairs($supplierId, [$runId]) !== []) {
+                throw new PayrollRunEmploymentRepairException(
+                    'Nejprve dokončete nebo zahoďte rozpracovanou opravu vstupů pracovního vztahu.',
+                );
+            }
             $from = PayrollRunStatus::from((string) $run['status']);
+            $revision = $this->runs->currentRevision($supplierId, $runId);
+            $discardBaseline = $command === PayrollRunCommand::DISCARD_CORRECTION
+                ? $this->discardBaseline($supplierId, $runId, $revision)
+                : null;
             $commandAvailable = in_array(
                 $command,
-                $this->workflow->availableCommands($from),
+                $this->workflow->availableCommands($from, $discardBaseline !== null),
                 true,
             );
             $approvedBaseline = $command === PayrollRunCommand::REOPEN
@@ -762,27 +946,84 @@ final class PayrollRunCommandService
             $reopenAsCorrection = $command === PayrollRunCommand::REOPEN
                 && ($from === PayrollRunStatus::CORRECTION_PENDING
                     || $approvedBaseline !== null);
-            $revision = $this->runs->currentRevision($supplierId, $runId);
-            // Obnova podkladů druh revize nemění: opravná zůstává opravnou
-            // (snímek jde přes `prepareCorrectionSnapshot()` stejně jako při
-            // znovuotevření), řádná řádnou.
-            $refreshAsCorrection = $command === PayrollRunCommand::REFRESH_INPUTS
+            /*
+             * Příkazy, které otevřenou revizi nahradí novou ze stejných podkladů:
+             * obnova podkladů, vyřazení a vrácení osoby a změna data výplaty
+             * u běhu se snímkem. Druh revize nemění: opravná zůstává opravnou
+             * (snímek jde přes `prepareCorrectionSnapshot()` stejně jako při
+             * znovuotevření), řádná řádnou.
+             */
+            $rebuildsRevision = in_array($command, [
+                PayrollRunCommand::REFRESH_INPUTS,
+                PayrollRunCommand::EXCLUDE_EMPLOYEE,
+                PayrollRunCommand::INCLUDE_EMPLOYEE,
+            ], true) || ($command === PayrollRunCommand::CHANGE_PAYMENT_DATE
+                && $revision !== null
+                && !in_array($from, [PayrollRunStatus::DRAFT, PayrollRunStatus::CANCELLED], true));
+            $refreshAsCorrection = $rebuildsRevision
                 && ($revision['revision_kind'] ?? null) === 'correction';
+            $snapshotPaymentDate = (string) $run['payment_date'];
+            if ($commandAvailable && $command === PayrollRunCommand::CHANGE_PAYMENT_DATE) {
+                $snapshotPaymentDate = $this->paymentDate(
+                    (string) $paymentDate,
+                    $this->period((string) $run['period_start']),
+                )->format('Y-m-d');
+                if ($snapshotPaymentDate === (string) $run['payment_date']) {
+                    throw new \DomainException(sprintf(
+                        'Běh už má datum výplaty %s.',
+                        (new \DateTimeImmutable($snapshotPaymentDate))->format('j. n. Y'),
+                    ));
+                }
+            }
+            $excludedEmployees = $this->runs->activeExclusionEmployeeIds($supplierId, $runId);
+            if ($commandAvailable && $command === PayrollRunCommand::EXCLUDE_EMPLOYEE) {
+                $excludedEmployees = $this->exclusionTarget(
+                    $supplierId,
+                    $runId,
+                    $revision,
+                    (int) $employeeId,
+                    $excludedEmployees,
+                );
+            }
+            if ($commandAvailable && $command === PayrollRunCommand::INCLUDE_EMPLOYEE) {
+                if (!in_array((int) $employeeId, $excludedEmployees, true)) {
+                    throw new \DomainException('Osoba z tohoto běhu vyřazená není.');
+                }
+                $excludedEmployees = array_values(array_diff($excludedEmployees, [(int) $employeeId]));
+            }
             $snapshot = null;
             if (in_array($command, [
                 PayrollRunCommand::LOCK_INPUTS,
                 PayrollRunCommand::REOPEN,
             ], true)
-                || ($command === PayrollRunCommand::REFRESH_INPUTS
+                || ($rebuildsRevision
                     && $commandAvailable
                     && $revision !== null)
             ) {
+                $hourlyBlockers = [];
+                if ($commandAvailable && $this->hourlyWages !== null) {
+                    $hourlyBlockers = $this->hourlyWages->materialize(
+                        $supplierId,
+                        $runId,
+                        (string) $run['period_start'],
+                        $run['office_id'] === null ? null : (int) $run['office_id'],
+                        $actorUserId,
+                        $keyHashBinary,
+                    )['blockers'];
+                }
                 $snapshot = $this->snapshotBuilder->build(
                     $supplierId,
                     (string) $run['period_start'],
-                    (string) $run['payment_date'],
+                    $snapshotPaymentDate,
                     $run['office_id'] === null ? null : (int) $run['office_id'],
+                    $hourlyBlockers,
                 );
+                if ($rebuildsRevision) {
+                    (new PayrollAnnualSettlementRepository($this->db))->restorePayouts(
+                        $supplierId, $runId, (string) $run['period_start'],
+                        $refreshAsCorrection ? $this->runs->latestApprovedRevision($supplierId, $runId) : null,
+                    );
+                }
                 if ($reopenAsCorrection || $refreshAsCorrection) {
                     $snapshot = $this->calculationPipeline
                         ->prepareCorrectionSnapshot(
@@ -791,7 +1032,55 @@ final class PayrollRunCommandService
                             $snapshot,
                         );
                 }
+                $peopleBefore = count(PayrollRunExclusionFilter::employeeIds($snapshot->data));
+                $snapshot = PayrollRunExclusionFilter::apply($snapshot, $excludedEmployees);
+                if ($socialCapAllocation !== null || $revision !== null) {
+                    $snapshot = PayrollRunSocialCapAllocation::apply(
+                        $snapshot, $revision, $socialCapAllocation, $actorUserId,
+                    );
+                }
+                if ($command === PayrollRunCommand::EXCLUDE_EMPLOYEE) {
+                    $peopleAfter = count(PayrollRunExclusionFilter::employeeIds($snapshot->data));
+                    if (!in_array((int) $employeeId, PayrollRunExclusionFilter::employeeIds($snapshot->data), true)
+                        && $peopleAfter === $peopleBefore
+                    ) {
+                        throw new \DomainException(
+                            'Osoba v aktuálních podkladech běhu není. Klikněte na „Obnovit podklady“.',
+                        );
+                    }
+                    if ($peopleAfter === 0) {
+                        throw new \DomainException(
+                            'Po vyřazení by v běhu nezůstal nikdo. Pokud se za období nemá vyplácet, '
+                            . 'běh zrušte.',
+                        );
+                    }
+                }
             }
+            /*
+             * Obnova podkladů, která nic nového nepřinesla, revizi nezakládá.
+             * Dřív vznikla nová revize při KAŽDÉM kliknutí, i se stejným otiskem
+             * vstupů jako ta, kterou nahradila: dvojklik, obnova hned po
+             * znovuotevření nebo obnova „pro jistotu" přidaly zahozenou revizi
+             * a s ní nový výpočet, aniž se cokoli změnilo. Stejné musí být
+             * otisk vstupů i nálezy snímku; výsledek výpočtu dál platí, takže se
+             * nemění ani stav běhu. Příkaz se zapíše do historie i s potvrzenkou,
+             * jen s výsledkem „beze změny".
+             */
+            $inputsUnchanged = $command === PayrollRunCommand::REFRESH_INPUTS
+                && $commandAvailable
+                && $snapshot !== null
+                && $revision !== null
+                && in_array($revision['status'] ?? null, ['snapshot', 'calculated', 'reviewed'], true)
+                && (hash_equals((string) $revision['input_snapshot_hash'], $snapshot->hash)
+                    || PayrollHourlyWageClaimComparison::sameSnapshot(
+                        $this->runs->currentInputSnapshot($supplierId, $runId)['input_snapshot'] ?? [],
+                        $snapshot->data,
+                    ))
+                && $this->runs->snapshotValidationsMatch(
+                    $supplierId,
+                    (int) $revision['id'],
+                    $snapshot->validations,
+                );
             $counts = $revision === null
                 ? ['blockers' => 0, 'unresolved_overrides' => 0]
                 : $this->runs->validationCounts(
@@ -825,7 +1114,11 @@ final class PayrollRunCommandService
                 && $command === PayrollRunCommand::APPROVE
                 && is_array($revision['input_snapshot'] ?? null)
                     ? $this->sourceDrift
-                        ->detect($supplierId, $revision['input_snapshot'])
+                        ->detect(
+                            $supplierId,
+                            $revision['input_snapshot'],
+                            $this->runs->excludedEmploymentIds($supplierId, $runId),
+                        )
                         ->total()
                     : 0;
             $context = new PayrollRunTransitionContext(
@@ -862,19 +1155,61 @@ final class PayrollRunCommandService
                 reason: $reason,
                 correctionRevision: $refreshAsCorrection,
                 staleSourceCount: $staleSourceCount,
+                hasApprovedRevision: in_array($command, [
+                    PayrollRunCommand::CANCEL,
+                    PayrollRunCommand::CHANGE_PAYMENT_DATE,
+                ], true)
+                    && $this->runs->latestApprovedRevision($supplierId, $runId) !== null,
+                correctionRequestedFrom: match ($command) {
+                    PayrollRunCommand::WITHDRAW_CORRECTION => PayrollRunStatus::tryFrom(
+                        (string) $this->runs->correctionRequestedFrom($supplierId, $runId),
+                    ),
+                    PayrollRunCommand::DISCARD_CORRECTION => PayrollRunStatus::tryFrom(
+                        (string) $this->runs->correctionDiscardTarget($supplierId, $runId),
+                    ),
+                    default => null,
+                },
+                openCorrectionRevision: $discardBaseline !== null,
             );
             $transition = $this->workflow->transition($from, $command, $context);
+            if ($inputsUnchanged) {
+                $transition = new PayrollRunTransition($from, $from, $command);
+            }
 
+            $eventMetadata = [];
+            if ($inputsUnchanged) {
+                $eventMetadata = [
+                    'inputs_unchanged' => true,
+                    'input_snapshot_hash' => $snapshot->hash,
+                ];
+            }
+            if ($command === PayrollRunCommand::CHANGE_PAYMENT_DATE) {
+                $this->runs->setPaymentDate($supplierId, $runId, $expectedVersion, $snapshotPaymentDate);
+                $eventMetadata = [
+                    'payment_date_from' => (string) $run['payment_date'],
+                    'payment_date_to' => $snapshotPaymentDate,
+                ];
+            }
+            if ($employeeId !== null) {
+                $eventMetadata['employee_id'] = $employeeId;
+            }
             $replacedRevisionId = null;
-            if ($command === PayrollRunCommand::LOCK_INPUTS
+            if ($inputsUnchanged) {
+                $outcome = new PayrollRunCommandOutcome(
+                    PayrollRunCommandOutcome::INPUTS_UNCHANGED,
+                    ['revision_no' => (int) $revision['revision_no']],
+                );
+            } elseif ($command === PayrollRunCommand::LOCK_INPUTS
                 || $command === PayrollRunCommand::REOPEN
-                || $command === PayrollRunCommand::REFRESH_INPUTS
+                || $rebuildsRevision
             ) {
                 if ($snapshot === null) {
                     throw new \LogicException('Nová revize mzdového běhu nemá snímek vstupů.');
                 }
-                $revisionNo = (int) $run['current_revision_no'] + 1;
-                if ($command === PayrollRunCommand::REFRESH_INPUTS) {
+                // Po zahození opravy ukazatel míří na schválenou revizi a nad ní
+                // leží zahozené; nové číslo proto navazuje na nejvyšší revizi.
+                $revisionNo = $this->runs->nextRevisionNo($supplierId, $runId);
+                if ($rebuildsRevision) {
                     $replacedRevisionId = $revision === null ? null : (int) $revision['id'];
                     // Opravná revize se dál vztahuje ke schválenému základu,
                     // proti kterému se opravuje; řádná navazuje na tu, kterou
@@ -901,11 +1236,36 @@ final class PayrollRunCommandService
                     $revisionId,
                     $snapshot,
                 );
+                if ($revision !== null) {
+                    $carried = $this->runs->carryOverOverrides(
+                        $supplierId,
+                        $revisionId,
+                        (int) $revision['id'],
+                    );
+                    if ($carried !== []) {
+                        $this->runs->insertEvent(
+                            $supplierId,
+                            $runId,
+                            $revisionId,
+                            'validation_overrides_carried',
+                            null,
+                            null,
+                            $actorUserId,
+                            sprintf('Výjimky převzaté z revize %d.', (int) $revision['revision_no']),
+                            [
+                                'from_revision_id' => (int) $revision['id'],
+                                'from_revision_no' => (int) $revision['revision_no'],
+                                'count' => count($carried),
+                                'validations' => $carried,
+                            ],
+                        );
+                    }
+                }
                 if ($reopenAsCorrection || $refreshAsCorrection) {
                     $this->runs->unlockInputsForCorrection(
                         $supplierId,
+                        $runId,
                         (string) $run['period_start'],
-                        $run['office_id'] === null ? null : (int) $run['office_id'],
                     );
                 } else {
                     $this->runs->lockApprovedInputs(
@@ -913,6 +1273,33 @@ final class PayrollRunCommandService
                         $revisionId,
                         (string) $run['period_start'],
                         $run['office_id'] === null ? null : (int) $run['office_id'],
+                    );
+                    if ($rebuildsRevision) {
+                        $this->runs->unlockInputsOutsideRevision(
+                            $supplierId,
+                            $runId,
+                            $revisionId,
+                            (string) $run['period_start'],
+                        );
+                    }
+                }
+                if ($command === PayrollRunCommand::EXCLUDE_EMPLOYEE) {
+                    $this->runs->insertExclusion(
+                        $supplierId,
+                        $runId,
+                        (int) $employeeId,
+                        (string) $reason,
+                        $actorUserId,
+                        $revisionNo,
+                    );
+                }
+                if ($command === PayrollRunCommand::INCLUDE_EMPLOYEE) {
+                    $this->runs->liftExclusions(
+                        $supplierId,
+                        $runId,
+                        (int) $employeeId,
+                        $actorUserId,
+                        'included',
                     );
                 }
                 $revision = $this->runs->revision($supplierId, $revisionId);
@@ -1034,19 +1421,17 @@ final class PayrollRunCommandService
                     (int) $revision['id'],
                     $actorUserId,
                 );
+                (new PayrollAnnualSettlementRepository($this->db))->restorePayouts(
+                    $supplierId, $runId, (string) $run['period_start'], $revision,
+                );
+                $this->runs->settleExclusions($supplierId, $runId, (int) $revision['id']);
                 $this->runs->lockApprovedInputs(
                     $supplierId,
                     (int) $revision['id'],
                     (string) $run['period_start'],
                     $run['office_id'] === null ? null : (int) $run['office_id'],
                 );
-                // Absence, kvůli které se běh opravoval, je tímhle vyřízená.
-                // Bez toho zůstal příznak `correction_pending` viset navždy
-                // a držel rok neuzavíratelný — viz repozitář.
-                $this->runs->clearAbsenceCorrectionPending(
-                    $supplierId,
-                    (string) $run['period_start'],
-                );
+                $this->runs->clearAbsenceCorrectionPending($supplierId, (int) $revision['id']);
                 $this->controlTotals?->forApprovedRevision(
                     $supplierId,
                     (int) $revision['id'],
@@ -1096,6 +1481,15 @@ final class PayrollRunCommandService
                     (int) $revision['id'],
                 );
                 if ($superseded > 0) {
+                    $cancelledSubmissions = (new PayrollSubmissionRepository($this->db))
+                        ->cancelUnsentPreviousRunSubmissions($supplierId, $runId, (int) $revision['id']);
+                    if ($cancelledSubmissions !== []) {
+                        $this->runs->insertEvent(
+                            $supplierId, $runId, (int) $revision['id'], 'unsent_submissions_cancelled',
+                            null, null, $actorUserId, 'Schválení opravné revize mzdového běhu.',
+                            ['submission_ids' => $cancelledSubmissions],
+                        );
+                    }
                     // Rozpracovaná dávka nad odsunutou revizí by dál tiskla
                     // předkorekční pásky, a `claimNext()` ji nově přeskakuje,
                     // takže by položky ve frontě zůstaly viset. Uzavírá se to
@@ -1123,6 +1517,71 @@ final class PayrollRunCommandService
                     $transition->to->value,
                     null,
                     $actorUserId,
+                );
+            } elseif ($command === PayrollRunCommand::DISCARD_CORRECTION) {
+                /*
+                 * Zahození opravy vrací běh na schválenou revizi. Pořadí je
+                 * dané triggery: nejdřív se rozpracované revize nad schválenou
+                 * zahodí (nástupcem je schválená), teprve pak smí ukazatel
+                 * revize klesnout na schválenou (migrace 2338 to dovolí jen
+                 * tehdy, když je všechno nad ní zahozené).
+                 */
+                if ($discardBaseline === null) {
+                    throw new \LogicException('Zahození opravy nemá schválenou revizi.');
+                }
+                $discarded = $this->runs->abandonRevisionsAboveApproved(
+                    $supplierId,
+                    $runId,
+                    (int) $discardBaseline['id'],
+                    (int) $discardBaseline['revision_no'],
+                );
+                $relocked = $this->runs->relockRevisionInputs(
+                    $supplierId,
+                    (string) $run['period_start'],
+                    self::snapshotObject($discardBaseline['input_snapshot'] ?? null, 'vstupní'),
+                );
+                $lifted = $this->runs->liftExclusions(
+                    $supplierId,
+                    $runId,
+                    null,
+                    $actorUserId,
+                    'correction_discarded',
+                );
+                $run = $this->runs->updateRun(
+                    $supplierId,
+                    $runId,
+                    $expectedVersion,
+                    $transition->to->value,
+                    (int) $discardBaseline['revision_no'],
+                    $actorUserId,
+                );
+                $this->runs->restoreRevisionSummary($supplierId, $runId, $discardBaseline);
+                (new PayrollAnnualSettlementRepository($this->db))->restorePayouts(
+                    $supplierId, $runId, (string) $run['period_start'], $discardBaseline,
+                );
+                $revision = $this->runs->revision($supplierId, (int) $discardBaseline['id']);
+                /*
+                 * Co se od schválené revize v podkladech změnilo (vstup zadaný
+                 * nebo upravený během opravy), běh po zahození neukazuje —
+                 * u schváleného běhu se podklady nesledují. Výsledek to řekne
+                 * hned, ať účetní ví, že to do mzdy vejde jen další opravou.
+                 */
+                $drift = $this->sourceDrift->detect(
+                    $supplierId,
+                    self::snapshotObject($discardBaseline['input_snapshot'] ?? null, 'vstupní'),
+                    $this->runs->excludedEmploymentIds($supplierId, $runId),
+                );
+                $eventMetadata['discarded_revision_ids'] = $discarded;
+                $eventMetadata['restored_revision_id'] = (int) $discardBaseline['id'];
+                $outcome = new PayrollRunCommandOutcome(
+                    PayrollRunCommandOutcome::CORRECTION_DISCARDED,
+                    [
+                        'restored_revision_no' => (int) $discardBaseline['revision_no'],
+                        'discarded_revision_count' => count($discarded),
+                        'relocked_input_count' => $relocked,
+                        'lifted_exclusion_count' => $lifted,
+                        'source_changes_since_approval' => $drift->total(),
+                    ],
                 );
             } elseif ($command === PayrollRunCommand::PREPARE_PAYMENTS) {
                 if ($revision === null) {
@@ -1179,6 +1638,25 @@ final class PayrollRunCommandService
                  */
                 if ($command === PayrollRunCommand::CANCEL) {
                     $this->runs->abandonRevisionsOnCancel($supplierId, $runId);
+                    $this->runs->liftExclusions($supplierId, $runId, null, $actorUserId, 'run_cancelled');
+                    /*
+                     * Zrušený běh, který nikdy nebyl schválený, nesmí dál držet
+                     * zámek vstupů. Jinak docházka s příplatky nešla schválit
+                     * ani po zrušení („vstupy uzamčené mzdovým během") a cesta
+                     * ven nevedla. Schválený základ opravy si vstupy drží dál
+                     * svým snímkem, tam se zámek nevrací.
+                     */
+                    $approved = $this->runs->latestApprovedRevision($supplierId, $runId);
+                    (new PayrollAnnualSettlementRepository($this->db))->restorePayouts(
+                        $supplierId, $runId, (string) $run['period_start'], $approved,
+                    );
+                    if ($approved === null) {
+                        $this->runs->unlockInputsForCorrection(
+                            $supplierId,
+                            $runId,
+                            (string) $run['period_start'],
+                        );
+                    }
                     $revision = $revision === null
                         ? null
                         : $this->runs->revision(
@@ -1213,6 +1691,7 @@ final class PayrollRunCommandService
                     ...($replacedRevisionId === null
                         ? []
                         : ['replaced_revision_id' => $replacedRevisionId]),
+                    ...$eventMetadata,
                 ],
             );
             $this->runs->insertCommandReceipt(
@@ -1242,6 +1721,50 @@ final class PayrollRunCommandService
             $this->rollbackCommandTransaction($pdo, $nestedTransaction, $e);
             throw $e;
         }
+    }
+
+    /**
+     * Kontrola, že osobu jde z otevřené revize vyřadit. Vrací nový seznam
+     * vyřazených osob běhu.
+     *
+     * Vyřadit jde jen osobu, kterou aktuální revize opravdu obsahuje. U opravy
+     * schváleného běhu navíc jen osobu, která ve schválené revizi NENÍ — ta už
+     * mzdu dostala a vyřazením z opravy by se jí vzala.
+     *
+     * @param array<string,mixed>|null $revision
+     * @param list<int> $excluded
+     * @return list<int>
+     */
+    private function exclusionTarget(
+        int $supplierId,
+        int $runId,
+        ?array $revision,
+        int $employeeId,
+        array $excluded,
+    ): array {
+        if (in_array($employeeId, $excluded, true)) {
+            throw new \DomainException('Osoba je z tohoto běhu už vyřazená.');
+        }
+        if ($revision === null
+            || !$this->runs->revisionHasEmployee($supplierId, (int) $revision['id'], $employeeId)
+        ) {
+            throw new \DomainException(
+                'Osoba v aktuální revizi běhu není, takže ji není z čeho vyřadit.',
+            );
+        }
+        $approved = $this->runs->latestApprovedRevision($supplierId, $runId);
+        if ($approved !== null
+            && $this->runs->revisionHasEmployee($supplierId, (int) $approved['id'], $employeeId)
+        ) {
+            throw new \DomainException(
+                'Osoba je ve schválené revizi běhu a mzdu už dostala. Z opravy ji vyřadit nelze: '
+                . 'doplňte chybějící údaje, nebo vezměte opravu zpět zrušením opravné revize.',
+            );
+        }
+        $excluded[] = $employeeId;
+        sort($excluded);
+
+        return $excluded;
     }
 
     /**
@@ -1428,7 +1951,7 @@ final class PayrollRunCommandService
         }
 
         throw new \DomainException(
-            'Převzatý mzdový běh se neřídí příkazy mzdového workflow — je to '
+            'Převzatý mzdový běh se neřídí příkazy mzdového běhu; je to '
             . 'zrcadlo výpočtu z předchozího programu. Opravit ho jde jen tak, '
             . 'že ho zrušíte a převezmete znovu.',
         );
@@ -1436,33 +1959,7 @@ final class PayrollRunCommandService
 
     private function assertModuleAvailable(int $supplierId, string $periodStart): void
     {
-        $stmt = $this->db->pdo()->prepare(
-            'SELECT supplier.payroll_enabled,
-                    state.status AS module_status,
-                    state.start_period
-               FROM supplier
-          LEFT JOIN payroll_module_state state ON state.supplier_id = supplier.id
-              WHERE supplier.id = ?
-              FOR UPDATE'
-        );
-        $stmt->execute([$supplierId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($row === false) {
-            throw new \OutOfBoundsException('Firma nebyla nalezena.');
-        }
-        if (!(bool) $row['payroll_enabled']) {
-            throw new \DomainException('Firma nemá vedení mezd zapnuté.');
-        }
-        if ($row['module_status'] === null
-            || in_array($row['module_status'], ['disabled', 'suspended'], true)
-        ) {
-            throw new \DomainException('Plný mzdový modul firmy není aktivní.');
-        }
-        if ($row['start_period'] !== null
-            && (string) $row['start_period'] > $periodStart
-        ) {
-            throw new \DomainException('Období předchází aktivaci plného mzdového modulu.');
-        }
+        PayrollRunModuleGuard::assertAvailable($this->db, $supplierId, $periodStart);
     }
 
     private function assertYearOpen(int $supplierId, string $periodStart): void
@@ -1496,7 +1993,7 @@ final class PayrollRunCommandService
         foreach ($value as $key => $item) {
             if (!is_string($key)) {
                 throw new \DomainException(
-                    "Mzdový {$label}ní snapshot nemá platné klíče.",
+                    "Mzdový {$label}ní podklad nemá platné klíče.",
                 );
             }
             $result[$key] = $item;
@@ -1539,7 +2036,7 @@ final class PayrollRunCommandService
             throw new \InvalidArgumentException(
                 'Datum výplaty nesmí být pozdější než '
                 . $latest->format('j. n. Y')
-                . ' — mzda je splatná nejpozději v měsíci následujícím po'
+                . '; mzda je splatná nejpozději v měsíci následujícím po'
                 . ' mzdovém období (§ 141 odst. 1 zákoníku práce).',
             );
         }

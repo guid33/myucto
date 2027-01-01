@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { formatDate } from '@/composables/useFormat'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { isAxiosError } from 'axios'
 import { useI18n } from 'vue-i18n'
 import {
@@ -24,6 +25,7 @@ import DateInput from '@/components/ui/DateInput.vue'
 
 const props = defineProps<{
   canWrite: boolean
+  period?: string
 }>()
 
 const { t, te } = useI18n()
@@ -31,10 +33,13 @@ const toast = useToast()
 const loading = ref(true)
 const saving = ref(false)
 const editorOpen = ref(false)
+const editorSection = ref<HTMLElement | null>(null)
 const editingId = ref<number | null>(null)
 const policies = ref<PayrollEmployerPolicy[]>([])
 /** Datum, odkdy firma vede mzdy — výchozí účinnost úplně první politiky. */
 const payrollStartDate = ref<string | null>(null)
+const loadingStartDate = ref(true)
+const requestedDate = computed(() => /^\d{4}-(0[1-9]|1[0-2])$/.test(props.period ?? '') ? `${props.period}-01` : null)
 const COLUMNS: ColumnDef[] = [
   { key: 'validity', labelKey: 'payroll.employer.policies.validity', required: true },
   { key: 'payday', labelKey: 'payroll.employer.policies.payday' },
@@ -53,7 +58,7 @@ const setupError = ref('')
 const saveError = ref('')
 const conflict = ref(false)
 const showValidation = ref(false)
-const effectiveOn = ref(localDate())
+const effectiveOn = ref(requestedDate.value ?? localDate())
 const form = ref<PayrollEmployerPolicyPayload>(newPolicy())
 
 function localDate(): string {
@@ -75,6 +80,7 @@ function newPolicy(): PayrollEmployerPolicyPayload {
     home_office_policy: 'not_used',
     travel_expense_policy: 'not_used',
     leave_entitlement_weeks: 5,
+    pay_monthly_holiday_at_average: false,
     // Prázdné výchozí sazby příplatků: firma je nemá sjednané, dokud je
     // nevyplní. Nula by znamenala „sjednáno nula procent", což u zákonného
     // příplatku není totéž — proto null.
@@ -257,6 +263,12 @@ const problems = computed<string[]>(() => {
     && (!/^\d{4}-\d{2}-\d{2}$/.test(validTo) || validTo < form.value.valid_from)) {
     list.push(t('payroll.employer.policies.validation_fields.valid_to'))
   }
+  if (form.value.pay_monthly_holiday_at_average) {
+    const end = validTo ? new Date(`${validTo}T12:00:00`) : null
+    if (!form.value.valid_from.endsWith('-01') || (end && end.getDate() !== new Date(end.getFullYear(), end.getMonth() + 1, 0).getDate())) {
+      list.push(t('payroll.employer.policies.holiday_average_validity'))
+    }
+  }
   if (!Number.isInteger(form.value.payday_day)
     || form.value.payday_day < 1
     || form.value.payday_day > 31) {
@@ -361,6 +373,11 @@ function currentEffectivePolicy(): SurchargeFields | null {
   return current === undefined ? null : surchargesOf(current)
 }
 
+function openEditor() {
+  editorOpen.value = true
+  void nextTick(() => editorSection.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }))
+}
+
 function openNew() {
   editingId.value = null
   form.value = {
@@ -376,16 +393,15 @@ function openNew() {
      * Další politika v pořadí je skutečná ZMĚNA pravidel a ta nastává k datu,
      * které účetní vybere — tam zůstává dnešek rozumným výchozím bodem.
      */
-    valid_from: policies.value.length === 0 && payrollStartDate.value !== null
-      ? payrollStartDate.value
-      : effectiveOn.value,
+    valid_from: requestedDate.value ?? (policies.value.length === 0 && payrollStartDate.value !== null
+      ? payrollStartDate.value : effectiveOn.value),
   }
   // Nová verze vychází z té platné, aby účetní neopisovala sazby znovu.
   fillSurcharges(currentEffectivePolicy() ?? emptySurcharges())
   saveError.value = ''
   conflict.value = false
   showValidation.value = false
-  editorOpen.value = true
+  openEditor()
 }
 
 function edit(policy: PayrollEmployerPolicy) {
@@ -400,6 +416,7 @@ function edit(policy: PayrollEmployerPolicy) {
     home_office_policy: policy.home_office_policy,
     travel_expense_policy: policy.travel_expense_policy,
     leave_entitlement_weeks: policy.leave_entitlement_weeks,
+    pay_monthly_holiday_at_average: policy.pay_monthly_holiday_at_average ?? false,
     ...surchargesOf(policy),
     automatic_posting_enabled: policy.automatic_posting_enabled,
     delivery_channel: policy.delivery_channel,
@@ -412,7 +429,7 @@ function edit(policy: PayrollEmployerPolicy) {
   saveError.value = ''
   conflict.value = false
   showValidation.value = false
-  editorOpen.value = true
+  openEditor()
 }
 
 async function load(): Promise<boolean> {
@@ -558,7 +575,7 @@ function apiCode(error: unknown): string {
 }
 
 onMounted(async () => {
-  await load()
+  void load()
   /*
    * Datum, odkdy firma vede mzdy. Slouží jako výchozí účinnost PRVNÍ mzdové
    * politiky; když ho neznáme, zůstane null a formulář spadne na dnešek.
@@ -571,6 +588,14 @@ onMounted(async () => {
       : (period.length === 7 ? `${period}-01` : period)
   } catch {
     payrollStartDate.value = null
+  } finally {
+    loadingStartDate.value = false
+  }
+  // Prázdný formulář první politiky se otevírá sám a mohl načtení předběhnout.
+  if (payrollStartDate.value !== null && requestedDate.value === null && editorOpen.value
+    && editingId.value === null && policies.value.length === 0
+    && form.value.valid_from === effectiveOn.value) {
+    form.value.valid_from = payrollStartDate.value
   }
 })
 </script>
@@ -660,7 +685,7 @@ onMounted(async () => {
             {{ t('payroll.employer.policies.hint') }}
           </p>
         </div>
-        <button v-if="canWrite" type="button" :class="btnFilled('primary')" @click="openNew">
+        <button v-if="canWrite" type="button" :class="btnFilled('primary')" :disabled="loading || (loadingStartDate && requestedDate === null && policies.length === 0)" @click="openNew">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path :d="ICONS.plus" />
           </svg>
@@ -705,7 +730,7 @@ onMounted(async () => {
           <tbody class="divide-y divide-neutral-200">
             <tr v-for="policy in policies" :key="policy.id">
               <td class="px-3 py-3">
-                {{ policy.valid_from }} – {{ policy.valid_to ?? '∞' }}
+                {{ formatDate(policy.valid_from) }} – {{ policy.valid_to ? formatDate(policy.valid_to) : '∞' }}
               </td>
               <td v-if="tbl.isVisible('payday')" class="px-3 py-3">
                 {{ t('payroll.employer.policies.payday_value', {
@@ -760,7 +785,7 @@ onMounted(async () => {
           <div class="flex items-start justify-between gap-3">
             <div>
               <p class="font-medium text-neutral-900">
-                {{ policy.valid_from }} – {{ policy.valid_to ?? '∞' }}
+                {{ formatDate(policy.valid_from) }} – {{ policy.valid_to ? formatDate(policy.valid_to) : '∞' }}
               </p>
               <p class="mt-1 text-sm text-neutral-500">
                 {{ t('payroll.employer.policies.payday_value', {
@@ -808,6 +833,7 @@ onMounted(async () => {
 
     <section
       v-if="editorOpen"
+      ref="editorSection"
       class="rounded-xl border border-payroll-500/30 bg-payroll-50 p-4 shadow-sm sm:p-6"
     >
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -879,6 +905,7 @@ onMounted(async () => {
             {{ t('payroll.employer.policies.payday_month') }}
           </span>
           <SearchableSelect
+            :aria-label="t('payroll.employer.policies.payday_month')"
             :model-value="form.payday_month_offset"
             :options="[
               { value: 0, label: t('payroll.employer.policies.payday_current_month') },
@@ -895,6 +922,7 @@ onMounted(async () => {
             {{ t('payroll.employer.policies.business_day_rule') }}
           </span>
           <SearchableSelect
+            :aria-label="t('payroll.employer.policies.business_day_rule')"
             :model-value="form.payday_business_day_rule"
             :options="businessDayOptions"
             :clearable="false"
@@ -908,6 +936,7 @@ onMounted(async () => {
             {{ t('payroll.employer.policies.rounding_mode') }}
           </span>
           <SearchableSelect
+            :aria-label="t('payroll.employer.policies.rounding_mode')"
             :model-value="form.balance_rounding_mode"
             :options="roundingOptions"
             :clearable="false"
@@ -921,6 +950,7 @@ onMounted(async () => {
             {{ t('payroll.employer.policies.home_office') }}
           </span>
           <SearchableSelect
+            :aria-label="t('payroll.employer.policies.home_office')"
             :model-value="form.home_office_policy"
             :options="optionalPolicyOptions"
             :clearable="false"
@@ -936,11 +966,20 @@ onMounted(async () => {
           <input v-model.number="form.leave_entitlement_weeks" type="number" min="4" max="12" step="1" :disabled="!canWrite" class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20">
           <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.employer.policies.leave_entitlement_weeks_hint') }}</span>
         </label>
+        <label class="block rounded-md border border-neutral-200 p-3">
+          <span class="flex items-start gap-2 text-sm font-medium text-neutral-700">
+            <input v-model="form.pay_monthly_holiday_at_average" type="checkbox" class="mt-1"
+              :disabled="!canWrite" data-test="monthly-holiday-average" />
+            {{ t('payroll.employer.policies.holiday_average') }}
+          </span>
+          <span class="mt-1 block text-xs text-neutral-500">{{ t('payroll.employer.policies.holiday_average_hint') }}</span>
+        </label>
         <div>
           <span class="mb-1 block text-sm font-medium text-neutral-700">
             {{ t('payroll.employer.policies.travel_expenses') }}
           </span>
           <SearchableSelect
+            :aria-label="t('payroll.employer.policies.travel_expenses')"
             :model-value="form.travel_expense_policy"
             :options="optionalPolicyOptions"
             :clearable="false"
@@ -1031,6 +1070,7 @@ onMounted(async () => {
             {{ t('payroll.employer.policies.delivery_channel') }}
           </span>
           <SearchableSelect
+            :aria-label="t('payroll.employer.policies.delivery_channel')"
             :model-value="form.delivery_channel"
             :options="deliveryOptions"
             :clearable="false"

@@ -69,7 +69,7 @@ final class HealthOfficialFormCatalog
             . 'a vede vlastní kanál eKomunikace, ne jednotné vydání 2026.',
         '213' => 'RBP připouští vlastní tisk jen formátově a obsahově shodný '
             . 'se svým tiskopisem, který zveřejňuje jen jako dynamický '
-            . 'formulář XFA — ten se strojově vyplnit nedá.',
+            . 'formulář XFA; ten se strojově vyplnit nedá.',
     ];
 
     public function __construct(
@@ -118,7 +118,7 @@ final class HealthOfficialFormCatalog
         return HealthOfficialFormDecision::official($formId);
     }
 
-    /** @return array<string,string> kód pojišťovny => doklad */
+    /** @return array<int|string,string> kód pojišťovny => doklad */
     public static function insurersWithSharedForm(): array
     {
         return self::SHARED_FORM;

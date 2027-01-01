@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Payroll\Document\AnnualTaxCertificatePaymentEvidenceProvider;
+use MyInvoice\Service\Payroll\Document\PayrollDocumentPaymentMissingException;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
@@ -53,13 +53,40 @@ final class AnnualTaxCertificatePaymentEvidenceProviderTest extends TestCase
         [$connection, $fixture] = $this->fixture('2027-02-01', 42_000_000);
         try {
             $this->expectException(\DomainException::class);
-            $this->expectExceptionMessage('31. 1. 2027');
+            $this->expectExceptionMessage('do 31. 1. 2027. V Mzdy > Platby > Spárování úhrad');
 
             (new AnnualTaxCertificatePaymentEvidenceProvider(
                 $connection,
             ))->prove(
                 $fixture['supplier_id'],
                 $fixture['employee_id'],
+                $fixture['run_id'],
+                $fixture['revision_id'],
+                42_000_000,
+                '2027-01-31',
+            );
+        } finally {
+            $this->rollback($connection);
+        }
+    }
+
+    public function testMissingPreparedPaymentNamesTheMonthAndTheNextStep(): void
+    {
+        [$connection, $fixture] = $this->fixture('2026-02-15', 42_000_000);
+        try {
+            $period = (string) $connection->pdo()->query(
+                'SELECT DATE_FORMAT(period_start, "%m/%Y") FROM payroll_runs WHERE id = ' . $fixture['run_id'],
+            )->fetchColumn();
+            $this->expectException(PayrollDocumentPaymentMissingException::class);
+            $this->expectExceptionMessageMatches(
+                '~^Mzda za ' . preg_quote($period, '~') . ': .*není připravená výplata čisté mzdy.*Mzdy > Platby~u',
+            );
+
+            (new AnnualTaxCertificatePaymentEvidenceProvider(
+                $connection,
+            ))->prove(
+                $fixture['supplier_id'],
+                $fixture['employee_id'] + 1_000_000,
                 $fixture['run_id'],
                 $fixture['revision_id'],
                 42_000_000,
@@ -246,7 +273,7 @@ final class AnnualTaxCertificatePaymentEvidenceProviderTest extends TestCase
         string $actualPaymentDate,
         int $liabilityAmountMinor,
     ): array {
-        $connection = Bootstrap::buildContainer()->get(Connection::class);
+        $connection = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(Connection::class);
         self::assertInstanceOf(Connection::class, $connection);
         if (!$connection->hasTable('payroll_payment_matches')) {
             $this->markTestSkipped('Migrace platební evidence mezd neproběhla.');

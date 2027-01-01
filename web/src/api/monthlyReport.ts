@@ -1,5 +1,5 @@
 import { api } from './client'
-import type { Statement504Report, Statement504Row, StatementAccrualSpread } from './accounting'
+import type { Statement504Report, Statement504Row, StatementAccrualSpread, StatementInventoryValuation } from './accounting'
 
 /** Jeden řádek výsledovky/rozvahy (kanonický tvar z FinancialStatementService). */
 export interface StatementRow {
@@ -26,6 +26,13 @@ export interface OverdueItem {
   days_overdue: number
 }
 
+export interface OpenItem extends Omit<OverdueItem, 'partner_name' | 'due_date'> {
+  account_code: string
+  partner_name: string | null
+  due_date: string | null
+  label?: string | null
+}
+
 export interface UpcomingDeadline {
   advance_kind: string
   due_date: string
@@ -48,7 +55,7 @@ export interface MonthlyReport500Data {
   period: { year: number; month: number; as_of: string }
   generated_at: string
   comment: string | null
-  income_statement_ytd: { rows: StatementRow[]; accrual_spread?: StatementAccrualSpread; checks: { profit_current: number; net_turnover: number } }
+  income_statement_ytd: { rows: StatementRow[]; accrual_spread?: StatementAccrualSpread; inventory_valuation?: StatementInventoryValuation; checks: { profit_current: number; net_turnover: number } }
   income_statement_month: StatementRow[]
   balance_sheet: {
     assets: StatementRow[]
@@ -57,6 +64,8 @@ export interface MonthlyReport500Data {
   }
   receivables_overdue: OverdueItem[]
   payables_overdue: OverdueItem[]
+  receivables_open: OpenItem[]
+  payables_open: OpenItem[]
   vat: MonthlyReportVat | null
   upcoming_deadlines: UpcomingDeadline[]
 }
@@ -79,6 +88,7 @@ export interface MonthlyReportSendPayload {
   cc?: string[]
   subject_override?: string
   accrual_spread?: 1
+  inventory_valuation?: 1
 }
 
 export interface MonthlyReportSendResult {
@@ -101,12 +111,12 @@ export interface MonthlyReportSendHistoryItem {
 }
 
 export const monthlyReportApi = {
-  preview: (year: number, month: number, comment?: string, options: { accrual_spread?: 1 } = {}) =>
+  preview: (year: number, month: number, comment?: string, options: { accrual_spread?: 1; inventory_valuation?: 1 } = {}) =>
     api.get<MonthlyReportData>('/accounting/reports/monthly-report/preview', {
       params: { year, month, ...(comment ? { comment } : {}), ...options },
     }).then(r => r.data),
 
-  exportPdf: (year: number, month: number, comment?: string, options: { accrual_spread?: 1 } = {}) =>
+  exportPdf: (year: number, month: number, comment?: string, options: { accrual_spread?: 1; inventory_valuation?: 1 } = {}) =>
     api.get<Blob>('/accounting/reports/monthly-report/download', {
       params: { year, month, ...(comment ? { comment } : {}), ...options },
       responseType: 'blob',

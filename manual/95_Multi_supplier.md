@@ -26,7 +26,7 @@ variabilních symbolů, číselné cykly, e-mailové šablony a další nastaven
 
 ## 95.2 Než začnete
 
-1. **Oprávnění.** Novou firmu může založit superadmin nebo uživatel s pevnou rolí **Admin Plus**. Běžná role **Admin** pracuje jen s firmami, které jí přidělí superadmin. Smazat firmu smí superadmin. Údaje v detailu firmy smí měnit admin; jedinou výjimkou je zapnutí skladu, které smí přepnout i role **účetní**.
+1. **Oprávnění.** Novou firmu může založit superadmin nebo uživatel s pevnou rolí **Admin Plus**. Běžná role **Admin** pracuje jen s firmami, které jí přidělí superadmin. Smazat firmu smí superadmin. Údaje firmy upravuje interní role se zápisem do **Nastavení firmy**. Další oblasti mají samostatná oprávnění, například sklad nebo nastavení mezd; rozhoduje konkrétní právo, ne jen název role.
 2. **Přístup k firmám.** Ke každému uživateli lze v `Systém → Uživatelé` v editaci účtu v části **Přístup k firmám** zaškrtnout, ke kterým firmám smí. Uživatel bez zaškrtnuté firmy nemá přístup k žádné firmě; systémový superadmin vidí všechny.
 3. **Pro přehled firem** potřebujete přístup k více než jedné firmě. Role klient k přehledu nemá přístup vůbec.
 4. **ARES a registr plátců DPH** pro automatické předvyplnění údajů nové firmy (volitelně).
@@ -75,22 +75,26 @@ Zvolená firma se uloží jako vaše **výchozí firma**. Otevře se i v jiném 
 
 ### Převzetí AI klíče a certifikátu ze stávajících firem
 
-Když máte AI extrakci nebo certifikát nastavené ve všech svých firmách stejně, nemusíte je v nové firmě
+Když máte AI extrakci nebo certifikát nastavené ve firmách, které spravujete, stejně, nemusíte je v nové firmě
 zadávat znovu. Formulář nové firmy nabídne sekci **Převzít ze stávajících firem** s položkami, které jsou
 předem zaškrtnuté:
 
 - **AI klíč a nastavení** (poskytovatel, model nebo endpoint, region dat, EU rezidence a míra uvažování
-  z `Firma → AI nastavení`, [§ 25](25_AI_extrakce.md)). Nabízí se jen tehdy, když mají všechny vaše firmy s nastavenou AI totéž nastavení
-  včetně stejného klíče. Firmy bez AI nevadí. Liší-li se klíč nebo nastavení mezi firmami, AI se nepřebírá
+  z `Firma → AI nastavení`, [§ 25](25_AI_extrakce.md)). Nabízí se jen tehdy, když mají všechny firmy s nastavenou AI, kde smíte
+  měnit nastavení AI, totéž nastavení včetně stejného klíče. Firmy bez AI nevadí a firmy, kde nastavení AI spravovat
+  nesmíte (například s přepsanou rolí bez tohoto práva nebo jen ke čtení), se do porovnání nepočítají a nic se z nich
+  nepřebírá. Liší-li se klíč nebo nastavení mezi firmami, AI se nepřebírá
   a formulář to oznámí; v nové firmě ho pak nastavte ručně. Klíč se do prohlížeče nikdy neposílá, porovnává
-  ho jen server.
+  ho jen server. Má-li zdrojová firma (ta s nejnižším interním číslem mezi firmami s nastavenou AI) zapnutou
+  **AI asistenci účtování** s potvrzeným DPA téhož poskytovatele, převezme se i ta: zapnutí, rozsah (bankovní
+  transakce, přijaté faktury) a potvrzení DPA na vaše jméno. Pseudonymizační klíč dostane nová firma vlastní.
 - **Certifikát** z vašeho osobního trezoru (`Systém → Elektronické podpisy`), který je platný a povolený ve
   všech firmách, kde smíte spravovat podpisy. Certifikát se nekopíruje, nová firma k němu jen dostane
   přístup stejně jako při ručním povolení v dalších firmách. Převzetí certifikátu potvrďte stejně jako jeho
   sdílení: passkey, nebo heslem do MyÚčta (a kódem z autentikátoru, máte-li ho zapnutý). Bez platného
   ověření se firma nezaloží.
 
-Do porovnání se počítají jen firmy, ke kterým máte přístup. Položku, kterou převzít nechcete, odškrtněte.
+Do porovnání se počítají jen firmy, ke kterým máte přístup a kde danou věc smíte spravovat. Položku, kterou převzít nechcete, odškrtněte.
 Převzetí proběhne hned po založení firmy. Když se některá položka převzít nepodaří (například se nastavení
 mezitím v některé firmě změnilo), firma přesto vznikne a aplikace oznámí, co se nepřevzalo a proč; položku
 pak nastavte v nové firmě ručně. Převzetí je dostupné jen z webového rozhraní a zapisuje se do historie
@@ -139,12 +143,46 @@ a **Daně a účetnictví**. Změny ze všech záložek se ukládají společný
 
 ## 95.6 Krok za krokem: číslování faktur
 
-V nastavení firmy najdete záložku **Číslování faktur** se šablonami pro každý typ dokladu a volbou cyklu, kdy se
+Tady najdete postup pro nastavení číselných řad dokladů. Otevřete firmu, která
+má doklady vystavovat nebo evidovat, a vyberte nastavení podle situace.
+
+<!-- cols: 32 68 -->
+| Co chcete nastavit | Kam jít a co vyplnit |
+|---|---|
+| Běžná řada firmy pro faktury, zálohové faktury, dobropisy nebo zjednodušené doklady | V **Firma → Nastavení → Fakturace → Číslování faktur** vyplňte tvar čísla příslušného druhu a zkontrolujte reset a počítadlo. |
+| Dvě či více řad stejného druhu, které si vybíráte na dokladu | V **Firma → Nastavení → Fakturace → Číselník řad** založte **Novou řadu**. Lze ji nastavit jako výchozí. Postup je v [§ 95.6.1](#9561-ciselnik-rad-vic-rad-pro-jeden-druh-dokladu). |
+| Automatická řada vydaných faktur podle odběratele | Na kartě odběratele v **Prodej → Klienti** vyplňte **Vlastní číselná řada** u příslušného druhu dokladu. |
+| Automatická řada vydaných faktur podle druhu tržby | V **Firma → Kategorie → Kategorie tržeb** upravte kategorii a vyplňte její **Vlastní číselnou řadu**. V editoru faktury musí být tato kategorie vybraná. |
+| Čísla vydaných faktur podle zakázky | Na zakázce nastavte **Výchozí kategorie tržby** a vlastní řadu nastavte u této kategorie. Výběr zakázky kategorii předvyplní na faktuře. Pokud má odběratel vlastní řadu nebo doklad používá novou řadu z číselníku, uplatní se jejich priorita popsaná níže. |
+| Členění podle střediska, projektu nebo jiné dimenze | Vyplňte [dimenze](114_Dimenze.md) pro sestavy a účtování. Pro samostatnou řadu zvolte **Číselnou řadu** v editoru nebo použijte kategorii tržby u vydané faktury. Dimenze ani kategorie nákladů číselnou řadu přímo neurčují. |
+| Interní čísla přijatých dokladů | V **Firma → Nastavení → Fakturace → Číslování faktur → Přijaté doklady** zvolte společnou řadu nebo samostatné řady podle typu a datum pro číslování. Další volitelnou řadu přidáte v **Číselníku řad**. Pole **Číslo dokladu dodavatele** eviduje původní číslo. |
+| Pokladna, interní doklady a další účetní doklady | Řady eviduje **Firma → Nastavení → Fakturace → Číselník řad**. Přidat lze vlastní příjmovou nebo výdajovou řadu pro konkrétní pokladnu nebo interní doklady. Tvar dosavadních účetních řad upravíte v **Nástroje → Číselné řady**. |
+
+**Která řada má přednost.** Ručně zadané číslo se použije přímo. Pro automatické
+číslování rozhoduje řada zvolená na dokladu, potom výchozí řada pokladny a výchozí
+řada druhu. Vaši výchozí řadu editor dokladu předvybere a uloží ji na doklad jako
+zvolenou, takže náhled čísla i vystavení použijí tutéž řadu. Doklady založené přes
+API, mobilní aplikaci, MCP nebo automaticky (opakované faktury, import) vaši výchozí
+řadu neznají a dostanou výchozí řadu pokladny nebo druhu. U běžné vydané faktury v dosavadní řadě
+aplikace použije první vyplněnou šablonu v pořadí **odběratel → kategorie tržby → firma**.
+Vlastní řada zjednodušených dokladů má při automatickém výběru přednost. Podrobnosti
+jsou v [pravidlech výběru řady](#95133-ciselne-rady-faktur).
+
+**Příklad podle zakázky.** Vytvořte kategorii tržby *Servis* s tvarem čísla
+`2{YY}{MM}{CCC}`. Nastavte ji na zakázce jako výchozí kategorii tržby. Při
+výběru zakázky se kategorie předvyplní v editoru faktury. Pokud číslování
+nepřebije vlastní řada odběratele ani nová řada z číselníku, první faktura této
+kategorie v prosinci 2026 dostane číslo `22612001`.
+
+### Nastavení výchozího číslování firmy
+
+V nastavení firmy najdete pod **Fakturací** záložku **Číslování faktur** se šablonami pro každý typ dokladu a volbou cyklu, kdy se
 pořadové číslo resetuje.
 
-1. Otevřete `Firma → Nastavení`, záložku **Číslování faktur**.
+1. Otevřete `Firma → Nastavení → Fakturace → Číslování faktur`.
 2. Vyplňte šablonu pro fakturu, zálohovou fakturu a dobropis. Pod každým polem je živý náhled příštího čísla (například „Náhled: `JD2026-001`"). Chcete-li číslovat zjednodušené daňové doklady zvlášť, vyplňte i **Šablonu pro zjednodušený daňový doklad**; prázdná znamená, že se číslují řadou faktur.
 3. V poli **Reset číselné řady** zvolte **Roční (1. ledna)**, **Měsíční (1. dne v měsíci)**, nebo **Bez resetu (souvislá řada)**.
+   U přijatých dokladů zvolte v části **Přijaté doklady** i pole **Číslovat přijaté doklady podle data** (datum vystavení, přijetí nebo DUZP), z kterého data dostane číslo měsíc a rok (viz „Číslování podle data“ v [§ 23.11.7](23_Prijate_faktury.md#23117-danova-uznatelnost-a-narok-na-odpocet)).
 4. Uložte nastavení.
 5. Navazujete-li na rozjetou číselnou řadu (typicky při přechodu z jiného programu), zadejte do pole **Příští číslo** číslo, kterým má řada pokračovat, a klikněte na **Nastavit počítadlo**. Ukáže se náhled výsledného čísla. Šablonu uložte před nastavením počítadla.
 
@@ -157,6 +195,24 @@ pořadové číslo resetuje.
 
 Podrobnosti o šablonách, placeholderech, prioritě úrovní a mezerách v číslování jsou v [§ 95.13.3](#95133-ciselne-rady-faktur).
 
+### 95.6.1 Číselník řad: víc řad pro jeden druh dokladu
+
+Záložka **Číselník řad** v `Firma → Nastavení → Fakturace` ukazuje všechny číselné řady firmy na jednom místě: řady vydaných faktur, záloh, dobropisů a zjednodušených dokladů, řady zákazníků a kategorií tržby, přijaté doklady, pokladní doklady (PPD a VPD firmy i vlastní řady pokladen), interní doklady, sklad, objednávky, ostatní položky, zápočty, uzávěrkové řady a řady bankovních účtů. Řady, které firma už má, jsou v číselníku od aktualizace aplikace, se stejnými čísly a se stejným příštím číslem jako dřív (pod názvem mají označení *převedená*).
+
+Další řadu založíte pro vydané faktury, zálohové faktury, dobropisy, daňové doklady k přijaté platbě, přijaté doklady, příjmové a výdajové pokladní doklady a interní doklady:
+
+1. Otevřete `Firma → Nastavení → Fakturace → Číselník řad` a klikněte na **Nová řada**.
+2. Zvolte **Druh dokladu**. U pokladních dokladů vyberte i **Pokladnu**, nebo nechte **Všechny pokladny**.
+3. Vyplňte **Název řady** (například *Hotovostní účtenky*), **Prefix** (například `HP`) a **Tvar čísla**. Výchozí tvar `{PREFIX}{YY}{CCCC}` dá `HP260001`. Pod formulářem je náhled příštího čísla.
+4. Zvolte, kdy se má řada číslovat znovu od jedničky (**Každý rok**, **Každý měsíc**, **Bez resetu**). Navazujete-li na řadu z jiného programu, vyplňte **Příští číslo**.
+5. Chcete-li, aby nové doklady daného druhu dostávaly číslo z této řady automaticky, zaškrtněte **Výchozí řada pro tento druh dokladu**, a klikněte na **Uložit**.
+
+**Jak poznáte, že je hotovo:** Řada je v číselníku ve skupině svého druhu a v editoru dokladu toho druhu se v hlavičce objeví pole **Číselná řada** s výběrem.
+
+**Vlastní řada daňových dokladů k přijaté platbě.** Daňové doklady k přijaté platbě k zálohovým fakturám (DDKP) se bez vlastní řady číslují řadou faktur, takže podle čísla nejde rozeznat doklad k platbě od konečné faktury. Chcete-li pro ně samostatnou řadu, založte v číselníku řadu druhu **Daňové doklady k přijaté platbě**. Formulář předvyplní tvar `DD{YYYY}{MM}{CC}` s resetem každý měsíc (`DD20261201`), tvar můžete změnit. První řada tohoto druhu se sama stane výchozí. Od té chvíle z ní dostane číslo každý daňový doklad k platbě při vystavení, ať vznikl automaticky po úhradě zálohy (bankovní párování, ruční úhrada), tlačítkem v detailu zálohy, přes API nebo MCP (`create_payment_tax_document`). Už vystavené doklady si svá čísla nechají. Smažete-li nepoužitou řadu, doklady k platbě se znovu číslují řadou faktur.
+
+Pravidla výběru, ukončení a smazání řady a kontroly úplnosti jsou v [§ 95.13.3](#95133-ciselne-rady-faktur) v části *Číselník řad*.
+
 ## 95.7 Krok za krokem: branding e-mailů a PDF
 
 V e-mailech klientům se jako **From** zobrazí název dodavatele (místo technické adresy) a jako **Reply-To** e-mail
@@ -167,7 +223,7 @@ dodavatele, takže odpovědi klientů jdou rovnou na firemní poštu. Vlastní l
 3. Nahrajte **Logo** (PNG, JPG nebo SVG, nejvýše 1 MiB, ideálně do 200 KiB). Logo vyměníte tlačítkem **Nahradit logo**, odstraníte tlačítkem **Odebrat**.
 4. Zvolte **Akcent barvu** (hex `#RRGGBB`, color picker nebo textové pole; odkaz **↺ default** vrací výchozí).
 5. Zkontrolujte živý náhled e-mailu (přepínač jazyka **CS / EN**, tlačítko **↻** pro ruční obnovení).
-6. Pokud doklady tisknete černobíle, zapněte **Úsporná černobílá faktura (PDF)**. PDF faktury a výkazu pak
+6. Pokud doklady tisknete černobíle, zapněte **Úsporná černobílá faktura (nestandardní vzhled)**. PDF faktury a výkazu pak
    nemá barevné ani tmavé plochy a akcent barvu nahradí černá ([§ 16.10.4](16_Faktura_PDF.md#16104-pdf-struktura)).
    Volba je na brandingu nezávislá, funguje i při vypnutém **Použít vlastní branding**.
 
@@ -255,11 +311,13 @@ Přiložení ISDOC je nezávislé na vložení ISDOC přílohy přímo do PDF.
 **Zaokrouhlení nových faktur** (výchozí **Automaticky pro hotovost v Kč**):
 
 1. Na záložce **Fakturace** vyberte v poli **Zaokrouhlení nových faktur** režim, který mají
-   dostávat nové faktury a dobropisy v Kč. Pro celé koruny na všech dokladech zvolte
-   **Na celé Kč** (platba kartou se nezaokrouhluje).
+   dostávat nové faktury a dobropisy v Kč. Pro celé koruny na všech dokladech kromě plateb
+   kartou zvolte **Na celé Kč**, včetně plateb kartou **Na celé Kč včetně karty**. Pokud se mají
+   na celé koruny zaokrouhlovat také zálohové faktury, zvolte **Na celé Kč včetně karty a záloh**.
 2. Uložte.
 
-Režim jde u každé faktury v editoru změnit. Co který režim dělá, popisuje
+Režim jde u každé faktury a dobropisu v editoru změnit. Zálohová faktura se řídí jen tímto
+nastavením firmy, v editoru zálohové faktury se zaokrouhlení nevolí. Co který režim dělá, popisuje
 [Zaokrouhlení úhrady](15_Faktura_editor.md#zaokrouhleni-uhrady).
 
 **Vyúčtování s částkou k vyplacení** (ve výchozím stavu vypnuté):
@@ -271,7 +329,22 @@ Se zapnutou volbou smí faktura s aspoň jedním kladným řádkem skončit záp
 [Vyúčtování s částkou k vyplacení](15_Faktura_editor.md#vyuctovani-s-castkou-k-vyplaceni)), vratky faktur i dobropisů se nabízí
 v [Platebních příkazech](26_Platebni_prikazy.md) a doklad placený hotově se zvolenou pokladnou se vyplatí
 výdajovým pokladním dokladem; v [Pokladně](32_Pokladna.md) jde výdajový doklad s účelem „Úhrada faktury"
-navázat na doklad k vyplacení. Bez volby se nic z toho nenabízí a editor dál vyžaduje kladnou částku k úhradě.
+navázat na doklad k vyplacení. Bez volby se nic z toho nenabízí a částka k úhradě nesmí být záporná.
+[Nulovou fakturu](15_Faktura_editor.md#nulova-faktura) můžete vystavit vždy po potvrzení.
+
+**Výkazy práce na úvodní stránce** (ve výchozím stavu zapnuté):
+
+1. Na záložce **Fakturace** v sekci **Fakturace a e-maily** vypněte **Zobrazovat na úvodní stránce Výkazy práce**, pokud koncepty vystavených faktur nepoužíváte jako rozpracované výkazy.
+2. Uložte.
+
+Se zapnutou volbou ukazuje [Přehled](10_Prehled.md) blok **Výkazy práce** s rozpracovanými koncepty vystavených faktur za poslední dva měsíce, které stačí doplnit a vystavit. Vypnutí blok jen skryje, koncepty zůstávají v seznamu vydaných faktur.
+
+**Interní štítky** (ve výchozím stavu vypnuté):
+
+1. Na záložce **Fakturace** v sekci **Fakturace a e-maily** zapněte **Používat interní štítky**, pokud chcete vystavené faktury a šablony pravidelné fakturace třídit a filtrovat podle vlastních štítků.
+2. Uložte.
+
+Se zapnutou volbou nabízí editor faktury i šablony pole **Štítky**, detail faktury odkaz **Upravit štítky** a seznamy filtr a sloupec **Štítky** (viz [Interní štítky faktury](14_Faktury.md#14114-filtry) a [Pravidelné fakturace](17_Pravidelne_fakturace.md)). Bez volby se štítky nikde nezobrazují, uložené štítky ale zůstávají.
 
 **Kdo fakturu vystavil** (ve výchozím stavu vypnuté):
 
@@ -318,23 +391,37 @@ vidíte v přehledu jen ty. Systémový superadmin vidí všechny firmy v instal
 ## 95.11 Krok za krokem: smazat firmu
 
 1. Otevřete `Systém → Firmy`.
-2. Jako superadmin klikněte u firmy na **Smazat** a potvrďte.
+2. Jako superadmin klikněte u firmy na **Smazat**.
+3. Přečtěte si varování a náhled: kolik řádků v kolika evidencích a kolik souborů se smaže.
+4. Do pole opište IČO firmy (firma bez IČO: její přesný název) a klikněte na **Nevratně smazat firmu**.
+   Tlačítko je aktivní až po přesné shodě.
 
-**Jak poznáte, že je hotovo:** Firma zmizí ze seznamu.
-
-Firmu, která žádná data nemá (čerstvě založená, nikdy nepoužitá), aplikace smaže rovnou. Posledního zbývajícího
-dodavatele instalace smazat nejde vůbec („Posledního supplier nelze smazat", vždy musí zůstat aspoň jeden).
+**Jak poznáte, že je hotovo:** Firma zmizí ze seznamu a aplikace ohlásí „Firma … byla smazána".
 
 > [!WARNING]
-> Firmu s účetními daty aplikace nedovolí smazat. Před smazáním zkontroluje čtrnáct tabulek (klienti, vydané
-> i přijaté faktury, účetní deník, pokladní doklady a pokladny, majetek, sklad - karty, doklady i sklady,
-> dokumenty, přiznání k dani z příjmů, podané daňové výkazy, příkazy k úhradě). Má-li firma v kterékoli z nich
-> data, smazání skončí chybou s výčtem, co brání: „Firmu nelze smazat - obsahuje účetní data: vydané faktury,
-> účetní deník. Data nejdřív odstraňte, nebo firmu archivujte." Žádné tlačítko „archivovat" ve skutečnosti
-> neexistuje, text v hlášce je jen doporučení nechat firmu neaktivní. Jediná reálná cesta ke smazání firmy
-> s účetní historií je napřed fyzicky odstranit její data ve všech kontrolovaných tabulkách (typicky přes
-> IT nebo podporu), ne přes aplikaci. Bankovní výpisy a transakce se nekontrolují (nemají přímou vazbu na
-> firmu), ale u firmy s bankovními daty prakticky existují i zaúčtované doklady, takže na ně blok narazí stejně.
+> Smazání firmy je nevratné a může zahrnout i firmu, která má doklady, účetní deník, mzdy a personalistiku,
+> exekuce, podání, SVJ, dokumenty nebo bankovní výpisy. Smaže se všechno, co firma v aplikaci má, včetně
+> evidencí jen pro přidávání (mzdy, podání, SVJ) a souborů firmy v úložišti (PDF faktur, přílohy, archivy,
+> podpisové profily, loga). Zákonné archivační povinnosti (účetní záznamy, mzdové listy, podání) tím
+> nezanikají: odpovědnost za to, že data máte uložená jinde (záloha, export, archiv), nesete vy.
+
+Co ještě platí:
+
+- Posledního zbývajícího dodavatele instalace smazat nejde („Posledního supplier nelze smazat", vždy musí
+  zůstat aspoň jeden).
+- Databázové řádky se mažou v jedné transakci. Chyba uvnitř této transakce
+  mazání vrátí zpět. Obnova databázových ochran a mazání souborů ale probíhají
+  samostatně; dokončovací chyba proto neznamená, že se firma nesmazala.
+- Evidence jen pro přidávání chrání triggery. Aplikace je na dobu mazání dočasně
+  odstraní a poté obnovuje. Databázový účet potřebuje právo `TRIGGER`.
+  Při chybě `trigger_restore_failed` správce serveru nejprve prověří stav firmy
+  a obnoví ochrany podle zálohy definic v runtime úložišti
+  `storage/company-purge/triggers-<schema>.json`. Operaci neopakujte naslepo.
+- Zůstane jen auditní stopa: v auditním logu instance záznam `supplier.deleted` (kdo, kdy, IČO, název, počty
+  řádků) a dřívější auditní záznamy firmy, protože auditní log je zřetězený a jeho řádky se nemažou. Smazané
+  zápisy verzovaného účetního deníku zůstávají jen v historii verzí databáze, aplikace je nezobrazuje.
+- Správce serveru může totéž udělat z příkazové řádky: `php api/bin/delete-company.php --id=<id>` (náhled),
+  pak `--confirm=<IČO> --immutable --files`.
 
 ## 95.12 Když něco nejde
 
@@ -343,9 +430,10 @@ dodavatele instalace smazat nejde vůbec („Posledního supplier nelze smazat",
 |---|---|---|
 | Přepínač dodavatele chybí | Máte přístup k jediné firmě | Požádejte admina o přístup k dalším firmám (`Systém → Uživatelé`). |
 | Položka **Přehled firem** v menu chybí | Přístup jen k jedné firmě, nebo role klient | Viz [§ 95.2](#952-nez-zacnete). |
-| Firmu nelze smazat, hláška vyjmenuje účetní data | Firma má data v některé z kontrolovaných tabulek | Viz varování v [§ 95.11](#9511-krok-za-krokem-smazat-firmu). |
-| Tlačítko **Smazat** je neaktivní | Firma má klienty nebo vydané faktury | Data nejprve odstraňte. |
-| Potvrzovací dialog tvrdí „Lze jen pokud nemá klienty ani faktury", ale smazání přesto selže | Dialog je zjednodušený a neúplný: i firma bez klientů a faktur může mít pokladnu, majetek nebo sklad | Zkontrolujte také pokladny, majetek a sklad. |
+| Tlačítko **Nevratně smazat firmu** je neaktivní | Opsané IČO (název) se neshoduje, nebo jde o poslední firmu | Opište IČO přesně; firmu bez IČO potvrďte přesným názvem včetně velikosti písmen. |
+| „Databázový účet aplikace nemá právo TRIGGER…" | Bez práva `TRIGGER` nejde dočasně vypnout ochranu evidencí jen pro přidávání | Požádejte správce databáze o přidělení práva `TRIGGER`. Nic se nesmazalo. |
+| „Smazání nejde dokončit, na data firmy stále odkazují záznamy…" | Na data firmy odkazuje záznam jiné firmy (např. klient jiné firmy s měnou smazávané firmy) | Odkaz v druhé firmě změňte a smazání zopakujte. Nic se nesmazalo. |
+| „Právě probíhá mazání jiné firmy" | Firmy se mažou jedna po druhé | Zkuste to za chvíli znovu. |
 | Posledního dodavatele nelze smazat | Musí zůstat aspoň jeden | Založte jinou firmu a smažte původní. |
 | Nahrání SVG loga selže: „SVG konverze není dostupná" | Server nemá PHP rozšíření `imagick` ani `rsvg-convert` | Viz [§ 95.13.4](#95134-branding-podrobnosti), nebo nahrajte PNG či JPG. |
 | Vystavení hlásí chybu 409 po změně číselného cyklu | Číslo už v evidenci existuje | Upravte šablonu, viz varování v [§ 95.13.3](#95133-ciselne-rady-faktur). |
@@ -412,7 +500,9 @@ posouvá po letech, měsíc po měsících včetně přetečení roku (`{MM+8}` 
 
 Pole nechte **prázdné** a aplikace použije výchozí hodnotu z konfigurace instalace (`cfg.varsymbol.templates`:
 `{YY}{MM}{CCC}` pro fakturu, `9{YY}{MM}{CCC}` pro proformu, `7{YY}{MM}{CCC}` pro dobropis). Vyplňte, jen když
-chcete vlastní řadu. Chybí-li counter (`{C+}`), pole je červené s chybou „Chybí counter".
+chcete vlastní řadu. Tvar se kontroluje už při psaní, viz *Kontrola tvaru čísla* níže.
+
+**Kontrola tvaru čísla.** Stejně se kontrolují tvary čísel v nastavení firmy (vydané i přijaté doklady), na kartě klienta, u kategorie tržby i v dialogu nové řady číselníku. Kulaté a hranaté závorky `()` a `[]` se při psaní samy převedou na složené `{}`, takže `(YY)[CCCC]` se uloží jako `{YY}{CCCC}`. Pole se označí červeně a pod ním je hláška, když tvar obsahuje neznámý zástupný symbol (například `{YYx}` nebo `{1YY}`), mezeru, nemá právě jeden čítač (chybí, nebo jsou dva) nebo je delší než 60 znaků. Je-li tvar v pořádku, ukáže se náhled vzorového čísla pro dnešní datum a čítač 1. Dokud je některý tvar chybný, tlačítko **Uložit** je neaktivní. Stejná pravidla hlídá i server, takže neplatný tvar odmítne i při uložení přes API.
 
 **Reset číselné řady:**
 
@@ -480,6 +570,22 @@ ani kategorie, které ještě nebyly uložené.
 > variabilní symbol normalizuje na číslice. Kolizi hlásí kontrola v nastavení dodavatele (pokrývá řady
 > dodavatele, zákazníků i kategorií tržeb).
 
+#### Číselník řad
+
+**Výběr řady v editoru.** Pole **Číselná řada** se v hlavičce dokladu ukáže jen tehdy, když má druh dokladu víc než jednu řadu. Firma, která si v číselníku žádnou řadu nepřidá, editory vidí beze změny. Předvybraná je výchozí řada a doklad dostane číslo z vybrané řady až při vystavení (pokladní a interní doklad při zaúčtování, přijatý doklad při přijetí). Ruční číslo dokladu má přednost a výběr řady pak skryje. U pokladních dokladů se nabízejí řady zvolené pokladny a řady pro všechny pokladny; víc řad v jedné pokladně sdílí jednu pokladní knihu i zůstatek, liší se jen číslem dokladu.
+
+**Výchozí řada.** Platí v tomto pořadí: řada vybraná na dokladu, výchozí řada pokladny a výchozí řada druhu dokladu. **Moji výchozí** řadu (nabídka řádku *Nastavit jako moji výchozí*, u pokladních dokladů pro danou pokladnu) editor dokladu předvybere a uloží na doklad jako vybranou řadu, náhled čísla i vystavení pak jdou touž řadou. Doklady z API, mobilní aplikace, MCP a automatů (opakované faktury, import) ji neznají a dostanou výchozí řadu pokladny nebo druhu. U zjednodušeného daňového dokladu editor moji výchozí řadu faktur nepředvybírá. Převedená řada faktur zůstává výchozí, dokud výchozí nenastavíte jinou řadu. Když se doklad čísluje převedenou řadou faktur, platí dál řady zákazníků a kategorií tržby (tabulka výše). Řada založená v číselníku má přednost před řadou zákazníka i kategorie, pokud ji na dokladu vyberete nebo je výchozí. Zjednodušený daňový doklad bez výběru řady zůstává ve vlastní řadě firmy, má-li ji. Daňový doklad k přijaté platbě dostane číslo z výchozí řady druhu **Daňové doklady k přijaté platbě**; bez ní z výchozí řady faktur stejně jako faktura.
+
+**Tvar čísla nové řady.** Placeholdery `{PREFIX}`, `{YYYY}`, `{YY}`, `{MM}` (i s posunem), `{C…}` a u přijatých dokladů `{PP}` (daňový prefix). Řada se resetem nesmí opakovat, proto roční řada musí mít v čísle rok a měsíční rok i měsíc; jinak je pole červené a řadu nejde uložit. U tvarů čísel vydaných dokladů v nastavení firmy, klienta a kategorie chybějící rok či měsíc k zvolenému období jen varuje (období se může dědit). Čísla nové řady se nesmí plést s jinou řadou téhož druhu dokladů (vydané faktury, zálohy, dobropisy a daňové doklady k přijaté platbě jsou jeden prostor čísel), takovou šablonu číselník odmítne. Liší-li se řady vydaných dokladů jen písmenem, číselník na to upozorní, protože bankovní párování bere z variabilního symbolu jen číslice. Tvar čísla a prefix jde měnit, dokud z řady nevzniklo žádné číslo. Tvar převedené řady se mění tam, kde dosud (záložka Číslování faktur, karta zákazníka, kategorie tržby, **Nástroje → Účetní nastavení → Číselné řady**, bankovní účet); příští číslo převedené řady vydaných dokladů a řad účetních dokladů jde nastavit i v číselníku.
+
+**Výdej čísla.** Číslo nové řady se přiděluje ve stejném kroku, který ho zapíše na doklad. Když vystavení neprojde, číslo se vrátí do řady, a smazaný poslední doklad řady vrátí své číslo stejně jako u dosavadních řad. Dvě souběžná vystavení z jedné řady dostanou dvě po sobě jdoucí čísla.
+
+**Ukončení řady.** Nabídka řádku **Ukončit řadu** nastaví datum, po kterém řada žádné číslo nevydá; v editorech se pak nenabízí. Výchozí řadu ukončit nejde, nejdřív nastavte výchozí jinou řadu.
+
+**Smazání řady.** Správce s právem zápisu do nastavení firmy může v nabídce řádku zvolit **Smazat** u nepoužité nové řady, která není výchozí. Nepoužitou řadu daňových dokladů k přijaté platbě smažete i jako výchozí, doklady k platbě pak jdou řadou faktur. Z převedených řad lze smazat pouze příjmovou nebo výdajovou řadu konkrétní pokladny, která už byla smazána. Řada musí být bez dokladů, všechna její počítadla za účetní roky musí být na počáteční hodnotě 1 a počítadla v číselníku nesmí evidovat použitá čísla.
+
+**Kontrola úplnosti po řadách.** Pod číselníkem je **Kontrola úplnosti po řadách**: pro zvolený rok ukáže u každé řady počet dokladů a chybějící čísla. Převedené řady vydaných daňových dokladů se kontrolují stejně jako v sestavě [Úplnost číselné řady](46_Ucetni_kontroly_a_inventarizace.md#466-krok-za-krokem-uplnost-ciselne-rady-vydanych-dokladu), nové řady podle dokladů, které z nich dostaly číslo, s ohledem na ručně nastavené příští číslo. Doklady nových řad faktur, dobropisů a daňových dokladů k přijaté platbě se v sestavě Úplnost číselné řady ukazují jako samostatná řada.
+
 **Kde se to projeví.** V editoru konceptu vidíte placeholder s předpokládaným číslem. Při vystavení se atomicky
 vezme další counter z databáze a uloží jako neměnný variabilní symbol. V editoru konceptu můžete číslo přepsat
 ručně, viz [Číslo dokladu - ruční zadání](15_Faktura_editor.md#cislo-dokladu-rucni-zadani-volitelne).
@@ -492,7 +598,7 @@ ručně, viz [Číslo dokladu - ruční zadání](15_Faktura_editor.md#cislo-dok
 | **Použít vlastní branding** | Přepínač vpravo nahoře (výchozí vypnuto = MyÚčto branding). Pokud je zapnutý, hlavička e-mailů i PDF se sestaví z polí níže. |
 | **Logo** | Nahrání PNG / JPG / SVG (nejvýše 1 MiB, ideálně do 200 KiB). Pro raster je ideální výška 240 px (v e-mailu se zobrazí jako 48 px pro 5× retinu). SVG: originál se uloží pro PDF (vektor = ostré v libovolném zoomu), pro e-mail se na serveru převede na průhledné PNG (Outlook a Gmail SVG odstraňují), primárně přes PHP rozšíření `Imagick` (Windows i Linux), záložně přes nástroj `rsvg-convert` (`librsvg2-bin`). Logo se v e-mailu připojí jako CID inline obrázek, takže se zobrazí bez výzvy „Display images" v Gmailu a Outlooku. |
 | **Akcent barva** | Hex `#RRGGBB`: akcentová barva celého e-mailu (částky, tlačítka, odkazy, náhradní „M" box) i PDF faktury (linka pod hlavičkou, hlavička tabulky položek, řádky „Celkem" a „K úhradě", popisky, QR a banky, nadpis a odkaz výkazu víceprací). Uplatní se jen při zapnutém brandingu; jinak výchozí `#3B2D83` (fialová MyÚčto). Sémantické barvy (dobropis červená, zelené „Schválit" a „Uhrazeno", oranžová „po splatnosti") zůstávají. Color picker, textové pole a odkaz **↺ default**. |
-| **Úsporná černobílá faktura (PDF)** | Výchozí vypnuto. Zapnutá volba připojí k PDF faktury a výkazu černobílý stylopis místo akcent barvy: bez plných ploch, černý text, tenké čáry, dobropis a storno rozlišené textem. Platí pro koncepty a nově vytvořená PDF, nezávisle na přepínači brandingu. Logo zůstává, jak je nahrané. |
+| **Úsporná černobílá faktura (nestandardní vzhled)** | Výchozí vypnuto. Zapnutá volba připojí k PDF faktury a výkazu černobílý stylopis místo akcent barvy: bez plných ploch, černý text, tenké čáry, dobropis a storno rozlišené textem. Platí pro koncepty a nově vytvořená PDF, nezávisle na přepínači brandingu. Logo zůstává, jak je nahrané. |
 
 V hlavičce se pak vykreslí logo vlevo (místo fialového „M" boxu, `max-height: 48px`), **název** dodavatele
 (zobrazované jméno, záložně název firmy) a **podtitulek** (tagline dodavatele, pokud je vyplněn).
@@ -537,11 +643,11 @@ odpisy majetku a převody z jiných účetních programů rozdělují historii d
 zaúčtováním nebo převodem. Období, ve kterých ještě nic není (typicky kalendářní rok otevřený při založení firmy),
 se po uložení smažou a aplikace založí období pro dnešní datum už v novém tvaru. Jakmile je v některém období
 zápis v deníku, uzávěrka nebo ho založil převod, uložit pole nejde, protože změna účetního roku je samostatný
-úkon s přechodným obdobím. Fyzická osoba vede vždy kalendářní rok.
+úkon, viz [§ 72.3](72_Uzaverka.md#723-krok-za-krokem-zalozit-ucetni-obdobi). Fyzická osoba vede vždy kalendářní rok.
 
 U podvojného účetnictví je na stejné záložce samostatná karta **Účetní rámec**. Ukazuje rámec platný
-k dnešku a jeho historii. Výchozí je **Podnikatelé (vyhláška 500)**. Rámec podle vyhlášky 504 zatím nelze
-aktivovat. Změna rámce se ukládá samostatným tlačítkem s datem prvního dne existujícího účetního období.
+k dnešku a jeho historii. Výchozí je **Podnikatelé (vyhláška 500)**. Nevýdělečné organizace zvolí rámec
+podle vyhlášky 504, viz kapitola [Nastavení](96_Nastaveni.md). Změna rámce se ukládá samostatným tlačítkem s datem prvního dne existujícího účetního období.
 Pokud jsou v dotčeném intervalu zaúčtované zápisy, aplikace změnu odmítne. Ostatní rozpracované údaje
 ve formuláři toto tlačítko neukládá.
 
@@ -601,6 +707,12 @@ Aktuální dodavatel se posílá v každém API požadavku v hlavičce `X-Suppli
 úložiště prohlížeče (`myinvoice.current_supplier_id`). Pokud hlavička chybí, server použije výchozí firmu
 uživatele ([§ 95.3](#953-krok-za-krokem-prepnout-firmu)). Ukládá ji `PUT /api/auth/default-supplier` s tělem
 `{"supplier_id": N}`, které volá přepínač firem.
+
+Přednost má vazba vlastní klientské domény na firmu a potom vazba API tokenu
+na konkrétní firmu. Takový token se hlavičkou na jinou firmu nepřesměruje,
+ani s příznakem Plný zápis. U požadavku bez těchto vazeb má hlavička
+přednost před parametrem `supplier_id`; teprve bez výslovného výběru se
+použije výchozí firma. Každý výběr dál vyžaduje oprávnění k dané firmě.
 
 ### 95.13.7 Tipy
 

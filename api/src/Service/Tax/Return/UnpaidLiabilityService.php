@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Tax\Return;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Support\Sql\PurchaseSettledExpr;
 
 /**
- * Neuhrazené dluhy po 30 měsících — § 23 odst. 3 písm. a) bod 12 ZDP a protistrana
+ * Neuhrazené dluhy po 30 měsících — § 23 odst. 3 písm. a) bod 11 ZDP a protistrana
  * § 23 odst. 3 písm. c) bod 6.
  *
  * Systém data MĚL (splatnost přijatých faktur i stav úhrady), dopočet ale nedělal a ani
@@ -28,7 +31,7 @@ use MyInvoice\Service\ActivityLogger;
  *
  * ── Systém NEPŘIPOČÍTÁVÁ sám ────────────────────────────────────────────────────────
  * {@see preview()} je read-only NÁVRH — stejně jako u ostatních položek § 23 ho účetní
- * zváží a potvrdí. Důvod není opatrnost, ale zákon: bod 12 má výjimky, které z účetních
+ * zváží a potvrdí. Důvod není opatrnost, ale zákon: bod 11 má výjimky, které z účetních
  * dat rozpoznat nelze — dluhy z titulu, u nějž výdaj nebyl daňově uznatelný, dluhy
  * v insolvenci, ze smluvních sankcí, z úvěrů a zápůjček. Automatické připočtení by
  * u firmy s takovým dluhem nadhodnotilo základ, což je stejná chyba jako dnešní
@@ -66,17 +69,20 @@ final class UnpaidLiabilityService
      *   fiscal_year:int, as_of:string, aging_months:int,
      *   rows:list<array{purchase_invoice_id:int, vendor_name:string, vendor_invoice_number:string,
      *                   due_date:string, liability_total:float, unpaid:float, unpaid_ratio:float,
-     *                   aged:bool, target:float, net_recorded:float, delta:float, movement:?string}>,
+     *                   aged:bool, target:float, net_recorded:float, delta:float, movement:?string, later_movement_year:?int}>,
      *   total_increase:float, total_decrease:float, net_delta:float, warnings:list<string>
      * }
      */
     public function preview(int $supplierId, int $fiscalYear, string $asOf): array
     {
-        $agingMonths = (int) ($this->taxConstants->forYear($fiscalYear)['unpaid_liability_aging_months'] ?? self::AGING_MONTHS);
+        // Znění zákona účinné k prvnímu dni období (přechodná ustanovení zák. č. 267/2014 Sb.), stejně jako sazba daně.
+        $period = (new AccountingPeriodRepository($this->db))->findByYear($supplierId, $fiscalYear);
+        $agingMonths = (int) ($this->taxConstants->forYear(TaxPeriodShape::constantsYear($period, $fiscalYear))['unpaid_liability_aging_months'] ?? self::AGING_MONTHS);
         $candidates = $this->candidates($supplierId, $asOf);
-        $net = $this->netRecordedByInvoice(
+        [$net, $laterYears] = $this->netRecordedByInvoice(
             $supplierId,
             array_map(static fn ($r) => (int) $r['id'], $candidates),
+            $fiscalYear,
         );
 
         $rows = [];
@@ -87,13 +93,15 @@ final class UnpaidLiabilityService
         foreach ($candidates as $c) {
             $invoiceId = (int) $c['id'];
             $total = round((float) $c['total_with_vat'], 2);
-            $unpaidRatio = self::unpaidRatio($c);
+            $unpaidRatio = self::unpaidRatio($c, $asOf);
             $unpaid = round($total * $unpaidRatio, 2);
             $recorded = $net[$invoiceId] ?? 0.0;
 
             $aged = self::agedBy((string) $c['due_date'], $asOf, $agingMonths);
             $target = $aged ? $unpaid : 0.0;
-            $delta = round($target - $recorded, 2);
+            // Pohyb zaevidovaný v pozdějším roce už z tohoto stavu vychází, zpětně se nedorovnává.
+            $laterYear = $laterYears[$invoiceId] ?? null;
+            $delta = $laterYear === null ? round($target - $recorded, 2) : 0.0;
 
             // Doklad, který není dotčený a nemá historii, do návrhu nepatří.
             if ($target == 0.0 && $recorded == 0.0) {
@@ -123,18 +131,33 @@ final class UnpaidLiabilityService
                 'net_recorded'          => round($recorded, 2),
                 'delta'                 => $delta,
                 'movement'              => $movement,
+                'later_movement_year'   => $laterYear,
             ];
         }
 
         $warnings = [];
         if ($agedCount > 0) {
             $warnings[] = sprintf(
-                'Nalezeno %d neuhrazených dluhů po %d měsících od splatnosti (§ 23 odst. 3 písm. a) bod 12). '
+                'Nalezeno %d neuhrazených dluhů po %d měsících od splatnosti (§ 23 odst. 3 písm. a) bod 11). '
                     . 'Systém je NEPŘIPOČÍTÁVÁ sám — z výčtu vylučte dluhy, u kterých výdaj nebyl daňově '
                     . 'uznatelný, dluhy v insolvenci, ze smluvních sankcí a z úvěrů a zápůjček; ty se '
                     . 'z účetních dat rozpoznat nedají.',
                 $agedCount,
                 $agingMonths,
+            );
+        }
+
+        $laterDocuments = array_filter($rows, static fn (array $r): bool => $r['later_movement_year'] !== null);
+        if ($laterDocuments !== []) {
+            $warnings[] = sprintf(
+                'U %d dluhů je připočtení nebo snížení zaevidované až v pozdějším roce, za rok %s se proto znovu '
+                    . 'nenavrhuje (%s). Případný rozdíl opravte dodatečným přiznáním za tento rok.',
+                count($laterDocuments),
+                FiscalPeriodKey::label($fiscalYear),
+                implode(', ', array_map(
+                    static fn (array $r): string => $r['vendor_invoice_number'] !== '' ? $r['vendor_invoice_number'] : '#' . $r['purchase_invoice_id'],
+                    array_slice($laterDocuments, 0, 20),
+                )),
             );
         }
 
@@ -229,33 +252,40 @@ final class UnpaidLiabilityService
     }
 
     /**
-     * Čistý dosud evidovaný stav (Σ increase − Σ decrease) per doklad.
+     * Čistý stav evidovaný do roku `$fiscalYear` včetně (Σ increase − Σ decrease) per doklad
+     * a poslední pozdější rok, ve kterém má doklad pohyb.
      *
      * @param list<int> $invoiceIds
-     * @return array<int,float>
+     * @return array{0:array<int,float>, 1:array<int,int>}
      */
-    private function netRecordedByInvoice(int $supplierId, array $invoiceIds): array
+    private function netRecordedByInvoice(int $supplierId, array $invoiceIds, int $fiscalYear): array
     {
         $invoiceIds = array_values(array_unique(array_map('intval', $invoiceIds)));
         if ($invoiceIds === []) {
-            return [];
+            return [[], []];
         }
         $ph = implode(',', array_fill(0, count($invoiceIds), '?'));
+        $ordinal = FiscalPeriodKey::sqlOrdinal('fiscal_year');
         $stmt = $this->db->pdo()->prepare(
             "SELECT purchase_invoice_id,
-                    SUM(CASE WHEN movement = 'increase' THEN amount ELSE -amount END) AS net
+                    SUM(CASE WHEN {$ordinal} > ? THEN 0 WHEN movement = 'increase' THEN amount ELSE -amount END) AS net,
+                    MAX(CASE WHEN {$ordinal} > ? THEN {$ordinal} END) AS later_ordinal
                FROM tax_unpaid_liability_addbacks
               WHERE supplier_id = ? AND purchase_invoice_id IN ({$ph})
            GROUP BY purchase_invoice_id"
         );
-        $stmt->execute(array_merge([$supplierId], $invoiceIds));
+        $stmt->execute(array_merge([FiscalPeriodKey::ordinal($fiscalYear), FiscalPeriodKey::ordinal($fiscalYear), $supplierId], $invoiceIds));
 
         $out = [];
+        $later = [];
         foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
             $out[(int) $r['purchase_invoice_id']] = round((float) $r['net'], 2);
+            if ($r['later_ordinal'] !== null) {
+                $later[(int) $r['purchase_invoice_id']] = FiscalPeriodKey::fromOrdinal((int) $r['later_ordinal']);
+            }
         }
 
-        return $out;
+        return [$out, $later];
     }
 
     /**
@@ -267,11 +297,19 @@ final class UnpaidLiabilityService
      */
     private function candidates(int $supplierId, string $asOf): array
     {
-        // Skutečná úhrada = záloha + bankovní úhrady (payment_matches s POSTED zápisem)
-        // + hotovost. Zrcadlí Section74bService::fetchCandidates() — generovaný
-        // `amount_to_pay` úhrady bankou ani hotovostí neodráží.
+        // Skutečná úhrada K ROZHODNÉMU DNI = záloha + banka + hotovost (vratka od dodavatele
+        // odečítá) + zápočty + úhrada mimo evidenci. Zrcadlí Section74bService::fetchCandidates()
+        // — generovaný `amount_to_pay` úhrady bankou ani hotovostí neodráží.
+        $bankAmount = PurchaseSettledExpr::bankAmountSql('pm', 'bt', 'bs', 'pi', 'dcur');
+        $cashAmount = PurchaseSettledExpr::cashAmountSql('cd', 'pi', 'dcur');
+        $bankAfterPaid = PurchaseSettledExpr::afterPaidSql($bankAmount, 'bt.posted_at');
+        $cashAfterPaid = PurchaseSettledExpr::afterPaidSql($cashAmount, 'cd.issue_date');
+        $bankLive = PurchaseSettledExpr::paymentLiveSql('bank', 'pm.supplier_id', 'pm.bank_transaction_id');
+        $cashLive = PurchaseSettledExpr::paymentLiveSql('cash', 'cd.supplier_id', 'cd.id');
+        $offsetPaid = PurchaseSettledExpr::offsetSettledAsOf('pi');
+        $outsidePaid = PurchaseSettledExpr::outsideSettledAsOf('pi');
         $sql =
-            "SELECT pi.id, pi.due_date, pi.status, pi.vendor_invoice_number,
+            "SELECT pi.id, pi.due_date, pi.status, pi.paid_at, pi.vendor_invoice_number,
                     c.company_name AS vendor_name,
                     -- Podíl neuhrazeného se počítá v MĚNĚ DOKLADU (je bezrozměrný),
                     -- ale do základu daně jde částka v CZK. Proto obojí zvlášť.
@@ -283,36 +321,37 @@ final class UnpaidLiabilityService
                     -- není zaúčtovaný — peníze odešly bez ohledu na stav účtování.
                     -- Původní JOIN takovou platbu zahodil a doklad vyšel jako
                     -- neuhrazený; v produkci takhle propadl desetinásobek dokladů.
-                    -- Vylučuje se jen platba, jejíž zápis byl STORNOVÁN.
+                    -- Vylučuje se jen platba, jejíž zápis byl STORNOVÁN a nemá nový
+                    -- ({@see PurchaseSettledExpr::paymentLiveSql()}).
                     --
-                    -- `payment_matches.amount` je v měně TRANSAKCE, ne dokladu. Převádí se
-                    -- proto na měnu dokladu: CZK platba cizoměnového dokladu se dělí kurzem
-                    -- dokladu, shodná měna se bere rovnou. Bez toho se odečítalo 180 EUR
-                    -- mínus 4 374,90 CZK a doklad vyšel jako mnohonásobně přeplacený.
-                    (SELECT COALESCE(SUM(
-                              CASE
-                                WHEN bt.currency = dcur.code THEN pm.amount
-                                WHEN bt.currency = 'CZK' AND dcur.code <> 'CZK'
-                                     THEN pm.amount / COALESCE(NULLIF(pi.exchange_rate, 0), 1)
-                                ELSE 0
-                              END), 0)
+                    -- Převod do měny dokladu a znaménko (příchozí platba je vratka) drží
+                    -- PurchaseSettledExpr.
+                    (SELECT COALESCE(SUM({$bankAmount}), 0)
                        FROM payment_matches pm
                        JOIN bank_transactions bt ON bt.id = pm.bank_transaction_id
+                       JOIN bank_statements bs ON bs.id = bt.statement_id
                       WHERE pm.supplier_id = pi.supplier_id AND pm.purchase_invoice_id = pi.id
-                        AND NOT EXISTS (
-                              SELECT 1 FROM journal_entries je
-                               WHERE je.supplier_id = pm.supplier_id AND je.source_type = 'bank'
-                                 AND je.source_id = pm.bank_transaction_id
-                                 AND je.reversed_by IS NOT NULL
-                            )
+                        AND bt.posted_at <= ?
+                        AND {$bankLive}
                     ) AS bank_paid,
-                    (SELECT COALESCE(SUM(cd.total_amount / COALESCE(NULLIF(pi.exchange_rate, 0), 1)), 0)
+                    (SELECT COALESCE(SUM({$cashAmount}), 0)
                        FROM cash_documents cd
-                       JOIN journal_entries je
-                         ON je.supplier_id = cd.supplier_id AND je.source_type = 'cash'
-                        AND je.source_id = cd.id AND je.reversed_by IS NULL
                       WHERE cd.supplier_id = pi.supplier_id AND cd.purchase_invoice_id = pi.id
-                    ) AS cash_paid
+                        AND cd.issue_date <= ? AND cd.status = 'posted' AND {$cashLive}
+                    ) AS cash_paid,
+                    IF(pi.status <> 'paid', 0,
+                       (SELECT COALESCE(SUM({$bankAfterPaid}), 0)
+                          FROM payment_matches pm
+                          JOIN bank_transactions bt ON bt.id = pm.bank_transaction_id
+                          JOIN bank_statements bs ON bs.id = bt.statement_id
+                         WHERE pm.supplier_id = pi.supplier_id AND pm.purchase_invoice_id = pi.id
+                           AND bt.posted_at <= ? AND {$bankLive})
+                       + (SELECT COALESCE(SUM({$cashAfterPaid}), 0)
+                            FROM cash_documents cd
+                           WHERE cd.supplier_id = pi.supplier_id AND cd.purchase_invoice_id = pi.id
+                             AND cd.issue_date <= ? AND cd.status = 'posted' AND {$cashLive})
+                    ) AS after_paid,
+                    ({$offsetPaid}) + {$outsidePaid} AS offset_paid
                FROM purchase_invoices pi
                JOIN clients c ON c.id = pi.vendor_id
                JOIN currencies dcur ON dcur.id = pi.currency_id
@@ -324,28 +363,30 @@ final class UnpaidLiabilityService
            ORDER BY pi.due_date, pi.id";
 
         $stmt = $this->db->pdo()->prepare($sql);
-        $stmt->execute([$supplierId, $asOf]);
+        $stmt->execute([...array_fill(0, 10, $asOf), $supplierId, $asOf]);
 
         return $stmt->fetchAll(\PDO::FETCH_ASSOC);
     }
 
     /**
      * Neuhrazený podíl dluhu (0..1). `status='paid'` je autoritativní signál plné úhrady
-     * i u legacy dokladů bez záznamu o platbě.
+     * i u legacy dokladů bez záznamu o platbě, dokud úhradu nesníží pozdější vratka. Doklad uhrazený až po rozhodném dni je k němu
+     * dlužný (kromě částí uhrazených dřív).
      *
      * @param array<string,mixed> $c
      */
-    private static function unpaidRatio(array $c): float
+    private static function unpaidRatio(array $c, string $asOf): float
     {
         // Podíl se počítá v měně dokladu — obě strany musí být v téže jednotce.
         $total = (float) ($c['total_doc'] ?? $c['total_with_vat']);
         if ($total <= 0.0) {
             return 0.0;
         }
-        if ((string) $c['status'] === 'paid') {
-            return 0.0;
+        $paid = (float) $c['advance_paid_amount'] + (float) $c['bank_paid'] + (float) $c['cash_paid'] + (float) $c['offset_paid'];
+        if ((string) $c['status'] === 'paid'
+            && ($c['paid_at'] === null || substr((string) $c['paid_at'], 0, 10) <= $asOf)) {
+            $paid = PurchaseSettledExpr::paidStatusSettled($total, $paid, (float) $c['after_paid'], (float) $c['exchange_rate']);
         }
-        $paid = (float) $c['advance_paid_amount'] + (float) $c['bank_paid'] + (float) $c['cash_paid'];
         $remaining = $total - $paid;
 
         // Zaokrouhlovací zbytek není dluh. Banka platí v celých korunách, faktura bývá

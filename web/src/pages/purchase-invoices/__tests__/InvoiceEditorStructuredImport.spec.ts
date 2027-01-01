@@ -1,4 +1,4 @@
-import { flushPromises, shallowMount } from '@vue/test-utils'
+import { config, flushPromises, shallowMount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
@@ -16,6 +16,12 @@ const m = vi.hoisted(() => ({
 
 // `locale` musí být v mocku taky: editor ho čte v computed formátování data,
 // takže bez něj render spadne na `locale.value` a wrapper zůstane prázdný.
+vi.mock('@/composables/useUserPrefs', () => ({
+  ensurePrefsLoaded: () => Promise.resolve(),
+  getPagePrefs: () => ({ value: {} }),
+  patchPagePrefs: vi.fn(),
+}))
+
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({ t: (key: string) => key, locale: ref('cs-CZ') }),
 }))
@@ -81,6 +87,9 @@ vi.mock('@/stores/supplier', () => ({
 }))
 
 import InvoiceEditor from '@/pages/purchase-invoices/InvoiceEditor.vue'
+
+// Stub bez slotu by schoval celý formulář; tady jde o něj, ne o rozložení s náhledem.
+config.global.stubs = { ...config.global.stubs, DocumentPreviewSplit: { template: '<div><slot /></div>' } }
 
 function importedInvoice() {
   return {
@@ -320,6 +329,7 @@ describe('InvoiceEditor — strukturovaný import', () => {
     await flushPromises()
     const payload = m.updateInvoice.mock.calls[0][1]
     expect(payload.items[0]).toMatchObject({
+      id: 5,
       quantity: 1 / 3,
       duration_minutes: 20,
       unit_price_without_vat: 333.333333,

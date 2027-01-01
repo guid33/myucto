@@ -7,15 +7,19 @@ namespace MyInvoice\Tests\Integration\Accounting;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Repository\JournalEntryRepository;
+use MyInvoice\Repository\PostingRuleRepository;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
+use MyInvoice\Service\Accounting\InvoicePostingProposal;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Report\DphBookBuilder;
 use MyInvoice\Service\Report\DphPriznaniBuilder;
 use MyInvoice\Service\Report\KontrolniHlaseniBuilder;
 use MyInvoice\Service\Report\VatLedgerService;
+use MyInvoice\Tests\Support\IsolatedSupplierTrait;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
@@ -34,6 +38,8 @@ use PHPUnit\Framework\TestCase;
 #[Group('integration')]
 final class PostingServiceTest extends TestCase
 {
+    use IsolatedSupplierTrait;
+
     private const YEAR = 2099;
 
     private Connection $db;
@@ -45,6 +51,8 @@ final class PostingServiceTest extends TestCase
     private JournalEntryRepository $journal;
     private PurchaseInvoiceRepository $purchaseInvoices;
     private AccountingPeriodRepository $periods;
+    private InvoicePostingProposal $proposal;
+    private ChartOfAccountsSeeder $seeder;
 
     private int $supplierId = 0;
     private int $currencyId = 0;
@@ -71,7 +79,8 @@ final class PostingServiceTest extends TestCase
             $this->journal = $container->get(JournalEntryRepository::class);
             $this->purchaseInvoices = $container->get(PurchaseInvoiceRepository::class);
             $this->periods = $container->get(AccountingPeriodRepository::class);
-            $seeder        = $container->get(ChartOfAccountsSeeder::class);
+            $seeder        = $this->seeder = $container->get(ChartOfAccountsSeeder::class);
+            $this->proposal = $container->get(InvoicePostingProposal::class);
         } catch (\Throwable $e) {
             $this->markTestSkipped('DI nedostupné: ' . $e->getMessage());
         }
@@ -136,6 +145,64 @@ final class PostingServiceTest extends TestCase
         $this->assertBalanced($entry['lines']);
         foreach ($entry['lines'] as $l) {
             self::assertSame($this->supplierId, (int) $l['supplier_id'], 'Každý řádek nese supplier_id.');
+        }
+    }
+
+    public function testVatRateAccountsInInvoiceProposalAndJournal(): void
+    {
+        $pdo = $this->db->pdo();
+        $this->supplierId = $this->createIsolatedSupplier($pdo, $this->supplierId);
+        $this->setVatPayerAt($pdo, $this->supplierId, '1900-01-01', true);
+        $this->seeder->seedForSupplier($this->supplierId);
+        $this->periods->create($this->supplierId, self::YEAR, self::YEAR . '-01-01', self::YEAR . '-12-31');
+        $party = $this->client('Vzorová protistrana', true, true);
+        $sale = $this->sale('DPH-SAZBA-V', $party, '1', 2000, 330, 21);
+        $purchase = $this->purchase('DPH-SAZBA-P', $party, '40', false, 2000, 330, 21);
+        $credit = $this->sale('DPH-SAZBA-D', $party, '1', -2000, -330, 21);
+        $this->db->pdo()->prepare("UPDATE invoices SET invoice_type = 'credit_note' WHERE id = ?")->execute([$credit]);
+        foreach ([$sale, $credit] as $id) {
+            $sign = $id === $credit ? -1 : 1;
+            $this->db->pdo()->prepare('UPDATE invoice_items SET total_without_vat = ?, total_vat = ?, total_with_vat = ? WHERE invoice_id = ?')
+                ->execute([$sign * 1000, $sign * 210, $sign * 1210, $id]);
+            $this->insertItem('invoice_items', 'invoice_id', $id, $sign * 1000, $sign * 120, 12);
+        }
+        $this->db->pdo()->prepare('UPDATE purchase_invoice_items SET total_without_vat = 1000, total_vat = 210, total_with_vat = 1210 WHERE purchase_invoice_id = ?')
+            ->execute([$purchase]);
+        $this->insertItem('purchase_invoice_items', 'purchase_invoice_id', $purchase, 1000, 120, 12);
+
+        $date = self::YEAR . '-06-15';
+        $cases = [
+            ['invoice', $sale, 'credit', '343.200', '343.310', '343.320'],
+            ['purchase_invoice', $purchase, 'debit', '343.100', '343.110', '343.120'],
+            ['invoice', $credit, 'debit', '343.200', '343.310', '343.320'],
+        ];
+        foreach ($cases as [$source, $id, $side, $common]) {
+            $lines = $this->proposal->lines($this->supplierId, $source, $id, $date);
+            self::assertSame(330.0, array_column($lines, 'amount', 'account_code')[$common]);
+        }
+
+        $accounts = new ChartOfAccountsRepository($this->db);
+        $rules = new PostingRuleRepository($this->db);
+        foreach (['output.21' => '343.310', 'output.12' => '343.320', 'input.21' => '343.110', 'input.12' => '343.120'] as $key => $code) {
+            $accounts->insert($this->supplierId, [
+                'account_code' => $code, 'name' => 'Vzorová analytika DPH', 'account_type' => 'liability',
+                'normal_side' => null, 'parent_id' => $accounts->findByCode($this->supplierId, '343')['id'],
+            ]);
+            $input = str_starts_with($key, 'input.');
+            $rules->upsertOverride($this->supplierId, 'invoice.vat.' . $key, $input ? $code : null, $input ? null : $code, 'Vzorová DPH');
+        }
+        foreach ($cases as [$source, $id, $side, $common, $standard, $reduced]) {
+            $lines = $this->proposal->lines($this->supplierId, $source, $id, $date);
+            $expected = array_column($lines, 'amount', 'account_code');
+            self::assertSame(210.0, $expected[$standard]);
+            self::assertSame(120.0, $expected[$reduced]);
+            self::assertArrayNotHasKey($common, $expected);
+            $entry = $this->posting->postDocument($this->supplierId, $source, $id, $lines, ['entry_date' => $date]);
+            $posted = $this->journal->linesForEntry($entry, $this->supplierId);
+            $byAccount = $this->linesByAccountCode($posted);
+            self::assertSame(210.0, $byAccount[$standard][$side]);
+            self::assertSame(120.0, $byAccount[$reduced][$side]);
+            $this->assertBalanced($posted);
         }
     }
 
@@ -1346,6 +1413,28 @@ final class PostingServiceTest extends TestCase
         }
     }
 
+    public function testRoundingOverridesApplyToBothSidesOfInvoicePosting(): void
+    {
+        $rules = new PostingRuleRepository($this->db);
+        $rules->upsertOverride($this->supplierId, 'invoice.rounding.loss', '518', null, 'Zaokrouhlení');
+        $rules->upsertOverride($this->supplierId, 'invoice.rounding.gain', null, '602', 'Zaokrouhlení');
+        $vendor = $this->client('Dodavatel a.s.', false, true);
+        $purchase = $this->purchase('PF-2099-R7', $vendor, '40', false, 2000.00, 420.00, 21.00);
+        $this->db->pdo()->prepare('UPDATE purchase_invoices SET total_with_vat = 2420.01 WHERE id = ?')->execute([$purchase]);
+        $sale = $this->sale('FV-2099-R7', $this->client('Odběratel s.r.o.', true, false), '1', 1000.00, 210.00, 21.00);
+        $this->db->pdo()->prepare('UPDATE invoices SET total_with_vat = 1210.01 WHERE id = ?')->execute([$sale]);
+
+        foreach ([
+            [$this->posting->buildFromPurchaseInvoice($this->supplierId, $purchase), '518', 'debit'],
+            [$this->posting->buildFromInvoice($this->supplierId, $sale), '602', 'credit'],
+        ] as [$lines, $expected, $side]) {
+            $rounding = array_values(array_filter($lines, static fn (array $line): bool => $line['amount'] === 0.01));
+            self::assertCount(1, $rounding);
+            self::assertSame($expected, $rounding[0]['account_code']);
+            self::assertSame($side, $rounding[0]['side']);
+        }
+    }
+
     public function testPurchaseInvoiceRoundingResidualPostsExpenseSide(): void
     {
         // Regrese (audit H2): u PŘIJATÉ faktury je celková částka na straně D (321),
@@ -1653,6 +1742,36 @@ final class PostingServiceTest extends TestCase
         self::assertEqualsWithDelta(1871.87, $byAccount['321']['credit'], 0.001);
     }
 
+    /**
+     * Identifikovaná osoba a služba z EU (§ 108): daň přizná na výstupu (343 D), nárok na
+     * odpočet ř. 43 ale nemá. Uložené `full` dřív vyrobilo 343 MD, které se se 343 D vyrušilo,
+     * a samovyměřená daň chyběla v nákladu i na 343 jako závazek vůči FÚ.
+     */
+    public function testIdentifiedPersonReverseChargePostsSelfAssessedVatIntoExpense(): void
+    {
+        $this->db->pdo()->prepare(
+            'INSERT INTO supplier_vat_status_history (supplier_id, effective_from, is_vat_payer, is_identified)
+             VALUES (?, ?, 0, 1)'
+        )->execute([$this->supplierId, self::YEAR . '-01-01']);
+        $purchaseId = $this->rcPurchaseWithDeduction('PF-2099-IORC', 'full', 100.00);
+        $deId = (int) $this->db->pdo()->query("SELECT id FROM countries WHERE iso2 = 'DE' LIMIT 1")->fetchColumn();
+        $this->db->pdo()->prepare(
+            'UPDATE clients c JOIN purchase_invoices pi ON pi.vendor_id = c.id SET c.country_id = ?, c.dic = "DE123456789" WHERE pi.id = ?'
+        )->execute([$deId, $purchaseId]);
+        $this->db->pdo()->prepare(
+            "UPDATE purchase_invoices SET vat_classification_code = '24e' WHERE id = ?"
+        )->execute([$purchaseId]);
+        $this->db->pdo()->prepare(
+            "UPDATE purchase_invoice_items SET vat_classification_code = '24e' WHERE purchase_invoice_id = ?"
+        )->execute([$purchaseId]);
+
+        $byAccount = $this->postedPurchaseByAccount($purchaseId);
+        self::assertArrayNotHasKey('343.100', $byAccount, 'Identifikovaná osoba nemá odpočet, 343 MD nesmí vzniknout.');
+        self::assertEqualsWithDelta(210.00, $byAccount['343.200']['credit'], 0.001, 'Samovyměřená daň na výstupu.');
+        self::assertEqualsWithDelta(1210.00, $byAccount['518']['debit'], 0.001, 'Samovyměřená daň je nákladem.');
+        self::assertEqualsWithDelta(1000.00, $byAccount['321']['credit'], 0.001);
+    }
+
     public function testPurchaseInvoiceVatDeductionProportionalSplitsNonDeductibleVatIntoExpense(): void
     {
         // Regrese (audit B1): §75 poměrný odpočet dřív bral zkrácené base+vat z
@@ -1823,6 +1942,64 @@ final class PostingServiceTest extends TestCase
         self::assertArrayNotHasKey('343.100', $byAccount);
         self::assertEqualsWithDelta(210.00, $byAccount['343.200']['credit'], 0.001);
         self::assertEqualsWithDelta(1605.00, $byAccount['321']['credit'], 0.001);
+    }
+
+    /** Náklad položek pro časové rozlišení (#276) musí sedět na nákladovou nohu zápisu i u RC. */
+    public function testItemCostsOfReverseChargeMatchPostedExpense(): void
+    {
+        $none = $this->rcPurchaseWithDeduction('PF-2099-COSTNONE', 'none', 100.00);
+        self::assertSame(
+            $this->postedPurchaseByAccount($none)['518']['debit'],
+            array_sum($this->posting->purchaseItemCostsCzk($this->supplierId, $none)),
+        );
+
+        $proportional = $this->rcPurchaseWithDeduction('PF-2099-COSTPROP', 'proportional', 50.00);
+        self::assertEqualsWithDelta(1105.00, array_sum($this->posting->purchaseItemCostsCzk($this->supplierId, $proportional)), 0.001);
+
+        $full = $this->rcPurchaseWithDeduction('PF-2099-COSTFULL', 'full', 100.00);
+        self::assertEqualsWithDelta(1000.00, array_sum($this->posting->purchaseItemCostsCzk($this->supplierId, $full)), 0.001);
+    }
+
+    /** Smíšený RC bez nároku: daň se na položky rozdělí podle základu jako rozpad nákladu v zápisu. */
+    public function testItemCostsOfMixedReverseChargeSplitVatByBase(): void
+    {
+        $purchaseId = $this->rcPurchaseWithDeduction('PF-2099-COSTMIX', 'none', 100.00);
+        $this->db->pdo()->prepare(
+            'UPDATE purchase_invoices SET total_without_vat = 1500.00, total_vat = 105.00, total_with_vat = 1605.00 WHERE id = ?'
+        )->execute([$purchaseId]);
+        $this->insertItem('purchase_invoice_items', 'purchase_invoice_id', $purchaseId, 500.00, 105.00, 21.00);
+        $this->db->pdo()->prepare(
+            "UPDATE purchase_invoice_items SET vat_classification_code = '40' WHERE purchase_invoice_id = ? AND total_vat > 0"
+        )->execute([$purchaseId]);
+
+        $costs = array_values($this->posting->purchaseItemCostsCzk($this->supplierId, $purchaseId));
+        sort($costs);
+        self::assertEqualsWithDelta(605.00, $costs[0], 0.001);
+        self::assertEqualsWithDelta(1210.00, $costs[1], 0.001);
+        self::assertEqualsWithDelta(1815.00, $this->postedPurchaseByAccount($purchaseId)['518']['debit'], 0.001);
+    }
+
+    /** Účetní alokace: do nákladu položky jde jen daň z alokací bez nároku, jako v zápisu dokladu. */
+    public function testItemCostsOfAllocatedPurchaseMatchPostedExpense(): void
+    {
+        $purchaseId = $this->rcPurchaseWithDeduction('PF-2099-COSTALLOC', 'full', 100.00);
+        $this->db->pdo()->prepare(
+            'UPDATE purchase_invoices SET reverse_charge = 0, vat_classification_code = "40", total_vat = 210.00, total_with_vat = 1210.00 WHERE id = ?'
+        )->execute([$purchaseId]);
+        $this->db->pdo()->prepare(
+            'UPDATE purchase_invoice_items SET total_vat = 210.00, total_with_vat = 1210.00 WHERE purchase_invoice_id = ?'
+        )->execute([$purchaseId]);
+        $allocation = $this->db->pdo()->prepare(
+            'INSERT INTO purchase_invoice_vat_allocations
+                (supplier_id, purchase_invoice_id, description, vat_rate, base_amount, vat_amount, total_amount,
+                 vat_deduction, vat_deduction_percent, account_code, order_index)
+             VALUES (?, ?, ?, 21.00, ?, ?, ?, ?, 100, "518", ?)'
+        );
+        $allocation->execute([$this->supplierId, $purchaseId, 'Bez nároku', 600.00, 126.00, 726.00, 'none', 1]);
+        $allocation->execute([$this->supplierId, $purchaseId, 'S nárokem', 400.00, 84.00, 484.00, 'full', 2]);
+
+        self::assertEqualsWithDelta(1126.00, array_sum($this->posting->purchaseItemCostsCzk($this->supplierId, $purchaseId)), 0.001);
+        self::assertEqualsWithDelta(1126.00, $this->postedPurchaseByAccount($purchaseId)['518']['debit'], 0.001);
     }
 
     private function rcPurchaseWithDeduction(string $number, string $deduction, float $percent): int
@@ -2150,6 +2327,71 @@ final class PostingServiceTest extends TestCase
         self::assertEqualsWithDelta(0.01, $byAccount['648']['credit'], 0.001);
         self::assertArrayNotHasKey('548', $byAccount, 'Nesmí spadnout na 548 (zdvojnásobilo by nevyváženost).');
         $this->assertBalanced($entry['lines']);
+    }
+
+    /**
+     * Dobropis přijaté faktury uložený s KLADNÝMI součty (převod z jiného programu, přepnutí
+     * druhu dokladu). Evidence DPH ho podle druhu dokladu bere jako snížení
+     * ({@see \MyInvoice\Service\Report\VatLedgerService::purchaseDocumentSign}), ale částky
+     * z položek (bez nároku, poměrný nárok) šly bez znaménka: náklad skončil na MD vedle
+     * závazku na MD a zápis byl nevyvážený.
+     */
+    public function testPositiveCreditNotePurchaseWithoutDeductionReversesSidesAndBalances(): void
+    {
+        $purchaseId = $this->positivePurchaseCreditNote('DOBPF-2099-KLADNY-NONE', 'none', 0);
+
+        $byAccount = $this->postedPurchaseByAccount($purchaseId);
+        self::assertEqualsWithDelta(1210.00, $byAccount['321']['debit'], 0.001, '321 MD = snížení závazku.');
+        self::assertEqualsWithDelta(0.0, $byAccount['321']['credit'], 0.001);
+        self::assertEqualsWithDelta(1210.00, $byAccount['518']['credit'], 0.001, '518 D = storno nákladu vč. DPH bez nároku.');
+        self::assertEqualsWithDelta(0.0, $byAccount['518']['debit'], 0.001);
+    }
+
+    public function testPositiveCreditNotePurchaseWithProportionalDeductionReversesSidesAndBalances(): void
+    {
+        $purchaseId = $this->positivePurchaseCreditNote('DOBPF-2099-KLADNY-PROP', 'proportional', 50);
+
+        $byAccount = $this->postedPurchaseByAccount($purchaseId);
+        self::assertEqualsWithDelta(1210.00, $byAccount['321']['debit'], 0.001);
+        self::assertEqualsWithDelta(1105.00, $byAccount['518']['credit'], 0.001, 'Storno nákladu = základ + neodpočitatelná daň.');
+        self::assertEqualsWithDelta(105.00, $byAccount['343.100']['credit'], 0.001, 'Storno poměrného odpočtu.');
+    }
+
+    public function testPositiveCreditNotePurchaseWithVatAllocationsReversesSidesAndBalances(): void
+    {
+        $purchaseId = $this->positivePurchaseCreditNote('DOBPF-2099-KLADNY-ALLOC', 'full', 100);
+        $allocation = $this->db->pdo()->prepare(
+            'INSERT INTO purchase_invoice_vat_allocations
+                (supplier_id, purchase_invoice_id, description, vat_rate, base_amount, vat_amount, total_amount,
+                 vat_deduction, vat_deduction_percent, account_code, order_index)
+             VALUES (?, ?, ?, 21.00, ?, ?, ?, ?, 100, "518", ?)'
+        );
+        $allocation->execute([$this->supplierId, $purchaseId, 'Bez nároku', 600.00, 126.00, 726.00, 'none', 1]);
+        $allocation->execute([$this->supplierId, $purchaseId, 'S nárokem', 400.00, 84.00, 484.00, 'full', 2]);
+
+        $byAccount = $this->postedPurchaseByAccount($purchaseId);
+        self::assertEqualsWithDelta(1210.00, $byAccount['321']['debit'], 0.001);
+        self::assertEqualsWithDelta(1126.00, $byAccount['518']['credit'], 0.001);
+        self::assertEqualsWithDelta(84.00, $byAccount['343.100']['credit'], 0.001);
+    }
+
+    private function positivePurchaseCreditNote(string $number, string $deduction, float $percent): int
+    {
+        $vendor = $this->client('Dodavatel kladný dobropis ' . $deduction, false, true);
+        $stmt = $this->db->pdo()->prepare(
+            'INSERT INTO purchase_invoices
+                (supplier_id, vendor_id, vendor_invoice_number, document_kind, issue_date, tax_date,
+                 due_date, received_at, currency_id, reverse_charge, vendor_snapshot,
+                 total_without_vat, total_vat, total_with_vat, status, vat_classification_code,
+                 vat_deduction, vat_deduction_percent, created_by)
+             VALUES (?, ?, ?, "credit_note", ?, ?, ?, ?, ?, 0, "{}", 1000.00, 210.00, 1210.00, "received", "40", ?, ?, ?)'
+        );
+        $issue = self::YEAR . '-06-15';
+        $stmt->execute([$this->supplierId, $vendor, $number, $issue, $issue, $issue, $issue, $this->currencyId, $deduction, $percent, $this->userId]);
+        $purchaseId = (int) $this->db->pdo()->lastInsertId();
+        $this->insertItem('purchase_invoice_items', 'purchase_invoice_id', $purchaseId, 1000.00, 210.00, 21.00);
+
+        return $purchaseId;
     }
 
     public function testInactiveAccountRefused(): void

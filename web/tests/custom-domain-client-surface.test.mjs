@@ -12,6 +12,7 @@ const domainLogin = await readFile(new URL('security/domainLogin.ts', src), 'utf
 const profile = await readFile(new URL('pages/PasswordChange.vue', src), 'utf8')
 const lock = await readFile(new URL('components/SessionLockOverlay.vue', src), 'utf8')
 const client = await readFile(new URL('api/client.ts', src), 'utf8')
+const manualChapters = await readFile(new URL('config/manualChapters.ts', src), 'utf8')
 
 test('shared manifest persists the audited client surface and legacy aliases', () => {
   // Přesný počet je brána proti nechtěnému rozšíření klientské plochy, ne
@@ -33,8 +34,35 @@ test('shared manifest persists the audited client surface and legacy aliases', (
   // 42 → 44: bank-statements a bank-detail (#160). Čtení banky je pro klienta
   // volitelné; obě routy i jejich API vyžadují přidělené bankovní oprávnění.
   // Současně zahrnuje klientská podání i vlastní MCP připojení.
-  assert.equal(manifest.routes.length, 60)
-  assert.equal(new Set(manifest.routes.map(route => route.name)).size, 60)
+  // Šablony účtování výkazů sdílejí oprávnění Ceníku i na vlastní doméně.
+  //
+  // 61 → 62: profile-display (Předvolby zobrazení). Osobní předvolby vzhledu
+  // přihlášeného uživatele pod oprávněním `profile`, které má i klient; data
+  // firmy nezpřístupňuje.
+  // 62 → 63: firemní komunikace klienta a účetní pod samostatným oprávněním.
+  // 63 → 64: pravidelné předávání podkladů pod oprávněním documents.submit.
+  assert.equal(manifest.routes.length, 64)
+  assert.equal(new Set(manifest.routes.map(route => route.name)).size, 64)
+  assert.deepEqual(
+    manifest.routes.find(route => route.name === 'documents-messages'),
+    {
+      name: 'documents-messages',
+      path_pattern: '^/documents/messages/?$',
+      kind: 'permission',
+      permission: 'documents.messages',
+      access: 'read',
+    },
+  )
+  assert.deepEqual(
+    manifest.routes.find(route => route.name === 'documents-collection'),
+    {
+      name: 'documents-collection',
+      path_pattern: '^/documents/collection/?$',
+      kind: 'permission',
+      permission: 'documents.submit',
+      access: 'read',
+    },
+  )
   assert.deepEqual(
     manifest.routes.find(route => route.name === 'reports-submissions'),
     {
@@ -71,8 +99,11 @@ test('navigation switches to the client experience for every locked custom domai
   assert.match(layout, /if \(canExtractPurchase\.value\) \{[\s\S]*?const aiImport = \{ to: '\/purchase-invoices\/ai-import'/)
   // Podpora je jen v desktopové patičce; na mobilu je v menu a v patičce je místo ní Přidat.
   assert.equal((layout.match(/v-if="!clientExperience" to="\/admin\/support"/g) || []).length, 1)
-  assert.match(layout, /if \(!auth\.domainContext\?\.locked \|\| !canonicalBaseUrl\) return path/)
-  assert.match(layout, /new URL\(canonicalBaseUrl\)\.origin/)
+  // Odkaz na manuál skládá sdílený manualHelpHref; kanonickou adresu dostane
+  // jen zamčená vlastní doména, jinak zůstane relativní cesta.
+  assert.match(layout, /manualHelpHref\([\s\S]*?auth\.domainContext\?\.locked \? auth\.domainContext\.canonical_base_url : null/)
+  assert.match(manualChapters, /if \(!canonicalBaseUrl\) return href/)
+  assert.match(manualChapters, /new URL\(canonicalBaseUrl\)\.origin/)
 })
 
 test('router and every login return carrier use the shared route policy', () => {

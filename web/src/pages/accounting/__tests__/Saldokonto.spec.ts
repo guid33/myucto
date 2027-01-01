@@ -82,7 +82,11 @@ const routeQuery = vi.hoisted(() => ({ value: {} as Record<string, string> }))
 
 vi.mock('vue-router', () => ({
   RouterLink: { name: 'RouterLink', props: ['to'], template: '<a><slot /></a>' },
-  useRoute: () => ({ query: routeQuery.value }),
+  useRoute: () => ({ path: '/accounting/saldo', query: routeQuery.value }),
+}))
+
+vi.mock('@/components/ai/AiAssistantContextButton.vue', () => ({
+  default: { name: 'AiAssistantContextButton', props: ['context', 'origin'], template: '<button data-test="assistant-stub" />' },
 }))
 
 import Saldokonto from '@/pages/accounting/Saldokonto.vue'
@@ -151,9 +155,45 @@ describe('Saldokonto.vue', () => {
     prefOptions.value = {}
     prefOptions.set.mockReset()
     authState.write = []
+    routeQuery.value = {}
     m.listPeriods.mockResolvedValue([
       { id: 6, supplier_id: 1, fiscal_year: 2099, starts_on: '2099-01-01', ends_on: '2099-12-31', status: 'open', closed_at: null, created_at: '' },
     ])
+  })
+
+  it('předá konfrontaci účtu 324 ke skutečnému datu sestavy a odkaz se stejnými filtry', async () => {
+    routeQuery.value = { account: '324', as_of: '2099-11-30', min_overdue_days: '5' }
+    const report = makeReport({ as_of: '2099-11-30' })
+    report.accounts[0].account.code = '324'
+    serveSaldo(report)
+    const wrapper = mount(Saldokonto)
+    await flushPromises()
+    const action = wrapper.getComponent({ name: 'AiAssistantContextButton' })
+    expect(action.props('context')).toEqual({ kind: 'saldo', account: '324', account_match: 'prefix',
+      period_id: 6, as_of: '2099-11-30', intent: 'explain_difference' })
+    const origin = new URL(action.props('origin'), 'http://localhost')
+    expect(origin.searchParams.get('min_overdue_days')).toBe('5')
+    expect(origin.searchParams.get('as_of')).toBe('2099-11-30')
+    expect(origin.searchParams.get('account')).toBe('324')
+    wrapper.unmount()
+  })
+
+  it('ukáže vedle čísla dokladu druhé číslo přijaté faktury, jen když ho položka má', async () => {
+    const report = makeReport()
+    report.accounts[0].partners[0].items[0] = {
+      ...report.accounts[0].partners[0].items[0],
+      doc_type: 'purchase_invoice',
+      doc_no: 'PF2605001',
+      other_doc_no: 'FA-2026-001',
+    }
+    serveSaldo(report)
+    const wrapper = mount(Saldokonto)
+    await flushPromises()
+
+    const hints = wrapper.findAll('[data-testid="saldo-other-doc-no"]')
+    expect(hints).toHaveLength(1)
+    expect(hints[0].text()).toContain('FA-2026-001')
+    expect(wrapper.text()).toContain('PF2605001')
   })
 
   it('(a) výchozí pohled je plochý seznam, seřazený dle splatnosti vzestupně napříč partnery', async () => {
@@ -522,6 +562,17 @@ describe('Saldokonto.vue', () => {
       doc_type: 'purchase_invoice', doc_id: 201, doc_no: 'ZF-201', partner_id: 20, partner_name: 'Gama s.r.o.',
       account_code: '314', currency_code: 'CZK', remaining_czk: 1000,
     }])
+
+    // Zálohu vyrovnanou ručním zápisem přepne dialog čerpání na rozpad zápisu pro tutéž položku.
+    wrapper.findComponent({ name: 'SaldoAdvanceSettleDialog' }).vm.$emit('journal')
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'SaldoAdvanceSettleDialog' }).exists()).toBe(false)
+    expect(wrapper.findComponent({ name: 'SaldoSettleDialog' }).props('items')).toEqual([expect.objectContaining({ doc_id: 201, account_code: '314' })])
+    wrapper.findComponent({ name: 'SaldoSettleDialog' }).vm.$emit('close')
+    await flushPromises()
+    await settle[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'SaldoAdvanceSettleDialog' }).exists()).toBe(true)
   })
 
   it('(s) pohledávka i závazek jednoho partnera nabídnou vzájemný zápočet vyrovnaný na menší stranu', async () => {

@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollAbsenceAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -52,7 +51,7 @@ final class PayrollSicknessCompensationChainTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->action = $container->get(PayrollAbsenceAction::class);
             $this->absences = $container->get(PayrollAbsenceRepository::class);
@@ -85,6 +84,52 @@ final class PayrollSicknessCompensationChainTest extends TestCase
             $this->db->pdo()->rollBack();
             $this->db->close();
         }
+    }
+
+    public function testHourlySicknessUsesCurrentMinimumPerDayWithoutChangingApprovedAverage(): void
+    {
+        $averageId = $this->createApprovedAverage(2026, 2, 1_600_000);
+        // Průměr vznikl před změnou podmínek; nesmí se přepsat v jeho revizi.
+        $stmt = $this->db->pdo()->prepare('SELECT average_hourly_minor FROM payroll_average_earning_snapshots WHERE supplier_id = ? AND id = ?');
+        $stmt->execute([$this->supplierId, $averageId]);
+        self::assertSame(13440, (int) $stmt->fetchColumn());
+        $term = $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms
+            (supplier_id, employment_id, effective_from, effective_to, planned_start_on,
+             remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis,
+             weekly_hours, workload_basis_points)
+            VALUES (?, ?, ?, ?, "2025-10-01", "hourly", 13000, "contract", "Syntetické hodinové podmínky", ?, 10000)');
+        $term->execute([$this->supplierId, $this->employmentId, '2026-04-01', '2026-06-08', '40.00']);
+        $term->execute([$this->supplierId, $this->employmentId, '2026-06-09', null, '37.50']);
+        $this->publishWeekdayShifts('2026-06-08', '2026-06-09');
+        $approved = $this->approve($this->createDpn('2026-06-08', '2026-06-09', $averageId));
+        self::assertSame([13440, 14340], array_column($approved['calculation']['segments'], 'hourly_average_minor'));
+        // 8 × (134,40 + 143,40) × 0,90 × 0,60 = 1 200,096 Kč → 1 201 Kč.
+        self::assertSame(120100, $approved['calculation']['compensation_minor']);
+        self::assertSame(120100, array_sum(array_column($approved['calculation']['segments'], 'compensation_minor')));
+        $first = $approved['calculation']['segments'][0];
+        $second = $approved['calculation']['segments'][1];
+        self::assertGreaterThan($first['compensation_minor'], $second['compensation_minor']);
+        self::assertSame(14340, $second['trace']['hourly_minimum_proof']['minimum_hourly_minor']);
+        $stmt->execute([$this->supplierId, $averageId]);
+        self::assertSame(13440, (int) $stmt->fetchColumn());
+    }
+
+    public function testUnknownHourlyMinimumRejectsSicknessApprovalWithoutPartialWrites(): void
+    {
+        $averageId = $this->createApprovedAverage(2026, 2, 1_600_000);
+        $this->db->pdo()->prepare('INSERT INTO payroll_employment_terms
+            (supplier_id, employment_id, effective_from, planned_start_on, remuneration_type,
+             hourly_rate_minor, remuneration_basis_kind, remuneration_basis)
+            VALUES (?, ?, "2026-04-01", "2025-10-01", "hourly", 13000, "contract", "Syntetické podmínky")')
+            ->execute([$this->supplierId, $this->employmentId]);
+        $this->publishWeekdayShifts('2026-06-08', '2026-06-08');
+        $absence = $this->createDpn('2026-06-08', '2026-06-08', $averageId);
+        $response = $this->decide($absence);
+        self::assertSame(422, $response->getStatusCode(), (string) $response->getBody());
+        self::assertSame('requested', $this->absences->find($this->supplierId, (int) $absence['id'])['status']);
+        $stmt = $this->db->pdo()->prepare('SELECT COUNT(*) FROM payroll_sickness_events WHERE supplier_id = ?');
+        $stmt->execute([$this->supplierId]);
+        self::assertSame(0, (int) $stmt->fetchColumn());
     }
 
     /**
@@ -149,6 +194,49 @@ final class PayrollSicknessCompensationChainTest extends TestCase
         self::assertTrue($hours['supported']);
         self::assertSame(10 * 480, $hours['minutes']['dpn_with_employer_compensation']);
         self::assertSame(5 * 480, $hours['minutes']['dpn_without_employer_compensation']);
+    }
+
+    /**
+     * § 192 odst. 1 ZP: náhradu dává každý pracovněprávní vztah zvlášť. Neschopnost
+     * v jednom vztahu nesmí ubrat dny ani zablokovat schválení v druhém.
+     */
+    public function testConcurrentEmploymentsHaveTheirOwnCompensationWindow(): void
+    {
+        $first = $this->employmentId;
+        $this->db->pdo()->prepare(
+            "INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status, start_date, is_legacy_projection)
+             SELECT supplier_id, employee_id, 'SYNTH-DRUHY', 'dpc', 'active', '2025-10-01', 0
+               FROM payroll_employments WHERE id = ?"
+        )->execute([$first]);
+        $second = (int) $this->db->pdo()->lastInsertId();
+        $absences = [];
+        foreach ([[$first, 12_000_000, '2026-06-08', '2026-06-19'], [$second, 6_000_000, '2026-06-15', '2026-06-26']] as [$employment, $gross, $from, $to]) {
+            $this->employmentId = $employment;
+            $this->workCalendar();
+            $averageId = $this->createApprovedAverage(2026, 2, $gross);
+            $this->publishWeekdayShifts('2026-06-01', '2026-06-30');
+            $absences[$employment] = $this->createDpn($from, $to, $averageId);
+        }
+
+        $secondResult = $this->approve($absences[$second]);
+        $firstResult = $this->approve($absences[$first]);
+
+        self::assertSame(0, (int) $firstResult['absence']['sickness_window_carried_days']);
+        self::assertSame(0, (int) $secondResult['absence']['sickness_window_carried_days']);
+        self::assertSame('2026-06-08', $firstResult['calculation']['compensation_window_from']);
+        self::assertSame('2026-06-15', $secondResult['calculation']['compensation_window_from']);
+        self::assertCount(10, $firstResult['calculation']['segments']);
+        self::assertCount(10, $secondResult['calculation']['segments']);
+        self::assertNotSame(
+            $firstResult['calculation']['segments'][0]['hourly_average_minor'],
+            $secondResult['calculation']['segments'][0]['hourly_average_minor'],
+        );
+        foreach ([$first, $second] as $employment) {
+            $june = $this->proration->forMonth($this->supplierId, $employment, '2026-06', 4_200_000);
+            self::assertTrue($june['supported'], json_encode($june) ?: '');
+            self::assertSame(10 * 480, $june['replaced_minutes_by_title']['sickness_compensation']);
+        }
     }
 
     /**

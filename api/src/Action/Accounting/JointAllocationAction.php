@@ -52,7 +52,17 @@ final class JointAllocationAction
 
     public function detail(Request $request, Response $response, array $args): Response
     {
-        return $this->run($request, $response, false, fn (int $supplierId): array => (new JointAllocationReadRepository($this->db))->find($supplierId, (int) ($args['id'] ?? 0)));
+        return $this->run($request, $response, false, function (int $supplierId) use ($args): array {
+            $detail = (new JointAllocationReadRepository($this->db))->find($supplierId, (int) ($args['id'] ?? 0));
+            // Konec účetního období alokace: zrušit ji jde jen ke dni od data alokace do něj (JointAllocationSourceEligibility::assertCancelPeriod).
+            $period = $this->db->pdo()->prepare('SELECT ends_on FROM accounting_periods WHERE supplier_id = ? AND id = ?');
+            $period->execute([$supplierId, (int) ($detail['snapshot']['period_id'] ?? 0)]);
+            $endsOn = $period->fetchColumn();
+            // Zrušenou dávku už zrušit nejde, upozornění nemá význam.
+            return $detail + ['period_ends_on' => $endsOn === false ? null : (string) $endsOn,
+                'cancel_period_restricted_line_ids' => $detail['cancellation'] !== null ? [] : \MyInvoice\Service\Accounting\Allocation\JointAllocationSourceEligibility::cancelPeriodRestrictedLineIds(
+                $this->db, $supplierId, array_map('intval', array_column($detail['snapshot']['source_lines'] ?? [], 'id')))];
+        });
     }
 
     public function createKey(Request $request, Response $response): Response
@@ -80,8 +90,11 @@ final class JointAllocationAction
             if (!is_int($body['key_version_id'] ?? null) || $body['key_version_id'] <= 0 || !is_array($body['source_line_ids'] ?? null)) {
                 throw new JointAllocationException('allocation_invalid_id', 'Vyberte verzi klíče a zdrojové řádky.');
             }
-            return (new JointAllocationPreviewService($this->db))->preview($supplierId, $body['key_version_id'],
+            $preview = (new JointAllocationPreviewService($this->db))->preview($supplierId, $body['key_version_id'],
                 JointAllocationKeyVersion::date($body['target_date'] ?? null), $body['source_line_ids'], \MyInvoice\Service\Accounting\Allocation\JointAllocationExactCells::normalize($body['exact_cells'] ?? []));
+            // Upozornění mimo neměnný náhled (snímek a jeho otisk se nemění).
+            return $preview + ['cancel_period_restricted_line_ids' => \MyInvoice\Service\Accounting\Allocation\JointAllocationSourceEligibility::cancelPeriodRestrictedLineIds(
+                $this->db, $supplierId, array_map('intval', array_column($preview['source_lines'], 'id')))];
         });
     }
 
@@ -105,7 +118,7 @@ final class JointAllocationAction
     private function run(Request $request, Response $response, bool $write, callable $work): Response
     {
         if (!$this->requirePermission($request, $response, 'accounting', $write ? AccessLevel::WRITE : AccessLevel::READ, $err)) return $err;
-        if ($write && !RequestAuthorization::isSessionAuth($request)) {
+        if ($write && !RequestAuthorization::actsAsSession($request)) {
             return Json::error($response, 'allocation_session_only', 'Společné alokace lze měnit pouze z webového rozhraní.', 403);
         }
         try {

@@ -15,6 +15,9 @@ const m = vi.hoisted(() => ({
   toastError: vi.fn(),
   toastWarning: vi.fn(),
   canWrite: vi.fn((_permission: string) => true),
+  canRead: vi.fn((_permission: string) => false),
+  commercial: true,
+  supplier: { currentSupplier: { accounting_mode: 'tax_evidence' } as { accounting_mode: string } },
 }))
 
 vi.mock('@/api/cash', () => ({
@@ -28,12 +31,16 @@ vi.mock('@/api/cash', () => ({
     documentPdfUrl: (id: number) => `/pdf/${id}`,
   },
 }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canWrite: m.canWrite, canRead: () => false }) }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canWrite: m.canWrite, canRead: m.canRead, get hasCommercialFeatures() { return m.commercial } }) }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => m.supplier }))
+vi.mock('@/api/accounting', () => ({
+  accountingApi: { accountingDocumentPdfUrl: (source: string, id: number) => `/pdf/${source}/${id}` },
+}))
 vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ success: m.toastSuccess, error: m.toastError, warning: m.toastWarning }),
 }))
 vi.mock('@/composables/useFormat', () => ({
-  formatMoney: (v: number) => String(v),
+  formatMoney: (v: number, currency?: string) => currency ? `${v} ${currency}` : String(v),
   formatDate: (v: string) => v,
 }))
 vi.mock('@/composables/useTablePrefs', () => ({
@@ -63,8 +70,10 @@ vi.mock('@/components/ui/buttonStyles', () => ({
   btnOutline: () => 'btn-outline',
   btnFilled: () => 'btn-filled',
   btnIconSm: () => 'btn-icon-sm',
+  btnOutlineSm: () => 'btn-outline-sm',
 }))
-vi.mock('vue-i18n', () => ({
+vi.mock('vue-i18n', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-i18n')>(),
   useI18n: () => ({ locale: { value: 'cs' }, t: (key: string, p?: Record<string, unknown>) => (p ? `${key}:${JSON.stringify(p)}` : key) }),
 }))
 vi.mock('vue-router', async () => {
@@ -73,6 +82,7 @@ vi.mock('vue-router', async () => {
   return {
     RouterLink: { name: 'RouterLink', props: ['to'], template: '<a><slot /></a>' },
     useRoute: () => m.route,
+    useRouter: () => ({}),
   }
 })
 // Sdílené UI komponenty čtou preferences API / plný tvar composable ctrl — pro tenhle
@@ -120,8 +130,24 @@ describe('CashRegister.vue', () => {
       documents_count: 1, balance: 100, balance_date: '2093-03-01', created_at: '2093-01-01',
     }])
     m.canWrite.mockImplementation((_p: string) => true)
+    m.canRead.mockImplementation((_p: string) => false)
+    m.commercial = true
+    m.supplier.currentSupplier = { accounting_mode: 'tax_evidence' }
     m.deleteDocument.mockResolvedValue({ deleted: true, warnings: [] })
     m.postDocument.mockResolvedValue({ doc_number: 'PPD-2093-0002', journal_entry_id: 5, warnings: [] })
+  })
+
+  it('valutový zůstatek zobrazí v měně pokladny a korunovou účetní hodnotu zvlášť', async () => {
+    m.listRegisters.mockResolvedValue([{
+      id: 1, supplier_id: 1, name: 'Pokladna EUR', currency_code: 'EUR', account_code: '211.100',
+      account_id: 1, account_name: 'Pokladna EUR', is_default: true, is_active: true,
+      documents_count: 0, balance: 12640, balance_foreign: 510.25, balance_date: '2093-03-01',
+    }])
+    const wrapper = await mountList([])
+
+    expect(wrapper.text()).toContain('510.25 EUR')
+    expect(wrapper.text()).toContain('cash.balance_czk_value:{"amount":"12640"}')
+    wrapper.unmount()
   })
 
   it('zobrazí detail odkazovaného pohybu mimo stránku a období seznamu i pouze pro čtení', async () => {
@@ -193,6 +219,34 @@ describe('CashRegister.vue', () => {
     expect(options).toContain('draft')
   })
 
+  it('účetní doklad nabízí jen u vystaveného dokladu v podvojném účetnictví s právem číst účetnictví', async () => {
+    const label = '[aria-label="accounting.accounting_document.print"]'
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+
+    // Daňová evidence: deník a předkontace neexistují.
+    m.canRead.mockImplementation((p: string) => p === 'accounting')
+    expect((await mountList([doc('posted', 1)])).find(label).exists()).toBe(false)
+
+    // Podvojné účetnictví bez práva číst účetnictví.
+    m.supplier.currentSupplier = { accounting_mode: 'double_entry' }
+    m.canRead.mockImplementation(() => false)
+    expect((await mountList([doc('posted', 1)])).find(label).exists()).toBe(false)
+
+    // Pokladna je i bez licence, účetní doklad (placené účetnictví) ne.
+    m.canRead.mockImplementation((p: string) => p === 'accounting')
+    m.commercial = false
+    expect((await mountList([doc('posted', 1)])).find(label).exists()).toBe(false)
+
+    m.commercial = true
+    const wrapper = await mountList([doc('posted', 7), doc('draft', 8)])
+    // Tabulka i mobilní karty jsou v DOM (přepíná je CSS): dvě tlačítka = jen vystavený doklad, koncept žádné.
+    const buttons = wrapper.findAll(label)
+    expect(buttons).toHaveLength(2)
+    await buttons[0].trigger('click')
+    expect(open).toHaveBeenCalledWith('/pdf/cash-documents/7', '_blank', 'noopener')
+    open.mockRestore()
+  })
+
   it('rozpracovaný doklad jde vystavit ze seznamu', async () => {
     const wrapper = await mountList([doc('draft', 3)])
     const vm = wrapper.vm as any
@@ -208,14 +262,14 @@ describe('CashRegister.vue', () => {
     m.postDocument.mockResolvedValue({ doc_number: 'PPD-1', journal_entry_id: 5, warnings: ['cash.warning.negative_balance'] })
     const wrapper = await mountList([doc('draft', 3)])
     await (wrapper.vm as any).postDraft(doc('draft', 3))
-    expect(m.toastWarning).toHaveBeenCalledWith('cash.warning.negative_balance')
+    expect(m.toastWarning).toHaveBeenCalledWith('cash.warning.negative_balance', undefined)
   })
 
   it('storno bez důvodu hlásí větu, ne popisek pole', async () => {
     const wrapper = await mountList([doc('posted', 1)])
     const vm = wrapper.vm as any
     vm.openReverse(doc('posted', 1))
-    vm.reverseReason = 'ab'
+    vm.reverseReason = ' '
     await vm.submitReverse()
 
     expect(vm.reverseError).toBe('cash.validation.reason')
@@ -227,10 +281,23 @@ describe('CashRegister.vue', () => {
     const actions = (wrapper.vm as any).headerActions as any[]
 
     expect(wrapper.findComponent({ name: 'ActionBar' }).exists()).toBe(true)
-    expect(actions.map(a => a.key)).toEqual(['new-in', 'new-out', 'book', 'registers'])
+    expect(actions.map(a => a.key)).toEqual(['new-in', 'new-out', 'cash-import', 'book', 'registers', 'renumber'])
+    expect(actions.find(a => a.key === 'cash-import')).toMatchObject({ show: false })
     expect(actions.every(a => a.icon && a.variant)).toBe(true)
-    // Správa pokladen je utility → patří do „…", ne mezi tlačítka hlavičky.
+    // Správa pokladen a přečíslování jsou utility → patří do „…", ne mezi tlačítka hlavičky.
     expect(actions.find(a => a.key === 'registers').tier).toBe('overflow')
+    expect(actions.find(a => a.key === 'renumber')).toMatchObject({
+      tier: 'overflow', to: { path: '/purchase-invoices/renumber', query: { agenda: 'cash' } },
+    })
+  })
+
+  it('otevře import účtenek s právě vybranou korunovou pokladnou', async () => {
+    m.canRead.mockReturnValue(true)
+    const wrapper = await mountList([])
+    const actions = (wrapper.vm as any).headerActions as any[]
+    expect(actions.find(a => a.key === 'cash-import')).toMatchObject({
+      show: true, to: { path: '/purchase-invoices/ai-import', query: { cash: '1', cash_register_id: 1 } },
+    })
   })
 
   it('znaménko částky nese číslo, ne ručně slepený prefix', async () => {

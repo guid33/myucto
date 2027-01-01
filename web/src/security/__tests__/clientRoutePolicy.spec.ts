@@ -8,6 +8,7 @@ vi.mock('@/i18n', () => ({
 
 import routePolicy from '@shared/client-route-policy.json'
 import appLayoutSourceRaw from '@/components/layout/AppLayout.vue?raw'
+import userMenuSource from '@/components/layout/AppUserMenu.vue?raw'
 import routerSourceRaw from '@/router/index.ts?raw'
 import { router } from '@/router'
 import {
@@ -140,7 +141,7 @@ function deriveClientRouteParity(): ClientRouteParitySnapshot {
     ...routes.filter(route => route.meta.mfaSetupOnly === true).map(route => String(route.name)),
   ])
   const directSelfServiceRoutes = semanticSelfService
-    .filter(name => !byName.get(name)?.redirect)
+    .filter(name => !byName.get(name)?.redirect && byName.get(name)?.meta.canonicalOnly !== true)
 
   const allRedirects = new Map(
     routes
@@ -286,9 +287,10 @@ function clientRouteParityErrors(manifestRoutes: readonly ManifestRoute[]): stri
 
 describe('sdílená klientská plocha vlastní domény', () => {
   it('obsahuje auditovanou klientskou plochu včetně nastavení firmy a legacy aliasů', () => {
-    // Archiv podání a klientské MCP přidávají dvě samostatné auditované routy.
-    expect(clientDomainRoutes).toHaveLength(60)
-    expect(new Set(clientDomainRoutes.map(route => route.name)).size).toBe(60)
+    // Archiv podání a klientské MCP přidávají dvě samostatné auditované routy,
+    // Předvolby zobrazení jednu osobní stránku profilu.
+    expect(clientDomainRoutes).toHaveLength(64)
+    expect(new Set(clientDomainRoutes.map(route => route.name)).size).toBe(64)
     expect(clientDomainRoutes.slice(-3).map(route => route.name))
       .toEqual(['data-exchange', 'admin-export', 'admin-import'])
   })
@@ -310,7 +312,7 @@ describe('sdílená klientská plocha vlastní domény', () => {
       if (route!.path.includes(':')) parameterized.push(definition.name)
     }
 
-    expect(rendered).toHaveLength(52)
+    expect(rendered).toHaveLength(56)
     expect(redirects).toEqual([
       'profile-totp',
       'profile-shortcuts',
@@ -341,10 +343,17 @@ describe('sdílená klientská plocha vlastní domény', () => {
     }
     expect(Object.fromEntries(kindCounts)).toEqual({
       client_redirect: 4,
-      permission: 44,
+      permission: 48,
       router_redirect: 8,
       self_service: 4,
     })
+  })
+
+  it('pokračování platby myEET zůstává jen na canonical originu', () => {
+    const route = router.resolve('/myeet/checkout')
+    expect(route.meta.canonicalOnly).toBe(true)
+    expect(isClientDomainRouteName(route.name)).toBe(false)
+    expect(routePolicy.routes.map(item => item.name)).not.toContain('myeet-checkout')
   })
 
   it('OAuth pokračování vyžaduje canonical origin i pro klientský účet', () => {
@@ -367,6 +376,7 @@ describe('sdílená klientská plocha vlastní domény', () => {
       'invoice-public',
       'login',
       'payroll-document-access',
+      'pos-public-order',
       'purchase-approval-public',
       'receipt-public',
       'reset',
@@ -469,7 +479,7 @@ describe('sdílená klientská plocha vlastní domény', () => {
 
   it('pokrývá každý literální cíl klientské navigace manifestem a routerem', () => {
     const paths = [...new Set(clientNavigationPaths())]
-    expect(paths).toHaveLength(25)
+    expect(paths).toHaveLength(28)
 
     const routeNames = new Set(clientDomainRoutes.map(route => route.name))
     for (const path of paths) {
@@ -482,9 +492,12 @@ describe('sdílená klientská plocha vlastní domény', () => {
 
     expect([...new Set(paths.map(path => String(router.resolve(path).name)))].sort()).toEqual([
       'admin-price-list',
+      'admin-work-report-billing-templates',
       'bank-statements',
       'client-new',
       'clients',
+      'documents-collection',
+      'documents-messages',
       'invoice-new',
       'invoices',
       'logbook',
@@ -526,14 +539,17 @@ describe('sdílená klientská plocha vlastní domény', () => {
         'setup-totp',
       ])
 
-    const profileMenuPaths = [...appLayoutSource.matchAll(
-      /<(?:RouterLink|WorkspaceNavLink)[^>]*\bto="(?<path>\/profile\/password[^"]*)"/g,
-    )].map(item => item.groups!.path)
+    const profileMenuPaths = [
+      '/profile/password',
+      ...[...userMenuSource.matchAll(/:to="`\$\{profilePath\}(?<query>\?tab=[a-z-]+)`"/g)]
+        .map(item => `/profile/password${item.groups!.query}`),
+    ]
     expect([...new Set(profileMenuPaths)].sort()).toEqual([
       '/profile/password',
       '/profile/password?tab=passkeys',
       '/profile/password?tab=session-lock',
       '/profile/password?tab=shortcuts',
+      '/profile/password?tab=sso',
       '/profile/password?tab=totp',
     ])
     for (const path of profileMenuPaths) {

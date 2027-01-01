@@ -37,7 +37,7 @@ Kontrolní hlášení právnické osoby zůstává měsíční. Měsíční náh
 
 ## 41.2 Než začnete
 
-1. **Daňové nastavení firmy.** V `Nastavení → Daně a účetnictví`, v boxu **Daňové nastavení (EPO výkazy DPH/KH)**, vyplňte **Typ poplatníka** (fyzická osoba nebo právnická osoba), **Perioda DPH přiznání** (měsíční nebo kvartální), **Kód finančního úřadu** a případně **Kód územního pracoviště (ÚzP)**. Povinné je také **DIČ** v identifikaci firmy. Volitelně doplňte **CZ-NACE klasifikaci**, datovou schránku a **Sestavitel přiznání (účetní)**. Přehled všech polí je v [§ 41.13.1](#41131-pole-epo-a-vetap).
+1. **Daňové nastavení firmy.** V `Nastavení → Daně a účetnictví`, v boxu **Daňové nastavení (EPO výkazy DPH/KH)**, vyplňte **Typ poplatníka** (fyzická osoba nebo právnická osoba), **Perioda DPH přiznání** (měsíční nebo kvartální), **Finanční úřad** a případně **Územní pracoviště (ÚzP)**. Povinné je také **DIČ** v identifikaci firmy. Volitelně doplňte **CZ-NACE klasifikaci**, datovou schránku a **Sestavitel přiznání (účetní)**. Přehled všech polí je v [§ 41.13.1](#41131-pole-epo-a-vetap).
 2. **Údaje podnikatele nebo oprávněné osoby.** U fyzické osoby zkontrolujte v `Nastavení → Daně a účetnictví` část **Osobní údaje podnikatele**. U právnické osoby vyplňte v části **Oprávněná osoba (jednatel / podpisující)** jméno, příjmení a postavení osoby, která přiznání podepisuje (typicky jednatel).
 3. **Plátcovství DPH.** Rozhoduje stav ke konci období výkazu, ne dnešní stav. Historii plátcovství vedete v témže nastavení v bloku **Plátcovství DPH**.
 4. **Doklady.** Doklady za období musí být vystavené nebo přijaté (ne koncepty) a mít správnou **Klasifikaci DPH**. Chybějící klasifikaci doplní automatika, viz [§ 41.13.10](#411310-automaticke-prirazeni-klasifikace).
@@ -69,12 +69,12 @@ Lhůta: zpravidla 25. den po skončení měsíce, u čtvrtletního plátce po sk
 
 ## 41.4 Krok za krokem: kontrolní hlášení (DPHKH1)
 
-Lhůta: stejná jako u přiznání. Identifikovaná osoba kontrolní hlášení nepodává.
+Lhůta: stejná jako u přiznání. Identifikovaná osoba kontrolní hlášení nepodává: položka **Kontrolní hlášení** se jí v menu nenabízí, hromadný měsíční export ho za období bez plátcovství nevytváří a křížová kontrola přiznání se srovnáním s hlášením ho přeskakuje.
 
 1. Otevřete `Daně → Kontrolní hlášení`.
 2. Zvolte období. Právnická osoba má jen měsíc a rok. Fyzická osoba může přepínačem **Měsíčně / Kvartálně** zvolit čtvrtletí.
 3. V poli **Typ podání** nechte **Řádné**.
-4. Přečtěte upozornění. Doklady čekající na schválení nebo zamítnuté stránka vyjmenuje a u dokladů se samovyměřením (sekce A.2 a B.1) vyžaduje při stažení potvrzení.
+4. Přečtěte upozornění. Doklady čekající na schválení nebo zamítnuté stránka vyjmenuje a u dokladů se samovyměřením (sekce A.2 a B.1) vyžaduje při stažení potvrzení. Stejně vyjmenuje tuzemská plnění, jejichž DIČ protistrany není platné české DIČ (viz [§ 41.13.24](#411324-dic-protistrany-v-kh-doklad-proti-karte)); u každého nabídne odkaz na doklad a **Převzít údaje z karty** nebo **Opravit kartu**.
 5. Zkontrolujte kartu **Termín podání** a počty řádků v sekcích: **A.1**, **A.2**, **A.4**, **A.5** (vystavené) a **B.1**, **B.2**, **B.3** (přijaté). Nabídka **…** v posledním sloupci oddílu otevře soupis jeho dokladů za stejné období. Sekce A.5 a B.3 jsou sumace (**agregováno**); soupis zobrazí jejich jednotlivé doklady. Rychlé odpovědi na výzvu bez oddílů tyto akce nenabízejí.
 6. Klikněte na **Stáhnout XML**. Po stažení se otevře `Daně → EPO podání a archív`.
 7. Podání dokončete podle [§ 41.6](#416-krok-za-krokem-podani-na-portalu-epo-a-dolozeni).
@@ -114,13 +114,15 @@ Typ opravy záleží na tom, zda ještě běží lhůta pro podání.
 
 ### 41.5.2 Následné kontrolní hlášení a odpověď na výzvu
 
+Je-li hlášení za období už podané, stránka porovná jeho XML s hlášením sestaveným z dnešních dokladů. **Rozdíly proti podanému kontrolnímu hlášení** uvádějí oddíl, číslo dokladu, částky a příznak vybrané opravy. Změnu samotného příznaku uvidíte jako původní řádek v podaném hlášení a nový řádek v aktuálních datech. Souhrnné oddíly A.5 a B.3 se porovnávají jako celek. Podrobnosti jsou v soupisu podaného hlášení, kam vede odkaz ze sekce.
+
 1. Otevřete `Daně → Kontrolní hlášení` a zvolte opravované období.
 2. V poli **Typ podání** zvolte **Následné (§ 101f/2 - po lhůtě)**.
-3. Vyplňte **Datum zjištění**. Reagujete-li na výzvu správce daně, vyplňte i **Č.j. výzvy**.
+3. Vyplňte **Datum zjištění**, nebo **Č. j. výzvy**, pokud hlášení podáváte na výzvu správce daně.
 4. Zkontrolujte sekce. Hlášení je úplné, obsahuje všechny údaje za období.
-5. Klikněte na **Stáhnout XML** a podejte ho jako řádné.
+5. Klikněte na **Stáhnout XML** a v EPO podejte hlášení se zvoleným typem.
 
-Na doručenou výzvu máte jen 5 pracovních dnů, proto vždy vyplňte **Č.j. výzvy**.
+Při výzvě podle § 101g odst. 2 vyplňte **Č. j. výzvy**. Lhůta činí 17 dnů od dodání výzvy do datové schránky, při jiném způsobu oznámení 5 pracovních dnů od oznámení výzvy.
 
 Rychlá odpověď na výzvu se podává bez oddílů A, B a C. Zvolte **Odpověď na výzvu - nemám povinnost podat KH**, nebo **Odpověď na výzvu - potvrzuji správnost posledního KH**, a vyplňte **Č.j. výzvy**. Datum zjištění se u ní nezadává.
 
@@ -177,11 +179,18 @@ Používáte ji jako dlužník: snižujete uplatněný odpočet u závazků dél
 1. Otevřete `Nástroje → Oprava odpočtu (§74b)`.
 2. Vyberte měsíc a rok (**Za období**). Stránka ukáže **Rozhodný den**.
 3. Klikněte na **Náhled**. Je to jen nezávazný výpočet, nic se nezapisuje.
-4. Projděte tabulku: dodavatel, doklad, **Uplatněný odpočet**, **Neuhrazeno**, **Cílové snížení**, **Dosud korigováno** a **Delta**. Sloupec **Pohyb** ukazuje **Snížení** nebo **Obnova**.
-5. Zkontrolujte souhrn **Snížení odpočtu**, **Obnova odpočtu** a **Čistý dopad na odpočet**.
-6. Chcete-li korekce uložit, klikněte na **Zaevidovat období** a potvrďte.
+4. Projděte tabulku: dodavatel, doklad, **Lhůta uplynula v období**, **Uplatněný odpočet**, **Neuhrazeno**, **Cílové snížení**, **Dosud korigováno** a **Delta**. Sloupec **Pohyb** ukazuje **Snížení** nebo **Obnova**.
+5. Zkontrolujte zaškrtnutí v prvním sloupci. Předem jsou vybrané doklady, u kterých lhůta uplynula ve zvoleném období, a všechny obnovy po úhradě. Starší doklady, u kterých lhůta uplynula dřív a oprava v evidenci chybí, vybrané nejsou a mají u sebe vysvětlení s obdobím uplynutí lhůty. Výběr měníte zaškrtnutím u řádku nebo odkazy **Vybrat vše** a **Zrušit výběr**.
+6. Zkontrolujte souhrn **Snížení odpočtu**, **Obnova odpočtu** a **Čistý dopad na odpočet**. Velká čísla jsou součty vybraných dokladů, pod nimi je součet celého náhledu.
+7. Starší doklad, u kterého jste opravu odpočtu už vykázali v jiném programu (typicky v původním účetnictví před převodem do MyÚčta), zaškrtněte a klikněte na **Opraveno mimo MyÚčto**. V okně zkontrolujte seznam dokladů, případně doplňte poznámku a potvrďte **Označit jako opravené**. Obnovy ve výběru se neoznačí.
+8. Chcete-li korekce vybraných dokladů uložit, klikněte na **Zaevidovat vybrané** a potvrďte.
 
-**Jak poznáte, že je hotovo:** Zobrazí se hláška **Zaevidováno N korekcí za období do ledgeru.** Korekce se promítne do přiznání, kontrolního hlášení a Knihy DPH.
+**Jak poznáte, že je hotovo:** Zobrazí se hláška **Zaevidováno N korekcí za období do evidence.** Korekce se promítne do přiznání, kontrolního hlášení a Knihy DPH. Doklad označený jako opravený mimo MyÚčto má ve sloupci **Lhůta uplynula v období** štítek **Opraveno mimo MyÚčto** s obdobím, do přiznání se nepromítne a k evidenci se už nenabízí.
+
+Označení omylem vrátíte tlačítkem **Vrátit** u štítku. Jde to, dokud u dokladu nevznikl další pohyb, například obnova po úhradě. Pak vrácení skončí hláškou s postupem: rozdíl se opravuje dodatečným přiznáním za období, kdy lhůta uplynula.
+
+> [!TIP]
+> Opravu staršího dokladu, kterou jste mimo MyÚčto neprovedli, nezaevidujte do běžného měsíce. Patří do období, kdy lhůta uplynula: přepněte na to období, doklad tam zaevidujte a podejte za ně dodatečné přiznání a následné kontrolní hlášení.
 
 > [!WARNING]
 > Zaevidování je vědomý zápis do daňové evidence, ne zaúčtování do deníku. Před ním ověřte splatnost, skutečné úhrady a původní nárok na odpočet. Zápis vyžaduje oprávnění finalizovat výkazy.
@@ -221,13 +230,13 @@ Používáte ji jako věřitel: opravujete základ daně u pohledávky, kterou d
 | Co vidíte | Proč | Co udělat |
 |---|---|---|
 | EPO odmítne soubor s chybou o neúplné adrese | Chybí číslo popisné nebo orientační | V `Nastavení → Daně a účetnictví` vyplňte **Číslo popisné** a **Číslo orientační**. EPO chce ulici, popisné i orientační číslo zvlášť. |
-| **Chybí kód finančního úřadu - XML nemusí projít validací EPO.** | V nastavení není kód úřadu | Vyplňte **Kód finančního úřadu** v `Nastavení → Daně a účetnictví`. Bez něj XML neprojde kontrolou. |
+| **Chybí kód finančního úřadu - XML nemusí projít validací EPO.** | V nastavení není vybraný úřad | Vyberte **Finanční úřad** v `Nastavení → Daně a účetnictví`. Bez něj XML neprojde kontrolou. |
 | **Chybí IČO tenanta.** nebo **Chybí DIČ tenanta.** | V identifikaci firmy chybí údaj | Doplňte IČO a DIČ v identifikaci firmy v nastavení. |
 | **Tenant nebyl v průběhu období evidovaný jako plátce DPH - výkaz nemusí být relevantní.** | Plátcovství se posuzuje podle období výkazu, ne podle dneška | V bloku **Plátcovství DPH** zkontrolujte historii a doplňte nebo opravte řádek. Jste-li identifikovaná osoba, nechte **Plátce DPH** vypnuté a zaškrtněte **Identifikovaná osoba (§ 6g-6l ZDPH)**, přiznání se pak tvoří jako přiznání identifikované osoby. |
 | Částky v tabulkách přiznání nesedí s fakturami | Řádky faktur nemají správnou **Klasifikaci DPH** | V editoru faktury zkontrolujte pole **Klasifikace DPH** na řádcích. Kódy a automatika jsou v [§ 41.13.9](#41139-klasifikacni-kody-dph) a [§ 41.13.10](#411310-automaticke-prirazeni-klasifikace). |
 | Prázdné tabulky a hláška, že musíte faktury označit klasifikací | V období nejsou doklady s klasifikací | Označte řádky faktur klasifikací DPH. Starším importovaným dokladům ji doplňte ručně v editoru. |
 | Přiznání je čtvrtletní, ale aplikace počítá měsíčně | V nastavení je jiná perioda | V `Nastavení → Daně a účetnictví` změňte **Perioda DPH přiznání** na kvartální, pak na stránce přiznání zvolte **Kvartálně** a čtvrtletí. |
-| Nevím kód úřadu a pracoviště | - | Podívejte se na poslední přiznání nahrané na EPO (VetaD a VetaP), zavolejte na svůj finanční úřad, nebo použijte [seznam územních pracovišť](https://www.financnisprava.cz/cs/financni-sprava/organy-financni-spravy/uzemni-pracoviste). |
+| Nevím, který úřad a pracoviště vybrat | - | Úřad je ten pro kraj, kde má firma sídlo (OSVČ bydliště), velké firmy patří pod Specializovaný finanční úřad. Pracoviště najdete na posledním přiznání nahraném na EPO (VetaD a VetaP), nebo se zeptejte svého finančního úřadu. |
 | OKEČ vychází `631000`, ale činnost je jiná | Pole CZ-NACE je prázdné, použije se náhradní hodnota | Vyplňte **CZ-NACE klasifikaci** podle živnostenského listu nebo ARES. Aplikace odstraní předponu a doplní na 6 číslic. |
 | Červený rámeček **Přiznání nesedí na kontrolní/souhrnné hlášení nebo účet 343** | Přiznání se rozchází s KH, SH nebo obratem účtu 343 | Opravte podklad (doplňte DIČ, opravte klasifikaci, zaúčtujte chybějící doklad) a načtěte náhled znovu. Viz [§ 41.13.5](#41135-krizova-kontrola-s-kh-sh-a-uctem-343). |
 | **Doklady se samovyměřením čekají na schválení** | Přijaté doklady jsou ve schvalování nebo zamítnuté, proto v podání chybí | Doklady před podáním schvalte, nebo stornujte. Daň ze samovyměření patří do období DUZP a nejde ji přesunout. |
@@ -238,10 +247,12 @@ Používáte ji jako věřitel: opravujete základ daně u pohledávky, kterou d
 | **Opravné dodatečné přiznání (druh E) zatím není podporováno** | Oprava už podaného dodatečného přiznání nahrazuje předchozí dodatečné a poslední známou daň nejde bezpečně dopočítat | Volba se v poli **Typ podání** záměrně nenabízí. Přiznání sestavte ručně s daňovým poradcem. |
 | Faktura nemá klasifikační kód | Sazba na řádku nemá výchozí kód v číselníku | V `Systém → Sazby a číselníky`, na záložce **Klasifikace DPH**, přidejte kód, nebo ho zvolte ručně v editoru. |
 | DIČ klienta není ve formátu CZxxxxxxxx | KH potřebuje DIČ bez předpony CZ, aplikace ho ořízne sama | Nemá-li klient DIČ, doklad jde do sumace A.5 (B.3) bez ohledu na částku. Má-li doklad patřit do A.4 (B.2), doplňte protistraně DIČ. |
+| **Tuzemská plnění s DIČ protistrany, které není platné české DIČ** | Doklad s českou DPH nese DIČ jiného státu (např. `DE…`) nebo české DIČ v neplatném tvaru. Do KH jde DIČ z dokladu, ne z karty | Opravte DIČ na kartě partnera a na dokladu klikněte **Převzít údaje z karty**. Viz [§ 41.13.24](#411324-dic-protistrany-v-kh-doklad-proti-karte). |
+| **Převzít údaje z karty** je zašedlé s textem o podaném období | Za období dokladu je už podané přiznání nebo kontrolní hlášení | Doklad se nemění. Opravte kartu a podejte následné kontrolní hlášení (před uplynutím lhůty řádného hlášení opravné). |
 | Doklad s **Krácený §76** nejde zaúčtovat ani zahrnout do přiznání | Pro rok není nastavený zálohový koeficient | Nastavte ho podle [§ 41.8](#418-krok-za-krokem-koeficient-kraceni-odpoctu-76). |
 | Doklad s reverse charge a **Krácený (§76)** zároveň se odmítne zaúčtovat | Kombinace není podporovaná (ř. 43 nemá krácený protějšek) | Doklad zaúčtujte a vykažte ručně. |
 | Tlačítko **Stáhnout XML** chybí | Chybí oprávnění exportovat výkazy | Požádejte správce firmy o oprávnění. |
-| V přehledu DPH je štítek **Neaktuální** | V už vyrovnaném období se změnil doklad | V panelu **Interní doklad zúčtování DPH** klikněte na **Přepočítat zúčtování**. Do uzavřeného nebo zamčeného období se doklad nepřepíše, jen se ohlásí nález. |
+| V přehledu DPH je štítek **Neaktuální** | V už vyrovnaném období se změnil doklad | V panelu **Interní doklad zúčtování DPH** klikněte na **Přepočítat zúčtování**. Do uzavřeného období ani do zamčeného data bez podaného přiznání se doklad nepřepíše, jen se ohlásí nález. |
 | Přiznání identifikované osoby neobsahuje tuzemské řádky nebo odpočet | Je to záměr režimu | Viz [§ 41.13.7](#41137-jak-se-dphdp3-sestavuje). |
 
 ## 41.13 Podrobnosti a pravidla
@@ -255,8 +266,8 @@ Tato část mapuje pole z `Nastavení → Daně a účetnictví`, box **Daňové
 <!-- cols: 26 14 60 -->
 | Pole v UI | XML atribut | Popis a kde zjistit |
 |---|---|---|
-| **Kód finančního úřadu** | `c_ufo` | Číselný kód finančního úřadu, např. `451` Finanční úřad pro hlavní město Prahu, `461` Finanční úřad pro Jihomoravský kraj, `13` Specializovaný finanční úřad. Najdete ho na posledním podaném přiznání nebo v EPO. |
-| **Kód územního pracoviště (ÚzP)** | `c_pracufo` | Konkrétní pracoviště v rámci úřadu, např. `3203` pracoviště Brno III. Volitelné, ale EPO ho někdy vyžaduje. |
+| **Finanční úřad** | `c_ufo` | Výběr z číselníku finanční správy, např. `451` Finanční úřad pro hlavní město Prahu, `461` Finanční úřad pro Jihomoravský kraj, `13` Specializovaný finanční úřad. Pod výběrem se ukáže datová schránka úřadu a jeho účty pro placení DPH, daně z příjmů, záloh na daň ze závislé činnosti a srážkové daně. |
+| **Územní pracoviště (ÚzP)** | `c_pracufo` | Pracoviště vybraného úřadu, např. `3003` Územní pracoviště Brno III. Nabízí se jen pracoviště zvoleného úřadu, Specializovaný finanční úřad žádné nemá. Volitelné, ale EPO ho někdy vyžaduje. |
 | **CZ-NACE klasifikace** | `c_okec` | Hlavní podnikatelská činnost, např. `631000` (IT poradenství). Najdete ji na živnostenském listě nebo v ARES. Při prázdném poli se použije `631000`. Pole nabízí jen kódy platné k dnešku, číselník EPO je od 1. 1. 2026 na NACE rev. 2.1. |
 
 #### Typ plátce a perioda
@@ -313,7 +324,7 @@ U OSVČ se údaje o podnikateli zadávají v části **Osobní údaje podnikatel
 
 #### Zastoupení a podepisující osoba
 
-Podává-li za firmu podání někdo jiný než jednatel nebo podnikatel sám, zapište ho v `Nastavení → Daně a účetnictví → Zastoupení a podepisující osoba`. Zástupce se pak vyplní jako podepisující osoba (`zast_*`) do přiznání DPH, kontrolního a souhrnného hlášení i do přiznání k dani z příjmů. Zastoupení se eviduje v čase a ukládá se hned, bez tlačítka Uložit. Podání dostane zástupce platného ke dni, kdy XML vytváříte, finalizované přiznání k dani z příjmů zástupce platného ke dni finalizace.
+Podává-li za firmu podání někdo jiný než jednatel nebo podnikatel sám, zapište ho v `Nastavení → Daně a účetnictví → Zastoupení a podepisující osoba`. Zástupce se pak vyplní jako podepisující osoba (`zast_*`) do přiznání DPH, kontrolního a souhrnného hlášení, do přiznání k dani z příjmů, do oznámení a hlášení o příjmech do zahraničí (§ 38da a § 38e), do vyúčtování daně ze závislé činnosti a srážkové daně i do žádostí o poukázání daňového bonusu. Zastoupení se eviduje v čase a ukládá se hned, bez tlačítka Uložit. Podání dostane zástupce platného ke dni, kdy XML vytváříte, finalizované přiznání k dani z příjmů zástupce platného ke dni finalizace.
 
 <!-- cols: 34 22 44 -->
 | Pole | XML atribut | Popis |
@@ -401,7 +412,7 @@ Volba **Dodatečné/opravné** (oprava už podaného dodatečného přiznání) 
 
 ### 41.13.4 Fronta Doklady změněné po podání
 
-Jakmile bylo přiznání za dané období aspoň jednou v archivu označeno jako odeslané, může se na stránce objevit žlutá sekce **Doklady změněné po podání**. Obsahuje doklady (vydané i přijaté faktury, daňové pokladní doklady), které svým DPH-rozhodným datem (viz [§ 41.13.7](#41137-jak-se-dphdp3-sestavuje)) spadají do naposledy podaného období, ale byly vytvořené nebo upravené až poté, co bylo přiznání naposledy podáno. Snapshot podání zachytí také doklad, který byl po podání stornován nebo mu bylo DUZP přesunuto mimo období. U každého dokladu vidíte jeho číslo, částku a datum poslední změny. U starších podání bez snapshotu aplikace zobrazí upozornění, že je potřeba porovnat podání s knihou DPH ručně.
+Jakmile bylo přiznání za dané období aspoň jednou v archivu označeno jako odeslané, může se na stránce objevit žlutá sekce **Doklady změněné po podání**. Obsahuje doklady (vydané i přijaté faktury, daňové pokladní doklady), které svým DPH-rozhodným datem (viz [§ 41.13.7](#41137-jak-se-dphdp3-sestavuje)) spadají do naposledy podaného období, ale po posledním podání přibyly nebo se změnilo něco, co ovlivňuje DPH: částka, DUZP, základ nebo daň na řádcích přiznání. Snapshot podání zachytí také doklad, který byl po podání stornován nebo mu bylo DUZP přesunuto mimo období. Úhrada, upomínka ani jiná úprava bez dopadu na DPH doklad do fronty nezařadí. U každého dokladu vidíte jeho číslo, částku a datum poslední změny. U starších podání bez snapshotu aplikace zobrazí upozornění, že je potřeba porovnat podání s knihou DPH ručně.
 
 Sekce se zobrazí jen tehdy, když za dané období už bylo přiznání v archivu označeno jako odeslané (řádné, opravné nebo dodatečné). U období, které ještě podané nebylo, fronta nedává smysl.
 
@@ -433,7 +444,7 @@ Pokud vše sedí, na stránce se nic nezobrazí. Jinak se nad kartami objeví č
 
 - popis, čeho se rozdíl týká (např. "DPHDP3 ř.1+2 a KH A.4 + A.5"),
 - konkrétní částku z obou stran a rozdíl v Kč,
-- je-li možné rozdíl přiřadit ke konkrétním dokladům, seznam dokladů (číslo dokladu a částka na obou stranách). Kliknutím na číslo otevřete detail vedle přiznání; **Shift+klik** jej otevře v pravém panelu. Ruční účetní zápis vede na konkrétní zápis v deníku. Pokud byl původní převzatý doklad smazán, historický rozdíl rovněž odkazuje na existující účetní zápis. Odkaz se zobrazuje podle oprávnění ke čtení příslušné agendy. U rozdílu proti souhrnnému hlášení je i vysvětlení pravděpodobné příčiny (chybějící DIČ odběratele, plnění zařazené jako EU, ale na tuzemské nebo ne-EU zemi apod.).
+- je-li možné rozdíl přiřadit ke konkrétním dokladům, seznam dokladů (číslo dokladu a částka na obou stranách). Kliknutím na číslo otevřete detail vedle přiznání; **Ctrl+klik** jej otevře v pravém panelu. Ruční účetní zápis vede na konkrétní zápis v deníku. Pokud byl původní převzatý doklad smazán, historický rozdíl rovněž odkazuje na existující účetní zápis. Odkaz se zobrazuje podle oprávnění ke čtení příslušné agendy. U rozdílu proti souhrnnému hlášení je i vysvětlení pravděpodobné příčiny (chybějící DIČ odběratele, plnění zařazené jako EU, ale na tuzemské nebo ne-EU zemi apod.).
 
 U kontroly účtu 343 rozpis navíc u každého rozdílového dokladu vysvětlí, zda jde o časový posun odpočtu podle § 73 ZDPH, odlišnou částku, chybějící řádek 343, nebo zápis bez protějšku v přiznání. Typický časový posun vznikne, když je předpis zaúčtovaný k DUZP na konci měsíce, ale přijatý doklad dorazí až v následujícím měsíci. Pokud celý rozdíl vysvětlují pouze časové posuny, zobrazí se neutrální informace **Rozdíl obratu 343 je vysvětlen časovým posunem podle § 73 ZDPH** s čísly dokladů a přiznání můžete stáhnout bez potvrzování nesouladu. Nevysvětlený zbytek nad toleranci zůstává červený a blokující.
 
@@ -441,6 +452,8 @@ U dokladů převzatých z jiného účetního programu kontrola přiřadí i sam
 
 > [!WARNING]
 > Tlačítko **Stáhnout XML** se při nalezeném rozdílu úplně nezablokuje, ale vyžádá potvrzení: zobrazí se dialog, že se přiznání rozchází s kontrolním nebo souhrnným hlášením, nebo s obratem účtu 343, a že finanční úřad páruje podání strojově. Teprve po potvrzení se XML stáhne. Tahle vědomá volba se spolu s celým rozpisem rozdílu zapíše do auditní stopy.
+
+Do obratu účtu 343 se nepočítá uzavření a otevření knih ani úhrada vlastní daně finančnímu úřadu a vratka nadměrného odpočtu: řádek 343 v zápisu z bankovního pohybu s protiúčtem u ČNB (kód banky 0710; poplatek ve stejném zápisu na tom nic nemění) a zápis z banky nebo pokladny, který má jen účet 343 a peněžní účty (211, 221, 261). Samotná dvojice peněžní účet a 343 (třeba hotovostní prodej v jednoduchém zápisu) ani ruční zápis úhradou nejsou. Stejné pravidlo používá kontrola obratu 343 v sestavě DPH podle dimenze ([§ 42.9.5](42_Kniha_DPH.md#4295-dimenze-v-evidenci-dph)).
 
 Kontrola obratu účtu 343 se automaticky přeskočí (zobrazí se jen informativní šedá poznámka, nic neblokuje), pokud v období existují ještě nezaúčtované doklady DPH. Rozdíl pak neznamená chybu v přiznání, jen že se zatím nezaúčtovalo vše. Jakmile doklady zaúčtujete, kontrola při dalším načtení proběhne znovu.
 
@@ -454,7 +467,7 @@ Doklad se řídí přiznáním, ne kalendářem. Založí se a přepočítá ve 
 
 Na stránce `Daně → DPH přiznání` je panel **Interní doklad zúčtování DPH** (jen u firem v podvojném účetnictví a s oprávněním číst účetnictví). Ukazuje **Daň na výstupu**, **Daň na vstupu** a **Zůstatek k odvodu** a stav: **Sedí**, **Neaktuální** (do období po zúčtování přibyl nebo se změnil doklad), **Chybí doklad** nebo **Netýká se**. Tlačítko **Zaúčtovat zúčtování** (nebo **Přepočítat zúčtování**) je ruční cesta pro období, za která se přiznání v aplikaci nepodává, a pro nápravu po opravě zpětného dokladu. Před zápisem do deníku uvidíte náhled s výstupní daní, vstupní daní a výsledným zůstatkem. Odkaz **Zobrazit v deníku** otevře zápis.
 
-Rozdíly do 1 Kč se ignorují: roky zaúčtované ručně v celých korunách by jinak hlásily nález trvale. Do uzavřeného nebo zamčeného období se doklad nikdy nepřepíše ani nesmaže, jen se ohlásí nález. Aktualizace jinak probíhá přepisem původního dokladu, ne stornem.
+Rozdíly do 1 Kč se ignorují: roky zaúčtované ručně v celých korunách by jinak hlásily nález trvale. Do uzavřeného období se doklad nikdy nepřepíše ani nesmaže, jen se ohlásí nález. Do zamčeného data se zapíše jen tehdy, když je za období podané přiznání k DPH (i zapsané jako podané mimo MyÚčto); panel to oznámí a výjimka se zapíše do auditní stopy. Aktualizace jinak probíhá přepisem původního dokladu, ne stornem.
 
 ### 41.13.7 Jak se DPHDP3 sestavuje
 
@@ -526,20 +539,20 @@ Jak se to projeví v přiznání:
 
 - Doklad se zařadí do sloupce **Krácený odpočet** na řádcích 40/41/42 (místo sloupce "V plné výši"). Daň na dokladu je plná, na dokladu se nic nekrátí.
 - **Řádek 46** (odpočet daně celkem) se rozpadá na dvě čísla: "V plné výši" (řádky 40-45 mimo krácený sloupec) a "Krácený odpočet" (součet kráceného sloupce řádků 40-42).
-- **Řádek 52** je krácený odpočet ř. 46 vynásobený zálohovým koeficientem platným pro daný rok. Vykazuje se v každém zdaňovacím období roku (měsíc i kvartál).
-- **Řádek 53** je jen v posledním zdaňovacím období roku (prosinec u měsíčních plátců, Q4 u kvartálních). Systém dopočítá vypořádací koeficient ze skutečných dat celého roku a doplní rozdíl mezi ročním nárokem (roční krácený odpočet × vypořádací koeficient) a součtem, který už byl v jednotlivých obdobích uplatněn na ř. 52. Rozdíl může vyjít kladně i záporně.
+- **Řádek 52** je v řádném přiznání krácený odpočet ř. 46 vynásobený zálohovým koeficientem platným pro daný rok. Vykazuje se v každém zdaňovacím období roku (měsíc i kvartál).
+- **Řádek 53** se při řádném ročním vypořádání uvádí v posledním zdaňovacím období roku (prosinec u měsíčních plátců, Q4 u kvartálních). Systém dopočítá vypořádací koeficient ze skutečných dat celého roku a doplní rozdíl mezi ročním nárokem (roční krácený odpočet × vypořádací koeficient) a součtem, který už byl v jednotlivých obdobích uplatněn na ř. 52. Rozdíl může vyjít kladně i záporně.
 - **Řádek 63** (odpočet daně celkem) = ř. 46 "V plné výši" + ř. 52 + ř. 53.
 
 Zálohový a vypořádací koeficient: zálohový (§ 76 odst. 6) se používá během roku. Na začátku roku ho buď zadáte ručně (kvalifikovaný odhad), nebo se automaticky převezme z vypořádacího koeficientu předchozího, už vypořádaného roku. Vypořádací koeficient (§ 76 odst. 7) se počítá až ze skutečných dat celého roku, takže je zpravidla přesnější než odhad použitý během roku. Proto poslední období roku obsahuje dorovnání na ř. 53. Oba koeficienty se zaokrouhlují nahoru na celé procento (§ 76 odst. 5). Vyjde-li hodnota 95 % a víc, zaokrouhlí se rovnou na 100 % (plný nárok).
 
-Bez nastaveného zálohového koeficientu pro daný rok nejde doklad s kráceným nárokem § 76 ani zaúčtovat, ani zahrnout do přiznání. Aplikace vrátí srozumitelnou chybu s výzvou koeficient nejdřív nastavit. Nastavení koeficientu a roční vypořádání jsou na stránce `Nástroje → Koeficient krácení (§76)` ([§ 41.8](#418-krok-za-krokem-koeficient-kraceni-odpoctu-76)). Stejné akce jsou dostupné i přes administrátorské API:
+Bez nastaveného zálohového koeficientu pro daný rok nejde doklad s kráceným nárokem § 76 ani zaúčtovat, ani zahrnout do přiznání. Aplikace vrátí srozumitelnou chybu s výzvou koeficient nejdřív nastavit. Nastavení koeficientu a roční vypořádání jsou na stránce `Nástroje → Koeficient krácení (§76)` ([§ 41.8](#418-krok-za-krokem-koeficient-kraceni-odpoctu-76)). Stejné akce používá aplikační API; zápis vyžaduje přihlášení v aplikaci nebo token s plným zápisem ([§ 103.9.7.3](103_API.md#103973-plny-zapis-tokenem-systemwrite)):
 
 <!-- cols: 46 18 36 -->
 | Endpoint | Kdo smí | Co dělá |
 |---|---|---|
-| `GET /api/reports/vat-coefficient?year=2026` | administrátor, účetní, jen čtení | Vrátí nastavený zálohový koeficient pro rok (případně automaticky převzatý z vypořádání předchozího roku) a vypořádací koeficient, pokud je rok vypořádaný. |
-| `PUT /api/reports/vat-coefficient` | administrátor, účetní | Nastaví nebo změní zálohový koeficient (celé %, 0-100) pro rok. |
-| `POST /api/reports/vat-coefficient/settle` | jen administrátor | Spočítá a uloží vypořádací koeficient za celý (uzavřený) rok ze skutečných ročních dat. Náhled ani stažení přiznání koeficient nikdy automaticky neuloží, vypořádání je vždy samostatný vědomý krok. |
+| `GET /api/reports/vat-coefficient?year=2026` | čtení Daní a výkazů (`reports`) | Vrátí nastavený zálohový koeficient pro rok (případně automaticky převzatý z vypořádání předchozího roku) a vypořádací koeficient, pokud je rok vypořádaný. |
+| `PUT /api/reports/vat-coefficient` | zápis Daní a výkazů (`reports`) | Nastaví nebo změní zálohový koeficient (celé %, 0-100) pro rok. |
+| `POST /api/reports/vat-coefficient/settle` | právo Finalizovat výkazy (`reports.finalize`, zápis) | Spočítá a uloží vypořádací koeficient za celý (uzavřený) rok ze skutečných ročních dat. Náhled ani stažení přiznání koeficient nikdy automaticky neuloží, vypořádání je vždy samostatný vědomý krok. |
 
 **Plnění vyloučená z koeficientu.** Pro transakce podle § 76 odst. 4 zvolte v klasifikaci DPH odpovídající kód: `1m` / `2m` pro zdaněný prodej dlouhodobého majetku, nebo `3m` pro příležitostné osvobozené finanční či nemovitostní plnění. Doklad zůstane na běžném řádku 1/2 nebo 50 a současně se vykáže na řádku 51 ve správném sloupci. Vypořádací koeficient ho odečte z čitatele nebo jmenovatele.
 
@@ -563,6 +576,7 @@ Každá faktura (nebo její řádek) má klasifikaci DPH, například `1`, `40`,
 | **26c** | Cestovní služba § 89, cena snížená o přirážku včetně daně | 26 | - |
 | **1p** / **2p** | Použité zboží § 90, přirážka, 21 % / 12 % | 1 / 2 | KH A.4 s `kod_rezim_pl=2` |
 | **3** | Osvobozené plnění bez nároku na odpočet (§ 51) | 50 | - |
+| **71i** | Dodání v tuzemsku osvobozené s nárokem na odpočet, § 71i (knihy včetně elektronických) | 26 | - |
 | **3m** | Příležitostné osvobozené plnění vyloučené z koeficientu § 76 odst. 4 | 50 | - |
 | **20** | Dodání zboží do jiného členského státu | 20 | SH kód plnění 0 |
 | **22** | Poskytnutí služby do JČS (§ 9 odst. 1) | 21 | SH kód plnění 3 |
@@ -572,6 +586,8 @@ Každá faktura (nebo její řádek) má klasifikaci DPH, například `1`, `40`,
 | **25s** | Tuzemský přenos, stavební a montážní práce § 92e (dodavatel) | 25 | KH A.1, `kod_pred_pl=4` |
 | **25s5** | Tuzemský přenos, odpad a šrot § 92c (dodavatel) | 25 | KH A.1, `kod_pred_pl=5` |
 | **25s3** | Tuzemský přenos, dodání nemovité věci § 92d (dodavatel) | 25 | KH A.1, `kod_pred_pl=3` |
+| **25s19** | Tuzemský přenos, dodání elektřiny soustavou obchodníkovi § 92ea (dodavatel, např. výkup z fotovoltaiky) | 25 | KH A.1, `kod_pred_pl=19` |
+| **25s20** | Tuzemský přenos, dodání plynu soustavou obchodníkovi § 92ea (dodavatel) | 25 | KH A.1, `kod_pred_pl=20` |
 | **26** | Vývoz zboží do 3. země (§ 66) | 22 | - |
 | **26s** | Služba s místem plnění mimo tuzemsko, 3. země (§ 9 odst. 1) | 26 | - |
 
@@ -585,6 +601,8 @@ Každá faktura (nebo její řádek) má klasifikaci DPH, například `1`, `40`,
 | **5** | Tuzemský přenos, stavební a montážní práce § 92e (příjemce) | 10 + odpočet 43 | KH B.1, `kod_pred_pl=4` |
 | **5c** | Tuzemský přenos, odpad a šrot § 92c (příjemce) | 10 + 43 | KH B.1, `kod_pred_pl=5` |
 | **5d** | Tuzemský přenos, dodání nemovité věci § 92d (příjemce) | 10 + 43 | KH B.1, `kod_pred_pl=3` |
+| **5s19** | Tuzemský přenos, dodání elektřiny soustavou obchodníkovi § 92ea (příjemce) | 10 + 43 | KH B.1, `kod_pred_pl=19` |
+| **5s20** | Tuzemský přenos, dodání plynu soustavou obchodníkovi § 92ea (příjemce) | 10 + 43 | KH B.1, `kod_pred_pl=20` |
 | **23** | Pořízení zboží z JČS (§ 25) | 3 + 43 | KH A.2 |
 | **24e** | Přijetí služby z JČS (§ 9 odst. 1) | 5 + 43 | KH A.2 |
 | **24** | Přijetí služby ze 3. země nebo od osoby neusazené v tuzemsku | 12 + 43 | KH A.2 |
@@ -594,6 +612,8 @@ Každá faktura (nebo její řádek) má klasifikaci DPH, například `1`, `40`,
 Kódy s příponou (`1m`, `25s5`, `26s` a další) se od základní varianty liší jediným atributem: vyloučením z koeficientu, kódem předmětu plnění, zvláštním režimem, nebo řádkem přiznání. Číselník je editovatelný. V `Systém → Sazby a číselníky`, na záložce **Klasifikace DPH**, si můžete přidat vlastní kód, včetně kódu předmětu plnění s písmenným sufixem (`1a`, `3a`) z číselníku MFČR.
 
 **Cestovní služba podle § 89** se na dokladu rozepisuje na dva řádky. Přirážka snížená o daň má kód `1c` nebo `2c` a jde na ř. 1 nebo 2 a do kontrolního hlášení s režimem 1. Zbytek ceny, tedy cena snížená o přirážku včetně daně, má kód `26c` a sazbu 0 % a jde na ř. 26 mimo kontrolní hlášení (metodika GFŘ č. j. 67743/21/7100-20116-050701). Příklad: cena 140 Kč, náklady 120 Kč, přirážka 20 Kč dává řádek `1c` se základem 16,53 Kč a DPH 3,47 Kč a řádek `26c` se 120 Kč. Do A.4 nebo A.5 se doklad zařadí podle celé částky dokladu včetně daně, ne podle přirážky.
+
+**Dodání knih podle § 71i** (takzvaná nulová sazba) je osvobozené plnění s nárokem na odpočet. Položka má sazbu 0 % a kód `71i`, který zvolíte výslovně v klasifikaci DPH položky; automaticky ho aplikace nenabízí, tuzemská položka s nulovou sazbou zůstává bez kódu. Plnění jde na ř. 26, do kontrolního hlášení ani souhrnného hlášení nevstupuje a v koeficientu § 76 je v čitateli i jmenovateli. Kód `3` pro knihy nepoužívejte: znamená osvobození bez nároku na odpočet a ř. 50 by snížil koeficient. Převod z POHODY, Money S3, ABRA, PREMIER a Stereo NX dává plnění z ř. 26 tuzemskému odběrateli kód `71i`, zahraničnímu `26s`.
 
 MyÚčto přirážku nepočítá, její výši určíte vy. U zálohy přebírá daňový doklad k přijaté platbě kódy z proformy a platbu dělí v poměru jejích řádků. Pokud se přirážka ze zálohy podle § 89 odst. 4 až 6 liší, opravte částky v konceptu daňového dokladu před vystavením. Vyúčtovací faktura a odpočty záloh kódy přebírají také. PDF vydané faktury vypisuje základ a DPH, ale § 89 odst. 14 uvedení daně z přirážky na dokladu pro zákazníka zakazuje, takže takové PDF zákazníkovi neposílejte.
 
@@ -621,6 +641,7 @@ Hodnoty se berou z číselníku klasifikací platného k DUZP dokladu, takže po
 Prázdná klasifikace je někdy správný výsledek, ne opomenutí:
 
 - **Nulová sazba v tuzemsku.** Nula sama nerozlišuje osvobození bez nároku (§ 51), plnění mimo předmět daně, přeúčtování nákladů, náhradu škody ani smluvní pokutu. Přiznání na neklasifikovaný nulový řádek upozorní a zahrne ho, až mu vyberete kód.
+- **Položka 0 % na dokladu s kódem pro sazbu** (`1`, `2`, `40`, `41`), například zaokrouhlení, vratné obaly nebo poplatek na faktuře v 21 %. Řádky 1/2 a 40/41 jsou základ v dané sazbě, položka bez daně do nich nepatří. Evidence DPH ji proto vynechá z přiznání, kontrolního hlášení i knihy DPH najednou, takže řádky přiznání souhlasí s oddílem C kontrolního hlášení. U vydaného dokladu s takovou položkou od 1 Kč přiznání upozorní: jde-li o osvobozené plnění, zvolte kód `3` (ř. 50), jinak `mimo`.
 - **Poplatek orgánu veřejné moci:** soudní a správní poplatky, kolky, evropský platební rozkaz, `Gerichtskosten`, `court fee`. Orgán při výkonu veřejné správy není osobou povinnou k dani (§ 5 odst. 4 ZDPH), takže plnění není předmětem daně ani u zahraničního soudu či úřadu: nesamovyměřuje se podle § 9 odst. 1 a doklad nepatří do přiznání ani do KH. Aplikace ho pozná z popisu položky, nechá bez klasifikace a řekne to upozorněním v detailu dokladu. Účetně jde o běžný náklad (typicky 538 Ostatní daně a poplatky).
 - **Sazba, kterou český číselník nezná** (např. německých 19 %). Cizí daň nelze uplatnit jako odpočet, takže se nepřiřadí ani `40`, ani `41`. Doklad dostane upozornění, že bez zásahu nevstoupí do přiznání ani do KH. Zkontrolujte sazby a rozhodněte, zda jde o náklad včetně cizí daně, nebo o špatně vytěžený doklad.
 
@@ -646,10 +667,17 @@ Když zvolíte kód pro základní sazbu, ale řádek nese sníženou (nebo obr�
 
 ### 41.13.11 Ruční volba klasifikace
 
+Do výběru **Členění DPH** napište kód nebo část popisu, klidně bez diakritiky.
+Pod tučným kódem je celý popis. Po najetí na položku nebo vybraný kód uvidíte
+také řádky přiznání a oddíl kontrolního hlášení podle číselníku. Pomlčka
+označuje nevyplněný údaj. Kód potvrdíte kliknutím nebo klávesou Enter.
+
 V editoru faktury (vystavené i přijaté) je sekce **Klasifikace** s výběrem kódu. Můžete:
 
 - nechat pole prázdné, použije se automatika,
 - vybrat konkrétní kód jako ruční volbu (např. specifický kód pro export).
+
+Kód `mimo` (mimo předmět DPH) nemá řádek přiznání ani oddíl kontrolního hlášení a platí pro vystavené i přijaté doklady. Použijte ho u položky, která předmětem daně není, například místní poplatek z pobytu přeúčtovaný hostovi. Položka bez vlastního kódu by převzala kód hlavičky dokladu. Kód u mnoha položek najednou změníte hromadnou akcí ([§ 52.8.3](52_Ucetni_denik.md#5283-krok-za-krokem-cleneni-dph-a-polozky-dokladu)).
 
 ### 41.13.12 Reverse charge v cizí měně
 
@@ -681,8 +709,8 @@ Právnická osoba podává KH měsíčně, fyzická osoba podle svého zdaňovac
 
 - **A.1** je plnění v režimu přenesené daňové povinnosti (dodavatel). Doklad, který nese víc režimů § 92 najednou (např. stavební práce a odpad na jedné faktuře), dá větu za každý kód předmětu plnění, jak to vyžaduje XSD i párování s protistranou. Kód předmětu plnění nese klasifikace řádku (`25s` = 4 stavební práce, `25s5` = 5 odpad a šrot, `25s3` = 3 nemovitá věc).
 - **A.2** je pořízení zboží z jiného členského státu a přijaté služby od osoby neusazené v tuzemsku podle § 24, včetně třetích zemí. Typicky kód `23`, `24` nebo jeho zahraniční varianta.
-- **A.4** jsou tuzemská plnění s DPH nad 10 000 Kč (individuálně).
-- **A.5** jsou tuzemská plnění s DPH do 10 000 Kč (sumace).
+- **A.4** zahrnuje tuzemská plnění nad 10 000 Kč s DIČ odběratele a vybrané opravy. Doklady se vykazují jednotlivě.
+- **A.5** shrnuje ostatní uskutečněná tuzemská zdanitelná plnění. Patří sem i anonymní prodej spotřebiteli nad 10 000 Kč.
 - **B.1** je přenesená daňová povinnost (odběratel). Rozpad na věty podle kódu předmětu plnění platí stejně jako u A.1. Kódy nesou klasifikace `5`, `5c`, `5d`.
 - **B.2** jsou přijatá tuzemská plnění nad 10 000 Kč.
 - **B.3** jsou přijatá tuzemská plnění do 10 000 Kč (sumace).
@@ -694,8 +722,8 @@ Pravidla zařazení dokladů do sekcí odpovídají metodice GFŘ:
 |---|---|
 | **Období** | DUZP, jinak datum vystavení, v daném měsíci. Doklad bez DUZP se zařadí podle data vystavení a nevypadne. |
 | **Stav** | Bez konceptů a stornovaných dokladů. Storno je součást auditní stopy, do KH nepatří. |
-| **Práh 10 000 Kč** | Porovnává se absolutní hodnota celkové částky včetně DPH. Záporný dobropis nad limit (např. -25 000 Kč) jde tedy správně do A.4 / B.2 jednotlivě, ne do sumace. |
-| **DIČ protistrany** | Do A.4 / B.2 patří jen plnění nad limit a s DIČ plátce. Plnění bez DIČ (B2C, doklad od neplátce) jde do sumace A.5 / B.3 bez ohledu na částku. |
+| **Práh 10 000 Kč** | Porovnává se absolutní hodnota celkové částky včetně DPH. Při splnění ostatních podmínek se proto v A.4 nebo B.2 vykazuje jednotlivě i záporný dobropis nad limit (např. -25 000 Kč). |
+| **DIČ protistrany** | U běžných dokladů se plnění nad limit vykazuje jednotlivě v A.4 nebo B.2 s DIČ protistrany. Tuzemský prodej spotřebiteli bez DIČ se vykazuje souhrnně v A.5 bez ohledu na částku. |
 | **Jen zdanitelná plnění** | Do A.4, A.5, B.2 a B.3 patří jen plnění se zdanitelným základem 21 / 12 %. Osvobozená plnění, EU dodání, vývoz a reverse charge (kde je uložená sazba 0) se sem nezařazují, netvoří nulové řádky. |
 
 Kam který doklad patří:
@@ -724,19 +752,36 @@ Analogicky k přiznání nabízí stránka Kontrolní hlášení pole **Typ pod�
 | **Odpověď na výzvu - nemám povinnost podat KH** | Rychlá odpověď na výzvu správce daně, podává se bez oddílů A, B a C, vyžaduje č.j. výzvy |
 | **Odpověď na výzvu - potvrzuji správnost posledního KH** | Totéž, potvrzení správnosti posledního hlášení |
 
-Po výběru **Následné** nebo **Následné/opravné** se zobrazí pole **Datum zjištění** (kdy jste zjistili, že je potřeba podat opravu) a **Č.j. výzvy** (číslo jednací výzvy finančního úřadu, pokud hlášení reaguje na doručenou výzvu). Na doručenou výzvu má účetní jen 5 pracovních dnů, proto pole vyplňte, pokud podání na výzvu navazuje.
+Po výběru **Následné** nebo **Následné/opravné** vyplňte datum zjištění důvodu opravy, nebo číslo jednací výzvy, pokud hlášení podáváte na výzvu. Podrobnosti o lhůtách uvádí [postup pro následné hlášení](#4152-nasledne-kontrolni-hlaseni-a-odpoved-na-vyzvu).
 
 > [!WARNING]
 > Na rozdíl od dodatečného přiznání k DPH se následné kontrolní hlášení vždy počítá jako úplné. Obsahuje všechny údaje za dané období znovu (sekce A.1-A.5, B.1-B.3), ne jen rozdíl oproti dřívějšímu podání. To vyžaduje přímo zákon, rozdílový způsob se u kontrolního hlášení nepoužívá.
 
-### 41.13.16 Zvláštní režimy a opravy nedobytných pohledávek v KH
+### 41.13.16 Zvláštní režimy a příznaky oprav v KH
 
 V `Systém → Sazby a číselníky`, na záložce **Klasifikace DPH**, lze u vlastního kódu nastavit:
 
 - režim KH `0` (běžný), `1` (cestovní služba § 89) nebo `2` (použité zboží § 90),
-- příznak `P` pro opravu nedobytné pohledávky podle § 46 / § 74b.
+- příznak opravy podle tohoto přehledu. Pro příznak `F` zvolte směr klasifikace **Vystavené**.
 
-Hodnoty se přenesou do `VetaA4.kod_rezim_pl` a `VetaA4/VetaB2.zdph_44`. U vystaveného dobropisu, který snižuje daň, přiznání zároveň připomene ověření data doručení opravného daňového dokladu podle § 42 ZDPH.
+| Příznak | A.4 | B.2 |
+|---|---|---|
+| `N` | Běžné plnění nebo běžná oprava | Běžné plnění nebo běžná oprava odpočtu |
+| `P` | Nedobytná pohledávka podle § 46 a násl. | Oprava odpočtu po opravě nedobytné pohledávky věřitelem podle § 74b |
+| `A` | Starší insolvenční oprava podle § 44 ve znění do 31. 3. 2019 | Odpovídající starší oprava odpočtu |
+| `L` | Oprava podle § 42a po skončení registrace | Oprava odpočtu podle § 74a po skončení registrace |
+| `F` | Nedobytná pohledávka po skončení plátcovství věřitele podle § 46fa | Nepoužívá se |
+| `S` | Drobná pohledávka podle § 46 odst. 1 písm. i) | Závazek po splatnosti podle § 74b odst. 3 a 4 |
+
+Příznak `A` aplikace zobrazuje v načteném podaném hlášení. V číselníku nových klasifikací se nenastavuje. Běžné opravy podle § 42 a § 43 se vykazují dosavadním způsobem. Vybrané opravy s příznakem odlišným od `N` vstupují do A.4 nebo B.2 bez ohledu na limit 10 000 Kč a potřebují české DIČ protistrany. Vystavená oprava s příznakem `L` odběrateli bez českého DIČ jde do A.5 a náhled na ni upozorní. Ostatní opravy bez českého DIČ v hlášení chybí: kontrola je vyjmenuje a stažení XML vyžaduje potvrzení (viz [§ 41.13.24](#411324-dic-protistrany-v-kh-doklad-proti-karte)). Náhled uvádí počet vybraných oprav podle příznaku, soupis a tisk zobrazují příznaky u jednotlivých dokladů.
+
+Hodnoty se přenesou do `VetaA4.kod_rezim_pl` a `VetaA4/VetaB2.zdph_44`. Příznaky `L`, `F` a `S` platí od období 1. 1. 2027 podle struktury DPHKH1 03.01.17. U řádného i následného hlášení za starší období platí jen `N`, `P` a `A`. Aplikace převede `S` a `F` na `P`, `L` na `N` a zobrazí upozornění. Doklad s převedeným `N` do 10 000 Kč včetně DPH vstoupí do A.5 nebo B.3. Pokud mají starší nebo převzatá přijatá plnění příznak `F`, aplikace je uvede jako `P` s upozorněním k ověření klasifikace. [Informace Finanční správy k období od 1. 1. 2027](https://financnisprava.gov.cz/cs/dane/dane/dan-z-pridane-hodnoty/kontrolni-hlaseni-dph/aktuality/2026/informace-ke-zmenam-ve-vykazovani-udaju).
+
+Opravy po skončení registrace podle § 42a, § 46fa a § 74a se vykazují v KH za období, do kterého spadá poslední zdaňovací období registrace. Doložte původní plnění, právní důvod, datum zániku plátcovství a poslední zdaňovací období registrace. Náhled u dokladů s příznakem `L` nebo `F` upozorní na potřebnou kontrolu a při doložené změně v historii plátcovství ukáže poslední evidovaný den. Pokud doklad vznikl v jiném období a v cílovém KH chybí, doplňte podání v EPO podle podkladů. Samotný příznak doklad nepřesune. V KH vyplňte DPPD odpovídající podkladu pro opravu. Například pokud registrace měsíčního plátce skončila k 31. květnu a oprava vznikla 5. června, připravte KH za květen. [Zákon o DPH](https://e-sbirka.gov.cz/sb/2004/235?odkazId=41536805).
+
+Dodatečné přiznání k DPH připravte za poslední zdaňovací období registrace. Oprava podle § 42a nebo § 46fa se vykáže na ř. 14 (základ a daň v souhrnu) a zároveň na ř. 1 nebo 2 podle sazby. Oprava podle § 74a se vykáže na ř. 48 a zároveň na ř. 40 nebo 41. V jejím rozsahu prověřte také opravu případného snížení odpočtu vykázaného při zrušení registrace na ř. 45. Evidenční řádky 14 a 48 patří do formulářů za období od roku 2025. Ověřte rozhodné datum původního plnění a přechodná ustanovení. [Informace k formulářům DPH](https://financnisprava.gov.cz/cs/dane/dane/dan-z-pridane-hodnoty/informace-stanoviska-a-sdeleni/informace-k-formularum-pro-dph-2025), [metodický dotaz Finanční správy č. 96](https://app.fs.gov.cz/dotazy-verejnosti/dotaz/podani-dap-ohledne-oprav-dle-%C2%A746fa-a-%C2%A774a-1552).
+
+Dodatečné přiznání a související KH mají zvláštní lhůtu do konce následujícího kalendářního měsíce. Rozhodný měsíc určete podle právního důvodu. U dříve podaného KH připravte následné hlášení, při prvním KH za dané období řádné. [Metodika Finanční správy, příklady 3 a 4](https://financnisprava.gov.cz/assets/cs/prilohy/d-seznam-dani/82973_Souhrnna-informace-k-novele-DPH-2025.pdf#page=9).
 
 Příznak `zdph_44` na klasifikačním kódu označuje zvláštní režim v KH. Samotnou korekci odpočtu dlužníka podle § 74b připravuje a eviduje samostatná stránka, viz [§ 41.9](#419-krok-za-krokem-oprava-odpoctu-u-neuhrazenych-zavazku-74b) a [§ 41.13.18](#411318-oprava-odpoctu-74b-jak-se-pocita).
 
@@ -758,9 +803,11 @@ Přiznání k DPH hlásí varování se seznamem dokladů u řádků, které zů
 
 ### 41.13.18 Oprava odpočtu § 74b: jak se počítá
 
-Stránka pro zvolený měsíc nejprve vytvoří náhled nanečisto. Vybírá tuzemské přijaté zdanitelné doklady s uplatněným odpočtem, vylučuje reverse charge a stornované doklady a porovnává je s evidovanými úhradami. Do úhrady vstupuje záloha, bankovní párování i pokladna. Stav **Zaplaceno** je autoritativní signál plné úhrady i u starších dokladů bez detailní historie plateb.
+Stránka pro zvolený měsíc nejprve vytvoří náhled nanečisto. Vybírá tuzemské přijaté zdanitelné doklady s uplatněným odpočtem, vylučuje reverse charge a stornované doklady a porovnává je s evidovanými úhradami. Do úhrady vstupuje záloha, bankovní párování, pokladna i zápočty účinné k rozhodnému dni. Patří sem vzájemný zápočet, zápočet proti účtu i zápočet dobropisu. Stav **Zaplaceno** značí plnou úhradu, pokud evidované datum úhrady nepřesahuje konec období. U starších dokladů bez data stačí stav. Stav platí i pro doklad označený za uhrazený ručně, bez evidované platby. Pokud vám dodavatel po úhradě část peněz vrátí, vrácená částka se od data vratky počítá jako neuhrazená, i když doklad zůstává ve stavu **Zaplaceno**. Vrácený přeplatek doklad znovu neotevře.
 
-Korekce vzniká po uplynutí šesti kalendářních měsíců následujících po měsíci splatnosti. Aplikace počítá:
+Bankovní i pokladní úhrady se počítají podle svého data ke konci zvoleného období. Vratka od dodavatele (příchozí platba nebo příjmový pokladní doklad) úhradu snižuje ode dne, kdy proběhla. Úhrada platí i bez zápisu v účetním deníku, například když pohyb na zaúčtování teprve čeká; vypadne, až když její zápis stornujete a znovu nezaúčtujete. Pozdější úhrada ani vratka tak náhled dřívějšího období nezmění. Má-li doklad korekci zaevidovanou v pozdějším období, náhled dřívějšího měsíce ho jen ukáže s tímto obdobím a nic nenavrhuje. Zaevidované korekce se nikdy nepřepočítávají, podané přiznání ani kontrolní hlášení se tím nemění.
+
+Korekce vzniká po uplynutí šesti kalendářních měsíců následujících po měsíci splatnosti u plnění s datem uskutečnění v roce 2025 nebo 2026. U plnění uskutečněných od 1. 1. 2027 platí tříměsíční lhůta (§ 74b odst. 3 ZDPH a § 33 bod 1 zákona č. 180/2026 Sb.). Například při splatnosti v lednu 2027 vychází první korekce za červenec u plnění z prosince 2026 a za duben u plnění z ledna 2027. Aplikace počítá:
 
 `cílová korekce = původně uplatněný odpočet × neuhrazená část / částka s DPH`
 
@@ -771,10 +818,16 @@ Příklad: z odpočtu 2 100 Kč zůstává 40 % závazku neuhrazeno, cílová ko
 Teprve zaevidované nenulové pohyby se promítnou do:
 
 - DPHDP3 na řádky 40/41 a do související hodnoty řádku 34,
-- kontrolního hlášení B.2 s příznakem `zdph_44 = P`,
+- kontrolního hlášení B.2 s příznakem `S` od období 2027, za dřívější období s příznakem `P`,
 - Knihy DPH.
 
 Náhled nic nezapisuje ani neúčtuje do deníku.
+
+**Období uplynutí lhůty.** Každý řádek nese období, ve kterém poslední den lhůty uplynul (sloupec **Lhůta uplynula v období**). Do tohoto období snížení odpočtu podle § 74b odst. 3 patří. Náhled je souhrnný: za zvolený měsíc ukazuje i doklady, u kterých lhůta uplynula dřív a korekce v evidenci MyÚčta chybí. Takový řádek je dorovnání do dřívějšího období a předem vybraný není. Buď ho zaevidujete do správného období a podáte za ně dodatečné přiznání, nebo ho označíte jako opravený mimo MyÚčto.
+
+**Výchozí výběr.** Předem vybrané jsou řádky, které patří do zvoleného období: snížení s lhůtou uplynulou právě v něm, všechny obnovy odpočtu (vznikají úhradou, takže patří do období úhrady) a změny dokladů, které už v evidenci opravené jsou. **Zaevidovat vybrané** zapíše jen vybrané řádky. Pokud se mezi načtením náhledu a zaevidováním stav dokladu změní, zaevidování se odmítne celé s výzvou náhled načíst znovu.
+
+**Opraveno mimo MyÚčto.** Označení zapíše do evidence § 74b snížení odpočtu jako opravu provedenou jinde, do období uplynutí lhůty. Započítá se do dosud korigované částky dokladu, takže se doklad už nenabízí, ale do přiznání (řádky 34, 40 a 41), kontrolního hlášení ani Knihy DPH nevstupuje. Když dodavatele později uhradíte, aplikace nabídne běžné obnovení odpočtu a to se vykáže v přiznání i v kontrolním hlášení jako každá jiná obnova. Obnovu jako opravenou mimo MyÚčto označit nelze. Označení i jeho vrácení se zapisuje do historie změn.
 
 ### 41.13.19 Opravy DPH § 43, § 79 a § 79a: pravidla
 
@@ -798,7 +851,7 @@ Součet platných položek se promítá na řádek 45 DPHDP3, zaokrouhlený na c
 
 Stránka `Nástroje → Nedobytné pohledávky (§46)` (§ 46 až § 46g ZDPH) pracuje s věřitelskou opravou základu daně u nedobytné pohledávky a s obnovou po úhradě.
 
-Seznam kandidátů ukazuje neuhrazené tuzemské vydané faktury s daní na výstupu po splatnosti (bez reverse charge). Nárok na opravu z něj neplyne. Právní důvod (insolvence, exekuce, smrt dlužníka, likvidace, malá pohledávka do 10 000 Kč po 6 měsících) a doručení opravného daňového dokladu dlužníkovi dokládá účetní při evidenci opravy. Datum doručení určuje zdaňovací období, ve kterém se oprava vykáže (§ 46f). Oprava se promítne do přiznání (ř. 1/2 záporně, ř. 33) a KH (A.4) za období doručení. Obnova po úhradě (§ 46e) se počítá automaticky z evidovaných úhrad: uhrazené, i částečně uhrazené dříve opravené pohledávky zvýší daň zpět ve stejném poměru. Obnovy se evidují za zvolený měsíc tlačítkem **Zaevidovat obnovy** a jejich součet ukazuje řádek **Obnovy celkem (zvýšení daně)**.
+Seznam kandidátů ukazuje neuhrazené tuzemské vydané faktury s daní na výstupu po splatnosti (bez reverse charge). Nárok na opravu z něj neplyne. Právní důvod (insolvence, exekuce, smrt dlužníka, likvidace, malá pohledávka do 10 000 Kč po 6 měsících) a doručení opravného daňového dokladu dlužníkovi dokládá účetní při evidenci opravy. Datum doručení určuje zdaňovací období, ve kterém se oprava vykáže (§ 46f). Oprava se promítne do přiznání (ř. 1/2 záporně, ř. 33) a KH (A.4) za období doručení. Řádek A.4 nese číslo opravného daňového dokladu a jako datum povinnosti přiznat daň den jeho doručení dlužníkovi, ne číslo a DUZP původní faktury; bez zadaného čísla opravného dokladu KH použije číslo faktury a upozorní na to. Obnova po úhradě (§ 46e) se počítá automaticky z evidovaných úhrad: uhrazené, i částečně uhrazené dříve opravené pohledávky zvýší daň zpět ve stejném poměru. Obnovy se evidují za zvolený měsíc tlačítkem **Zaevidovat obnovy** a jejich součet ukazuje řádek **Obnovy celkem (zvýšení daně)**.
 
 Citlivý daňový výstup. Před podáním ověřte s daňovým poradcem.
 
@@ -822,6 +875,119 @@ Pokud XML zpracovává externí účetní:
 1. Vyplňte v nastavení blok **Sestavitel přiznání (účetní)** (jméno, funkce, telefon, e-mail).
 2. Doporučujeme u poradce ověřit XML před prvním podáním.
 3. Před odesláním použijte kontroly v otevřeném formuláři EPO. Serverový parametr `test=1` se týká podepsaného ZAREP podání a není součástí asistovaného předání.
+
+
+### 41.13.24 DIČ protistrany v KH: doklad proti kartě
+
+Každý doklad nese vlastní kopii údajů partnera z okamžiku uložení nebo vystavení (u přijatých faktur údaje dodavatele,
+u vydaných údaje odběratele). Kniha DPH i kontrolní hlášení berou DIČ z této kopie, ne z aktuální karty. Pozdější oprava
+DIČ na kartě se proto do hotového dokladu sama nepropíše.
+
+Kontrola kontrolního hlášení (a stejně i kontrola přiznání) projde tuzemská plnění v oddílech **A.4**, **A.5**, **B.2**
+a **B.3** a ohlásí doklady, jejichž DIČ protistrany není platné české DIČ:
+
+<!-- cols: 30 70 -->
+| Nález | Co znamená |
+|---|---|
+| **Tuzemská plnění s DIČ protistrany, které není platné české DIČ** (červený, blokuje stažení XML bez potvrzení) | Přijatý doklad s českou DPH nese DIČ jiného státu nebo české DIČ v neplatném tvaru, případně vydaný doklad nese české DIČ v neplatném tvaru. Dodavatel, který účtuje českou DPH, má české DIČ. |
+| **Vybrané opravy bez platného českého DIČ protistrany** (červený, blokuje stažení XML bez potvrzení) | Oprava s příznakem `P`, `A`, `F` nebo `S`, případně přijatá oprava s příznakem `L`, patří do A.4 nebo B.2 s českým DIČ. Bez něj v hlášení není ani v souhrnném řádku. Doplňte DIČ na kartě partnera a na dokladu klikněte **Převzít údaje z karty**. |
+| **DIČ protistrany s chybnou kontrolní číslicí** (šedá informace) | České DIČ má správný počet číslic, ale nesedí kontrolní číslice IČO (8 číslic), rodného čísla (9 a 10 číslic) nebo vlastního čísla přiděleného správcem daně (9 číslic začínajících 6). Plnění zůstává v A.4 nebo B.2 pod tímto DIČ, EPO ale kontrolní hlášení odmítne chybou „Chybný formát DIČ". Ověřte DIČ v ARES nebo v registru plátců DPH a opravte ho. |
+| **Tuzemská plnění pro odběratele s cizím DIČ** (šedá informace) | Odběratel má DIČ jiného státu, plnění je proto v A.5 bez DIČ. Je-li registrovaný k DPH v ČR, doplňte jeho české DIČ. |
+
+DIČ jiného státu se do KH nikdy nepřevádí jako české DIČ: doklad s takovým DIČ jde do souhrnného řádku A.5 nebo B.3 bez
+DIČ, dokud ho neopravíte. U každého nalezeného dokladu je odkaz na detail, DIČ na dokladu a na kartě a akce
+**Převzít údaje z karty** (když karta nese jiné, platné české DIČ) nebo **Opravit kartu**.
+
+**Převzít údaje z karty** přepíše na dokladu název, IČO, DIČ a adresu partnera údaji z aktuální karty. Před provedením
+okno ukáže srovnání údajů na dokladu a na kartě. Změna se zapíše do historie dokladu, u vydané faktury se znovu
+vygeneruje PDF. Akce není dostupná u stornovaného dokladu, v období, za které je už podané přiznání nebo kontrolní
+hlášení, a v uzavřeném účetním období. Podané období se opravuje následným kontrolním hlášením (před uplynutím lhůty
+řádného hlášení opravným), viz [§ 41.5.2](#4152-nasledne-kontrolni-hlaseni-a-odpoved-na-vyzvu).
+
+Když DIČ opravíte přímo na kartě partnera, formulář karty po uložení vyjmenuje doklady, které ještě nesou staré DIČ,
+a nabídne **Aktualizovat DIČ i na N dokladech v nepodaných obdobích**, viz
+[§ 18.5](18_Klienti.md#185-krok-za-krokem-uprava-a-archivace-klienta).
+
+### Vyrovnání odpočtu u zásob způsobu A
+
+V **Sklad → Sestavy → Daně a opravné položky** otevřete příslušnou výdejku.
+Pokud po prověření podkladů zvolíte vyrovnání podle § 77, zadejte den zjištění,
+jednotlivé řádky přijatých dokladů, příslušnou lhůtu a skutečně uplatněnou část
+odpočtu. Vycházejte z doloženého odpočtu, prostý součin skladové ceny a aktuální
+sazby může být chybný. Ověřte, zda vyrovnání na případ dopadá podle
+[informace GFŘ k § 77](https://financnisprava.gov.cz/assets/cs/prilohy/d-seznam-dani/Informace-par77_ZDPH.pdf).
+
+U nového posouzení vyberte **Nákladový účet vyrovnání odpočtu** platný ke dni
+vyrovnání. Schválení vyžaduje oprávnění účtovat do deníku. V jednom kroku se
+uloží podklady i zápis MD vybraný nákladový účet / D účet vstupní DPH podle
+firemní předkontace. V deníku ověřte přesnou částku v haléřích a při převodu
+DPH zkontrolujte vypořádání účtu 343. Posouzení bez vyrovnání tento zápis
+nevytváří. U starších posouzení bez odkazu na deník se nic nedoúčtuje zpětně.
+Nejdříve ověřte, zda účetní již částku nezaúčtovala ručně.
+
+Při omylu zrušte posouzení ve skladu. Pokud je příslušné období otevřené
+a přiznání dosud nepodané, zrušení vytvoří protizápis ke dni původního
+vyrovnání. Samostatné storno v deníku je zablokované.
+
+Po schválení zkontrolujte zápornou částku v Knize DPH a na řádku 45 přiznání
+za dotčené období. Tento záznam nevstupuje do kontrolního hlášení. Stejnou
+částku už nezadávejte do ručních úprav. Vyžaduje-li případ samostatný daňový
+doklad, vystavte jej a v posouzení uveďte odkaz. U již podaného období
+řešte opravu s účetní. Schválení ve skladu nepodává dodatečné přiznání.
+
+Pokud k přezkumu připojíte zápis obnovení odpočtu z pozdějšího období,
+porovnejte řádek 45 původního období s částkou a datem zápisu na účtu 343.
+V pozdějším období křížová kontrola vysvětlí časový rozdíl u odpovídajícího
+schváleného zápisu. Ověřte každý zbývající rozdíl. Při pozdějším nálezu zboží
+s poradcem rozlište změnu skutečností od chyby původního přiznání.
+
+U náhradní metody s krácením doložte původní datum uplatnění a částku DPH
+před krácením podle § 76. Při ročním vypořádání zkontrolujte řádky 46, 52
+a 53 proti podaným přiznáním a rozpisu zdrojů. Pokud chybí průkazný rozpis
+nebo nelze určit podíl kráceného odpočtu, prověřte původní podklady.
+Chybějící údaje nenahrazujte nulou.
+
+Před uzávěrkou ve způsobu A projděte upozornění na odhady bez částky
+před krácením. U plného odpočtu může být údaj oprávněně prázdný.
+Otevřete protokol a porovnejte jej s původním dokladem. U podaných
+přiznání zkontrolujte také čitelnost XML a návaznost dodatečných podání
+na předchozí podání téhož období. Kontrola nemění archiv ani částky
+odpočtu a sama neprokazuje správnost podání.
+
+**Dodatečné přiznání po ročním vypořádání ve způsobu A**
+
+- Pokud se opravují pouze přijatá plnění, ověřte rozdíl kráceného odpočtu
+  na řádku 52 podle posledního vypořádacího koeficientu.
+- Pokud změna uskutečněných plnění ovlivní koeficient podle § 76 odst. 9,
+  zkontrolujte nový výpočet za celý rok včetně dřívějších oprav.
+  Rozdíl vypořádání na řádku 53 patří do dodatečného přiznání za opravované
+  období. Stejnou částku znovu nevykazujte za prosinec nebo 4. čtvrtletí.
+  Příklad při ročním kráceném odpočtu 126 Kč a změně koeficientu ze 100 %
+  na 60 % dává po zaokrouhlení nárok 76 Kč. Pokud už bylo uplatněno 126 Kč,
+  rozdíl je −50 Kč. Při následné změně na 64 % je rozdíl proti 76 Kč
+  dalších +5 Kč.
+- Při výpočtu čitatele koeficientu se od základu na řádcích 1 a 2 odečte
+  hodnota řádku 14 včetně znaménka z archivovaných podání za ostatní období.
+  Obsahuje-li opravované podání řádek 14, ověřte rozdělení podle sazeb
+  a dokončete opravu v EPO. Z pouhého součtu nelze rozpad spolehlivě určit.
+  U dokladu s příznakem L nebo F po zrušení registrace prověřte původní
+  období a sazby v EPO. Samotný příznak pro automatické sestavení nestačí.
+- Opravy za různá období roku vyřizujte postupně. Po podání první opravy
+  ji zaevidujte v archivu a další přiznání sestavte znovu. Dříve stažené
+  XML ani rozpracovaný formulář v externím portálu se samy neaktualizují.
+  Pokud jste již přiznání podali mimo aplikaci, uložte skutečný čas podání
+  i referenci z potvrzení podatelny.
+- Při přechodu na čtvrtletní DPH od ledna opravujte minulý rok
+  v původních měsících. Aplikace se při dohledávání periodicity opírá
+  o podaná přiznání. Zkontrolujte také vybraný měsíc a zúčtování účtu 343.
+  Ruční výběr periodicity má přednost. Samotné nastavení firmy nenahrazuje
+  oznámení změny.
+  Pokud se za rok v archivu mísí obě periodicity nebo chybějí podklady
+  k přepočtu, ověřte skutečná období a návaznost podání. Při odmítnutí
+  výstupu doplňte výpočet a přiznání ručně v EPO.
+
+Podklady k ověření najdete v [pokynech EPO pro DPHDP3](https://adisspr.mfcr.cz/dpr/adis/idpr_pub/epo2_info/popis_struktury_detail.faces?zkratka=DPHDP3)
+a ve [stanovisku GFŘ k příspěvku 538, str. 16 a 17](https://financnisprava.gov.cz/assets/cs/prilohy/d-prispevky-kv-kdp/zapis_KV_KDP_2019-01-19.pdf#page=16).
 
 ## 41.14 Související kapitoly
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\Recurring;
 
+use MyInvoice\Http\EntityTagInput;
 use MyInvoice\Http\GuardsDocumentLock;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
@@ -11,6 +12,9 @@ use MyInvoice\Http\TenantReferenceGuard;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Repository\EntityTagRepository;
+use MyInvoice\Repository\TagTarget;
+use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Repository\RecurringTemplateRepository;
 use MyInvoice\Service\Accounting\DocumentLockService;
@@ -93,6 +97,14 @@ final class RecurringTemplateAction
         $supplierId = SupplierGuard::currentId($request);
         $filters = ['supplier_id' => $supplierId];
         $q = $request->getQueryParams();
+        $value = $q['tag_ids'] ?? '';
+        if (!EntityTagRepository::validFilter($value)) {
+            return Json::error($response, 'validation_failed', 'Neplatný filtr štítků.', 422);
+        }
+        if ($value !== '' && RequestAuthorization::isClientType($request)) {
+            return Json::error($response, 'forbidden', 'Štítky jsou interní.', 403);
+        }
+        $filters['tag_ids'] = $value;
         if (!empty($q['client_id'])) $filters['client_id'] = (int) $q['client_id'];
         if (!empty($q['status']))    $filters['status'] = (string) $q['status'];
         if (isset($q['q']) && is_string($q['q']) && trim($q['q']) !== '') $filters['q'] = mb_substr(trim($q['q']), 0, 100);
@@ -118,10 +130,37 @@ final class RecurringTemplateAction
 
         $result = $this->repo->list($filters, $page, $perPage, $sort, $czkRates);
         $this->applyCatalogEstimates($result['data']);
+        $this->applyVatReview($supplierId, $result['data']);
+        $result['data'] = $this->withTags($request, $result['data']);
         // Souhrn částek do hlavičky: per měna z repo + přepočet na CZK (dnešní ČNB kurz)
         // pokud je víc měn. Počítá se přes celou filtrovanou množinu (ne jen stránku).
         $result['meta']['summary'] = $this->buildSummary($result['meta']['totals_by_currency'] ?? []);
         return Json::ok($response, $result);
+    }
+
+    private function withTags(Request $request, array $templates): array
+    {
+        if (RequestAuthorization::isClientType($request)) return $templates;
+        $tags = (new EntityTagRepository($this->db))->forEntities(
+            TagTarget::RecurringTemplate, SupplierGuard::currentId($request), array_column($templates, 'id')
+        );
+        foreach ($templates as &$template) {
+            $template['tags'] = $tags[$template['id']] ?? [];
+        }
+        return $templates;
+    }
+
+    /** @param list<array<string,mixed>> $templates */
+    private function applyVatReview(int $supplierId, array &$templates): void
+    {
+        $ids = $this->repo->vatReviewIds($supplierId, array_map(
+            static fn (array $template): int => (int) $template['id'],
+            $templates,
+        ));
+        foreach ($templates as &$template) {
+            $template['vat_review_required'] = in_array((int) $template['id'], $ids, true);
+        }
+        unset($template);
     }
 
     /** @param list<array<string,mixed>> $templates */
@@ -225,8 +264,9 @@ final class RecurringTemplateAction
         }
         $estimated = [$tpl];
         $this->applyCatalogEstimates($estimated);
+        $this->applyVatReview((int) $tpl['supplier_id'], $estimated);
         $tpl = $estimated[0];
-        return Json::ok($response, $tpl);
+        return Json::ok($response, $this->withTags($request, [$tpl])[0]);
     }
 
     /**
@@ -277,6 +317,9 @@ final class RecurringTemplateAction
     public function create(Request $request, Response $response): Response
     {
         $body = (array) ($request->getParsedBody() ?? []);
+        if ($error = EntityTagInput::rejectInvalid($request, $response, $body)) {
+            return $error;
+        }
         $supplierId = SupplierGuard::currentId($request);
         $body['supplier_id'] = $supplierId;
 
@@ -311,7 +354,7 @@ final class RecurringTemplateAction
             'frequency' => $body['frequency'],
         ], $ip, $request->getHeaderLine('User-Agent'));
 
-        return Json::ok($response, $this->repo->find($id), 201);
+        return Json::ok($response, $this->withTags($request, [$this->repo->find($id)])[0], 201);
     }
 
     public function update(Request $request, Response $response, array $args): Response
@@ -323,6 +366,9 @@ final class RecurringTemplateAction
         }
 
         $body = (array) ($request->getParsedBody() ?? []);
+        if ($error = EntityTagInput::rejectInvalid($request, $response, $body)) {
+            return $error;
+        }
         $body['supplier_id'] = (int) $tpl['supplier_id'];
 
         // Částečný PUT (#113): vynechaný klíč = uložená hodnota šablony, vynechané items
@@ -408,7 +454,7 @@ final class RecurringTemplateAction
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
         $this->logger->log('recurring.updated', $user['id'] ?? null, 'recurring_template', $id, null, $ip, $request->getHeaderLine('User-Agent'));
 
-        return Json::ok($response, $this->repo->find($id));
+        return Json::ok($response, $this->withTags($request, [$this->repo->find($id)])[0]);
     }
 
     public function delete(Request $request, Response $response, array $args): Response
@@ -634,7 +680,7 @@ final class RecurringTemplateAction
             $err['currency_id'][] = 'Neplatná měna';
         }
         $paymentMethod = (string) ($data['payment_method'] ?? 'bank_transfer');
-        if (!in_array($paymentMethod, ['bank_transfer', 'card', 'cash', 'other'], true)) {
+        if (!in_array($paymentMethod, ['bank_transfer', 'card', 'cash', 'other', 'card_online'], true)) {
             $err['payment_method'][] = 'Neplatný způsob úhrady';
         }
         if (array_key_exists('tax_date_mode', $data) && $data['tax_date_mode'] !== null && $data['tax_date_mode'] !== '') {
@@ -659,6 +705,12 @@ final class RecurringTemplateAction
         if (array_key_exists('reminder_days_before', $data) && $data['reminder_days_before'] !== null && $data['reminder_days_before'] !== '') {
             if (!is_numeric($data['reminder_days_before']) || (int) $data['reminder_days_before'] < 0 || (int) $data['reminder_days_before'] > 14) {
                 $err['reminder_days_before'][] = 'Připomenutí musí být 0–14 dní.';
+            }
+        }
+        // Popis faktury (#522): délka a neznámé placeholdery období se hlídají už při uložení.
+        if (array_key_exists('invoice_description', $data)) {
+            foreach (\MyInvoice\Service\Invoice\InvoiceTexts::templateDescriptionErrors($data['invoice_description']) as $message) {
+                $err['invoice_description'][] = $message;
             }
         }
         // auto_send_email vyžaduje auto_issue (nelze poslat draft)
@@ -721,7 +773,8 @@ final class RecurringTemplateAction
             'advance_paid_amount' => 0,
             'reverse_charge' => !empty($data['reverse_charge']),
             'discount_percent' => (float) ($data['discount_percent'] ?? 0),
-            'items' => $items,
+            // Šablona ruční cenu nezná: nulový řádek s příznakem by jinak spadl až v cronu.
+            'items' => array_map(static fn (mixed $item): mixed => is_array($item) ? array_diff_key($item, ['manual_price' => true]) : $item, $items),
         ], $this->invoices->vatRateMap());
         if ($amountError !== null) {
             $err['amount_to_pay'][] = $amountError;

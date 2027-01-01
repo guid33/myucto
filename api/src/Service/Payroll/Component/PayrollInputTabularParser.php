@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Component;
 
+use MyInvoice\Service\Payroll\Import\Attendance\AttendanceCp1250;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\IOFactory;
+use PhpOffice\PhpSpreadsheet\Shared\Date;
 use ZipArchive;
 
 final class PayrollInputTabularParser
@@ -35,7 +37,7 @@ final class PayrollInputTabularParser
      *        Výchozí import mzdových vstupů bere jen celé haléře a desetinné
      *        číslo odmítá — tam je chybou řádu, ne korunami.
      */
-    public function parse(string $format, string $content, ?array $required = null, bool $decimals = false): array
+    public function parse(string $format, string $content, ?array $required = null, bool|int $decimals = false, array $dateColumns = [], ?int $maxRows = null): array
     {
         if (strlen($content) > self::MAX_BYTES) {
             throw new \InvalidArgumentException('Importní soubor překračuje bezpečný limit 5 MB.');
@@ -46,7 +48,7 @@ final class PayrollInputTabularParser
         }
         return match ($format) {
             'csv' => $this->parseCsv($content, $required),
-            'xlsx' => $this->parseXlsx($content, $required, $decimals),
+            'xlsx' => $this->parseXlsx($content, $required, $decimals, $dateColumns, min(self::MAX_ROWS, $maxRows ?? self::MAX_ROWS)),
             default => throw new \InvalidArgumentException('Formát musí být csv nebo xlsx.'),
         };
     }
@@ -65,8 +67,9 @@ final class PayrollInputTabularParser
         }
         $content = preg_replace('/^\xEF\xBB\xBF/', '', $content) ?? $content;
         if (!mb_check_encoding($content, 'UTF-8')) {
-            $converted = mb_convert_encoding($content, 'UTF-8', 'Windows-1250');
-            if (!mb_check_encoding($converted, 'UTF-8')) {
+            // mbstring Windows-1250 nezná (ValueError), převod jde vlastní tabulkou.
+            $converted = AttendanceCp1250::toUtf8($content);
+            if ($converted === null) {
                 throw new \InvalidArgumentException('CSV není v podporovaném textovém kódování.');
             }
             $content = $converted;
@@ -134,7 +137,7 @@ final class PayrollInputTabularParser
      *   errors:list<array{row_number:int,error_code:string,field_name:?string,error_message:string}>
      * }
      */
-    private function parseXlsx(string $content, array $required, bool $decimals = false): array
+    private function parseXlsx(string $content, array $required, bool|int $decimals, array $dateColumns, int $maxRows): array
     {
         if (!str_starts_with($content, "PK\x03\x04")) {
             throw new \InvalidArgumentException('XLSX nemá platnou signaturu OOXML archivu.');
@@ -150,7 +153,12 @@ final class PayrollInputTabularParser
             $this->assertSafeXlsxArchive($tmp);
             $reader = IOFactory::createReader('Xlsx');
             $reader->setReadDataOnly(true);
-            $sheetNames = $reader->listWorksheetNames($tmp);
+            $sheets = $reader->listWorksheetInfo($tmp);
+            $sheetNames = array_column($sheets, 'worksheetName');
+            if (($sheets[0]['totalRows'] ?? 0) > $maxRows + 1
+                || ($sheets[0]['totalColumns'] ?? 0) > self::MAX_COLUMNS) {
+                throw new \InvalidArgumentException('XLSX překračuje maximální počet řádků nebo sloupců.');
+            }
             if ($sheetNames === []) {
                 throw new \InvalidArgumentException('XLSX neobsahuje žádný list.');
             }
@@ -166,9 +174,9 @@ final class PayrollInputTabularParser
                 if ($highestRow < 1) {
                     throw new \InvalidArgumentException('XLSX je prázdné.');
                 }
-                if ($highestRow > self::MAX_ROWS + 1) {
+                if ($highestRow > $maxRows + 1) {
                     throw new \InvalidArgumentException(
-                        'Import smí obsahovat nejvýše 10000 řádků.'
+                        'Import smí obsahovat nejvýše ' . $maxRows . ' řádků.'
                     );
                 }
                 if ($highestColumnIndex > self::MAX_COLUMNS) {
@@ -182,6 +190,8 @@ final class PayrollInputTabularParser
                 }
                 $this->assertHeader($header, $required);
 
+                $dateIndexes = array_fill_keys(array_keys(array_intersect($header, $dateColumns)), true);
+                $calendar = $spreadsheet->getExcelCalendar();
                 $rows = [];
                 for ($rowNumber = 2; $rowNumber <= $highestRow; ++$rowNumber) {
                     $values = [];
@@ -191,6 +201,13 @@ final class PayrollInputTabularParser
                             $sheet->getCell([$column, $rowNumber]),
                             $decimals,
                         ));
+                        if (isset($dateIndexes[$column - 1]) && ctype_digit($value) && (int) $value >= 1 && (int) $value <= 2_958_465) {
+                            $days = (int) $value;
+                            $epoch = $calendar === Date::CALENDAR_MAC_1904 ? '1904-01-01' : ($days < 60 ? '1899-12-31' : '1899-12-30');
+                            $value = $calendar === Date::CALENDAR_WINDOWS_1900 && $days === 60
+                                ? '1900-02-29'
+                                : (new \DateTimeImmutable($epoch))->modify("+{$days} days")->format('Y-m-d');
+                        }
                         $values[] = $value;
                         $hasValue = $hasValue || $value !== '';
                     }
@@ -202,6 +219,7 @@ final class PayrollInputTabularParser
                     foreach ($combined as $key => $value) {
                         $parsed[$key] = $value;
                     }
+                    $parsed['row_number'] = $rowNumber;
                     $rows[] = $parsed;
                 }
                 return ['rows' => $rows, 'errors' => []];
@@ -279,7 +297,7 @@ final class PayrollInputTabularParser
         }
     }
 
-    private function cellValue(\PhpOffice\PhpSpreadsheet\Cell\Cell $cell, bool $decimals = false): string
+    private function cellValue(\PhpOffice\PhpSpreadsheet\Cell\Cell $cell, bool|int $decimals = false): string
     {
         if ($cell->getDataType() === DataType::TYPE_FORMULA) {
             throw new \InvalidArgumentException(
@@ -299,9 +317,12 @@ final class PayrollInputTabularParser
         if ($decimals && is_float($value) && is_finite($value)) {
             // Koruny s haléři; celé číslo bez desetinné části, ať projde i do
             // sloupců, které čekají celý počet (dny).
-            $formatted = sprintf('%.2F', $value);
+            $formatted = sprintf('%.*F', $decimals === true ? 2 : $decimals, $value);
 
-            return str_ends_with($formatted, '.00') ? substr($formatted, 0, -3) : $formatted;
+            if ($decimals === true) {
+                return str_ends_with($formatted, '.00') ? substr($formatted, 0, -3) : $formatted;
+            }
+            return rtrim(rtrim($formatted, '0'), '.');
         }
         throw new \InvalidArgumentException(
             'XLSX obsahuje nepodporovanou číselnou hodnotu; částky zadejte jako celé haléře.'

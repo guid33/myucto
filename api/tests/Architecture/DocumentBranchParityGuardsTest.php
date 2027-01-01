@@ -90,6 +90,9 @@ final class DocumentBranchParityGuardsTest extends TestCase
         // převod párováním vydané proformy jinou cestou.
         'Service/Migration/MoneyS3/AdvanceLinker.php' => [
             'repointCancelledAdvanceRefunds' => 'vratka poskytnuté zálohy - jen přijatá strana (314)',
+            // Evidovanou platbu (`invoice_payments`) má jen vydaná proforma; přijatá záloha
+            // úhradu nese párováním a DDKP navazuje rodičem dokladu.
+            'linkTaxDocumentPayments'        => 'vazbu platby na DDKP má jen vydaná proforma (invoice_payments)',
         ],
         'Service/Bank/StatementMatcher.php' => [
             'matchPurchase'             => 'vydaný DDKP je vždy paid → nikdy platební cíl',
@@ -129,7 +132,7 @@ final class DocumentBranchParityGuardsTest extends TestCase
         // takže přijatá větev musí DDKP rozlišit podle document_kind.
         'Service/Accounting/JournalLinkService.php' => [
             'hasRelatedMap'      => 'vydaná větev pokrývá DDKP výčtem, přijatá rozlišuje vazební sloupec',
-            'advanceParentOf'    => 'vydaná větev pokrývá DDKP výčtem, přijatá rozlišuje vazební sloupec',
+            'advanceParentsOf'   => 'vydaná větev pokrývá DDKP výčtem, přijatá rozlišuje vazební sloupec',
             'withAdvanceChildren' => 'vydaná větev pokrývá DDKP výčtem, přijatá rozlišuje vazební sloupec',
         ],
 
@@ -138,6 +141,7 @@ final class DocumentBranchParityGuardsTest extends TestCase
         // převod přebírá přímo; dopočet z účtu 314 se jich netýká.
         'Service/Migration/Pohoda/DocumentLinker.php' => [
             'inferAdvanceSettlements' => 'dopočet čerpání se týká jen poskytnutých záloh na 314',
+            'linkIssuedPaymentTaxDocument' => 'vazbu platby zálohy na DDKP (invoice_payments.tax_document_invoice_id) mají jen vydané zálohy, platby přijatých dokladů takový sloupec nemají',
         ],
 
         // ZDD (daňový doklad k přijaté platbě zálohy) a čerpání zálohy vede ABRA Flexi jen

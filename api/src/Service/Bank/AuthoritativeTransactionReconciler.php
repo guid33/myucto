@@ -10,9 +10,15 @@ final class AuthoritativeTransactionReconciler
 {
     public function __construct(private readonly PDO $pdo) {}
 
+    /** Zdroje výpisu, jejichž pohyby párovač porovná s evidovanými a převzatými pohyby účtu. */
+    public static function coversSource(string $source): bool
+    {
+        return in_array($source, ['gpc', 'bank_api'], true);
+    }
+
     public function candidates(array $transactions, int $supplierId, string $account, string $bank, string $currency, string $source, array $confirmations = [], array $fingerprints = [], array $fingerprintCandidates = []): array
     {
-        if ($transactions === [] || $supplierId <= 0 || !in_array($source, ['gpc', 'bank_api'], true)) return [];
+        if ($transactions === [] || $supplierId <= 0 || !self::coversSource($source)) return [];
         $accountKey = self::account($account, $bank);
         if ($accountKey === null || $currency === '') return [];
         $dates = array_column($transactions, 'posted_at');
@@ -55,6 +61,11 @@ final class AuthoritativeTransactionReconciler
                 if ($ids !== []) $known[$index] = (int) array_key_first($ids);
             }
         }
+        // GPC je úplný seznam pohybů účtu od banky. Má-li v něm den a částka jediný pohyb, feed
+        // má také jediný a protiúčet je stejný, nemůže jít o jinou platbu, i když každý zdroj
+        // nese vlastní referenci a popis (převod mezi vlastními účty bez VS). Uvnitř jednoho
+        // zdroje a u pohybů bez protiúčtu (poplatek, karta) tenhle důkaz neplatí.
+        $incomingByDateAmount = array_count_values(array_map(self::dateAmount(...), $transactions));
         $matches = [];
         $strong = [];
         foreach ($transactions as $index => $tx) {
@@ -81,7 +92,11 @@ final class AuthoritativeTransactionReconciler
             foreach ($exact !== [] ? $exact : $possible as $row) {
                 $id = (int) $row['id'];
                 $matches[$index][] = $id;
-                $strong[$index][$id] = self::strong($tx, $row);
+                $strong[$index][$id] = self::strong($tx, $row)
+                    || ($source === 'gpc' && $row['statement_source'] === 'bank_api'
+                        && ($incomingByDateAmount[self::dateAmount($tx)] ?? 0) === 1
+                        && count($byDateAmount[self::dateAmount($tx)]) === 1
+                        && self::sameCounterparty($tx, $row));
             }
         }
         // Dvě legitimní platby téhož dne, částky a VS (typicky dva samostatné převody
@@ -189,13 +204,36 @@ final class AuthoritativeTransactionReconciler
         }
         $accountA = self::account((string) ($a['counterparty_account'] ?? ''), (string) ($a['counterparty_bank'] ?? ''));
         $accountB = self::account((string) ($b['counterparty_account'] ?? ''), (string) ($b['counterparty_bank'] ?? ''));
-        if ($accountA !== null && $accountB !== null) return $accountA === $accountB;
+        if ($accountA !== null && $accountB !== null) return self::sameAccount($accountA, $accountB);
         return true;
+    }
+
+    /**
+     * Shoda protiúčtu ve tvaru z {@see account()}. CREDITAS po přechodu na nové
+     * bankovnictví posílá protiúčet bez předčíslí (`1391640287` místo
+     * `115-1391640287`), proto se účet bez předčíslí shoduje s účtem téže banky
+     * a téhož základního čísla s předčíslím. Dvě různá předčíslí shodu nedávají.
+     */
+    private static function sameAccount(?string $a, ?string $b): bool
+    {
+        if ($a === null || $b === null) return false;
+        if ($a === $b) return true;
+        [$bankA, $numberA] = explode(':', $a, 2);
+        [$bankB, $numberB] = explode(':', $b, 2);
+        return $bankA === $bankB
+            && substr($numberA, 6) === substr($numberB, 6)
+            && (str_starts_with($numberA, '000000') || str_starts_with($numberB, '000000'));
     }
 
     private static function dateAmount(array $tx): string
     {
         return $tx['posted_at'] . ':' . number_format((float) $tx['amount'], 2, '.', '');
+    }
+
+    private static function sameCounterparty(array $a, array $b): bool
+    {
+        $account = self::account((string) ($a['counterparty_account'] ?? ''), (string) ($a['counterparty_bank'] ?? ''));
+        return self::sameAccount($account, self::account((string) ($b['counterparty_account'] ?? ''), (string) ($b['counterparty_bank'] ?? '')));
     }
 
     private static function strong(array $a, array $b): bool
@@ -207,7 +245,7 @@ final class AuthoritativeTransactionReconciler
         $accountB = self::account((string) ($b['counterparty_account'] ?? ''), (string) ($b['counterparty_bank'] ?? ''));
         $symbolA = ltrim(trim((string) ($a['variable_symbol'] ?? '')), '0');
         $symbolB = ltrim(trim((string) ($b['variable_symbol'] ?? '')), '0');
-        if ($accountA !== null && $accountA === $accountB && $symbolA !== '' && $symbolA === $symbolB) return true;
+        if (self::sameAccount($accountA, $accountB) && $symbolA !== '' && $symbolA === $symbolB) return true;
         $descriptionA = self::descriptionParts((string) ($a['description'] ?? ''));
         $descriptionB = self::descriptionParts((string) ($b['description'] ?? ''));
         return isset($descriptionA[0], $descriptionB[0])

@@ -110,10 +110,14 @@ if (preg_match_all(
     }
 }
 
-if (str_contains($src, '\\MyInvoice\\Routes\\PropertyAccountingCatalogRoutes::register($app)')) {
+preg_match_all('/\\\\MyInvoice\\\\Routes\\\\(\w+)::register\(\$app\)/', $src, $registrars);
+foreach (array_unique($registrars[1]) as $registrar) {
+    $registrarClass = 'MyInvoice\\Routes\\' . $registrar;
+    if (!class_exists($registrarClass)) continue;
     $registrarApp = \Slim\Factory\AppFactory::create();
-    \MyInvoice\Routes\PropertyAccountingCatalogRoutes::register($registrarApp);
+    $registrarClass::register($registrarApp);
     foreach ($registrarApp->getRouteCollector()->getRoutes() as $route) {
+        if (!str_starts_with($route->getPattern(), '/api/property/')) continue;
         $callable = $route->getCallable();
         $action = is_array($callable) ? $callable[0] . '::' . $callable[1] : null;
         foreach ($route->getMethods() as $method) {
@@ -209,6 +213,13 @@ $isCodebookMutation = static fn (array $route): bool
     => $route['method'] !== 'GET' && (str_starts_with($route['path'], '/api/codebooks/')
         || in_array($route['action'], $priceListMutations, true));
 $sessionActions = [
+    'MyInvoice\\Action\\Mobile\\PosPriceQuotesAction::levels',
+    'MyInvoice\\Action\\Mobile\\PosPriceQuotesAction::quote',
+    'MyInvoice\\Action\\Mobile\\PosPriceQuotesAction::authorize',
+    'MyInvoice\\Action\\Mobile\\PosPriceQuotesAction::complete',
+    'MyInvoice\\Action\\Mobile\\PosWeightedBarcodesAction::list',
+    'MyInvoice\\Action\\Mobile\\PosWeightedBarcodesAction::add',
+    'MyInvoice\\Action\\Mobile\\PosWeightedBarcodesAction::remove',
     'MyInvoice\\Action\\Stock\\ProductAssemblyAction::list',
     'MyInvoice\\Action\\Stock\\ProductAssemblyAction::get',
     'MyInvoice\\Action\\Stock\\ProductAssemblyAction::create',
@@ -289,6 +300,13 @@ $sessionActions = [
     'MyInvoice\\Action\\Eet\\EetRecordAction::summary',
     'MyInvoice\\Action\\Eet\\EetRecordAction::export',
     'MyInvoice\\Action\\Eet\\EetRecordAction::invoice',
+    // Přiřazení zkratek předkontací PAMICY čte jen editor v importu mezd, akce odmítá bearer token.
+    'MyInvoice\\Action\\Accounting\\PayrollPostingImportAction::codeMap',
+    // Podklad potvrzeného posouzení J6 s kontextem pracovní plochy - akce i middleware odmítají bearer token.
+    'MyInvoice\\Action\\Accounting\\Closing\\J6NonprofitTaxAction::assessmentSource',
+    // Zálohy z bankovních plateb - hromadná akce detailu výpisu, akce odmítá bearer token.
+    'MyInvoice\\Action\\Bank\\AdvancesFromPaymentsAction::preview',
+    'MyInvoice\\Action\\Bank\\AdvancesFromPaymentsAction::execute',
     // Oblíbené stránky uživatele - stav UI, akce je jen z webového rozhraní.
     'MyInvoice\\Action\\UserSettings\\FavoriteAction::list',
     'MyInvoice\\Action\\UserSettings\\FavoriteAction::create',
@@ -313,9 +331,12 @@ $specByPath = [];
 $lines = explode("\n", $yaml);
 $currentPath = null;
 foreach ($lines as $line) {
-    if (preg_match('/^  (\/api\/v1\/[^:]+):/', $line, $m)) {
-        $currentPath = '/api' . substr($m[1], strlen('/api/v1'));
-        $specByPath[$currentPath] = [];
+    if (preg_match('/^  (\/[^:]+):/', $line, $m)) {
+        $currentPath = null;
+        if (str_starts_with($m[1], '/api/v1/')) {
+            $currentPath = '/api' . substr($m[1], strlen('/api/v1'));
+            $specByPath[$currentPath] = [];
+        }
         continue;
     }
     if ($currentPath !== null && preg_match('/^    (get|post|put|patch|delete):/i', $line, $m)) {

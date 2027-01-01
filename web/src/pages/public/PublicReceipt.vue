@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { btnFilled } from '@/components/ui/buttonStyles'
 import { ensureLocaleLoaded } from '@/i18n'
+import { invoicePaymentMethodLabel } from '@/utils/invoicePaymentMethod'
 import { publicReceiptApi, type PublicReceiptData, type PublicReceiptItem } from '@/api/publicReceipt'
 
 const { t } = useI18n()
@@ -25,6 +26,7 @@ function tr(key: string, params: Record<string, unknown> = {}): string {
 }
 
 const docLabel = computed(() => {
+  if (rcpt.value?.is_consumer_sale) return tr('publicReceipt.doc_consumer_sale')
   if (!isVatPayer.value) return tr('publicReceipt.doc_receipt')
   return rcpt.value?.is_simplified ? tr('publicReceipt.doc_simplified') : tr('publicReceipt.doc_tax')
 })
@@ -33,6 +35,10 @@ const paidLabel = computed(() => {
   switch (rcpt.value?.payment_method) {
     case 'cash': return tr('publicReceipt.paid_cash')
     case 'card': return tr('publicReceipt.paid_card')
+    case 'card_online':
+      return tr('publicReceipt.paid_gateway', {
+        method: invoicePaymentMethodLabel(t, 'card_online', rcpt.value.payment_gateway_name, lang.value),
+      })
     case 'offset': return tr('publicReceipt.paid_voucher')
     default: return tr('publicReceipt.paid')
   }
@@ -103,7 +109,7 @@ onMounted(async () => {
       <div class="max-w-xl mx-auto flex items-center gap-3">
         <div class="w-8 h-8 bg-primary-600 rounded-md flex items-center justify-center text-white font-bold">M</div>
         <div class="text-sm">
-          <div class="font-semibold">My<span class="text-primary-700">Účto</span><span class="text-neutral-500">.cz</span></div>
+          <div class="font-semibold">My<span class="text-primary-700">Účto</span><span class="brand-tld">.cz</span></div>
           <div class="text-xs text-neutral-500">{{ tr('publicReceipt.header') }}</div>
         </div>
       </div>
@@ -139,11 +145,15 @@ onMounted(async () => {
               </div>
             </div>
             <div class="mt-4 grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
-              <div>
+              <div v-if="rcpt.is_consumer_sale">
+                <span class="text-neutral-500 text-xs block">{{ tr('publicReceipt.purchase_date') }}</span>
+                {{ fmtDate(rcpt.tax_date || rcpt.issue_date) }}
+              </div>
+              <div v-else>
                 <span class="text-neutral-500 text-xs block">{{ tr('publicReceipt.issue_date') }}</span>
                 {{ fmtDate(rcpt.issue_date) }}
               </div>
-              <div v-if="isVatPayer && rcpt.tax_date">
+              <div v-if="isVatPayer && rcpt.tax_date && !rcpt.is_consumer_sale">
                 <span class="text-neutral-500 text-xs block">{{ tr('publicReceipt.tax_date') }}</span>
                 {{ fmtDate(rcpt.tax_date) }}
               </div>

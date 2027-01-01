@@ -1,13 +1,18 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import type { ClosingState, ClosingStep, ClosingStepPayload } from '@/api/closing'
 
 // ── Mockovaný stav (hoisted, ať na něj mají mock-factory přístup) ─────────────
 const m = vi.hoisted(() => ({
   state: vi.fn(),
+  reconcile: vi.fn(),
+  vatHistory: vi.fn(),
   runStep: vi.fn(),
   revertStep: vi.fn(),
   listAccounts: vi.fn(),
+  warning: vi.fn(),
+  canRead: vi.fn(),
+  canWrite: vi.fn(),
 }))
 
 // closingApi — v testu se volá jen state() (na mount); ostatní metody komponenta
@@ -25,6 +30,8 @@ vi.mock('@/api/closing', () => ({
   },
 }))
 
+vi.mock('@/api/stock', () => ({ stockApi: m }))
+
 vi.mock('@/api/accounting', () => ({
   accountingApi: { listAccounts: m.listAccounts },
 }))
@@ -41,11 +48,14 @@ vi.mock('vue-router', () => ({
 }))
 
 vi.mock('@/stores/auth', () => ({
-  useAuthStore: () => ({ can: () => true, canWrite: () => true }),
+  // Blok agendy Časové rozlišení (vlastní spec AccrualClosingBlock) tu zůstane skrytý.
+  useAuthStore: () => ({ can: () => true, canWrite: m.canWrite, canRead: m.canRead, hasCommercialFeatures: true }),
 }))
 
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplier: { accounting_mode: 'double_entry' } }) }))
+
 vi.mock('@/composables/useToast', () => ({
-  useToast: () => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() }),
+  useToast: () => ({ success: vi.fn(), error: vi.fn(), warning: m.warning, info: vi.fn() }),
 }))
 
 // formatMoney/formatDate — deterministické (bez Intl), ať asserty čtou syrové hodnoty.
@@ -58,7 +68,7 @@ import PeriodClosing from '@/pages/accounting/PeriodClosing.vue'
 
 const STEP_ORDER = [
   'precheck', 'depreciation', 'fx_revaluation', 'estimates', 'deferrals',
-  'provisions', 'income_tax', 'stock', 'close_books', 'open_next',
+  'provisions', 'income_tax', 'deferred_tax', 'stock', 'close_books', 'open_next',
 ]
 
 function stockStep(payload: ClosingStepPayload | null, status: ClosingStep['status'] = 'done'): ClosingStep {
@@ -91,11 +101,77 @@ describe('PeriodClosing.vue — krok zásob (stock)', () => {
     m.state.mockReset()
     m.runStep.mockReset()
     m.revertStep.mockReset()
+    m.warning.mockReset()
     m.listAccounts.mockReset()
     m.listAccounts.mockResolvedValue([])
+    m.canRead.mockReset().mockReturnValue(false)
+    m.canWrite.mockReset().mockReturnValue(true)
   })
 
-  it('(a) stock je v seznamu kroků mezi income_tax a close_books', async () => {
+  it('zobrazí úkoly A podle závažnosti a odkazy na podání, kartu a skladový doklad', async () => {
+    m.canRead.mockReturnValue(true)
+    m.state.mockResolvedValue(makeState({ stock_method: 'A', stock_acquisition_precheck: {
+      import_running: false, pending: {}, review_required: false, settlements_enabled: true, tax_pending: 2,
+    } }))
+    m.reconcile.mockResolvedValue({ method: 'A', as_of: '2025-12-31', ok: false,
+      rows: { goods: { account: '132', book: 12, difference: -2 } },
+      missing: [{ id: 11, doc_number: 'VY-11' }], allowances: { blocking: 0, review_count: 1 } })
+    m.vatHistory.mockResolvedValue({ enabled: true, pending_gifts: 1, unlinked_norm_document: 24, estimates: [{ document_id: 23, vat_on: '2025-11-18' }],
+      filings: [{ submission_id: 45, period_end: '2025-03-31', problem: 'reference' }], has_more: true })
+    const wrapper = mount(PeriodClosing)
+    await flushPromises()
+    expect(m.reconcile).toHaveBeenCalledWith('2025-12-31')
+    expect(m.vatHistory).toHaveBeenCalledWith('2025-12-31', 0)
+    const panel = wrapper.get('[data-test="closing-stock-preflight"]')
+    expect(panel.text()).toContain('VY-11')
+    expect(panel.text()).toContain('132')
+    expect(panel.text()).toContain('accounting.closing.stock_preflight.allowance_review')
+    expect(panel.text()).toContain('accounting.closing.stock_preflight.reference')
+    const links = panel.findAllComponents({ name: 'RouterLink' }).map((x: VueWrapper) => (x.props() as { to: unknown }).to)
+    expect(links).toContainEqual({ name: 'reports-submissions', query: { submission_id: '45' } })
+    expect(links).toContainEqual({ name: 'stock-document-detail', params: { id: 11 } })
+    expect(links).toContainEqual({ name: 'stock-reports', query: {
+      accounting_tab: 'tax', reconciliation: '2025-12-31', tax_from: '2025-01-01', tax_document: '23',
+    } })
+    expect(links).toContainEqual({ name: 'stock-reports', query: {
+      accounting_tab: 'tax', reconciliation: '2025-12-31', tax_from: '2025-01-01', tax_document: '24',
+    } })
+    expect(links).toContainEqual({ name: 'stock-reports', query: {
+      accounting_tab: 'tax', reconciliation: '2025-12-31', tax_from: '2025-01-01', tax_revalued: '1',
+    } })
+    expect(panel.find('[data-test="closing-stock-tax-pending"]').exists()).toBe(true)
+    const next = () => panel.findAll('button').find(button => button.text().includes('stock.tax.next'))!
+    m.vatHistory.mockRejectedValueOnce(new Error('offline'))
+    await next().trigger('click')
+    await flushPromises()
+    expect(panel.text()).toContain('accounting.closing.stock_preflight.incomplete')
+    m.vatHistory.mockResolvedValueOnce({ enabled: true, estimates: [], filings: null, has_more: false })
+    await next().trigger('click')
+    await flushPromises()
+    expect(m.vatHistory).toHaveBeenLastCalledWith('2025-12-31', 50)
+    expect(panel.text()).toContain('accounting.closing.stock_preflight.ask_reports')
+    expect(panel.text()).not.toContain('accounting.closing.stock_preflight.incomplete')
+  })
+
+  it('bez přístupu ke skladu ani pro B nenačte neveřejnou kontrolu', async () => {
+    m.reconcile.mockClear()
+    m.vatHistory.mockClear()
+    m.state.mockResolvedValue(makeState({ stock_method: 'A', stock_acquisition_precheck: {
+      import_running: false, pending: {}, review_required: true, settlements_enabled: true,
+    } }))
+    const restricted = mount(PeriodClosing)
+    await flushPromises()
+    expect(restricted.text()).toContain('accounting.closing.stock_preflight.ask_accountant')
+    m.canRead.mockReturnValue(true)
+    m.state.mockResolvedValue(makeState({ stock_method: 'B' }))
+    const b = mount(PeriodClosing)
+    await flushPromises()
+    expect(b.find('[data-test="closing-stock-preflight"]').exists()).toBe(false)
+    expect(m.reconcile).not.toHaveBeenCalled()
+    expect(m.vatHistory).not.toHaveBeenCalled()
+  })
+
+  it('(a) stock je v seznamu kroků za daněmi a před close_books', async () => {
     m.state.mockResolvedValue(makeState())
     const wrapper = mount(PeriodClosing)
     await flushPromises()
@@ -105,7 +181,7 @@ describe('PeriodClosing.vue — krok zásob (stock)', () => {
       .map((b) => b.text().match(/steps\.(\w+)\.title/)?.[1])
       .filter(Boolean)
     expect(keys).toEqual(STEP_ORDER)
-    expect(keys.indexOf('stock')).toBe(keys.indexOf('income_tax') + 1)
+    expect(keys.indexOf('stock')).toBe(keys.indexOf('deferred_tax') + 1)
     expect(keys.indexOf('stock')).toBe(keys.indexOf('close_books') - 1)
   })
 
@@ -144,6 +220,22 @@ describe('PeriodClosing.vue — krok zásob (stock)', () => {
     expect(stockBtns.some((t) => t.includes('accounting.closing.stock.revert'))).toBe(true)
   })
 
+  it('(d) vzetí kroku zpět ohlásí počet uvolněných párování otevřených položek', async () => {
+    m.state.mockResolvedValue(makeState({ steps: [stockStep({ entry_ids: { closing: 501 } } as unknown as ClosingStepPayload)], can_revert_stock: true }))
+    m.revertStep.mockResolvedValue({ dumps: {}, released_pairings: 2 })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mount(PeriodClosing)
+    await flushPromises()
+    await selectStock(wrapper)
+
+    const revert = wrapper.findAll('button').find((b) => b.text().includes('accounting.closing.stock.revert'))
+    await revert!.trigger('click')
+    await flushPromises()
+
+    expect(m.revertStep).toHaveBeenCalledWith(1, 'stock', 3)
+    expect(m.warning).toHaveBeenCalledWith('accounting.closing.pairings_released')
+  })
+
   it('(c) při vypnutém skladu je krok neblokující — netýká se, žádné akční tlačítko', async () => {
     m.state.mockResolvedValue(makeState({ stock_step_required: false, steps: [] }))
     const wrapper = mount(PeriodClosing)
@@ -158,5 +250,44 @@ describe('PeriodClosing.vue — krok zásob (stock)', () => {
     expect(wrapper.text()).toContain('accounting.closing.stock.not_applicable')
     const stockBtns = wrapper.findAll('button').map((b) => b.text())
     expect(stockBtns.some((t) => t.includes('accounting.closing.stock.post'))).toBe(false)
+  })
+
+  it('odkáže na zapnutí vypořádání a po zapnutí navede k návrhu i uvolnění případu ke dni uzávěrky', async () => {
+    m.canRead.mockReturnValue(true)
+    const stock_precheck = { import_running: false, pending: { 131: 600 }, review_required: false, settlements_enabled: false }
+    m.state.mockResolvedValue(makeState({ stock_acquisition_precheck: stock_precheck }))
+    const wrapper = mount(PeriodClosing)
+    await flushPromises()
+    const section = wrapper.get('[data-test="closing-stock-preflight"]')
+    const link = (name: string) => section.findAllComponents({ name: 'RouterLink' }).find((item: VueWrapper) => item.text().includes(name))
+    expect(section.text()).toContain('accounting.closing.stock_preflight.transit_help')
+    expect(link('stock.settings.accounting_method.option_settlements')?.props('to')).toEqual({
+      name: 'admin-settings', query: { tab: 'accounting' },
+    })
+    expect(link('stock.acquisition.cases')).toBeUndefined()
+    const reload = section.findAll('button').find(item => item.text().includes('stock.cutoff.refresh'))
+    m.state.mockResolvedValue(makeState({ stock_acquisition_precheck: { ...stock_precheck, settlements_enabled: true } }))
+    await reload!.trigger('click')
+    await flushPromises()
+    expect(link('stock.settings.accounting_method.option_settlements')).toBeUndefined()
+    expect(link('stock.acquisition.sources')?.props('to')).toEqual({
+      name: 'stock-reports', query: { reconciliation: '2025-12-31', accounting_tab: 'reconciliation', reconciliation_section: 'sources' },
+    })
+    expect(link('stock.acquisition.cases')?.props('to')).toEqual({
+      name: 'stock-reports', query: { reconciliation: '2025-12-31', accounting_tab: 'reconciliation', reconciliation_section: 'cases' },
+    })
+  })
+
+  it('uživatele bez práv k nastavení odkáže na správce bez odkazu do nastavení', async () => {
+    m.canRead.mockReturnValue(true)
+    m.canWrite.mockImplementation((permission: string) => permission !== 'settings.company.write')
+    m.state.mockResolvedValue(makeState({
+      stock_acquisition_precheck: { import_running: false, pending: { 131: 600 }, review_required: false, settlements_enabled: false },
+    }))
+    const wrapper = mount(PeriodClosing)
+    await flushPromises()
+    const section = wrapper.get('[data-test="closing-stock-preflight"]')
+    expect(section.text()).toContain('accounting.closing.stock_preflight.ask_admin')
+    expect(section.findAll('a').some(item => item.text().includes('stock.settings.accounting_method.option_settlements'))).toBe(false)
   })
 })

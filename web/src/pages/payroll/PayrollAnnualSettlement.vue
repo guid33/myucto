@@ -13,7 +13,8 @@
  *  - Odmítnuté zúčtování se nezobrazuje jako selhání. Vrací se z API jako
  *    normální odpověď a vypíše se seznam vět „co k tomu chybí".
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { promptDialog } from '@/composables/useConfirmDialog'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute } from 'vue-router'
 import {
@@ -38,17 +39,25 @@ import {
   type PayrollDocument,
 } from '@/api/payroll'
 import { apiErrorMessage } from '@/api/errors'
+import { isAnnualBatchDismissed, rememberAnnualBatchDismissed } from '@/utils/annualBatchDismissal'
 import PayrollJmhzReturnBar from '@/pages/payroll/PayrollJmhzReturnBar.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
-import { btnFilledSm, btnOutline, btnOutlineSm, disabledTitle, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
+import PayrollAmountError from '@/components/payroll/PayrollAmountError.vue'
+import { isInvalidPayrollAmount, parsePayrollAmountField } from '@/pages/payroll/payrollComponentsUi'
+import { btnFilled, btnFilledSm, btnOutline, btnOutlineSm, disabledTitle, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
+import Modal from '@/components/ui/Modal.vue'
 import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
+import LocalTabs from '@/components/ui/LocalTabs.vue'
 import SavedFiltersMenu from '@/components/ui/SavedFiltersMenu.vue'
 import { useSavedFilters } from '@/composables/useSavedFilters'
 import { payrollQueryId } from '@/pages/payroll/payrollAgendaLinks'
 import DateInput from '@/components/ui/DateInput.vue'
+import { currentAppYear, useYearQuery } from '@/composables/useTaxYear'
+import { reportYearFromQuery } from '@/composables/useReportPeriodQuery'
 
 const { t, locale } = useI18n()
 const auth = useAuthStore()
@@ -59,9 +68,14 @@ const toast = useToast()
  * loňský — ne letošní, který ještě neskončil.
  */
 // Rok z odkazu (hlídač termínů vede rovnou na zúčtování konkrétního roku).
-const queryYear = Number(useRoute().query.year)
-const hasQueryYear = Number.isInteger(queryYear) && queryYear >= 2000 && queryYear <= 2199
-const year = ref(hasQueryYear ? queryYear : new Date().getFullYear() - 1)
+const routeQuery = useRoute().query
+const hasQueryYear = reportYearFromQuery(routeQuery.year) !== null
+// Zúžení z odkazu: kontrola mzdového běhu sem vede na nerozhodnuté žádosti.
+const LIST_STATES: PayrollAnnualSettlementListState[] = ['all', 'requested', 'unsettled', 'settled', 'request_undecided']
+const queryState = LIST_STATES.find(item => item === routeQuery.state) ?? null
+// Zvolený rok se drží v `?year=`, obnovení okna ho zachová. Výchozí rok se do adresy
+// nepíše hned: po prvním načtení se ještě může srovnat na začátek vedení mezd.
+const year = useYearQuery({ fallback: () => currentAppYear() - 1, writeDefault: false })
 /** Rok z odkazu se respektuje; výchozí se jednou srovná na začátek vedení mezd. */
 let defaultYearResolved = hasQueryYear
 const data = ref<PayrollAnnualSettlementList | null>(null)
@@ -86,18 +100,31 @@ const pageSize = 25
 const total = ref(0)
 const offset = ref(0)
 const search = ref('')
-const state = ref<PayrollAnnualSettlementListState>('all')
+const state = ref<PayrollAnnualSettlementListState>(queryState ?? 'all')
 const currentPage = computed(() => Math.floor(offset.value / pageSize) + 1)
 const previewLoading = ref(false)
 const saving = ref(false)
 const settling = ref(false)
 let loadSequence = 0
+let previewSequence = 0
+let yearSequence = 0
 /**
  * Osoba z odkazu na kartě zaměstnance. Uplatní se JEDNOU, po prvním načtení
  * seznamu — kdyby se držela trvale, přepínání roku by pořád skákalo zpět na
  * člověka, kterého uživatel dávno opustil.
  */
 let pendingFocusPersonId: number | null = payrollQueryId(useRoute().query, 'person')
+/** `?select=all` z odkazu nálezu: po prvním načtení vybrat všechny odpovídající filtru. */
+let pendingSelectAll = routeQuery.select === 'all'
+/**
+ * `?employees=1,2,3` z kontroly před během nebo z testu JMHZ: seznam jen
+ * s osobami hlášení. Bez toho stránka nabídla všechny nerozhodnuté osoby roku.
+ */
+const linkedEmployeeIds = ref<number[]>(
+  typeof routeQuery.employees === 'string' && /^\d+(,\d+)*$/.test(routeQuery.employees)
+    ? [...new Set(routeQuery.employees.split(',').map(Number).filter(id => id > 0))]
+    : [],
+)
 
 const form = ref({
   request_status: 'unknown' as PayrollAnnualSettlementRequestStatus,
@@ -111,6 +138,10 @@ const form = ref({
   annual_claims_note: '',
   other_household_caregiver_status: 'unknown' as PayrollAnnualSettlementCaregiverStatus,
   other_household_caregivers: [] as CaregiverForm[],
+  late_declaration: false,
+  late_declaration_signed_on: '',
+  late_declaration_months: [] as number[],
+  late_declaration_evidence_reference: '',
   note: '',
   row_version: 0,
 })
@@ -275,7 +306,7 @@ const canSettle = computed(() => auth.canWrite('payroll.approve'))
  * Zadání potvrzení je pod `payroll.approve`, ne pod `payroll.documents`: ta
  * čísla jdou přímo do úhrnu, ze kterého vychází přeplatek.
  */
-const canEditCertificates = canSettle
+const canEditCertificates = computed(() => canSettle.value && !preview.value?.already_settled)
 const items = computed<PayrollAnnualSettlementListItem[]>(() => data.value?.items ?? [])
 const result = computed(() => preview.value?.result ?? null)
 const blockers = computed(() => result.value?.blockers ?? [])
@@ -334,21 +365,31 @@ const annualBonusEligible = computed(() =>
  */
 const requestedOnField = ref<HTMLInputElement | null>(null)
 const priorDocumentsField = ref<HTMLInputElement | null>(null)
+const priorEmployersField = ref<HTMLSelectElement | null>(null)
 const filingObligationField = ref<HTMLSelectElement | null>(null)
 const annualClaimsField = ref<HTMLSelectElement | null>(null)
 const caregiverStatusField = ref<HTMLSelectElement | null>(null)
+const lateDeclarationField = ref<HTMLInputElement | null>(null)
 
 const BLOCKER_FIELDS: Record<string, () => HTMLElement | null> = {
   request_date_missing: () => requestedOnField.value,
+  request_date_in_future: () => requestedOnField.value,
   not_requested: () => requestedOnField.value,
   prior_documents_date_missing: () => priorDocumentsField.value,
   prior_employer_documents_missing: () => priorDocumentsField.value,
+  prior_employer_documents_inconsistent: () => priorEmployersField.value,
   filing_obligation_unknown: () => filingObligationField.value,
   must_file_tax_return: () => filingObligationField.value,
   annual_only_claims_unknown: () => annualClaimsField.value,
   annual_only_claims_unsupported: () => annualClaimsField.value,
   annual_claims_inconsistent: () => annualClaimsField.value,
   child_jmhz_evidence_incomplete: () => caregiverStatusField.value,
+  declaration_not_signed: () => lateDeclarationField.value,
+  late_declaration_incomplete: () => lateDeclarationField.value,
+  late_declaration_after_deadline: () => lateDeclarationField.value,
+  late_declaration_date_invalid: () => lateDeclarationField.value,
+  late_declaration_month_already_signed: () => lateDeclarationField.value,
+  late_declaration_month_without_employment: () => lateDeclarationField.value,
 }
 
 /** Překážky, které se opravují v kartě zaměstnance (evidence dětí). */
@@ -384,9 +425,38 @@ function focusBlockerField(code: string): void {
  * zúčtování neprovedl, ale důvod neposlal. Bez ní zůstalo tlačítko zašedlé
  * úplně mlčky.
  */
+const editing = computed(() => saving.value || savingCertificates.value || savingClaims.value || settling.value)
+const formSnapshot = computed(() => ({
+  request: JSON.stringify(form.value),
+  certificates: JSON.stringify(certificates.value),
+  claims: JSON.stringify([deductions.value, spouse.value, preschool.value]),
+}))
+type Section = keyof typeof formSnapshot.value
+const savedSnapshot = ref(formSnapshot.value)
+const isDirty = (section: Section) => savedSnapshot.value[section] !== formSnapshot.value[section]
+const hasChanges = computed(() => preview.value !== null && (isDirty('request') || isDirty('certificates') || isDirty('claims')))
+const unsaved = useUnsavedGuard(hasChanges)
+const root = ref<HTMLElement | null>(null)
+
+/** Jiná osoba přepíše celý formulář, proto se u rozepsaných údajů napřed zeptá. */
+async function pickEmployee(employeeId: number): Promise<void> {
+  if (!await unsaved.confirmLeave()) return
+  await select(employeeId)
+}
+
+const yearInputKey = ref(0)
+async function changeYear(event: Event): Promise<void> {
+  const text = (event.target as HTMLInputElement).value
+  const next = Number(text)
+  if (text === '' || next === year.value) return
+  if (await unsaved.confirmLeave()) year.value = next
+  else yearInputKey.value++
+}
+
 const settleDisabledReason = computed(() => {
   if (!canSettle.value) return t('payroll.annual_settlement.settle_read_only')
   if (preview.value === null) return t('payroll.annual_settlement.select_employee')
+  if (hasChanges.value) return t('payroll.annual_settlement.unsaved_changes')
   if (blockers.value.length > 0) {
     return t(`payroll.annual_settlement.blocker.${blockers.value[0]}`)
   }
@@ -403,13 +473,10 @@ const actions = computed<ActionItem[]>(() => [
     icon: 'checkCircle',
     tier: 'primary',
     variant: 'primary',
-    disabled: !canSettle.value
-      || preview.value === null
-      || !performed.value
-      || settling.value,
+    disabled: !!settleDisabledReason.value || editing.value,
     disabledReason: settleDisabledReason.value,
     loading: settling.value,
-    run: settle,
+    run: () => { pendingSettle.value = 'one' },
   },
   {
     key: 'settle-all',
@@ -419,14 +486,16 @@ const actions = computed<ActionItem[]>(() => [
     icon: 'play',
     tier: 'primary',
     variant: 'success',
-    disabled: !canSettle.value || bulkEnqueuing.value || bulkOpen.value,
+    disabled: !canSettle.value || bulkEnqueuing.value || bulkOpen.value || hasChanges.value || editing.value,
     disabledReason: !canSettle.value
       ? t('payroll.annual_settlement.settle_read_only')
-      : bulkOpen.value
-        ? t('payroll.annual_settlement.bulk.running_hint')
-        : undefined,
+      : hasChanges.value
+        ? t('payroll.annual_settlement.unsaved_changes')
+        : bulkOpen.value
+          ? t('payroll.annual_settlement.bulk.running_hint')
+          : undefined,
     loading: bulkEnqueuing.value || bulkOpen.value,
-    run: settleAllRequesters,
+    run: () => { pendingSettle.value = 'all' },
   },
   {
     key: 'reload',
@@ -504,7 +573,7 @@ async function load(): Promise<void> {
     const response = await payrollApi.listAnnualSettlements(
       year.value,
       { limit: pageSize, offset: offset.value },
-      { search: search.value.trim(), state: state.value },
+      listFilters(),
     )
     if (sequence !== loadSequence) return
     // Výchozí rok nesmí ležet před začátkem vedení mezd v MyÚčtu (Q8-43):
@@ -530,6 +599,12 @@ async function load(): Promise<void> {
       pendingFocusPersonId = null
       void select(focused)
     }
+    // Odkaz z kontroly před během (`?select=all`) rovnou vybere všechny, kdo
+    // zúžení odpovídají, aby hromadné „nepožádal" bylo jedno kliknutí.
+    if (pendingSelectAll) {
+      pendingSelectAll = false
+      if (response.total > 0) void selectAllMatching()
+    }
   } catch (error) {
     if (sequence !== loadSequence) return
     // Poslední úspěšně načtená data zůstávají — prázdno by tvrdilo,
@@ -541,13 +616,22 @@ async function load(): Promise<void> {
   }
 }
 
-async function select(employeeId: number): Promise<void> {
+async function select(employeeId: number, saved?: Section): Promise<void> {
+  const refresh = selectedEmployeeId.value === employeeId && saved !== undefined
+  const keep = (section: Section) => refresh && section !== saved && isDirty(section)
+  const requestDraft = keep('request') ? form.value : null
+  const certificateDraft = keep('certificates') ? certificates.value : null
+  const claimDraft = keep('claims') ? [deductions.value, spouse.value, preschool.value] as const : null
+  const sequence = ++previewSequence
   selectedEmployeeId.value = employeeId
+  preview.value = null
   document.value = null
   previewLoading.value = true
   try {
     const response = await payrollApi.previewAnnualSettlement(year.value, employeeId)
+    if (sequence !== previewSequence) return
     preview.value = response
+    document.value = response.document ?? null
     form.value = {
       request_status: response.request.request_status,
       requested_on: response.request.requested_on ?? '',
@@ -566,6 +650,14 @@ async function select(employeeId: number): Promise<void> {
         birth_date: row.birth_date,
         months: maskToMonths(row.months_mask),
       })),
+      late_declaration: Boolean(
+        response.request.late_declaration_signed_on
+        || response.request.late_declaration_months_mask
+        || response.request.late_declaration_evidence_reference,
+      ),
+      late_declaration_signed_on: response.request.late_declaration_signed_on ?? '',
+      late_declaration_months: maskToMonths(response.request.late_declaration_months_mask ?? ''),
+      late_declaration_evidence_reference: response.request.late_declaration_evidence_reference ?? '',
       note: response.request.note ?? '',
       row_version: response.request.row_version,
     }
@@ -573,13 +665,18 @@ async function select(employeeId: number): Promise<void> {
     // pak by uživatel neviděl ani výpočet, ani překážky.
     certificates.value = (response.certificates ?? []).map(certificateForm)
     applyClaims(response.annual_claims)
+    savedSnapshot.value = formSnapshot.value
+    if (requestDraft) form.value = requestDraft
+    if (certificateDraft) certificates.value = certificateDraft
+    if (claimDraft) [deductions.value, spouse.value, preschool.value] = claimDraft
   } catch (error) {
+    if (sequence !== previewSequence) return
     preview.value = null
     certificates.value = []
     applyClaims(undefined)
     toast.error(apiErrorMessage(error, t('payroll.annual_settlement.preview_failed')))
   } finally {
-    previewLoading.value = false
+    if (sequence === previewSequence) previewLoading.value = false
   }
 }
 
@@ -804,7 +901,9 @@ function buildClaimsPayload(): PayrollAnnualClaimsSet {
 
 /** Ukládá se CELÁ sada za rok, stejně jako potvrzení. */
 async function saveClaims(): Promise<void> {
-  if (selectedEmployeeId.value === null || savingClaims.value) return
+  if (selectedEmployeeId.value === null || editing.value || !preview.value) return
+  if (claimAmountsInvalid.value) return rejectInvalidAmounts()
+  const sequence = previewSequence
   savingClaims.value = true
   try {
     const saved = await payrollApi.saveAnnualSettlementAnnualClaims(
@@ -812,10 +911,11 @@ async function saveClaims(): Promise<void> {
       selectedEmployeeId.value,
       buildClaimsPayload(),
     )
+    if (sequence !== previewSequence) return
     applyClaims({ ...saved, dependants: dependants.value })
     toast.success(t('payroll.annual_settlement.claims.saved'))
     // Přepočet — položky mění základ daně i slevy.
-    await select(selectedEmployeeId.value)
+    await select(selectedEmployeeId.value, 'claims')
   } catch (error) {
     toast.error(apiErrorMessage(error, t('payroll.annual_settlement.claims.save_failed')))
   } finally {
@@ -832,11 +932,23 @@ function amountToInput(value: number | null): string {
  * Koruny jako text → minor units. Prázdné pole je `null`, ne nula — a to je
  * celý rozdíl mezi „na potvrzení to není" a „na potvrzení je nula".
  */
-function inputToAmount(value: string): number | null {
-  const trimmed = value.trim().replace(',', '.')
-  if (trimmed === '') return null
-  const parsed = Number(trimmed)
-  return Number.isFinite(parsed) ? Math.round(parsed * 100) : null
+const inputToAmount = parsePayrollAmountField
+
+const certificateAmountsInvalid = computed(() => certificates.value.some(row =>
+  CERTIFICATE_AMOUNTS.some(field => isInvalidPayrollAmount(row[field]))))
+/** Jen částky, které se opravdu posílají; skryté pole nesmí zablokovat uložení. */
+const claimAmountsInvalid = computed(() =>
+  deductions.value.some(row => quantityRates.value[row.kind] === undefined && isInvalidPayrollAmount(row.amount))
+  || (spouse.value !== null && isInvalidPayrollAmount(spouse.value.spouse_income))
+  || preschool.value.some(row => isInvalidPayrollAmount(row.expenses)
+    || (row.households_count > 1 && isInvalidPayrollAmount(row.agreed_cap))
+    || (preschoolNeedsOtherConfirmation(row) && isInvalidPayrollAmount(row.other_taxpayer_claimed))))
+
+/** Nečitelná částka se neodešle; hláška je u pole a fokus skočí na první takové. */
+async function rejectInvalidAmounts(): Promise<void> {
+  toast.error(t('payroll.quick_inputs.validation.amount_format'))
+  await nextTick()
+  root.value?.querySelector<HTMLElement>('input[aria-invalid="true"]')?.focus()
 }
 
 function certificateForm(certificate: PayrollAnnualSettlementCertificate): CertificateForm {
@@ -889,7 +1001,9 @@ function removeCertificate(index: number): void {
  * jedno pro celou sekci.
  */
 async function saveCertificates(): Promise<void> {
-  if (selectedEmployeeId.value === null || savingCertificates.value) return
+  if (selectedEmployeeId.value === null || editing.value || !preview.value) return
+  if (certificateAmountsInvalid.value) return rejectInvalidAmounts()
+  const sequence = previewSequence
   savingCertificates.value = true
   try {
     const saved = await payrollApi.saveAnnualSettlementCertificates(
@@ -914,10 +1028,11 @@ async function saveCertificates(): Promise<void> {
         evidence_reference: row.evidence_reference.trim() || null,
       })),
     )
+    if (sequence !== previewSequence) return
     certificates.value = saved.map(certificateForm)
     toast.success(t('payroll.annual_settlement.certificates_saved'))
     // Přepočet — potvrzení mění úhrn, takže i výsledek na obrazovce.
-    await select(selectedEmployeeId.value)
+    await select(selectedEmployeeId.value, 'certificates')
   } catch (error) {
     toast.error(apiErrorMessage(error, t('payroll.annual_settlement.certificates_save_failed')))
   } finally {
@@ -926,7 +1041,8 @@ async function saveCertificates(): Promise<void> {
 }
 
 async function saveRequest(): Promise<void> {
-  if (selectedEmployeeId.value === null || saving.value) return
+  if (selectedEmployeeId.value === null || editing.value || !preview.value) return
+  const sequence = previewSequence
   saving.value = true
   try {
     await payrollApi.saveAnnualSettlementRequest(year.value, selectedEmployeeId.value, {
@@ -948,12 +1064,22 @@ async function saveRequest(): Promise<void> {
             months_mask: monthsToMask(row.months),
           }))
         : [],
+      late_declaration_signed_on: form.value.late_declaration
+        ? form.value.late_declaration_signed_on || null
+        : null,
+      late_declaration_months_mask: form.value.late_declaration && form.value.late_declaration_months.length > 0
+        ? monthsToMask(form.value.late_declaration_months)
+        : null,
+      late_declaration_evidence_reference: form.value.late_declaration
+        ? form.value.late_declaration_evidence_reference.trim() || null
+        : null,
       note: form.value.note || null,
       ...(form.value.row_version > 0 ? { row_version: form.value.row_version } : {}),
     })
+    if (sequence !== previewSequence) return
     toast.success(t('payroll.annual_settlement.request_saved'))
     await load()
-    await select(selectedEmployeeId.value)
+    if (sequence === previewSequence) await select(selectedEmployeeId.value, 'request')
   } catch (error) {
     toast.error(apiErrorMessage(error, t('payroll.annual_settlement.request_save_failed')))
   } finally {
@@ -961,14 +1087,26 @@ async function saveRequest(): Promise<void> {
   }
 }
 
+/** Zúčtování se provádí jednou a vzít zpět jde jen do výplaty, proto se před ním ptáme. */
+const pendingSettle = ref<'one' | 'all' | null>(null)
+
+function confirmSettle(): void {
+  const scope = pendingSettle.value
+  pendingSettle.value = null
+  if (scope === 'one') void settle()
+  else if (scope === 'all') void settleAllRequesters()
+}
+
 async function settle(): Promise<void> {
-  if (selectedEmployeeId.value === null || settling.value) return
+  if (selectedEmployeeId.value === null || editing.value || settleDisabledReason.value) return
+  const sequence = previewSequence
   settling.value = true
   try {
     const response = await payrollApi.settleAnnualSettlement(
       year.value,
       selectedEmployeeId.value,
     )
+    if (sequence !== previewSequence) return
     if (!response.performed) {
       // Není to chyba serveru — jsou to nesplněné podmínky § 38ch.
       preview.value = preview.value === null
@@ -979,7 +1117,9 @@ async function settle(): Promise<void> {
     }
     toast.success(t('payroll.annual_settlement.settled'))
     await load()
+    if (sequence !== previewSequence) return
     await select(selectedEmployeeId.value)
+    if (sequence + 1 !== previewSequence) return
     // Až po znovunačtení: `select()` doklad schválně nuluje (jiný člověk =
     // jiný doklad), takže přiřazení před ním by odkaz na stažení zase smazalo.
     document.value = response.document ?? null
@@ -990,6 +1130,42 @@ async function settle(): Promise<void> {
   }
 }
 
+const cancelling = ref(false)
+const canCancelSettlement = computed(() => canSettle.value
+  && !!preview.value?.already_settled
+  && preview.value.already_settled.payout_run_id === null)
+
+async function cancelSettlement(): Promise<void> {
+  const outcome = preview.value?.already_settled
+  const employeeId = selectedEmployeeId.value
+  if (!outcome || employeeId === null || !canCancelSettlement.value || cancelling.value) return
+  const reason = await promptDialog({
+    title: t('payroll.annual_settlement.cancel_settlement'),
+    message: t('payroll.annual_settlement.cancel_settlement_confirm', {
+      name: selectedEmployeeName.value,
+      year: outcome.tax_year,
+    }),
+    inputLabel: t('common.reason_label'),
+    maxLength: 500,
+    confirmLabel: t('payroll.annual_settlement.cancel_settlement'),
+    cancelLabel: t('common.close'),
+    variant: 'danger',
+  })
+  if (reason === null || cancelling.value) return
+  cancelling.value = true
+  try {
+    await payrollApi.cancelAnnualSettlement(outcome.tax_year, employeeId, outcome.id, reason)
+    toast.success(t('payroll.annual_settlement.cancel_settlement_done'))
+    if (selectedEmployeeId.value !== employeeId || year.value !== outcome.tax_year) return
+    await load()
+    if (selectedEmployeeId.value === employeeId) await select(employeeId)
+  } catch (error) {
+    toast.error(apiErrorMessage(error, t('payroll.annual_settlement.cancel_settlement_failed')))
+  } finally {
+    cancelling.value = false
+  }
+}
+
 /**
  * Hromadné nastavení stavu žádosti (typicky „nepožádal" u stovek brigádníků,
  * u kterých měsíční JMHZ potřebuje odpověď). Výběr drží ID napříč stránkami;
@@ -997,8 +1173,9 @@ async function settle(): Promise<void> {
  */
 const bulkSelected = ref<Set<number>>(new Set())
 const bulkRequestSaving = ref(false)
+const selectableItems = computed(() => items.value.filter(item => !item.outcome_id))
 const allOnPageSelected = computed(() =>
-  items.value.length > 0 && items.value.every(item => bulkSelected.value.has(item.employee_id)))
+  selectableItems.value.length > 0 && selectableItems.value.every(item => bulkSelected.value.has(item.employee_id)))
 
 function toggleBulkPerson(employeeId: number): void {
   const next = new Set(bulkSelected.value)
@@ -1009,36 +1186,80 @@ function toggleBulkPerson(employeeId: number): void {
 function toggleBulkPage(): void {
   const next = new Set(bulkSelected.value)
   const everySelected = allOnPageSelected.value
-  for (const item of items.value) {
+  for (const item of selectableItems.value) {
     if (everySelected) next.delete(item.employee_id)
     else next.add(item.employee_id)
   }
   bulkSelected.value = next
 }
 
-async function bulkSetRequestStatus(status: 'requested' | 'not_requested'): Promise<void> {
-  if (bulkRequestSaving.value || bulkSelected.value.size === 0) return
-  const count = bulkSelected.value.size
-  const label = t(`payroll.annual_settlement.request_status_options.${status}`)
-  if (!window.confirm(t('payroll.annual_settlement.bulk_request.confirm', {
-    count,
-    status: label,
-    year: year.value,
-  }))) return
+/**
+ * Vybrat VŠECHNY, kdo odpovídají filtru, ne jen načtenou stránku.
+ *
+ * Odkaz z kontroly před během „Nastavit nepožádal (5)" sem vedl na zúžený
+ * seznam, ve kterém nebyl nikdo vybraný; u stovek lidí pak účetní zaškrtávala
+ * stránku po stránce. Server stránkuje, takže se dotáhnou jen ID dalších
+ * stránek téhož filtru.
+ */
+const BULK_SELECT_PAGE = 200
+const BULK_REQUEST_CHUNK = 1000
+const bulkSelectingAll = ref(false)
+
+async function selectAllMatching(): Promise<void> {
+  if (bulkSelectingAll.value) return
+  const sequence = loadSequence
+  const filters = listFilters()
+  bulkSelectingAll.value = true
+  try {
+    const next = new Set(bulkSelected.value)
+    for (let fetched = 0, expected = 1; fetched < expected;) {
+      const page = await payrollApi.listAnnualSettlements(
+        year.value,
+        { limit: BULK_SELECT_PAGE, offset: fetched },
+        filters,
+      )
+      if (sequence !== loadSequence) return
+      for (const item of page.items) if (!item.outcome_id) next.add(item.employee_id)
+      expected = page.total
+      if (page.items.length === 0) break
+      fetched += page.items.length
+    }
+    bulkSelected.value = next
+  } catch (error) {
+    toast.error(apiErrorMessage(error, t('payroll.annual_settlement.load_failed')))
+  } finally {
+    bulkSelectingAll.value = false
+  }
+}
+
+/** Stav žádosti čekající na potvrzení v dialogu; `null` = dialog je zavřený. */
+const pendingBulkStatus = ref<'requested' | 'not_requested' | null>(null)
+
+function bulkSetRequestStatus(status: 'requested' | 'not_requested'): void {
+  if (bulkRequestSaving.value || bulkSelectingAll.value || hasChanges.value || bulkSelected.value.size === 0) return
+  pendingBulkStatus.value = status
+}
+
+async function confirmBulkRequestStatus(): Promise<void> {
+  const sequence = yearSequence
+  const status = pendingBulkStatus.value
+  if (status === null || bulkRequestSaving.value || bulkSelected.value.size === 0) return
+  pendingBulkStatus.value = null
   bulkRequestSaving.value = true
   try {
-    const response = await payrollApi.bulkSetAnnualSettlementRequestStatus(
-      year.value,
-      [...bulkSelected.value],
-      status,
-    )
-    toast.success(t('payroll.annual_settlement.bulk_request.done', {
-      created: response.created,
-      updated: response.updated,
-    }))
-    bulkSelected.value = new Set()
+    const ids = [...bulkSelected.value]
+    const done = { created: 0, updated: 0 }
+    for (let index = 0; index < ids.length; index += BULK_REQUEST_CHUNK) {
+      const part = ids.slice(index, index + BULK_REQUEST_CHUNK)
+      const response = await payrollApi.bulkSetAnnualSettlementRequestStatus(year.value, part, status)
+      if (sequence !== yearSequence) return
+      done.created += response.created
+      done.updated += response.updated
+      bulkSelected.value = new Set(ids.slice(index + part.length))
+    }
+    toast.success(t('payroll.annual_settlement.bulk_request.done', done))
     await load()
-    if (selectedEmployeeId.value !== null) await select(selectedEmployeeId.value)
+    if (selectedEmployeeId.value !== null && !hasChanges.value && !editing.value) await select(selectedEmployeeId.value)
   } catch (error) {
     toast.error(apiErrorMessage(error, t('payroll.annual_settlement.bulk_request.failed')))
   } finally {
@@ -1115,6 +1336,29 @@ function dismissBulk(): void {
   bulkItems.value = []
 }
 
+function closeBulkReport(): void {
+  if (bulkBatch.value?.status === 'completed') rememberAnnualBatchDismissed(bulkBatch.value.id)
+  dismissBulk()
+}
+
+async function showUnresolvedBulk(): Promise<void> {
+  const requestedYear = year.value
+  const sequence = yearSequence
+  if (bulkBatch.value !== null) return
+  try {
+    const batches = await payrollApi.unresolvedAnnualDocumentBatches(requestedYear)
+    if (sequence !== yearSequence || bulkBatch.value !== null || bulkEnqueuing.value) return
+    const batch = batches.find(row =>
+      row.document_kind === 'annual_settlement_result' && !isAnnualBatchDismissed(row.id))
+    if (!batch) return
+    bulkBatch.value = batch
+    await loadBulkItems(batch.id)
+    if (batch.status !== 'completed') await pollBulk()
+  } catch {
+    // Zpráva o dávce je doplněk seznamu; její výpadek seznam nezastaví.
+  }
+}
+
 async function loadBulkItems(batchId: number): Promise<void> {
   const loaded: PayrollAnnualDocumentBatchItem[] = []
   let nextOffset = 0
@@ -1147,9 +1391,10 @@ async function pollBulk(loadItems = false): Promise<void> {
       || previous.failed_count !== current.failed_count
       || previous.skipped_count !== current.skipped_count
     if (loadItems || changed) await loadBulkItems(batchId)
+    if (bulkBatch.value?.id !== batchId) return
     if (current.status === 'completed') {
       await load()
-      if (selectedEmployeeId.value !== null) await select(selectedEmployeeId.value)
+      if (selectedEmployeeId.value !== null && !hasChanges.value && !editing.value) await select(selectedEmployeeId.value)
       return
     }
     bulkPollTimer = setTimeout(() => void pollBulk(), 2500)
@@ -1159,18 +1404,20 @@ async function pollBulk(loadItems = false): Promise<void> {
 }
 
 async function settleAllRequesters(): Promise<void> {
-  if (bulkEnqueuing.value || bulkOpen.value) return
-  if (!window.confirm(t('payroll.annual_settlement.bulk.confirm', { year: year.value }))) return
+  if (bulkEnqueuing.value || bulkOpen.value || editing.value || hasChanges.value) return
+  const sequence = yearSequence
   clearBulkPoll()
   bulkItems.value = []
   bulkEnqueuing.value = true
   try {
-    bulkBatch.value = await payrollApi.enqueueAnnualDocumentBatch(
+    const batch = await payrollApi.enqueueAnnualDocumentBatch(
       'annual_settlement_result',
       year.value,
       'all',
       null,
     )
+    if (sequence !== yearSequence) return
+    bulkBatch.value = batch
     toast.success(t('payroll.annual_settlement.bulk.queued', {
       count: bulkBatch.value.item_count,
     }))
@@ -1198,7 +1445,12 @@ async function retryBulkItem(itemId: number): Promise<void> {
   }
 }
 
-onBeforeUnmount(clearBulkPoll)
+onBeforeUnmount(() => {
+  previewSequence++
+  yearSequence++
+  loadSequence++
+  dismissBulk()
+})
 
 async function download(): Promise<void> {
   if (document.value === null) return
@@ -1210,6 +1462,12 @@ async function download(): Promise<void> {
 }
 
 watch(year, () => {
+  yearSequence++
+  previewSequence++
+  data.value = null
+  total.value = 0
+  previewLoading.value = false
+  pendingBulkStatus.value = null
   selectedEmployeeId.value = null
   preview.value = null
   certificates.value = []
@@ -1218,13 +1476,57 @@ watch(year, () => {
   bulkSelected.value = new Set()
   dismissBulk()
   void load()
+  void showUnresolvedBulk()
 })
 
 // Změna zúžení mění obsah seznamu, takže stránka musí na začátek — jinak by
 // uživatel po zúžení skončil na prázdné páté straně.
 function applyFilters(): void {
+  bulkSelected.value = new Set()
+  pendingBulkStatus.value = null
   offset.value = 0
   void load()
+}
+
+/** Seznam je zúžený stavem nebo hledáním; prázdno pak neznamená firmu bez lidí. */
+const listNarrowed = computed(() =>
+  state.value !== 'all' || search.value.trim() !== '' || linkedEmployeeIds.value.length > 0)
+
+const stateTabs = computed(() => ([
+  { key: 'all', icon: 'list' },
+  { key: 'requested', icon: 'doc' },
+  { key: 'unsettled', icon: 'clock' },
+  { key: 'settled', icon: 'check' },
+  { key: 'request_undecided', icon: 'help' },
+] as const).map(tab => ({ ...tab, label: t(`payroll.annual_settlement.states.${tab.key}`) })))
+
+function selectState(next: PayrollAnnualSettlementListState): void {
+  state.value = next
+  applyFilters()
+}
+
+const selectedEmployeeName = computed(() =>
+  items.value.find(item => item.employee_id === selectedEmployeeId.value)?.employee_name ?? '')
+
+function clearNarrowing(): void {
+  state.value = 'all'
+  search.value = ''
+  linkedEmployeeIds.value = []
+  applyFilters()
+}
+
+function listFilters(): { search: string, state: PayrollAnnualSettlementListState, employees?: number[] } {
+  return {
+    search: search.value.trim(),
+    state: state.value,
+    ...(linkedEmployeeIds.value.length > 0 ? { employees: linkedEmployeeIds.value } : {}),
+  }
+}
+
+function clearLinkedEmployees(): void {
+  linkedEmployeeIds.value = []
+  bulkSelected.value = new Set()
+  applyFilters()
 }
 
 function goToPage(nextPage: number): void {
@@ -1256,13 +1558,15 @@ const saved = useSavedFilters('payroll-annual-settlement', {
 })
 
 onMounted(async () => {
-  if (await saved.applyDefaultIfAny()) return
+  // Zúžení z odkazu má přednost před uloženým výchozím pohledem.
+  if (queryState === null && await saved.applyDefaultIfAny()) return
   await load()
+  await showUnresolvedBulk()
 })
 </script>
 
 <template>
-  <div class="space-y-6">
+  <div ref="root" class="space-y-6">
     <PayrollJmhzReturnBar />
     <header class="flex flex-wrap items-start justify-between gap-4">
       <div>
@@ -1279,11 +1583,13 @@ onMounted(async () => {
             {{ t('payroll.annual_settlement.year') }}
           </span>
           <input
-            v-model.number="year"
+            :key="yearInputKey"
+            :value="year"
             type="number"
             min="2000"
             max="2199"
             data-test="annual-settlement-year"
+            @input="changeYear"
             class="h-9 w-28 rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 focus:border-payroll-500 focus:ring-payroll-500/20"
           >
         </label>
@@ -1327,7 +1633,7 @@ onMounted(async () => {
           type="button"
           data-test="annual-settlement-bulk-dismiss"
           :class="[btnOutline('neutral'), 'whitespace-nowrap']"
-          @click="dismissBulk"
+          @click="closeBulkReport"
         >
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path :d="ICONS.x" />
@@ -1354,7 +1660,7 @@ onMounted(async () => {
             <button
               type="button"
               class="font-medium text-payroll-700 hover:underline"
-              @click="select(row.employeeId)"
+              @click="pickEmployee(row.employeeId)"
             >
               {{ row.name }}
             </button>
@@ -1397,7 +1703,7 @@ onMounted(async () => {
 
     <p v-if="data" class="rounded-md bg-neutral-50 px-4 py-3 text-sm text-neutral-600">
       {{
-        t('payroll.annual_settlement.deadlines', {
+        t(year >= 2027 ? 'payroll.annual_settlement.deadlines_2027' : 'payroll.annual_settlement.deadlines', {
           request: formatDate(data.request_deadline),
           settlement: formatDate(data.settlement_deadline),
           payout: formatMonth(data.payout_period),
@@ -1405,42 +1711,50 @@ onMounted(async () => {
       }}
     </p>
 
-    <div class="rounded-lg border border-neutral-200 bg-surface p-3">
-      <div class="flex flex-wrap items-end gap-3">
-        <label class="min-w-48 flex-1">
-          <span class="mb-1 block text-xs font-medium text-neutral-600">
-            {{ t('payroll.annual_settlement.filter_search') }}
-          </span>
-          <input
-            v-model="search"
-            type="search"
-            data-test="annual-settlement-search"
-            :placeholder="t('payroll.annual_settlement.filter_search_placeholder')"
-            class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm"
-            @keyup.enter="applyFilters"
-            @change="applyFilters"
-          >
-        </label>
-        <label class="min-w-44">
-          <span class="mb-1 block text-xs font-medium text-neutral-600">
-            {{ t('payroll.annual_settlement.filter_state') }}
-          </span>
-          <select
-            v-model="state"
-            data-test="annual-settlement-state"
-            class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-2 text-sm"
-            @change="applyFilters"
-          >
-            <option value="all">{{ t('payroll.annual_settlement.states.all') }}</option>
-            <option value="requested">{{ t('payroll.annual_settlement.states.requested') }}</option>
-            <option value="unsettled">{{ t('payroll.annual_settlement.states.unsettled') }}</option>
-            <option value="settled">{{ t('payroll.annual_settlement.states.settled') }}</option>
-          </select>
-        </label>
-        <div class="flex flex-wrap items-center gap-2 pb-0.5">
-          <SavedFiltersMenu :ctrl="saved" />
+    <LocalTabs
+      :model-value="state"
+      :items="stateTabs"
+      :label="t('payroll.annual_settlement.filter_state')"
+      @update:model-value="selectState"
+    >
+      <div class="mt-4 rounded-lg border border-neutral-200 bg-surface p-3">
+        <div class="flex flex-wrap items-end gap-3">
+          <label class="min-w-48 flex-1">
+            <span class="mb-1 block text-xs font-medium text-neutral-600">
+              {{ t('payroll.annual_settlement.filter_search') }}
+            </span>
+            <input
+              v-model="search"
+              type="search"
+              data-test="annual-settlement-search"
+              :placeholder="t('payroll.annual_settlement.filter_search_placeholder')"
+              class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm"
+              @keyup.enter="applyFilters"
+              @change="applyFilters"
+            >
+          </label>
+          <div class="flex flex-wrap items-center gap-2 pb-0.5">
+            <SavedFiltersMenu :ctrl="saved" />
+          </div>
         </div>
       </div>
+    </LocalTabs>
+
+    <div
+      v-if="linkedEmployeeIds.length > 0"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-payroll-500/30 bg-payroll-50 px-4 py-2 text-sm text-neutral-800"
+      data-test="annual-settlement-linked-employees"
+    >
+      <span>{{ t('payroll.annual_settlement.linked_employees', { count: linkedEmployeeIds.length }, linkedEmployeeIds.length) }}</span>
+      <button
+        type="button"
+        :class="[btnOutlineSm('neutral'), 'whitespace-nowrap']"
+        data-test="annual-settlement-linked-employees-clear"
+        @click="clearLinkedEmployees"
+      >
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
+        {{ t('payroll.annual_settlement.linked_employees_clear') }}
+      </button>
     </div>
 
     <div class="grid gap-6 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]">
@@ -1454,11 +1768,23 @@ onMounted(async () => {
             <input
               type="checkbox"
               :checked="allOnPageSelected"
+              :disabled="!selectableItems.length || bulkSelectingAll || bulkRequestSaving"
               data-test="annual-settlement-select-all"
               @change="toggleBulkPage"
             >
             {{ t('payroll.annual_settlement.bulk_request.select_page') }}
           </label>
+          <button
+            v-if="total > items.length && bulkSelected.size < total && state !== 'settled'"
+            type="button"
+            data-test="annual-settlement-select-matching"
+            :class="[btnOutlineSm('neutral'), 'whitespace-nowrap']"
+            :disabled="bulkSelectingAll"
+            @click="selectAllMatching"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.check" /></svg>
+            {{ t('payroll.annual_settlement.bulk_request.select_matching', { count: total }, total) }}
+          </button>
           <template v-if="bulkSelected.size > 0">
             <span class="text-xs font-medium text-neutral-700" data-test="annual-settlement-bulk-request-count">
               {{ t('payroll.annual_settlement.bulk_request.selected', { count: bulkSelected.size }) }}
@@ -1467,7 +1793,8 @@ onMounted(async () => {
               type="button"
               data-test="annual-settlement-bulk-not-requested"
               :class="[btnFilledSm('warning'), 'whitespace-nowrap']"
-              :disabled="bulkRequestSaving"
+              :disabled="bulkRequestSaving || bulkSelectingAll || hasChanges"
+              :title="hasChanges ? t('payroll.annual_settlement.unsaved_changes') : undefined"
               @click="bulkSetRequestStatus('not_requested')"
             >
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -1479,7 +1806,8 @@ onMounted(async () => {
               type="button"
               data-test="annual-settlement-bulk-requested"
               :class="[btnFilledSm('success'), 'whitespace-nowrap']"
-              :disabled="bulkRequestSaving"
+              :disabled="bulkRequestSaving || bulkSelectingAll || hasChanges"
+              :title="hasChanges ? t('payroll.annual_settlement.unsaved_changes') : undefined"
               @click="bulkSetRequestStatus('requested')"
             >
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -1504,6 +1832,21 @@ onMounted(async () => {
           :cta="t('payroll.annual_settlement.reload')"
           @action="load"
         />
+        <!-- Prázdný VÝSLEDEK FILTRU není prázdná firma: lidé existují, jen zúžení nikoho nenašlo. -->
+        <EmptyState
+          v-else-if="items.length === 0 && listNarrowed"
+          variant="filtered"
+          accent="primary"
+          data-test="annual-settlement-empty-filtered"
+          :title="t(state === 'request_undecided' && search.trim() === ''
+            ? 'payroll.annual_settlement.no_undecided_title'
+            : 'payroll.annual_settlement.no_match_title')"
+          :message="t(state === 'request_undecided' && search.trim() === ''
+            ? 'payroll.annual_settlement.no_undecided_description'
+            : 'payroll.annual_settlement.no_match_description', { year })"
+          :cta="t('payroll.annual_settlement.show_all')"
+          @action="clearNarrowing"
+        />
         <EmptyState
           v-else-if="items.length === 0"
           variant="empty"
@@ -1513,12 +1856,19 @@ onMounted(async () => {
           :message="t('payroll.annual_settlement.no_employees_description')"
         />
         <ul v-else class="divide-y divide-neutral-200">
-          <li v-for="item in items" :key="item.employee_id" class="flex items-center">
+          <li
+            v-for="item in items"
+            :key="item.employee_id"
+            class="flex items-center transition-colors"
+            :class="item.employee_id === selectedEmployeeId ? 'bg-primary-100' : 'hover:bg-neutral-50'"
+          >
             <input
               v-if="canWrite"
               type="checkbox"
               class="ml-4 shrink-0"
               :checked="bulkSelected.has(item.employee_id)"
+              :disabled="!!item.outcome_id || bulkSelectingAll || bulkRequestSaving"
+              :title="item.outcome_id ? t('payroll.annual_settlement.blocker.already_settled') : undefined"
               :aria-label="t('payroll.annual_settlement.bulk_request.select_person', { name: item.employee_name })"
               data-test="annual-settlement-person-check"
               @change="toggleBulkPerson(item.employee_id)"
@@ -1526,9 +1876,9 @@ onMounted(async () => {
             <button
               type="button"
               data-test="annual-settlement-person"
-              class="cursor-pointer flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-neutral-50"
-              :class="item.employee_id === selectedEmployeeId ? 'bg-primary-50' : ''"
-              @click="select(item.employee_id)"
+              class="cursor-pointer flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2 px-4 py-3 text-left"
+              :aria-current="item.employee_id === selectedEmployeeId ? 'true' : undefined"
+              @click="pickEmployee(item.employee_id)"
             >
               <span class="min-w-0">
                 <span class="block truncate text-sm font-medium text-neutral-900">
@@ -1568,7 +1918,25 @@ onMounted(async () => {
           {{ t('payroll.annual_settlement.select_employee') }}
         </div>
 
+        <p v-else-if="previewLoading" role="status" class="p-4 text-sm text-neutral-500">…</p>
+        <EmptyState
+          v-else-if="!preview"
+          variant="failed"
+          accent="primary"
+          :cta="t('payroll.annual_settlement.reload')"
+          @action="select(selectedEmployeeId)"
+        />
         <template v-else>
+          <h2 v-if="selectedEmployeeName" class="text-lg font-semibold text-neutral-900" data-test="annual-settlement-selected-name">
+            {{ selectedEmployeeName }}
+          </h2>
+          <p
+            v-if="preview.already_settled"
+            class="rounded-md border border-neutral-200 bg-neutral-50 px-4 py-3 text-sm text-neutral-700"
+            data-test="annual-settlement-locked"
+          >
+            {{ t('payroll.annual_settlement.locked_after_settlement') }}
+          </p>
           <div class="rounded-lg border border-neutral-200 bg-surface p-4">
             <h2 class="text-base font-semibold text-neutral-900">
               {{ t('payroll.annual_settlement.request_section') }}
@@ -1580,6 +1948,8 @@ onMounted(async () => {
                 </span>
                 <select
                   v-model="form.request_status"
+                  :disabled="!!preview.already_settled"
+                  :title="preview.already_settled ? t('payroll.annual_settlement.blocker.already_settled') : undefined"
                   data-test="annual-settlement-request-status"
                   class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900"
                 >
@@ -1623,6 +1993,7 @@ onMounted(async () => {
                 </span>
                 <select
                   v-model="form.prior_employers"
+                  ref="priorEmployersField"
                   class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900"
                 >
                   <option
@@ -1830,6 +2201,70 @@ onMounted(async () => {
                 </template>
               </fieldset>
 
+              <fieldset
+                :disabled="!canWrite || Boolean(preview?.already_settled)"
+                class="sm:col-span-2 rounded-md border border-neutral-200 p-3"
+                data-test="annual-settlement-late-declaration-fields"
+              >
+                <label class="flex items-start gap-2 text-sm text-neutral-700">
+                  <input
+                    ref="lateDeclarationField"
+                    v-model="form.late_declaration"
+                    type="checkbox"
+                    class="mt-0.5"
+                    data-test="annual-settlement-late-declaration"
+                  >
+                  {{ t('payroll.annual_settlement.late_declaration') }}
+                </label>
+                <span class="mt-1 block text-xs text-neutral-500">
+                  {{ t('payroll.annual_settlement.late_declaration_hint', { year: year + 1 }) }}
+                </span>
+                <div v-if="form.late_declaration" class="mt-3 grid gap-3 sm:grid-cols-2">
+                  <label class="block">
+                    <span class="mb-1 block text-xs font-medium text-neutral-600">
+                      {{ t('payroll.annual_settlement.late_declaration_signed_on') }}
+                    </span>
+                    <DateInput
+                      v-model="form.late_declaration_signed_on"
+                      data-test="annual-settlement-late-declaration-signed-on"
+                      class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900" />
+                  </label>
+                  <label class="block">
+                    <span class="mb-1 block text-xs font-medium text-neutral-600">
+                      {{ t('payroll.annual_settlement.late_declaration_evidence') }}
+                    </span>
+                    <input
+                      v-model="form.late_declaration_evidence_reference"
+                      type="text"
+                      maxlength="500"
+                      :placeholder="t('payroll.annual_settlement.late_declaration_evidence_placeholder')"
+                      data-test="annual-settlement-late-declaration-evidence"
+                      class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900"
+                    >
+                  </label>
+                  <fieldset class="sm:col-span-2">
+                    <legend class="text-xs font-medium text-neutral-600">
+                      {{ t('payroll.annual_settlement.late_declaration_months') }}
+                    </legend>
+                    <div class="mt-2 flex flex-wrap gap-2">
+                      <label
+                        v-for="month in MONTHS"
+                        :key="month"
+                        class="inline-flex items-center gap-1 rounded-md border border-neutral-200 px-2 py-1 text-xs text-neutral-700"
+                      >
+                        <input
+                          v-model="form.late_declaration_months"
+                          type="checkbox"
+                          :value="month"
+                          :data-test="`annual-settlement-late-declaration-month-${month}`"
+                        >
+                        {{ monthLabel(month) }}
+                      </label>
+                    </div>
+                  </fieldset>
+                </div>
+              </fieldset>
+
               <label class="block sm:col-span-2">
                 <span class="mb-1 block text-xs font-medium text-neutral-600">
                   {{ t('payroll.annual_settlement.note') }}
@@ -1855,7 +2290,7 @@ onMounted(async () => {
                 type="button"
                 data-test="annual-settlement-save-request"
                 :class="btnOutline('primary')"
-                :disabled="!canWrite || saving"
+                :disabled="!canWrite || editing"
                 :title="disabledTitle(!canWrite, t('payroll.annual_settlement.save_request_read_only'))"
                 @click="saveRequest"
               >
@@ -1987,6 +2422,7 @@ onMounted(async () => {
                   </span>
                   <input
                     v-model="certificate[field]"
+                    :aria-invalid="isInvalidPayrollAmount(certificate[field]) || undefined"
                     type="text"
                     inputmode="decimal"
                     :disabled="!canEditCertificates"
@@ -1994,6 +2430,7 @@ onMounted(async () => {
                     :data-test="`annual-settlement-certificate-${field}`"
                     class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-right text-sm tabular-nums text-neutral-900"
                   >
+                  <PayrollAmountError :value="certificate[field]" />
                 </label>
 
                 <label class="block">
@@ -2046,7 +2483,7 @@ onMounted(async () => {
                 <button
                   type="button"
                   :class="btnOutline('danger')"
-                  :disabled="!canEditCertificates || savingCertificates"
+                  :disabled="!canEditCertificates || editing"
                   data-test="annual-settlement-certificate-remove"
                   @click="removeCertificate(index)"
                 >
@@ -2059,7 +2496,7 @@ onMounted(async () => {
               <button
                 type="button"
                 :class="btnOutline('neutral')"
-                :disabled="!canEditCertificates || savingCertificates"
+                :disabled="!canEditCertificates || editing"
                 data-test="annual-settlement-certificate-add"
                 @click="addCertificate"
               >
@@ -2069,7 +2506,7 @@ onMounted(async () => {
                 type="button"
                 data-test="annual-settlement-save-certificates"
                 :class="btnOutline('primary')"
-                :disabled="!canEditCertificates || savingCertificates"
+                :disabled="!canEditCertificates || editing"
                 @click="saveCertificates"
               >
                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -2123,6 +2560,7 @@ onMounted(async () => {
                   </span>
                   <input
                     v-model="row.amount"
+                    :aria-invalid="isInvalidPayrollAmount(row.amount) || undefined"
                     type="text"
                     inputmode="decimal"
                     :disabled="!canEditCertificates"
@@ -2130,6 +2568,7 @@ onMounted(async () => {
                     data-test="annual-settlement-deduction-amount"
                     class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-right text-sm tabular-nums text-neutral-900"
                   >
+                  <PayrollAmountError :value="row.amount" />
                 </label>
                 <label v-else class="block">
                   <span class="mb-1 block text-xs font-medium text-neutral-600">
@@ -2239,7 +2678,7 @@ onMounted(async () => {
                 <button
                   type="button"
                   :class="[btnOutline('danger'), 'whitespace-nowrap']"
-                  :disabled="!canEditCertificates || savingClaims"
+                  :disabled="!canEditCertificates || editing"
                   data-test="annual-settlement-deduction-remove"
                   @click="removeDeduction(index)"
                 >
@@ -2268,7 +2707,7 @@ onMounted(async () => {
               <button
                 type="button"
                 :class="[btnOutline('neutral'), 'whitespace-nowrap']"
-                :disabled="!canEditCertificates || savingClaims"
+                :disabled="!canEditCertificates || editing"
                 data-test="annual-settlement-deduction-add"
                 @click="addDeduction"
               >
@@ -2396,6 +2835,7 @@ onMounted(async () => {
                     </span>
                     <input
                       v-model="spouse.spouse_income"
+                      :aria-invalid="isInvalidPayrollAmount(spouse.spouse_income) || undefined"
                       type="text"
                       inputmode="decimal"
                       :disabled="!canEditCertificates"
@@ -2403,6 +2843,7 @@ onMounted(async () => {
                       data-test="annual-settlement-spouse-income"
                       class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-right text-sm tabular-nums text-neutral-900"
                     >
+                    <PayrollAmountError :value="spouse.spouse_income" />
                     <span class="mt-1 block text-xs text-neutral-500">
                       {{ t('payroll.annual_settlement.claims.spouse_income_hint') }}
                     </span>
@@ -2450,7 +2891,7 @@ onMounted(async () => {
                     <button
                       type="button"
                       :class="[btnOutline('danger'), 'whitespace-nowrap']"
-                      :disabled="!canEditCertificates || savingClaims"
+                      :disabled="!canEditCertificates || editing"
                       data-test="annual-settlement-spouse-remove"
                       @click="spouse = null"
                     >
@@ -2545,6 +2986,7 @@ onMounted(async () => {
                     </span>
                     <input
                       v-model="row.expenses"
+                      :aria-invalid="isInvalidPayrollAmount(row.expenses) || undefined"
                       type="text"
                       inputmode="decimal"
                       :disabled="!canEditCertificates"
@@ -2552,6 +2994,7 @@ onMounted(async () => {
                       data-test="annual-settlement-preschool-expenses"
                       class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-right text-sm tabular-nums text-neutral-900"
                     >
+                    <PayrollAmountError :value="row.expenses" />
                     <span class="mt-1 block text-xs text-neutral-500">
                       {{ t('payroll.annual_settlement.claims.preschool_expenses_hint') }}
                     </span>
@@ -2579,12 +3022,14 @@ onMounted(async () => {
                     </span>
                     <input
                       v-model="row.agreed_cap"
+                      :aria-invalid="isInvalidPayrollAmount(row.agreed_cap) || undefined"
                       type="text"
                       inputmode="decimal"
                       :disabled="!canEditCertificates"
                       :placeholder="t('payroll.annual_settlement.certificate_amount_placeholder')"
                       class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-right text-sm tabular-nums text-neutral-900"
                     >
+                    <PayrollAmountError :value="row.agreed_cap" />
                     <span class="mt-1 block text-xs text-neutral-500">
                       {{ t('payroll.annual_settlement.claims.preschool_agreed_cap_hint') }}
                     </span>
@@ -2652,12 +3097,14 @@ onMounted(async () => {
                       </span>
                       <input
                         v-model="row.other_taxpayer_claimed"
+                        :aria-invalid="isInvalidPayrollAmount(row.other_taxpayer_claimed) || undefined"
                         type="text"
                         inputmode="decimal"
                         :disabled="!canEditCertificates"
                         :placeholder="t('payroll.annual_settlement.certificate_amount_placeholder')"
                         class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-right text-sm tabular-nums text-neutral-900"
                       >
+                      <PayrollAmountError :value="row.other_taxpayer_claimed" />
                     </label>
                     <label class="block">
                       <span class="mb-1 block text-xs font-medium text-neutral-600">
@@ -2716,7 +3163,7 @@ onMounted(async () => {
                     <button
                       type="button"
                       :class="[btnOutline('danger'), 'whitespace-nowrap']"
-                      :disabled="!canEditCertificates || savingClaims"
+                      :disabled="!canEditCertificates || editing"
                       data-test="annual-settlement-preschool-remove"
                       @click="removePreschool(index)"
                     >
@@ -2746,7 +3193,7 @@ onMounted(async () => {
                 type="button"
                 data-test="annual-settlement-save-claims"
                 :class="[btnOutline('primary'), 'whitespace-nowrap']"
-                :disabled="!canEditCertificates || savingClaims"
+                :disabled="!canEditCertificates || editing"
                 @click="saveClaims"
               >
                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -2762,11 +3209,12 @@ onMounted(async () => {
               {{ t('payroll.annual_settlement.preview_section') }}
             </h2>
 
-            <p v-if="previewLoading" class="mt-3 text-sm text-neutral-500">…</p>
-
+            <p v-if="hasChanges" class="mt-3 text-sm text-warning-700" role="status">
+              {{ t('payroll.annual_settlement.unsaved_changes') }}
+            </p>
             <template v-else-if="result">
               <div
-                v-if="blockers.length > 0"
+                v-if="blockers.length > 0 && !preview?.already_settled"
                 class="mt-4 rounded-md border border-warning-500/40 bg-warning-50 p-4"
                 data-test="annual-settlement-blockers"
               >
@@ -2886,7 +3334,7 @@ onMounted(async () => {
                     <tr data-test="annual-settlement-non-taxable">
                       <td class="py-2 text-neutral-600">{{ t('payroll.annual_settlement.row_non_taxable') }}</td>
                       <td class="py-2 text-right tabular-nums text-neutral-900">
-                        −{{ money(result.non_taxable_deductions_minor_units ?? 0) }}
+                        {{ (result.non_taxable_deductions_minor_units ?? 0) > 0 ? '−' : '' }}{{ money(result.non_taxable_deductions_minor_units ?? 0) }}
                       </td>
                     </tr>
                     <tr v-if="nonTaxable?.donation" data-test="annual-settlement-trace-donation">
@@ -2954,7 +3402,7 @@ onMounted(async () => {
                       −{{ money(row.amount_minor_units) }}
                     </td>
                   </tr>
-                  <tr v-for="row in preview?.child_rows ?? []" :key="row.label">
+                  <tr v-for="(row, index) in preview?.child_rows ?? []" :key="index">
                     <td class="py-2 pl-4 text-neutral-500">
                       {{ row.label }} · {{ t('payroll.annual_settlement.months', { count: row.months }) }}
                     </td>
@@ -2966,6 +3414,12 @@ onMounted(async () => {
                     <td class="py-2 text-neutral-600">{{ t('payroll.annual_settlement.row_tax_after') }}</td>
                     <td class="py-2 text-right tabular-nums text-neutral-900">
                       {{ money(result.tax_after_all_credits_minor_units) }}
+                    </td>
+                  </tr>
+                  <tr v-if="result.trace?.total_advance_tax_minor_units !== undefined" data-test="annual-settlement-withheld-advances">
+                    <td class="py-2 text-neutral-600">{{ t('payroll.annual_settlement.row_withheld_advances') }}</td>
+                    <td class="py-2 text-right tabular-nums text-neutral-900">
+                      {{ money(result.trace.total_advance_tax_minor_units) }}
                     </td>
                   </tr>
                   <tr>
@@ -2989,7 +3443,7 @@ onMounted(async () => {
                   >
                     <td class="py-2 text-neutral-600">{{ t('payroll.annual_settlement.row_monthly_tax_bonus') }}</td>
                     <td class="py-2 text-right tabular-nums text-neutral-900">
-                      −{{ money(result.monthly_tax_bonus_minor_units) }}
+                      {{ result.monthly_tax_bonus_minor_units > 0 ? '−' : '' }}{{ money(result.monthly_tax_bonus_minor_units) }}
                     </td>
                   </tr>
                   <tr>
@@ -3055,6 +3509,17 @@ onMounted(async () => {
               >
                 {{ t('payroll.annual_settlement.pending_payout_note') }}
               </p>
+              <button
+                v-if="canCancelSettlement"
+                type="button"
+                :class="`mr-2 mt-4 ${btnOutline('danger')}`"
+                :disabled="cancelling"
+                data-test="annual-settlement-cancel"
+                @click="cancelSettlement"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
+                {{ t('payroll.annual_settlement.cancel_settlement') }}
+              </button>
 
               <button
                 v-if="document"
@@ -3073,5 +3538,72 @@ onMounted(async () => {
         </template>
       </section>
     </div>
+
+    <Modal
+      v-if="pendingSettle"
+      :title="t(pendingSettle === 'all' ? 'payroll.annual_settlement.bulk.action' : 'payroll.annual_settlement.settle')"
+      width-class="max-w-lg"
+      @close="pendingSettle = null"
+    >
+      <p class="text-sm text-neutral-700" data-test="annual-settlement-settle-confirm">
+        {{ pendingSettle === 'all'
+          ? t('payroll.annual_settlement.bulk.confirm', { year })
+          : t('payroll.annual_settlement.settle_confirm', {
+            name: selectedEmployeeName,
+            year,
+            amount: money(result?.payable_minor_units),
+          }) }}
+      </p>
+      <div class="mt-5 flex flex-wrap justify-end gap-2">
+        <button type="button" :class="btnOutline('neutral')" @click="pendingSettle = null">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
+          {{ t('common.cancel') }}
+        </button>
+        <button
+          type="button"
+          :class="btnFilled('primary')"
+          data-test="annual-settlement-settle-confirm-submit"
+          @click="confirmSettle"
+        >
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.check" /></svg>
+          {{ t('payroll.annual_settlement.settle_confirm_submit') }}
+        </button>
+      </div>
+    </Modal>
+
+    <!-- Potvrzení hromadné změny stavu žádosti; dřív nativní confirm() prohlížeče. -->
+    <Modal
+      v-if="pendingBulkStatus"
+      :title="t('payroll.annual_settlement.bulk_request.confirm_title')"
+      width-class="max-w-lg"
+      @close="pendingBulkStatus = null"
+    >
+      <p class="text-sm text-neutral-700" data-test="annual-settlement-bulk-confirm">
+        {{ t('payroll.annual_settlement.bulk_request.confirm', {
+          count: bulkSelected.size,
+          status: t(`payroll.annual_settlement.request_status_options.${pendingBulkStatus}`),
+          year,
+        }) }}
+      </p>
+      <div class="mt-5 flex flex-wrap justify-end gap-2">
+        <button type="button" :class="btnOutline('neutral')" @click="pendingBulkStatus = null">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.x" /></svg>
+          {{ t('common.cancel') }}
+        </button>
+        <button
+          type="button"
+          :class="btnFilled(pendingBulkStatus === 'requested' ? 'success' : 'warning')"
+          :disabled="bulkRequestSaving || bulkSelectingAll || hasChanges"
+          :title="hasChanges ? t('payroll.annual_settlement.unsaved_changes') : undefined"
+          data-test="annual-settlement-bulk-confirm-submit"
+          @click="confirmBulkRequestStatus"
+        >
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="pendingBulkStatus === 'requested' ? ICONS.check : ICONS.x" /></svg>
+          {{ t(pendingBulkStatus === 'requested'
+            ? 'payroll.annual_settlement.bulk_request.set_requested'
+            : 'payroll.annual_settlement.bulk_request.set_not_requested') }}
+        </button>
+      </div>
+    </Modal>
   </div>
 </template>

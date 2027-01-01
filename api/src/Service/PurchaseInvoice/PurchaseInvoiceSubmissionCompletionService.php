@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\DocumentLinkRepository;
 use MyInvoice\Repository\DocumentRequestRepository;
 use MyInvoice\Repository\PurchaseInvoiceSubmissionRepository;
+use MyInvoice\Repository\PurchaseManagedIntakeRepository;
 use MyInvoice\Service\Document\DocumentStorage;
 use MyInvoice\Service\Import\ImageToPdfConverter;
 use MyInvoice\Service\Import\InvoiceExtractionRouter;
@@ -27,6 +28,7 @@ final class PurchaseInvoiceSubmissionCompletionService
         private readonly SubmissionOriginalFiler $filer,
         private readonly Connection $db,
         private readonly SubmissionDimensions $dimensions,
+        private readonly PurchaseManagedIntakeRepository $intake,
     ) {}
 
     public function complete(
@@ -60,11 +62,19 @@ final class PurchaseInvoiceSubmissionCompletionService
 
         $documentId = (int) $submission['document_id'];
         $this->requests->markProcessedBySubmission($submissionId, $supplierId, $purchaseInvoiceId);
+        if (!empty($submission['split_parent_id'])) {
+            $this->db->pdo()->prepare("UPDATE document_requests SET purchase_invoice_id = ?
+                WHERE supplier_id = ? AND submission_id = ? AND status = 'uploaded' AND purchase_invoice_id IS NULL")
+                ->execute([$purchaseInvoiceId, $supplierId, $submission['split_parent_id']]);
+        }
         $this->archiveOrigin($submission, $supplierId, $purchaseInvoiceId);
         // Originál shodný s PDF faktury se k faktuře neváže: detail by ho ukázal podruhé
         // vedle vlastního PDF dokladu. Jiný soubor (fotka převedená na PDF, ISDOCX) ano.
         if (!$this->isInvoicePdf($supplierId, $purchaseInvoiceId, (string) $submission['document_sha256'])) {
             $this->links->attach($supplierId, $documentId, 'purchase_invoice', $purchaseInvoiceId);
+        }
+        foreach ($this->intake->attachments($supplierId, $submissionId) as $attachment) {
+            $this->links->attach($supplierId, (int) $attachment['document_id'], 'purchase_invoice', $purchaseInvoiceId);
         }
         $this->filer->archive($supplierId, $submission);
         // Středisko (a další dimenze) zvolené při nahrání → hlavička vzniklé faktury.

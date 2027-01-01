@@ -8,22 +8,29 @@ use MyInvoice\Infrastructure\Cache\EntityCache;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Service\Accounting\AccountingPeriodHealthService;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Accounting\JournalIntegrityService;
 use MyInvoice\Service\Accounting\Obligations\OtherItemForecastService;
 use MyInvoice\Service\Invoice\ProformaPaymentDocuments;
+use MyInvoice\Service\Invoice\ProformaVatRates;
+use MyInvoice\Service\Invoice\TakenOverPayment;
 use MyInvoice\Service\Invoice\OverduePolicy;
 use MyInvoice\Service\Report\CzechWorkingDays;
+use MyInvoice\Service\Procurement\ProcurementReport;
 use MyInvoice\Service\Report\TaxReportLink;
 use MyInvoice\Service\Accounting\UnbookedDocumentsCounter;
 use MyInvoice\Service\License\CommercialFeatureAccess;
 use MyInvoice\Service\License\LicenseService;
 use MyInvoice\Service\License\LicenseState;
-use MyInvoice\Service\Tax\Return\TaxRepresentationService;
+use MyInvoice\Service\Tax\Return\DppoFilingDeadline;
 use MyInvoice\Service\Tax\Return\TaxReturnService;
 use MyInvoice\Service\Tax\VatPaymentInstruction;
 use MyInvoice\Service\Vat\VatStatusService;
+use MyInvoice\Support\Sql\RetentionSql;
 use MyInvoice\Support\Sql\PayablePredicate;
 use MyInvoice\Support\Sql\AdvanceSettledSql;
+use MyInvoice\Support\Sql\CzkAmountExpr;
+use MyInvoice\Support\Sql\PurchaseCostSql;
 
 /**
  * CRM dashboard aggregation queries.
@@ -58,9 +65,6 @@ final class CrmAggregationService
         // důvodu jako ostatní — ruční konstrukce v testech; produkční binding
         // v Bootstrapu ji dodává. Bez ní se výpočet dělá vždy znovu.
         ?EntityCache $cache = null,
-        // §29/2 DŘ — zastoupení daňovým poradcem posouvá lhůtu DPPO na 1. 7. (§136/2 DŘ),
-        // viz dppoDeadlineFromInput(). Volitelná ze stejného důvodu jako ostatní.
-        private readonly ?TaxRepresentationService $representation = null,
         private readonly OverduePolicy $overduePolicy = new OverduePolicy(new Config([])),
     ) {
         $this->cache = $cache ?? EntityCache::disabled();
@@ -146,6 +150,12 @@ final class CrmAggregationService
         return VatStatusService::payerDuring($pdo, $supplierId, $start, self::periodEndDate($p));
     }
 
+    /** Identifikovaná osoba k poslednímu dni období `$p` (historie stavu DPH, ne živý flag). */
+    private static function identifiedForPeriod(\PDO $pdo, int $supplierId, array $p): bool
+    {
+        return VatStatusService::flagsAt($pdo, $supplierId, self::periodEndDate($p))['is_identified'];
+    }
+
     /**
      * Zálohovou (advance) přijatou fakturu vyřaď z nákladů, pokud není zaplacená
      * NEBO je spárovaná s vyúčtovací fakturou (proti dvojímu započtení) — shodně
@@ -222,17 +232,20 @@ final class CrmAggregationService
         $conversions = [];
         foreach ([
             ['revenue', 'invoices', 'i', self::REV_DATE, ' AND i.status IN ' . self::REV_STATUS . ' AND i.invoice_type IN ' . self::REV_TYPES
-                . self::relatedPartyExclude('i', 'client_id', $excludeRelated)],
+                . self::relatedPartyExclude('i', 'client_id', $excludeRelated),
+                $payer ? 'i.total_without_vat' : 'i.total_with_vat', ''],
+            // Náklad konečné faktury bez odpočtu zálohy z DDKP ({@see PurchaseCostSql}).
             ['costs', 'purchase_invoices', 'pi', self::COST_DATE, ' AND pi.status IN ' . self::COST_STATUS . $this->advanceCostExclude()
-                . self::relatedPartyExclude('pi', 'vendor_id', $excludeRelated)],
-        ] as [$metric, $table, $alias, $date, $predicate]) {
-            $amount = $alias . ($payer ? '.total_without_vat' : '.total_with_vat');
+                . self::relatedPartyExclude('pi', 'vendor_id', $excludeRelated),
+                PurchaseCostSql::cost('pi', $payer), PurchaseCostSql::deductionJoin('pi', $supplierId)],
+        ] as [$metric, $table, $alias, $date, $predicate, $amount, $join]) {
             $known = "(cur.code = 'CZK' OR {$alias}.exchange_rate > 0 OR COALESCE({$amount}, 0) = 0)";
+            $amountCzk = $table === 'invoices' ? CzkAmountExpr::issuedRevenue($payer, $alias) : CzkAmountExpr::amount($amount, $alias);
             $find = $this->db->pdo()->prepare("SELECT cur.code AS currency,
-                SUM(CASE WHEN {$known} THEN COALESCE({$amount}, 0) * IF(cur.code = 'CZK', 1, COALESCE({$alias}.exchange_rate, 1)) ELSE 0 END) AS known_amount,
+                SUM(CASE WHEN {$known} THEN COALESCE({$amountCzk}, 0) ELSE 0 END) AS known_amount,
                 SUM(CASE WHEN {$known} THEN 1 ELSE 0 END) AS known_count,
                 SUM(CASE WHEN {$known} THEN 0 ELSE 1 END) AS missing_count
-                FROM {$table} {$alias} JOIN currencies cur ON cur.id = {$alias}.currency_id
+                FROM {$table} {$alias}{$join} JOIN currencies cur ON cur.id = {$alias}.currency_id
                 WHERE {$alias}.supplier_id = ? AND {$date} >= ? AND {$date} < ? {$predicate}
                 GROUP BY cur.code");
             $find->execute([$supplierId, $from, $toExclusive]);
@@ -274,8 +287,8 @@ final class CrmAggregationService
             "SELECT cur.code AS currency,
                     SUM(COALESCE(i.total_with_vat, 0))    AS g,
                     SUM(COALESCE(i.total_without_vat, 0)) AS n,
-                    SUM(COALESCE(i.total_with_vat, 0)    * COALESCE(IF(cur.code='CZK',1,i.exchange_rate),1)) AS gc,
-                    SUM(COALESCE(i.total_without_vat, 0) * COALESCE(IF(cur.code='CZK',1,i.exchange_rate),1)) AS nc,
+                    SUM(" . CzkAmountExpr::issuedRevenue(false) . ") AS gc,
+                    SUM(" . CzkAmountExpr::issuedRevenue(true) . ") AS nc,
                     COUNT(*) AS cnt
                FROM invoices i
                JOIN currencies cur ON cur.id = i.currency_id
@@ -296,12 +309,12 @@ final class CrmAggregationService
 
         $cost = $pdo->prepare(
             "SELECT cur.code AS currency,
-                    SUM(COALESCE(pi.total_with_vat, 0))    AS g,
-                    SUM(COALESCE(pi.total_without_vat, 0)) AS n,
-                    SUM(COALESCE(pi.total_with_vat, 0)    * COALESCE(IF(cur.code='CZK',1,pi.exchange_rate),1)) AS gc,
-                    SUM(COALESCE(pi.total_without_vat, 0) * COALESCE(IF(cur.code='CZK',1,pi.exchange_rate),1)) AS nc,
+                    SUM(" . PurchaseCostSql::gross('pi') . ")    AS g,
+                    SUM(" . PurchaseCostSql::net('pi') . ") AS n,
+                    SUM(" . PurchaseCostSql::gross('pi') . "    * COALESCE(IF(cur.code='CZK',1,pi.exchange_rate),1)) AS gc,
+                    SUM(" . PurchaseCostSql::net('pi') . " * COALESCE(IF(cur.code='CZK',1,pi.exchange_rate),1)) AS nc,
                     COUNT(*) AS cnt
-               FROM purchase_invoices pi
+               FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $supplierId) . "
                JOIN currencies cur ON cur.id = pi.currency_id
               WHERE pi.supplier_id = ?
                 AND " . self::COST_DATE . " >= ? AND " . self::COST_DATE . " < ?
@@ -373,6 +386,33 @@ final class CrmAggregationService
         return false;
     }
 
+    /** Jeden výřez stejného přehledu; portál i widget používají stejné hranice a agregaci. */
+    public function overviewPeriod(int $supplierId, string $period, ?\DateTimeImmutable $now = null): array
+    {
+        [$from, $to, $label] = self::overviewPeriodRange($period, $now ?? new \DateTimeImmutable('today'));
+        return $this->aggregateRange($supplierId, $this->isVatPayer($supplierId), $from, $to, $label);
+    }
+
+    /** @return array{string,string,?string} */
+    public static function overviewPeriodRange(string $period, \DateTimeImmutable $now): array
+    {
+        $month = $now->modify('first day of this month');
+        $year = (int) $now->format('Y');
+        $yearStart = new \DateTimeImmutable(sprintf('%04d-01-01', $year));
+        $prevYearStart = new \DateTimeImmutable(sprintf('%04d-01-01', $year - 1));
+        [$from, $to, $label] = match ($period) {
+            'current_month' => [$month, $month->modify('+1 month'), $month->format('Y-m')],
+            'last_month' => [$month->modify('-1 month'), $month, $month->modify('-1 month')->format('Y-m')],
+            'ytd' => [$yearStart, $now->modify('+1 day'), null],
+            'last_12m' => [$month->modify('-11 months'), $month->modify('+1 month'), null],
+            'prev_12m' => [$month->modify('-23 months'), $month->modify('-11 months'), null],
+            'prev_year_full' => [$prevYearStart, $yearStart, null],
+            'prev_year_ytd' => [$prevYearStart, $now->modify('+1 day')->modify('-1 year'), null],
+            default => throw new \InvalidArgumentException('Neplatné období KPI.'),
+        };
+        return [$from->format('Y-m-d'), $to->format('Y-m-d'), $label];
+    }
+
     /**
      * Overview KPI (per currency):
      *   - current_month / last_month — aktuální a minulý měsíc
@@ -398,26 +438,21 @@ final class CrmAggregationService
         $d = static fn (\DateTimeImmutable $x): string => $x->format('Y-m-d');
 
         $today          = new \DateTimeImmutable('today');
-        $tomorrow       = $today->modify('+1 day');
         $firstThisMonth = $today->modify('first day of this month');
         $firstNextMonth = $firstThisMonth->modify('+1 month');
-        $firstPrevMonth = $firstThisMonth->modify('-1 month');
-        $first12        = $firstThisMonth->modify('-11 months'); // trailing 12 kal. měsíců vč. aktuálního
-        $first24        = $firstThisMonth->modify('-23 months');
-
-        $year     = (int) $today->format('Y');
-        $yearStart     = new \DateTimeImmutable(sprintf('%04d-01-01', $year));
-        $prevYearStart = new \DateTimeImmutable(sprintf('%04d-01-01', $year - 1));
-        $prevYearYtdEnd = $tomorrow->modify('-1 year'); // loni do stejného dne (půlotevřeně)
+        $yearStart = $today->modify('first day of January');
+        $period = function (string $name) use ($supplierId, $payer, $today): array {
+            return $this->aggregateRange($supplierId, $payer, ...self::overviewPeriodRange($name, $today));
+        };
 
         return [
-            'current_month'  => $this->aggregateRange($supplierId, $payer, $d($firstThisMonth), $d($firstNextMonth), $firstThisMonth->format('Y-m')),
-            'last_month'     => $this->aggregateRange($supplierId, $payer, $d($firstPrevMonth), $d($firstThisMonth), $firstPrevMonth->format('Y-m')),
-            'ytd'            => $this->aggregateRange($supplierId, $payer, $d($yearStart), $d($tomorrow)),
-            'last_12m'       => $this->aggregateRange($supplierId, $payer, $d($first12), $d($firstNextMonth)),
-            'prev_12m'       => $this->aggregateRange($supplierId, $payer, $d($first24), $d($first12)),
-            'prev_year_full' => $this->aggregateRange($supplierId, $payer, $d($prevYearStart), $d($yearStart)),
-            'prev_year_ytd'  => $this->aggregateRange($supplierId, $payer, $d($prevYearStart), $d($prevYearYtdEnd)),
+            'current_month'  => $period('current_month'),
+            'last_month'     => $period('last_month'),
+            'ytd'            => $period('ytd'),
+            'last_12m'       => $period('last_12m'),
+            'prev_12m'       => $period('prev_12m'),
+            'prev_year_full' => $period('prev_year_full'),
+            'prev_year_ytd'  => $period('prev_year_ytd'),
             'current_month_pipeline' => $this->currentMonthPipeline($supplierId, $payer, $d($firstThisMonth), $d($firstNextMonth)),
             'other_item_result_impact' => (new OtherItemForecastService($this->db))->resultImpact(
                 $supplierId, $d($yearStart), $d($yearStart->modify('+1 year'))),
@@ -450,8 +485,8 @@ final class CrmAggregationService
         $draft = $pdo->prepare(
             "SELECT cur.code AS currency,
                     SUM(COALESCE(i.total_with_vat,0))    AS g, SUM(COALESCE(i.total_without_vat,0)) AS n,
-                    SUM(COALESCE(i.total_with_vat,0)    * COALESCE(IF(cur.code='CZK',1,i.exchange_rate),1)) AS gc,
-                    SUM(COALESCE(i.total_without_vat,0) * COALESCE(IF(cur.code='CZK',1,i.exchange_rate),1)) AS nc,
+                    SUM(" . CzkAmountExpr::issuedRevenue(false) . ") AS gc,
+                    SUM(" . CzkAmountExpr::issuedRevenue(true) . ") AS nc,
                     COUNT(*) AS cnt
                FROM invoices i JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ?
@@ -473,8 +508,8 @@ final class CrmAggregationService
         $prof = $pdo->prepare(
             "SELECT cur.code AS currency,
                     SUM(COALESCE(i.total_with_vat,0))    AS g, SUM(COALESCE(i.total_without_vat,0)) AS n,
-                    SUM(COALESCE(i.total_with_vat,0)    * COALESCE(IF(cur.code='CZK',1,i.exchange_rate),1)) AS gc,
-                    SUM(COALESCE(i.total_without_vat,0) * COALESCE(IF(cur.code='CZK',1,i.exchange_rate),1)) AS nc,
+                    SUM(" . CzkAmountExpr::issuedRevenue(false) . ") AS gc,
+                    SUM(" . CzkAmountExpr::issuedRevenue(true) . ") AS nc,
                     COUNT(*) AS cnt
                FROM invoices i JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ?
@@ -527,8 +562,8 @@ final class CrmAggregationService
         $rev = $pdo->prepare(
             "SELECT DATE_FORMAT(" . self::REV_DATE . ", '%Y-%m') AS ym, cur.code AS currency,
                     SUM(COALESCE(i.total_with_vat,0)) AS g, SUM(COALESCE(i.total_without_vat,0)) AS n,
-                    SUM(COALESCE(i.total_with_vat,0)    * COALESCE(IF(cur.code='CZK',1,i.exchange_rate),1)) AS gc,
-                    SUM(COALESCE(i.total_without_vat,0) * COALESCE(IF(cur.code='CZK',1,i.exchange_rate),1)) AS nc,
+                    SUM(" . CzkAmountExpr::issuedRevenue(false) . ") AS gc,
+                    SUM(" . CzkAmountExpr::issuedRevenue(true) . ") AS nc,
                     COUNT(*) AS cnt
                FROM invoices i JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.supplier_id = ?
@@ -546,11 +581,11 @@ final class CrmAggregationService
 
         $cost = $pdo->prepare(
             "SELECT DATE_FORMAT(" . self::COST_DATE . ", '%Y-%m') AS ym, cur.code AS currency,
-                    SUM(COALESCE(pi.total_with_vat,0)) AS g, SUM(COALESCE(pi.total_without_vat,0)) AS n,
-                    SUM(COALESCE(pi.total_with_vat,0)    * COALESCE(IF(cur.code='CZK',1,pi.exchange_rate),1)) AS gc,
-                    SUM(COALESCE(pi.total_without_vat,0) * COALESCE(IF(cur.code='CZK',1,pi.exchange_rate),1)) AS nc,
+                    SUM(" . PurchaseCostSql::gross('pi') . ") AS g, SUM(" . PurchaseCostSql::net('pi') . ") AS n,
+                    SUM(" . PurchaseCostSql::gross('pi') . "    * COALESCE(IF(cur.code='CZK',1,pi.exchange_rate),1)) AS gc,
+                    SUM(" . PurchaseCostSql::net('pi') . " * COALESCE(IF(cur.code='CZK',1,pi.exchange_rate),1)) AS nc,
                     COUNT(*) AS cnt
-               FROM purchase_invoices pi JOIN currencies cur ON cur.id = pi.currency_id
+               FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $supplierId) . " JOIN currencies cur ON cur.id = pi.currency_id
               WHERE pi.supplier_id = ?
                 AND " . self::COST_DATE . " >= ? AND " . self::COST_DATE . " < ?
                 AND pi.status IN " . self::COST_STATUS . $this->advanceCostExclude() . "
@@ -594,10 +629,10 @@ final class CrmAggregationService
         $params = [$supplierId, $start];
         $sql = "
             SELECT i.client_id, c.company_name,
-                   SUM(COALESCE($rev, 0) * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)) AS revenue_czk,
+                   SUM(" . CzkAmountExpr::issuedRevenue($rev === 'i.total_without_vat') . ") AS revenue_czk,
                    COUNT(*) AS invoice_count,
                    GROUP_CONCAT(DISTINCT cur.code ORDER BY cur.code SEPARATOR ',') AS currencies,
-                   SUM(SUM(COALESCE($rev, 0) * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1))) OVER () AS total_all
+                   SUM(SUM(" . CzkAmountExpr::issuedRevenue($rev === 'i.total_without_vat') . ")) OVER () AS total_all
               FROM invoices i
               JOIN clients c ON c.id = i.client_id
               JOIN currencies cur ON cur.id = i.currency_id
@@ -657,9 +692,9 @@ final class CrmAggregationService
 
         $cost = $pdo->prepare(
             "SELECT YEAR(" . self::COST_DATE . ") AS yr, cur.code AS currency,
-                    SUM(COALESCE(pi.total_with_vat,0)) AS g, SUM(COALESCE(pi.total_without_vat,0)) AS n,
+                    SUM(" . PurchaseCostSql::gross('pi') . ") AS g, SUM(" . PurchaseCostSql::net('pi') . ") AS n,
                     COUNT(*) AS cnt
-               FROM purchase_invoices pi JOIN currencies cur ON cur.id = pi.currency_id
+               FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $supplierId) . " JOIN currencies cur ON cur.id = pi.currency_id
               WHERE pi.supplier_id = ?
                 AND pi.status IN " . self::COST_STATUS . $this->advanceCostExclude() . "
            GROUP BY yr, cur.code"
@@ -702,7 +737,7 @@ final class CrmAggregationService
         // Parametr $currency zachován pro BC (ignoruje se — vždy ranking v CZK).
         unset($currency);
         // Net pro plátce (vstupní DPH je odpočitatelná), gross pro neplátce — jako Náklady.
-        $cost = $this->isVatPayer($supplierId) ? 'pi.total_without_vat' : 'pi.total_with_vat';
+        $cost = PurchaseCostSql::cost('pi', $this->isVatPayer($supplierId));
         $start = self::monthsBack(new \DateTimeImmutable('today'), $monthsBack)->format('Y-m-01');
         $params = [$supplierId, $start];
         $sql = "
@@ -711,7 +746,7 @@ final class CrmAggregationService
                    COUNT(*) AS purchase_count,
                    GROUP_CONCAT(DISTINCT cur.code ORDER BY cur.code SEPARATOR ',') AS currencies,
                    SUM(SUM(COALESCE($cost, 0) * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1))) OVER () AS total_all
-              FROM purchase_invoices pi
+              FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $supplierId) . "
               JOIN clients c ON c.id = pi.vendor_id
          LEFT JOIN currencies cur ON cur.id = pi.currency_id
              WHERE pi.supplier_id = ?
@@ -773,24 +808,29 @@ final class CrmAggregationService
     public function agingReceivables(int $supplierId, bool $excludeRelated = false): array
     {
         $today = (new \DateTimeImmutable())->format('Y-m-d');
+        // Pozastávka je samostatná splátka se svou splatností ({@see RetentionSql::trancheJoin()});
+        // bez data splatnosti patří mezi nesplatné.
+        $due = RetentionSql::trancheDueDate('i');
+        $amt = 'COALESCE(' . RetentionSql::trancheOutstanding('i') . ', 0)';
         $sql = "
             SELECT
                 CASE
-                    WHEN i.due_date > ? THEN 'not_due'
-                    WHEN DATEDIFF(?, i.due_date) <= 30  THEN 'overdue_30'
-                    WHEN DATEDIFF(?, i.due_date) <= 60  THEN 'overdue_60'
-                    WHEN DATEDIFF(?, i.due_date) <= 90  THEN 'overdue_90'
+                    WHEN {$due} IS NULL OR {$due} > ? THEN 'not_due'
+                    WHEN DATEDIFF(?, {$due}) <= 30  THEN 'overdue_30'
+                    WHEN DATEDIFF(?, {$due}) <= 60  THEN 'overdue_60'
+                    WHEN DATEDIFF(?, {$due}) <= 90  THEN 'overdue_90'
                     ELSE 'overdue_90_plus'
                 END AS bucket,
                 COALESCE(c.code, 'CZK') AS currency,
                 COUNT(*) AS cnt,
-                SUM(COALESCE(i.amount_to_pay, 0) - COALESCE(i.paid_total, 0)) AS total
-              FROM invoices i
+                SUM({$amt}) AS total
+              FROM invoices i" . RetentionSql::trancheJoin('i') . "
          LEFT JOIN currencies c ON c.id = i.currency_id
              WHERE i.supplier_id = ?
                AND i.status IN ('issued', 'sent', 'reminded')
                AND " . $this->receivableDocTypeSql() . "
-               AND (i.invoice_type NOT IN ('rent_calendar','advance_calendar') AND (i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0))" . self::relatedPartyExclude('i', 'client_id', $excludeRelated) . "
+               AND (i.invoice_type NOT IN ('rent_calendar','advance_calendar') AND (i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0))
+               AND " . RetentionSql::trancheOpen('i') . self::relatedPartyExclude('i', 'client_id', $excludeRelated) . "
           GROUP BY bucket, currency
           ORDER BY currency, FIELD(bucket, 'not_due', 'overdue_30', 'overdue_60', 'overdue_90', 'overdue_90_plus')
         ";
@@ -853,7 +893,8 @@ final class CrmAggregationService
             "SELECT i.id, COALESCE(i.varsymbol, '') AS doc_no, COALESCE(cl.company_name, '') AS partner_name,
                     i.issue_date, i.due_date, COALESCE(c.code, 'CZK') AS currency,
                     COALESCE(i.amount_to_pay, 0) - COALESCE(i.paid_total, 0) AS remaining,
-                    CASE WHEN COALESCE(c.code, 'CZK') = 'CZK' THEN 1 ELSE COALESCE(i.exchange_rate, 1) END AS rate
+                    " . CzkAmountExpr::issuedRemaining('i', 'c') . " AS remaining_czk,
+                    i.retention_amount
                FROM invoices i
           LEFT JOIN currencies c ON c.id = i.currency_id
           LEFT JOIN clients cl ON cl.id = i.client_id
@@ -862,9 +903,10 @@ final class CrmAggregationService
                 AND " . $this->receivableDocTypeSql() . "
                 AND (i.invoice_type NOT IN ('rent_calendar','advance_calendar') AND (i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0))
                 AND i.due_date < ?
+                AND " . RetentionSql::overdueGuard('i', '<', '?') . "
            ORDER BY i.due_date, i.id"
         );
-        $stmt->execute([$supplierId, $today]);
+        $stmt->execute([$supplierId, $today, $today]);
 
         return array_map(static fn (array $r): array => [
             'doc_id' => (int) $r['id'],
@@ -874,7 +916,7 @@ final class CrmAggregationService
             'due_date' => (string) $r['due_date'],
             'currency' => (string) $r['currency'],
             'remaining' => round((float) $r['remaining'], 2),
-            'remaining_czk' => round((float) $r['remaining'] * (float) $r['rate'], 2),
+            'remaining_czk' => round((float) $r['remaining_czk'], 2),
         ], $stmt->fetchAll(\PDO::FETCH_ASSOC));
     }
 
@@ -949,8 +991,8 @@ final class CrmAggregationService
         $start = self::monthsBack(new \DateTimeImmutable('today'), $monthsBack)->format('Y-m-d');
         $stmt = $this->db->pdo()->prepare(
             "SELECT
-                SUM(CASE WHEN paid_at <= due_date THEN 1 ELSE 0 END) AS on_time,
-                SUM(CASE WHEN paid_at >  due_date THEN 1 ELSE 0 END) AS late,
+                SUM(CASE WHEN paid_at <= " . RetentionSql::finalDueDate('invoices') . " THEN 1 ELSE 0 END) AS on_time,
+                SUM(CASE WHEN paid_at >  " . RetentionSql::finalDueDate('invoices') . " THEN 1 ELSE 0 END) AS late,
                 COUNT(*) AS total
              FROM invoices
             WHERE supplier_id = ?
@@ -1091,14 +1133,14 @@ final class CrmAggregationService
         // CZK přepočet — bez něj sumace EUR+CZK ve stejné kategorii dává nesmysl
         // (100 EUR + 50 000 CZK = 50 100). Parametr $currency BC, vždy CZK.
         unset($currency);
-        $cost = $this->isVatPayer($supplierId) ? 'pi.total_without_vat' : 'pi.total_with_vat';
+        $cost = PurchaseCostSql::cost('pi', $this->isVatPayer($supplierId));
         $start = self::monthsBack(new \DateTimeImmutable('today'), $monthsBack)->format('Y-m-d');
         $params = [$supplierId, $start];
         $sql = "
             SELECT pi.expense_category_id, ec.code, ec.label,
                    SUM(COALESCE($cost, 0) * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1)) AS total,
                    COUNT(*) AS cnt
-              FROM purchase_invoices pi
+              FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $supplierId) . "
          LEFT JOIN expense_categories ec ON ec.id = pi.expense_category_id
          LEFT JOIN currencies cur ON cur.id = pi.currency_id
              WHERE pi.supplier_id = ?
@@ -1138,7 +1180,7 @@ final class CrmAggregationService
         $params = [$supplierId, $start];
         $sql = "
             SELECT i.revenue_category_id, rc.code, rc.label,
-                   SUM(COALESCE($rev, 0) * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)) AS total,
+                   SUM(" . CzkAmountExpr::issuedRevenue($rev === 'i.total_without_vat') . ") AS total,
                    COUNT(*) AS cnt
               FROM invoices i
          LEFT JOIN revenue_categories rc ON rc.id = i.revenue_category_id
@@ -1165,7 +1207,8 @@ final class CrmAggregationService
     }
 
     /**
-     * Customer churn risk — klienti, kteří neměli fakturu 60+ dní.
+     * Customer churn risk — klienti, kteří neměli fakturu 60+ dní. Archivovaní klienti
+     * (typicky jednorázoví zákazníci e-shopu, issue #472) se nesledují.
      *
      * @return list<array{client_id:int, company_name:string, last_invoice_date:string,
      *                    days_since:int, total_revenue:float, currency:string}>
@@ -1180,7 +1223,7 @@ final class CrmAggregationService
             "SELECT c.id AS client_id, c.company_name,
                     MAX(i.issue_date) AS last_invoice_date,
                     DATEDIFF(?, MAX(i.issue_date)) AS days_since,
-                    SUM(COALESCE($rev, 0) * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)) AS total_revenue,
+                    SUM(" . CzkAmountExpr::issuedRevenue($rev === 'i.total_without_vat') . ") AS total_revenue,
                     GROUP_CONCAT(DISTINCT cur.code ORDER BY cur.code SEPARATOR ',') AS currencies
                FROM clients c
                JOIN invoices i ON i.client_id = c.id AND i.status NOT IN ('draft', 'cancelled')
@@ -1188,6 +1231,7 @@ final class CrmAggregationService
               WHERE c.supplier_id = ?
                 AND i.invoice_type NOT IN ('proforma','rent_calendar','advance_calendar')
                 AND c.is_customer = 1
+                AND c.archived_at IS NULL
            GROUP BY c.id, c.company_name
              HAVING DATEDIFF(?, MAX(i.issue_date)) > ?
            ORDER BY days_since ASC
@@ -1206,6 +1250,32 @@ final class CrmAggregationService
     }
 
     /**
+     * Klienti 90+ dní bez faktury pro doporučení „Klienti dlouho bez objednávky“ i jeho
+     * odklad (snapshot id). Jedna definice pro obě místa; archivovaní klienti se
+     * nesledují stejně jako v {@see churnRisk()}.
+     *
+     * @return list<int>
+     */
+    private function churnActionClientIds(int $supplierId, string $today): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "WITH last_invoice AS (
+                SELECT client_id, MAX(issue_date) AS last_date
+                  FROM invoices
+                 WHERE supplier_id = ?
+                   AND status NOT IN ('draft', 'cancelled')
+                 GROUP BY client_id
+              )
+              SELECT li.client_id FROM last_invoice li
+              JOIN clients c ON c.id = li.client_id
+             WHERE DATEDIFF(?, li.last_date) >= 90
+               AND c.archived_at IS NULL"
+        );
+        $stmt->execute([$supplierId, $today]);
+        return array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
+    }
+
+    /**
      * Action items widget — daily TODO list pro user.
      *
      * Pokud je předán $userId, aplikuje per-user dismissals (day/week/forever/historical).
@@ -1216,9 +1286,14 @@ final class CrmAggregationService
      *   total: int
      * }
      */
-    public function actionItems(int $supplierId, ?int $userId = null, ?\DateTimeImmutable $now = null, bool $canManageBankConnections = false, bool $canRematchBank = false): array
+    public function actionItems(
+        int $supplierId, ?int $userId = null, ?\DateTimeImmutable $now = null,
+        bool $canManageBankConnections = false, bool $canRematchBank = false, array $workflowAudience = [],
+    ): array
     {
         $items = [
+            ...(new \MyInvoice\Service\PurchaseInvoice\Approval\PurchaseApprovalWorkflowAlerts($this->db))
+                ->forCompany($supplierId, $userId ?? 0, $workflowAudience),
             ...$this->bankSyncActionItems($supplierId, $canManageBankConnections),
             ...$this->bankProcessingActionItems($supplierId, $canRematchBank, $now),
         ];
@@ -1343,6 +1418,24 @@ final class CrmAggregationService
             ];
         }
 
+        $vatReviewIds = $this->filterByDismissal(
+            (new \MyInvoice\Repository\RecurringTemplateRepository($this->db))->vatReviewIds($supplierId),
+            $dismissals,
+            'recurring_vat_review',
+        );
+        if ($vatReviewIds !== []) {
+            $items[] = [
+                'type'      => 'recurring_vat_review',
+                'severity'  => 'high',
+                'title'     => '',
+                'title_key' => 'crm.action_items.recurring_vat_review_title',
+                'hint'      => '',
+                'hint_key'  => 'crm.action_items.recurring_vat_review',
+                'link'      => count($vatReviewIds) === 1 ? '/recurring/' . $vatReviewIds[0] : '/recurring',
+                'count'     => count($vatReviewIds),
+            ];
+        }
+
         // 3. Přijaté faktury po splatnosti — zaplatit dodavateli
         $stmt = $pdo->prepare(
             "SELECT pi.id FROM purchase_invoices pi
@@ -1432,54 +1525,37 @@ final class CrmAggregationService
         // nic, co by na běžící lhůtu upozornilo — platba by zapadla do výpisu a lhůta
         // by uplynula potichu. Proto je severity odstupňovaná podle STÁŘÍ nejstarší
         // nevyřízené platby, ne podle počtu: jedna zapomenutá dva týdny je horší než
-        // pět včerejších.
-        if (ProformaPaymentDocuments::modeForSupplier($pdo, $supplierId) === ProformaPaymentDocuments::MODE_MANUAL) {
-            $stmt = $pdo->prepare(
-                "SELECT i.id, MIN(p.paid_on) AS oldest_payment
-                   FROM invoices i
-                   JOIN invoice_payments p ON p.invoice_id = i.id
-                  WHERE i.supplier_id = ?
-                    AND i.invoice_type = 'proforma'
-                    AND i.status <> 'cancelled'
-                    AND NOT EXISTS (SELECT 1 FROM invoices ch
-                                     WHERE ch.parent_invoice_id = i.id
-                                       AND ch.invoice_type IN ('invoice', 'tax_document')
-                                       AND ch.status <> 'cancelled')
-                  GROUP BY i.id"
-            );
-            $stmt->execute([$supplierId]);
-            $awaiting = $stmt->fetchAll(\PDO::FETCH_ASSOC) ?: [];
-            $awaitingIds = array_map(static fn (array $r): int => (int) $r['id'], $awaiting);
-            $awaitingIds = $this->filterByDismissal($awaitingIds, $dismissals, 'proforma_awaiting_document');
-            $awaitingCount = count($awaitingIds);
-            if ($awaitingCount > 0) {
-                $keep = array_flip($awaitingIds);
-                $oldestDays = 0;
-                foreach ($awaiting as $row) {
-                    if (!isset($keep[(int) $row['id']]) || empty($row['oldest_payment'])) {
-                        continue;
-                    }
-                    $paidOn = \DateTimeImmutable::createFromFormat('!Y-m-d', (string) $row['oldest_payment']);
-                    if ($paidOn === false) {
-                        continue;
-                    }
+        // pět včerejších. Platba, ze které daň přiznal původní program (úhrada minulého roku z POHODY, platby
+        // převzaté z Money S3), doklad nečeká ({@see TakenOverPayment::isTaxDeclaredByOrigin()}).
+        //
+        // V automatických režimech doklad vzniká sám, kromě zálohy převzaté bez sazeb DPH,
+        // jejíž DDKP sazbu plnění neurčují ({@see ProformaVatRates}): automatika ji odmítne
+        // a úkol je jediné místo, kde je to vidět.
+        $awaiting = $this->proformasAwaitingDocument($supplierId);
+        $awaitingIds = $this->filterByDismissal(array_keys($awaiting), $dismissals, 'proforma_awaiting_document');
+        $awaitingCount = count($awaitingIds);
+        if ($awaitingCount > 0) {
+            $oldestDays = 0;
+            foreach ($awaitingIds as $id) {
+                $paidOn = \DateTimeImmutable::createFromFormat('!Y-m-d', (string) $awaiting[$id]);
+                if ($paidOn !== false) {
                     $oldestDays = max($oldestDays, (int) $paidOn->diff($nowDt)->days);
                 }
-                $items[] = [
-                    'type'     => 'proforma_awaiting_document',
-                    // 15 dnů je zákonná lhůta; nad 10 dnů je nejvyšší čas, po lhůtě je zle.
-                    'severity' => $oldestDays > 15 ? 'high' : ($oldestDays > 10 ? 'medium' : 'low'),
-                    'title'    => 'Vystav doklad k přijaté záloze',
-                    'hint'     => sprintf(
-                        '%d %s bez dokladu%s',
-                        $awaitingCount,
-                        $awaitingCount === 1 ? 'uhrazená záloha' : ($awaitingCount < 5 ? 'uhrazené zálohy' : 'uhrazených záloh'),
-                        $oldestDays > 0 ? sprintf(', nejstarší %d dnů (lhůta 15)', $oldestDays) : '',
-                    ),
-                    'link'     => '/invoices?type=proforma&paid=1',
-                    'count'    => $awaitingCount,
-                ];
             }
+            $items[] = [
+                'type'     => 'proforma_awaiting_document',
+                // 15 dnů je zákonná lhůta; nad 10 dnů je nejvyšší čas, po lhůtě je zle.
+                'severity' => $oldestDays > 15 ? 'high' : ($oldestDays > 10 ? 'medium' : 'low'),
+                'title'    => 'Vystav doklad k přijaté záloze',
+                'hint'     => sprintf(
+                    '%d %s bez dokladu%s',
+                    $awaitingCount,
+                    $awaitingCount === 1 ? 'uhrazená záloha' : ($awaitingCount < 5 ? 'uhrazené zálohy' : 'uhrazených záloh'),
+                    $oldestDays > 0 ? sprintf(', nejstarší %d dnů (lhůta 15)', $oldestDays) : '',
+                ),
+                'link'     => '/invoices?type=proforma&paid=1',
+                'count'    => $awaitingCount,
+            ];
         }
 
         // 3c. Zbývá zaúčtovat — vystavené (FV) + přijaté (PF) doklady bez zaúčtování
@@ -1600,14 +1676,14 @@ final class CrmAggregationService
         //   - `current_missing`   … zapomenutý přelom roku → jedno kliknutí na Uzávěrku
         //                           (období navíc vznikne samo při prvním zaúčtování,
         //                           viz AccountingPeriodProvisioner),
-        //   - `documents_outside` … naimportovaná historie mimo účetnictví → období pro
-        //                           ně vznikne při zaúčtování, ale účetní má vědět, že
-        //                           jí do knih přibude rok, se kterým nepočítala.
+        //   - `documents_outside` … doklady mimo založená období → zkontrolovat data
+        //                           dokladů a rozsah účetnictví.
         // Vysoká závažnost u prvních dvou je záměr: není to fronta práce, je to
         // zablokované účtování.
-        if ($isDoubleEntry && !$this->isFullyDismissed($dismissals, 'accounting_period_missing')) {
+        if ($isDoubleEntry && !$this->isFullyDismissed($dismissals, 'accounting_period_missing', historicalAsForever: false)) {
             $health = (new AccountingPeriodHealthService($this->db))->diagnose($supplierId, $today);
-            if ($health['state'] !== 'ok') {
+            $occurrence = self::accountingPeriodOccurrence($health);
+            if ($occurrence !== null && $this->filterByDismissal([$occurrence], $dismissals, 'accounting_period_missing') !== []) {
                 $breakdown = [];
                 if ($health['state'] === 'no_periods') {
                     $title = 'Založ účetní období';
@@ -1631,7 +1707,7 @@ final class CrmAggregationService
                 } else {
                     $title = 'Doklady mimo účetní období';
                     $hint = sprintf(
-                        '%d %s k zaúčtování má datum mimo založená období (%s–%s) — zaúčtování je otevře, zkontroluj rozsah účetnictví.',
+                        '%d %s k zaúčtování má datum mimo založená období (%s–%s). Zkontroluj data dokladů a rozsah účetnictví.',
                         $health['outside_count'],
                         $health['outside_count'] === 1 ? 'doklad' : ($health['outside_count'] < 5 ? 'doklady' : 'dokladů'),
                         (string) $health['outside_min_date'],
@@ -1661,9 +1737,10 @@ final class CrmAggregationService
                 $items[] = $taxItem;
             }
         }
-        if (!$this->isFullyDismissed($dismissals, 'vat_payment')) {
-            foreach ($this->vatPaymentItems($supplierId, $nowDt) as $paymentItem) {
-                $items[] = $paymentItem;
+        if (!$this->isFullyDismissed($dismissals, 'vat_payment', historicalAsForever: false)) {
+            $payments = $this->vatPaymentItemsBySubmission($supplierId, $nowDt);
+            foreach ($this->filterByDismissal(array_keys($payments), $dismissals, 'vat_payment') as $id) {
+                $items[] = $payments[$id];
             }
         }
 
@@ -1676,7 +1753,7 @@ final class CrmAggregationService
         if (!$this->isFullyDismissed($dismissals, 'shv_deadline')) {
             $now = new \DateTimeImmutable($today);
             $deadlineDate = CzechWorkingDays::deadline((int) $now->format('Y'), (int) $now->format('n'));
-            $daysToDeadline = (int) $now->diff(new \DateTimeImmutable($deadlineDate))->format('%r%a');
+            $daysToDeadline = self::daysUntil($now, $deadlineDate);
             if ($daysToDeadline >= -3 && $daysToDeadline <= 7) {
                 if ($this->hasEuSuppliesForMonthBefore($supplierId, $now)) {
                     $items[] = [
@@ -1692,6 +1769,33 @@ final class CrmAggregationService
                         'days'     => $daysToDeadline,
                     ];
                 }
+            }
+        }
+
+        // 4b2. EET OFF: přihlášení k přirážce místo evidence tržeb se podává do 10. dne
+        // roku a pozdní oznámení je neúčinné. Vedení EET je volba firmy, proto jde
+        // upozornění trvale skrýt (Netýká se mě).
+        if (!$this->isFullyDismissed($dismissals, 'eet_off_deadline')) {
+            $eetOff = $this->eetOffDeadlineItem($supplierId, $nowDt);
+            if ($eetOff !== null) {
+                $items[] = $eetOff;
+            }
+        }
+
+        // 4b3. Pokladní certifikát EET: bez platného certifikátu se evidence tržeb zastaví.
+        if (!$this->isFullyDismissed($dismissals, 'eet_certificate_expiry', historicalAsForever: false)) {
+            $eetCertificate = $this->eetCertificateExpiryItem($supplierId, $nowDt);
+            if ($eetCertificate !== null) {
+                $items[] = $eetCertificate;
+            }
+        }
+
+        // 4b4. Asistent nastavení účetnictví připravil bezpečné návrhy pravidel
+        // (noční analýza nebo ruční běh), o kterých ještě nikdo nerozhodl.
+        if ($isDoubleEntry && !$this->isFullyDismissed($dismissals, 'accounting_setup_proposals', historicalAsForever: false)) {
+            $setupProposals = $this->accountingSetupProposalsItem($supplierId);
+            if ($setupProposals !== null) {
+                $items[] = $setupProposals;
             }
         }
 
@@ -1725,7 +1829,7 @@ final class CrmAggregationService
                     }
                 }
                 $nearestDue = (string) $advRows[0]['due_date'];
-                $nearestDays = (int) $nowDt->diff(new \DateTimeImmutable($nearestDue))->format('%r%a');
+                $nearestDays = self::daysUntil($nowDt, $nearestDue);
                 $advCount = count($advRows);
                 $items[] = [
                     'type'     => 'tax_advance_due',
@@ -1745,20 +1849,7 @@ final class CrmAggregationService
         }
 
         // 5. Klienti dlouho bez objednávky (90+ dní)
-        $stmt = $pdo->prepare(
-            "WITH last_invoice AS (
-                SELECT client_id, MAX(issue_date) AS last_date
-                  FROM invoices
-                 WHERE supplier_id = ?
-                   AND status NOT IN ('draft', 'cancelled')
-                 GROUP BY client_id
-              )
-              SELECT li.client_id FROM last_invoice li
-              JOIN clients c ON c.id = li.client_id
-             WHERE DATEDIFF(?, li.last_date) >= 90"
-        );
-        $stmt->execute([$supplierId, $today]);
-        $churnIds = array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
+        $churnIds = $this->churnActionClientIds($supplierId, $today);
         $churnIds = $this->filterByDismissal($churnIds, $dismissals, 'churn_risk');
         $churnCount = count($churnIds);
         if ($churnCount > 0) {
@@ -1793,20 +1884,7 @@ final class CrmAggregationService
         // odeslat neumí — žádná ze sedmi nemá zveřejněné strojové rozhraní —
         // a vyzývat k úkonu, který se odsud udělat nedá, je horší než mlčet.
         // Jen `production`: testovací podání nikdo podávat nemusí.
-        $stmt = $pdo->prepare(
-            "SELECT s.id
-               FROM payroll_submissions s
-               JOIN payroll_obligations o
-                 ON o.id = s.obligation_id AND o.supplier_id = s.supplier_id
-              WHERE s.supplier_id = ?
-                AND s.status = 'ready'
-                AND s.channel = 'vrep_apep'
-                AND s.environment = 'production'
-                AND o.agenda_code LIKE 'JMHZ%'"
-        );
-        $stmt->execute([$supplierId]);
-        $unsentIds = array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
-        $unsentIds = $this->filterByDismissal($unsentIds, $dismissals, 'jmhz_unsent');
+        $unsentIds = $this->filterByDismissal($this->unsentJmhzIds($supplierId), $dismissals, 'jmhz_unsent');
         if ($unsentIds !== []) {
             $items[] = [
                 'type'     => 'jmhz_unsent',
@@ -1902,6 +1980,72 @@ final class CrmAggregationService
         return $items;
     }
 
+    /** @return array<int, ?string> Datum nejstarší úplaty pro každou zálohu čekající na doklad. */
+    private function proformasAwaitingDocument(int $supplierId): array
+    {
+        $pdo = $this->db->pdo();
+        $manualMode = ProformaPaymentDocuments::modeForSupplier($pdo, $supplierId) === ProformaPaymentDocuments::MODE_MANUAL;
+        if (!$manualMode) {
+            $stmt = $pdo->prepare("SELECT 1 FROM money_s3_import_map WHERE supplier_id = ? AND kind = 'invoice' LIMIT 1");
+            $stmt->execute([$supplierId]);
+            if ($stmt->fetchColumn() === false) {
+                return [];
+            }
+        }
+
+        // Daňový doklad k přijaté platbě (§ 28) vystavuje jen plátce k datu platby a ne
+        // u zálohy s přenesenou daňovou povinností ({@see \MyInvoice\Service\Invoice\PaymentTaxDocumentCreator}).
+        // Neplátci a identifikované osobě lhůta neběží, úkol by jen strašil.
+        $payerAtPayment = \MyInvoice\Service\Vat\VatStatusService::payerAtExpr('i.supplier_id', 'p.paid_on', '1');
+        $stmt = $pdo->prepare(
+            "SELECT i.id, MIN(p.paid_on) AS oldest_payment
+               FROM invoices i
+               JOIN invoice_payments p ON p.invoice_id = i.id AND NOT " . TakenOverPayment::isTaxDeclaredByOriginSql('p') . "
+                                      AND {$payerAtPayment} = 1
+              WHERE i.supplier_id = ?
+                AND i.invoice_type = 'proforma'
+                AND COALESCE(i.reverse_charge, 0) = 0
+                AND i.status <> 'cancelled'" . ($manualMode ? '' : ' AND ' . ProformaVatRates::withoutRatesSql('i')) . "
+                AND NOT EXISTS (SELECT 1 FROM invoices ch
+                                 WHERE ch.parent_invoice_id = i.id
+                                   AND ch.invoice_type IN ('invoice', 'tax_document')
+                                   AND ch.status <> 'cancelled')
+              GROUP BY i.id"
+        );
+        $stmt->execute([$supplierId]);
+        return $stmt->fetchAll(\PDO::FETCH_KEY_PAIR);
+    }
+
+    /** @return list<int> */
+    private function unsentJmhzIds(int $supplierId): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT s.id
+               FROM payroll_submissions s
+               JOIN payroll_obligations o
+                 ON o.id = s.obligation_id AND o.supplier_id = s.supplier_id
+              WHERE s.supplier_id = ?
+                AND s.status = 'ready'
+                AND s.channel = 'vrep_apep'
+                AND s.environment = 'production'
+                AND o.agenda_code LIKE 'JMHZ%'"
+        );
+        $stmt->execute([$supplierId]);
+        return array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
+    }
+
+    private static function accountingPeriodOccurrence(array $health): ?string
+    {
+        return match ($health['state']) {
+            'no_periods' => 'no_periods:' . $health['accounting_starts_on'],
+            'current_missing' => 'current_missing:' . $health['latest_ends_on'] . ':' . substr($health['current_date'], 0, 4),
+            'documents_outside' => implode(':', [
+                'documents_outside', $health['outside_count'], $health['outside_min_date'], $health['outside_max_date'],
+            ]),
+            default => null,
+        };
+    }
+
     /**
      * Položka „Akcí pro tebe" ke stavu licence.
      *
@@ -1914,16 +2058,34 @@ final class CrmAggregationService
      */
     private function licenseItem(array $dismissals, \DateTimeImmutable $now): ?array
     {
-        if ($this->license === null || $this->isFullyDismissed($dismissals, 'license')) {
+        if ($this->isFullyDismissed($dismissals, 'license', historicalAsForever: false)) {
             return null;
         }
+        $warning = $this->licenseWarning($now);
+        if ($warning === null || $this->filterByDismissal([$warning['occurrence']], $dismissals, 'license') === []) {
+            return null;
+        }
+        return $warning['item'];
+    }
+
+    /** @return array{occurrence: string, item: array<string,mixed>}|null */
+    private function licenseWarning(\DateTimeImmutable $now): ?array
+    {
         try {
-            $state = $this->license->current();
+            $state = $this->license?->current();
         } catch (\Throwable) {
             return null;   // stav licence nesmí shodit celý feed úkolů
         }
+        if ($state === null || ($item = self::licenseActionItem($state, $now->getTimestamp())) === null) {
+            return null;
+        }
 
-        return self::licenseActionItem($state, $now->getTimestamp());
+        $occurrence = match ($state->state) {
+            LicenseState::TRIAL, LicenseState::TRIAL_EXPIRED => 'trial:' . $state->trialEndsAt,
+            LicenseState::OVERAGE => 'overage:' . $state->overageDeadline,
+            default => $state->state . ':' . $state->validUntil,
+        };
+        return ['occurrence' => $occurrence, 'item' => $item];
     }
 
     /**
@@ -2079,9 +2241,8 @@ final class CrmAggregationService
         $pdo = $this->db->pdo();
         $dphPayer = self::payerForPeriod($pdo, $supplierId, $dphP);
         $khPayer  = self::payerForPeriod($pdo, $supplierId, $khP);
-        // is_identified historii zatím nemá — čte se ŽIVÝ flag; až historie o
-        // is_identified přibude, mění se JEN tenhle řádek.
-        $identified = !$dphPayer && !empty($row['is_identified']);
+        // Identifikovaná osoba také k poslednímu dni období (historie nese is_identified).
+        $identified = !$dphPayer && self::identifiedForPeriod($pdo, $supplierId, $this->periodForMonthlyDeadline($khDeadline));
         if (!$dphPayer && !$khPayer && !$identified) {
             return [];
         }
@@ -2145,7 +2306,7 @@ final class CrmAggregationService
      */
     private function buildDeadlineItem(string $type, string $title, string $deadline, string $link, \DateTimeImmutable $now, int $maxDaysAhead = 7): ?array
     {
-        $days = (int) $now->diff(new \DateTimeImmutable($deadline))->format('%r%a');
+        $days = self::daysUntil($now, $deadline);
         if ($days < -3 || $days > $maxDaysAhead) {
             return null;
         }
@@ -2230,9 +2391,9 @@ final class CrmAggregationService
 
     /**
      * Doplatek/přeplatek DPPO pro action item 4c — viz volání v actionItems(). Zkusí
-     * nejdřív PŘEDCHOZÍ rok (finalizovaný = skutečná povinnost, splatnost už běží
-     * nebo proběhla); pokud tam není nezaplacený doplatek, zkusí živou projekci
-     * BĚŽÍCÍHO roku (draft). Vrací null, když ani jeden nemá kladný (nezaplacený)
+     * nejdřív naposledy SKONČENÉ účetní období (finalizované = skutečná povinnost, splatnost
+     * už běží nebo proběhla); pokud tam není nezaplacený doplatek, zkusí živou projekci
+     * BĚŽÍCÍHO období (draft). Vrací null, když ani jeden nemá kladný (nezaplacený)
      * doplatek, nebo když $taxReturns není k dispozici (viz konstruktor).
      */
     /**
@@ -2248,9 +2409,11 @@ final class CrmAggregationService
      * osoba (FO/daňová evidence mají vlastní widget „co mi zbyde"), a jen když si
      * uživatel kartu natrvalo neodklikl.
      *
+     * `$sideEffects = false` je čtení API tokenem: zálohy se nepárují.
+     *
      * @return array<string,mixed>|null
      */
-    public function taxBalanceDueItem(int $supplierId, ?int $userId = null, ?\DateTimeImmutable $now = null): ?array
+    public function taxBalanceDueItem(int $supplierId, ?int $userId = null, ?\DateTimeImmutable $now = null, bool $sideEffects = true): ?array
     {
         $nowDt = $now ?? new \DateTimeImmutable();
 
@@ -2272,42 +2435,55 @@ final class CrmAggregationService
         //
         // Klíč nese datum, ne jen rok: výsledek závisí na „dnešku" (která lhůta
         // je aktuální, kolik dní zbývá), takže o půlnoci musí zestárnout sám.
-        $key = sprintf('crm:tax_balance:%d:%s', $supplierId, $nowDt->format('Y-m-d'));
+        //
+        // Čtení tokenem má vlastní klíč: aplikace by z jeho výsledku zálohy nespárovala.
+        $key = sprintf('crm:tax_balance:%d:%s%s', $supplierId, $nowDt->format('Y-m-d'), $sideEffects ? '' : ':readonly');
 
         return $this->cache->remember(
             EntityCache::GROUP_ACCOUNTING,
             $key,
-            fn (): ?array => $this->dppoBalanceDueItem($supplierId, $nowDt),
+            fn (): ?array => $this->dppoBalanceDueItem($supplierId, $nowDt, $sideEffects),
         );
     }
 
-    private function dppoBalanceDueItem(int $supplierId, \DateTimeImmutable $now): ?array
+    private function dppoBalanceDueItem(int $supplierId, \DateTimeImmutable $now, bool $sideEffects): ?array
     {
         if ($this->taxReturns === null) {
             return null;
         }
-        $y = (int) $now->format('Y');
-        $prevYear = $y - 1;
-
-        $prev = $this->safeBalancePreview($supplierId, $prevYear, 'po');
-        if ($prev !== null && $prev['balance_due'] > 0.5) {
-            $deadline = $this->dppoDeadlineFromInput($supplierId, $prev['filing_deadline_input'], $y);
-            return $this->buildDppoBalanceDueItem($prev['balance_due'], $deadline, $now, $prevYear);
+        $today = $now->format('Y-m-d');
+        $yearAgo = $now->modify('-1 year')->format('Y-m-d');
+        $ended = $running = null;
+        foreach ((new DppoFilingDeadline($this->db))->periods($supplierId, $today) as $period) {
+            if ($period['ends_on'] < $today) {
+                $ended = $period['ends_on'] >= $yearAgo ? $period : null;
+            } elseif ($period['starts_on'] <= $today) {
+                $running = $period;
+            }
         }
 
-        if ($this->currentDppoDeadlineIsDistant($supplierId, $y, $now)) {
+        if ($ended !== null) {
+            $prev = $this->safeBalancePreview($supplierId, $ended['year'], 'po', $sideEffects);
+            if ($prev !== null && $prev['balance_due'] > 0.5) {
+                $deadline = $this->dppoDeadlineForPeriod($supplierId, $prev['filing_deadline_input'], $ended['ends_on'], $ended);
+                return $this->buildDppoBalanceDueItem($prev['balance_due'], $deadline, $now, $ended['year']);
+            }
+        }
+
+        if ($running === null || $this->currentDppoDeadlineIsDistant($supplierId, $running, $now)) {
             return null;
         }
 
-        $current = $this->safeBalancePreview($supplierId, $y, 'po');
+        $current = $this->safeBalancePreview($supplierId, $running['year'], 'po', $sideEffects);
         if ($current !== null && $current['balance_due'] > 0.5) {
-            $deadline = $this->dppoDeadlineFromInput($supplierId, $current['filing_deadline_input'], $y + 1);
-            return $this->buildDppoBalanceDueItem($current['balance_due'], $deadline, $now, $y);
+            $deadline = $this->dppoDeadlineForPeriod($supplierId, $current['filing_deadline_input'], $running['ends_on'], $running);
+            return $this->buildDppoBalanceDueItem($current['balance_due'], $deadline, $now, $running['year']);
         }
         return null;
     }
 
-    private function currentDppoDeadlineIsDistant(int $supplierId, int $year, \DateTimeImmutable $now): bool
+    /** @param array{year:int, starts_on:string, ends_on:string, fixed_deadline:?string} $period */
+    private function currentDppoDeadlineIsDistant(int $supplierId, array $period, \DateTimeImmutable $now): bool
     {
         try {
             $stmt = $this->db->pdo()->prepare(
@@ -2316,63 +2492,69 @@ final class CrmAggregationService
                   WHERE supplier_id = ? AND year = ? AND taxpayer_type = 'po'
                     AND variant = 'radne' AND variant_seq = 1"
             );
-            $stmt->execute([$supplierId, $year]);
+            $stmt->execute([$supplierId, $period['year']]);
             $row = $stmt->fetch(\PDO::FETCH_ASSOC);
             if ($row === false) {
                 return true;
             }
-            $deadline = $this->dppoDeadlineFromInput(
+            $deadline = $this->dppoDeadlineForPeriod(
                 $supplierId,
                 trim((string) ($row['filing_deadline'] ?? '')),
-                $year + 1,
+                $period['ends_on'],
+                $period,
             );
-            return (int) $now->diff(new \DateTimeImmutable($deadline))->format('%r%a') > 14;
+            return self::daysUntil($now, $deadline) > 14;
         } catch (\Throwable) {
             return false;
         }
     }
 
     /** Obalí {@see TaxReturnService::balanceDuePreview()} — chyba výpočtu nesmí shodit dashboard. */
-    private function safeBalancePreview(int $supplierId, int $year, string $type): ?array
+    private function safeBalancePreview(int $supplierId, int $year, string $type, bool $sideEffects): ?array
     {
         if ($this->taxReturns === null) {
             return null;
         }
         try {
-            return $this->taxReturns->balanceDuePreview($supplierId, $year, $type);
+            return $this->taxReturns->balanceDuePreview($supplierId, $year, $type, $sideEffects);
         } catch (\Throwable $e) {
             return null;
         }
     }
 
+    /** Lhůta pro podání zadaná ručně v řádném přiznání DPPO, potvrzuje tedy, že šestiměsíční termín platí. */
+    private function manualFilingDeadline(int $supplierId, int $periodYear): ?string
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT JSON_UNQUOTE(JSON_EXTRACT(inputs, '$.filing_deadline')) FROM income_tax_returns
+              WHERE supplier_id = ? AND year = ? AND taxpayer_type = 'po' AND variant = 'radne'"
+        );
+        $stmt->execute([$supplierId, $periodYear]);
+        $date = (string) $stmt->fetchColumn();
+
+        return preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date) === 1 ? $date : null;
+    }
+
     /**
-     * Splatnost doplatku = lhůta podání přiznání. Ruční vstup (`filing_deadline`) má
-     * VŽDY přednost — účetní ho zadala schválně a lépe zná konkrétní případ. Bez
-     * ručního vstupu: byla-li firma podle evidence zastoupení (TaxRepresentationService)
-     * zastoupena daňovým poradcem nebo advokátem (kód 4b/4c, jiný zástupce lhůtu
-     * neprodlužuje) k původní (neprodloužené) lhůtě $filingYear-04-01,
-     * platí prodloužená lhůta § 136 odst. 2 DŘ (6 měsíců od konce období = 1. 7.);
-     * jinak standardní elektronický termín (~1. 5., posunuto z pevného svátku na
-     * nejbližší pracovní den) — stejná logika jako taxCalendarItems() (tam se
-     * zastoupení zatím nepromítá, viz docblock u volání).
+     * Splatnost doplatku DPPO za účetní období končící $endsOn = lhůta podání přiznání
+     * ({@see DppoFilingDeadline::forPeriodEnd()}). Ruční vstup má přednost.
+     *
+     * @param array{ends_on:string, fixed_deadline:?string}|null $period období z {@see DppoFilingDeadline::periods()}, je-li už načtené
      */
-    private function dppoDeadlineFromInput(int $supplierId, string $manualDeadline, int $filingYear): string
+    public function dppoDeadlineForPeriod(int $supplierId, string $manualDeadline, string $endsOn, ?array $period = null): string
     {
         if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $manualDeadline) === 1) {
             return $manualDeadline;
         }
-        if ($this->representation !== null
-            && TaxRepresentationService::isTaxAdvisor($this->representation->at($supplierId, sprintf('%04d-04-01', $filingYear)))
-        ) {
-            return $this->nextBusinessDayCz(sprintf('%04d-07-01', $filingYear));
-        }
-        return $this->nextBusinessDayCz(sprintf('%04d-05-01', $filingYear));
+        $deadlines = new DppoFilingDeadline($this->db);
+
+        return $period !== null ? $deadlines->forPeriod($supplierId, $period) : $deadlines->forPeriodEnd($supplierId, $endsOn);
     }
 
     /** @return array<string,mixed> */
     private function buildDppoBalanceDueItem(float $balanceDue, string $deadline, \DateTimeImmutable $now, int $periodYear): ?array
     {
-        $days = (int) $now->diff(new \DateTimeImmutable($deadline))->format('%r%a');
+        $days = self::daysUntil($now, $deadline);
         // Připomínku ukaž až ~14 dní před splatností (nebo po splatnosti). Doplatek
         // splatný měsíce dopředu (běžící draft rok, ~1.5.N+1) na dashboard nepatří —
         // jen zbytečně straší; hodí se pár dní/týdnů před termínem.
@@ -2385,8 +2567,8 @@ final class CrmAggregationService
             'severity' => $days < 0 ? 'high' : ($days <= 14 ? 'high' : 'medium'),
             'title'    => 'Doplatek daně z příjmů',
             'hint'     => $days < 0
-                ? sprintf('DPPO %d: doplatek %s Kč — splatnost byla %s (%d dní zpět)', $periodYear, $amountFmt, $deadline, abs($days))
-                : sprintf('DPPO %d: doplatek %s Kč — splatnost %s (za %d %s)', $periodYear, $amountFmt, $deadline, $days,
+                ? sprintf('DPPO %s: doplatek %s Kč — splatnost byla %s (%d dní zpět)', FiscalPeriodKey::label($periodYear), $amountFmt, $deadline, abs($days))
+                : sprintf('DPPO %s: doplatek %s Kč — splatnost %s (za %d %s)', FiscalPeriodKey::label($periodYear), $amountFmt, $deadline, $days,
                     $days === 1 ? 'den' : ($days < 5 ? 'dny' : 'dní')),
             'link'     => TaxReportLink::forPeriod('/reports/income-tax', ['year' => $periodYear, 'month' => null, 'quarter' => null]),
             'days'     => $days,
@@ -2437,6 +2619,12 @@ final class CrmAggregationService
             ->format('Y-m-d');
     }
 
+    /** Počet dnů do data. Počítá se od začátku dne: v poledne je do zítřka jeden den, ne nula. */
+    private static function daysUntil(\DateTimeImmutable $now, string $date): int
+    {
+        return (int) $now->setTime(0, 0)->diff(new \DateTimeImmutable($date))->format('%r%a');
+    }
+
     /**
      * Nejbližší termín DPH/KH/SHV napříč typy (bez ohledu na okno ±N dní) —
      * pro "Přehled firem" (cross-supplier dashboard, Fáze F, audit 2026-07 P2/M).
@@ -2460,7 +2648,7 @@ final class CrmAggregationService
         $shvDate = $this->nextPeriodicDeadline($now, 'monthly');
 
         // EPIC VH-04: povinnost se váže na stav plátcovství k POSLEDNÍMU DNI období
-        // příslušného termínu, ne na živý flag. is_identified historii nemá — živý flag.
+        // příslušného termínu, ne na živý flag. Identifikovaná osoba stejně (historie).
         $pdo = $this->db->pdo();
         $dphP = $vatPeriod === 'quarterly'
             ? $this->periodForQuarterlyDeadline($dphDate)
@@ -2470,7 +2658,8 @@ final class CrmAggregationService
             : $this->periodForQuarterlyDeadline($khDate);
         $dphPayer = self::payerForPeriod($pdo, $supplierId, $dphP);
         $khPayer  = self::payerForPeriod($pdo, $supplierId, $khP);
-        $identified = !$dphPayer && !empty($row['is_identified']);
+        $identified = !$dphPayer
+            && self::identifiedForPeriod($pdo, $supplierId, $this->periodForMonthlyDeadline($this->nextPeriodicDeadline($now, 'monthly')));
 
         if ($identified) {
             // Identifikovaná osoba: měsíční přiznání typu I jen za měsíce se vznikem
@@ -2488,7 +2677,7 @@ final class CrmAggregationService
             if ($shvPending) {
                 $labels[] = 'SH';
             }
-            $days = (int) $now->diff(new \DateTimeImmutable($ioDate))->format('%r%a');
+            $days = self::daysUntil($now, $ioDate);
             return [
                 'label'       => implode(' + ', $labels),
                 'date'        => $ioDate,
@@ -2518,7 +2707,7 @@ final class CrmAggregationService
         $earliest = min($candidates);
         $labels = array_keys(array_filter($candidates, static fn (string $d): bool => $d === $earliest));
 
-        $days = (int) $now->diff(new \DateTimeImmutable($earliest))->format('%r%a');
+        $days = self::daysUntil($now, $earliest);
         return [
             'label'       => implode(' + ', $labels),
             'date'        => $earliest,
@@ -2591,7 +2780,7 @@ final class CrmAggregationService
      */
     private function vatPaymentForPeriod(int $supplierId, array $p): ?array
     {
-        $sql = "SELECT id, supplier_id, form_code, period_year, period_month, period_quarter, xml_content
+        $sql = "SELECT id, supplier_id, form_code, period_year, period_month, period_quarter, xml_content, summary_json
                   FROM tax_submissions
                  WHERE supplier_id = ? AND form_code = 'dphdp3' AND period_year = ?
                    AND status IN ('submitted', 'accepted')";
@@ -2640,6 +2829,12 @@ final class CrmAggregationService
      */
     public function vatPaymentItems(int $supplierId, \DateTimeImmutable $now): array
     {
+        return array_values($this->vatPaymentItemsBySubmission($supplierId, $now));
+    }
+
+    /** @return array<int, array<string,mixed>> */
+    private function vatPaymentItemsBySubmission(int $supplierId, \DateTimeImmutable $now): array
+    {
         $items = [];
         $unpaid = VatPaymentInstruction::unpaidReturns(
             $this->db->pdo(),
@@ -2650,7 +2845,7 @@ final class CrmAggregationService
             if ($payment['due_date'] === null) {
                 continue;
             }
-            $days = (int) $now->diff(new \DateTimeImmutable($payment['due_date']))->format('%r%a');
+            $days = self::daysUntil($now, $payment['due_date']);
             if ($days < -60) {
                 continue;
             }
@@ -2658,7 +2853,7 @@ final class CrmAggregationService
                 ? sprintf('%d. čtvrtletí %d', $payment['period_quarter'], $payment['period_year'])
                 : sprintf('%d/%d', (int) $payment['period_month'], $payment['period_year']);
             $amount = number_format((float) $payment['payable'] - (float) ($payment['payment']['paid_amount'] ?? 0), 0, ',', ' ');
-            $items[] = [
+            $items[$payment['submission_id']] = [
                 'type'     => 'vat_payment',
                 'severity' => $days <= 3 ? 'high' : 'medium',
                 'title'    => 'Zaplaťte DPH za ' . $period,
@@ -2684,10 +2879,11 @@ final class CrmAggregationService
      * `submitted`/`submitted_at` podle archivu tax_submissions (u záloh místo toho
      * `status` planned|paid — zálohy se "podávají" platbou, ne přiznáním).
      *
-     * Roční termín DP: STANDARDNÍ termíny bez ohledu na "má poradce" — aplikace
-     * nemá takový příznak v nastavení (audit ověřil), termín 1. 7. s poradcem se
-     * proto nezobrazuje. Ukazujeme papírový (1. 4.) i elektronický (~1.–2. 5.,
-     * posunuto z pevného svátku 1. 5. na nejbližší pracovní den) termín zvlášť.
+     * Roční termín DP: papírový (1. 4.) i elektronický (1. 5. posunutý na pracovní den)
+     * zvlášť. Firma s daňovým poradcem nebo povinným auditem vidí navíc šestiměsíční
+     * termín (1. 7.). Že přiznání opravdu podá poradce, z evidence jisté není, položka proto
+     * nese `condition`, dokud u přiznání DPPO není lhůta zadaná ručně.
+     * Hospodářský rok počítá obojí od konce účetního období ({@see DppoFilingDeadline}).
      * Vynechává OSVČ v paušálním režimu (flat_tax_band <> 'none') — ty DPFO nepodávají.
      *
      * @return list<array<string,mixed>>
@@ -2708,12 +2904,12 @@ final class CrmAggregationService
 
         // EPIC VH-04: povinnost DPH/KH/SH se váže na stav plátcovství k POSLEDNÍMU DNI
         // období daného termínu (VatStatusService), ne na živý flag. Identifikovaná
-        // osoba (is_identified je živý flag — historii nemá): měsíční přiznání typu I
+        // osoba (k poslednímu dni období, historie): měsíční přiznání typu I
         // jen za měsíce se vznikem povinnosti, KH nikdy, SH při EU dodávkách.
         $pdo = $this->db->pdo();
         $monthlyDate = $this->nextPeriodicDeadline($now, 'monthly');
         $payerRecent = self::payerForPeriod($pdo, $supplierId, $this->periodForMonthlyDeadline($monthlyDate));
-        $ioMode = !$payerRecent && !empty($row['is_identified']);
+        $ioMode = !$payerRecent && self::identifiedForPeriod($pdo, $supplierId, $this->periodForMonthlyDeadline($monthlyDate));
         if ($ioMode) {
             $vatPeriod = 'monthly'; // IO podává vždy za kalendářní měsíc (§ 101/5)
         }
@@ -2725,7 +2921,7 @@ final class CrmAggregationService
             $khMonthly = $taxpayerType === 'po' || $vatPeriod === 'monthly';
 
             $dphDate = $this->nextPeriodicDeadline($now, $vatPeriod);
-            $dphDays = (int) $now->diff(new \DateTimeImmutable($dphDate))->format('%r%a');
+            $dphDays = self::daysUntil($now, $dphDate);
             if ($dphDays >= -3 && $dphDays <= $maxDaysAhead) {
                 $p = $vatPeriod === 'quarterly' ? $this->periodForQuarterlyDeadline($dphDate) : $this->periodForMonthlyDeadline($dphDate);
                 $dphDue = $ioMode
@@ -2751,7 +2947,7 @@ final class CrmAggregationService
             }
 
             $khDate = $this->nextPeriodicDeadline($now, $khMonthly ? 'monthly' : 'quarterly');
-            $khDays = (int) $now->diff(new \DateTimeImmutable($khDate))->format('%r%a');
+            $khDays = self::daysUntil($now, $khDate);
             if ($khDays >= -3 && $khDays <= $maxDaysAhead && !$ioMode) {
                 $p = $khMonthly ? $this->periodForMonthlyDeadline($khDate) : $this->periodForQuarterlyDeadline($khDate);
                 if (self::payerForPeriod($pdo, $supplierId, $p)) {
@@ -2770,7 +2966,7 @@ final class CrmAggregationService
             }
 
             $shvDate = $this->nextPeriodicDeadline($now, 'monthly');
-            $shvDays = (int) $now->diff(new \DateTimeImmutable($shvDate))->format('%r%a');
+            $shvDays = self::daysUntil($now, $shvDate);
             if ($shvDays >= -3 && $shvDays <= $maxDaysAhead
                 && ($ioMode || self::payerForPeriod($pdo, $supplierId, $this->periodForMonthlyDeadline($shvDate)))
                 && $this->hasEuSuppliesForMonthBefore($supplierId, new \DateTimeImmutable($shvDate))
@@ -2803,7 +2999,7 @@ final class CrmAggregationService
         $kindLabels = ['tax' => 'Záloha na daň', 'social' => 'Záloha na sociální pojištění', 'health' => 'Záloha na zdravotní pojištění'];
         foreach ($advStmt->fetchAll(\PDO::FETCH_ASSOC) as $adv) {
             $dueDate = (string) $adv['due_date'];
-            $days = (int) $now->diff(new \DateTimeImmutable($dueDate))->format('%r%a');
+            $days = self::daysUntil($now, $dueDate);
             $items[] = [
                 'type'         => 'tax_advance',
                 'title'        => $kindLabels[(string) $adv['advance_kind']] ?? 'Záloha',
@@ -2816,52 +3012,51 @@ final class CrmAggregationService
             ];
         }
 
-        // Roční termín DPFO/DPPO — standardní termíny (papírově/elektronicky). ZÁMĚRNĚ
-        // bez posunu na 1. 7. i při evidovaném zastoupení (na rozdíl od
-        // dppoDeadlineFromInput() u doplatku DPPO výše, kde je to napojené) — tenhle
-        // widget ukazuje dvě samostatné položky (papírově/elektronicky) a přidání
-        // třetí "s poradcem" nebo přepnutí mezi nimi podle evidence je produktové
-        // rozhodnutí (co widget zobrazí komu), ne jen výpočet; ponecháno jako
-        // navazující úkol.
-
+        // Roční termín DPFO/DPPO, i za ještě běžící období, padne-li jeho termín do okna.
         if ($taxpayerType === 'po' || ($taxpayerType === 'fo' && $flatTaxBand === 'none')) {
             $y = (int) $now->format('Y');
-            $formCode = $taxpayerType === 'po' ? 'dppdp9' : 'dpfdp5';
+            $formCode = $taxpayerType === 'po' ? 'dppdp9' : 'dpfdp7';
             $taxLabel = $taxpayerType === 'po' ? 'DPPO' : 'DPFO';
-            $periodYear = $y - 1;
-            $period = ['year' => $periodYear, 'month' => null, 'quarter' => null];
-
-            // Obě varianty sdílí stejný archiv (jedno podání za period_year) — vypočti jednou.
-            $sub = $this->submittedAt($supplierId, $formCode, $periodYear, null, null);
-
-            $paperDate = sprintf('%04d-04-01', $y);
-            $paperDays = (int) $now->diff(new \DateTimeImmutable($paperDate))->format('%r%a');
-            if ($paperDays >= -3 && $paperDays <= $maxDaysAhead) {
-                $items[] = [
-                    'type'         => 'income_tax_deadline',
-                    'title'        => "Přiznání $taxLabel (papírově)",
-                    'deadline'     => $paperDate,
-                    'days'         => $paperDays,
-                    'link'         => TaxReportLink::forPeriod('/reports/income-tax', $period),
-                    'period'       => $period,
-                    'submitted'    => $sub !== null,
-                    'submitted_at' => $sub,
-                ];
-            }
-
-            $elecDate = $this->nextBusinessDayCz(sprintf('%04d-05-01', $y));
-            $elecDays = (int) $now->diff(new \DateTimeImmutable($elecDate))->format('%r%a');
-            if ($elecDays >= -3 && $elecDays <= $maxDaysAhead) {
-                $items[] = [
-                    'type'         => 'income_tax_deadline',
-                    'title'        => "Přiznání $taxLabel (elektronicky)",
-                    'deadline'     => $elecDate,
-                    'days'         => $elecDays,
-                    'link'         => TaxReportLink::forPeriod('/reports/income-tax', $period),
-                    'period'       => $period,
-                    'submitted'    => $sub !== null,
-                    'submitted_at' => $sub,
-                ];
+            $filingDeadlines = new DppoFilingDeadline($this->db);
+            $filings = $taxpayerType === 'po' ? $filingDeadlines->periods($supplierId, $today) : array_map(
+                static fn (int $year): array => ['year' => $year, 'ends_on' => $year . '-12-31', 'fixed_deadline' => null], [$y - 1, $y]);
+            foreach ($filings as $filing) {
+                $periodYear = $filing['year'];
+                $endsOn = $filing['ends_on'];
+                $period = ['year' => $periodYear, 'month' => null, 'quarter' => null];
+                $sub = null;
+                $subLoaded = false;
+                $conditional = false;
+                $ways = $filing['fixed_deadline'] !== null ? ['papírově i elektronicky' => $filing['fixed_deadline']]
+                    : ['papírově' => DppoFilingDeadline::paper($endsOn), 'elektronicky' => DppoFilingDeadline::electronic($endsOn)];
+                if ($filing['fixed_deadline'] === null && self::daysUntil($now, DppoFilingDeadline::extended($endsOn)) >= -3
+                    && self::daysUntil($now, $ways['papírově']) <= $maxDaysAhead && $filingDeadlines->isExtended($supplierId, $endsOn)) {
+                    $manual = $taxpayerType === 'po' ? $this->manualFilingDeadline($supplierId, $periodYear) : null;
+                    $conditional = $manual === null;
+                    $ways['s poradcem nebo auditem'] = $manual ?? DppoFilingDeadline::extended($endsOn);
+                }
+                foreach ($ways as $way => $deadline) {
+                    $days = self::daysUntil($now, $deadline);
+                    if ($days < -3 || $days > $maxDaysAhead) {
+                        continue;
+                    }
+                    // Obě varianty sdílí stejný archiv (jedno podání za period_year) — vypočti jednou.
+                    if (!$subLoaded) {
+                        $sub = $this->submittedAt($supplierId, $formCode, $periodYear, null, null);
+                        $subLoaded = true;
+                    }
+                    $items[] = [
+                        'type'         => 'income_tax_deadline',
+                        'title'        => "Přiznání $taxLabel ($way)",
+                        'deadline'     => $deadline,
+                        'days'         => $days,
+                        'link'         => TaxReportLink::forPeriod('/reports/income-tax', $period),
+                        'period'       => $period,
+                        'submitted'    => $sub !== null,
+                        'submitted_at' => $sub,
+                    ] + ($conditional && $way === 's poradcem nebo auditem'
+                        ? ['condition' => 'advisor_or_audit', 'condition_link' => '/admin/settings?tab=accounting'] : []);
+                }
             }
         }
 
@@ -2892,7 +3087,7 @@ final class CrmAggregationService
                     $reg['crossed_low_on'] ?? null, $reg['becomes_payer_on']
                 );
                 if ($dl !== null) {
-                    $days = (int) $now->diff(new \DateTimeImmutable($dl['deadline']))->format('%r%a');
+                    $days = self::daysUntil($now, $dl['deadline']);
                     if ($days <= $maxDaysAhead) {
                         $items[] = [
                             'type'      => 'vat_registration_deadline',
@@ -2918,7 +3113,7 @@ final class CrmAggregationService
      * Vrátí dismissals pro daného user (klíčované item_type).
      * Auto-promaže expirované záznamy day/week.
      *
-     * @return array<string, array{mode:string, dismissed_until:?string, baseline_ids:?array<int>}>
+     * @return array<string, array{mode:string, dismissed_until:?string, baseline_ids:?list<int|string>}>
      */
     private function loadDismissals(int $supplierId, ?int $userId): array
     {
@@ -2947,7 +3142,9 @@ final class CrmAggregationService
             $baseline = null;
             if ($row['baseline_ids'] !== null) {
                 $decoded = json_decode((string) $row['baseline_ids'], true);
-                $baseline = is_array($decoded) ? array_map('intval', $decoded) : null;
+                $baseline = is_array($decoded)
+                    ? array_values(array_filter($decoded, static fn (mixed $id): bool => is_int($id) || is_string($id)))
+                    : null;
             }
             $out[(string) $row['item_type']] = [
                 'mode'            => (string) $row['mode'],
@@ -2964,9 +3161,10 @@ final class CrmAggregationService
      * - forever: → []
      * - historical: vrátí ID, která NEJSOU v baseline (= "nová")
      *
-     * @param list<int> $currentIds
-     * @param array<string, array{mode:string, dismissed_until:?string, baseline_ids:?array<int>}> $dismissals
-     * @return list<int>
+     * @template T of int|string
+     * @param list<T> $currentIds
+     * @param array<string, array{mode:string, dismissed_until:?string, baseline_ids:?list<int|string>}> $dismissals
+     * @return list<T>
      */
     private function filterByDismissal(array $currentIds, array $dismissals, string $itemType): array
     {
@@ -2988,7 +3186,7 @@ final class CrmAggregationService
         if ($mode === 'historical') {
             $baseline = $d['baseline_ids'] ?? [];
             $baselineSet = array_flip($baseline);
-            return array_values(array_filter($currentIds, static fn(int $id) => !isset($baselineSet[$id])));
+            return array_values(array_filter($currentIds, static fn (int|string $id): bool => !isset($baselineSet[$id])));
         }
         return $currentIds;
     }
@@ -3037,15 +3235,16 @@ final class CrmAggregationService
     }
 
     /**
-     * True pokud daný item type je plně skrytý (forever / historical bez baseline nebo s aktivním day/week).
+     * True pro trvalé nebo aktivní dočasné skrytí. Karty bez identifikátoru výskytu
+     * zachovávají původní chování, kdy je historical skryje trvale.
      */
-    private function isFullyDismissed(array $dismissals, string $itemType): bool
+    private function isFullyDismissed(array $dismissals, string $itemType, bool $historicalAsForever = true): bool
     {
         if (!isset($dismissals[$itemType])) {
             return false;
         }
         $d = $dismissals[$itemType];
-        if ($d['mode'] === 'forever' || $d['mode'] === 'historical') {
+        if ($d['mode'] === 'forever' || ($historicalAsForever && $d['mode'] === 'historical')) {
             return true;
         }
         if (($d['mode'] === 'day' || $d['mode'] === 'week')
@@ -3057,6 +3256,174 @@ final class CrmAggregationService
     }
 
     /**
+     * Typy karet, které smí uživatel skrýt.
+     *
+     * ⚠️ Musí obsahovat KAŽDÝ typ, který feed vydá bez `'dismissible' => false`.
+     * Widget nabídne nabídku skrytí právě takovým kartám, takže typ, který tu
+     * chybí, se v UI skrýt nabídne a volání skončí chybou „Invalid item_type".
+     * Dynamické typy s ID (`bank_sync_error_<id>`, `bank_statement_processing_<id>`)
+     * se skrývat nedají a jsou proto označené `dismissible => false`.
+     */
+    /** Kolik dní před koncem platnosti pokladního certifikátu EET upozorňovat. */
+    private const EET_CERTIFICATE_NOTICE_DAYS = 30;
+
+    /**
+     * Upozornění na konec platnosti pokladního certifikátu EET. Jen u firmy se zapnutou
+     * evidencí a jen pro certifikát jejího prostředí; rozhoduje nejdéle platný aktivní
+     * certifikát, takže po nahrání nového upozornění samo zmizí. CA EET doporučuje
+     * požádat o nový certifikát 2 až 3 týdny předem.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function eetCertificateExpiryItem(int $supplierId, \DateTimeImmutable $now): ?array
+    {
+        if (!$this->db->hasTable('eet_settings') || !$this->db->hasTable('eet_certificates')) {
+            return null;
+        }
+        $pdo = $this->db->pdo();
+        $settings = $pdo->prepare('SELECT enabled, environment FROM eet_settings WHERE supplier_id = ?');
+        $settings->execute([$supplierId]);
+        $row = $settings->fetch(\PDO::FETCH_ASSOC) ?: [];
+        if (empty($row['enabled'])) {
+            return null;
+        }
+        $environment = (string) $row['environment'];
+
+        $cert = $pdo->prepare(
+            "SELECT MAX(not_after) FROM eet_certificates
+              WHERE supplier_id = ? AND environment = ? AND status = 'active'"
+        );
+        $cert->execute([$supplierId, $environment]);
+        $notAfter = $cert->fetchColumn();
+        if ($notAfter === false || $notAfter === null) {
+            return null;
+        }
+        $expiresAt = new \DateTimeImmutable((string) $notAfter);
+        $seconds = $expiresAt->getTimestamp() - $now->getTimestamp();
+        $days = (int) floor($seconds / 86400);
+        if ($days >= self::EET_CERTIFICATE_NOTICE_DAYS) {
+            return null;
+        }
+        $label = $environment === 'playground' ? ' (playground)' : '';
+
+        return [
+            'type'     => 'eet_certificate_expiry',
+            'severity' => $days < 7 ? 'high' : 'medium',
+            'title'    => $seconds <= 0
+                ? sprintf('Pokladní certifikát EET%s vypršel %s', $label, $expiresAt->format('j. n. Y'))
+                : sprintf('Pokladní certifikát EET%s platí do %s', $label, $expiresAt->format('j. n. Y')),
+            'hint'     => $seconds <= 0
+                ? 'Bez platného certifikátu se tržby neodešlou. V MOJE eet požádejte o nový certifikát a nahrajte ho v Nastavení EET.'
+                : 'V MOJE eet požádejte o nový certifikát (doporučeno 2 až 3 týdny předem) a nahrajte ho v Nastavení EET.',
+            'link'     => '/eet/settings',
+            'days'     => max($days, 0),
+        ];
+    }
+
+    /**
+     * Nerozhodnuté bezpečné návrhy z posledního dokončeného běhu asistenta nastavení
+     * (pravidla z dlouhodobě shodného účtování). Po schválení nebo odmítnutí zmizí.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function accountingSetupProposalsItem(int $supplierId): ?array
+    {
+        if (!$this->db->hasTable('accounting_setup_runs')) {
+            return null;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT r.id,
+                    (SELECT COUNT(*) FROM accounting_setup_proposals p
+                      WHERE p.supplier_id = r.supplier_id AND p.run_id = r.id
+                        AND p.decision = 'pending' AND p.is_safe = 1) safe_count
+               FROM accounting_setup_runs r
+              WHERE r.supplier_id = ? AND r.completed_at IS NOT NULL
+              ORDER BY r.id DESC LIMIT 1"
+        );
+        $stmt->execute([$supplierId]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        $count = is_array($row) ? (int) $row['safe_count'] : 0;
+        if ($count === 0) {
+            return null;
+        }
+        $noun = $count === 1 ? 'pravidlo' : ($count < 5 ? 'pravidla' : 'pravidel');
+        return [
+            'type'     => 'accounting_setup_proposals',
+            'severity' => 'low',
+            'title'    => sprintf('Asistent nastavení navrhuje %d %s účtování', $count, $noun),
+            'hint'     => 'Pravidla vycházejí z dokladů, které jste dlouhodobě účtovali stejně. Po kontrole a schválení se další doklady předkontují samy.',
+            'link'     => '/accounting/setup-assistant',
+            'days'     => null,
+        ];
+    }
+
+    /** Okno upozornění na přihlášení k EET OFF (dní před lhůtou). */
+    private const EET_OFF_NOTICE_DAYS = 45;
+
+    /**
+     * Upozornění na lhůtu pro přihlášení k režimu EET OFF (přirážka k paušální záloze
+     * místo evidence tržeb). Režim je jen pro fyzické osoby v 1. pásmu paušálního
+     * režimu; oznámení se podává do 10. dne zdaňovacího období (posun na pracovní den)
+     * a po lhůtě je neúčinné, proto se po termínu už neukazuje. Firma, která tržby
+     * eviduje (zapnutá evidence ve standardním režimu) nebo je z evidence vyňatá,
+     * upozornění nedostane.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function eetOffDeadlineItem(int $supplierId, \DateTimeImmutable $now): ?array
+    {
+        $pdo = $this->db->pdo();
+        $stmt = $pdo->prepare('SELECT taxpayer_type, flat_tax_band FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
+        if (($row['taxpayer_type'] ?? '') !== 'fo' || ($row['flat_tax_band'] ?? 'none') !== 'band1') {
+            return null;
+        }
+
+        if ($this->db->hasTable('eet_settings')) {
+            $eet = $pdo->prepare('SELECT enabled, regime FROM eet_settings WHERE supplier_id = ?');
+            $eet->execute([$supplierId]);
+            $settings = $eet->fetch(\PDO::FETCH_ASSOC) ?: [];
+            $regime = (string) ($settings['regime'] ?? 'standard');
+            if ($regime === 'exempt' || ($regime === 'standard' && !empty($settings['enabled']))) {
+                return null;
+            }
+        }
+
+        $today = new \DateTimeImmutable($now->format('Y-m-d'));
+        $year = (int) $today->format('Y');
+        $deadline = CzechWorkingDays::shiftToWorkingDay(new \DateTimeImmutable(sprintf('%04d-01-10', $year)));
+        if ($today > $deadline) {
+            $year++;
+            $deadline = CzechWorkingDays::shiftToWorkingDay(new \DateTimeImmutable(sprintf('%04d-01-10', $year)));
+        }
+        $days = (int) $today->diff($deadline)->format('%r%a');
+        if ($days < 0 || $days > self::EET_OFF_NOTICE_DAYS) {
+            return null;
+        }
+
+        return [
+            'type'     => 'eet_off_deadline',
+            'severity' => $days <= 7 ? 'high' : 'medium',
+            'title'    => sprintf('EET OFF na rok %d: oznámení do %s', $year, $deadline->format('j. n. Y')),
+            'hint'     => 'Místo evidence tržeb se lze přihlásit k přirážce 1 400 Kč měsíčně k paušální záloze '
+                . '(1. pásmo paušálu, loňské příjmy do 1 mil. Kč). Oznámení se podává finančnímu úřadu, '
+                . 'pozdější podání je neúčinné. Pokud EET OFF nechcete nebo tržby evidovat nemusíte, upozornění skryjte.',
+            'link'     => '/eet/settings',
+            'days'     => $days,
+        ];
+    }
+
+    public const DISMISSIBLE_ITEM_TYPES = [
+        'overdue_invoices', 'bank_unmatched', 'recurring_due', 'recurring_vat_review', 'overdue_payables',
+        'purchase_drafts', 'unbooked_documents', 'journal_integrity', 'tax_deadline', 'kh_deadline',
+        'shv_deadline', 'churn_risk', 'dppo_balance_due', 'tax_advance_due',
+        'purchase_approvals_pending', 'purchase_approvals_rejected', 'bank_notice_unprocessed', 'pwa_install',
+        'license', 'proforma_awaiting_document', 'accounting_period_missing', 'jmhz_unsent', 'vat_payment',
+        'eet_off_deadline', 'eet_certificate_expiry', 'accounting_setup_proposals',
+    ];
+
+    /**
      * Uloží dismissal pro user + item_type.
      * Mode 'historical' → snapshotuje aktuální set ID daného typu.
      * Mode 'day' / 'week' → spočítá dismissed_until.
@@ -3064,12 +3431,8 @@ final class CrmAggregationService
      */
     public function dismissActionItem(int $supplierId, int $userId, string $itemType, string $mode): void
     {
-        $validTypes = ['overdue_invoices', 'bank_unmatched', 'recurring_due', 'overdue_payables',
-            'purchase_drafts', 'unbooked_documents', 'journal_integrity', 'tax_deadline', 'kh_deadline',
-            'shv_deadline', 'churn_risk', 'dppo_balance_due', 'tax_advance_due',
-            'purchase_approvals_pending', 'purchase_approvals_rejected', 'bank_notice_unprocessed', 'pwa_install'];
         $validModes = ['day', 'week', 'forever', 'historical'];
-        if (!in_array($itemType, $validTypes, true)) {
+        if (!in_array($itemType, self::DISMISSIBLE_ITEM_TYPES, true)) {
             throw new \InvalidArgumentException("Invalid item_type: {$itemType}");
         }
         if (!in_array($mode, $validModes, true)) {
@@ -3146,12 +3509,13 @@ final class CrmAggregationService
     }
 
     /**
-     * @return list<int>
+     * @return list<int|string>
      */
     private function snapshotCurrentIds(int $supplierId, string $itemType): array
     {
         $pdo = $this->db->pdo();
-        $today = (new \DateTimeImmutable())->format('Y-m-d');
+        $now = new \DateTimeImmutable();
+        $today = $now->format('Y-m-d');
         switch ($itemType) {
             case 'overdue_invoices':
                 $overdueOperator = $this->overduePolicy->comparisonOperator();
@@ -3164,7 +3528,8 @@ final class CrmAggregationService
                         AND i.due_date {$overdueOperator} CURDATE()
                         AND (i.invoice_type != 'proforma'
                              OR NOT " . AdvanceSettledSql::proforma('i') . ")
-                        AND (i.invoice_type NOT IN ('rent_calendar','advance_calendar') AND (i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0))"
+                        AND (i.invoice_type NOT IN ('rent_calendar','advance_calendar') AND (i.invoice_type NOT IN ('invoice','proforma','tax_document') OR i.amount_to_pay - i.paid_total > 0))
+                        AND " . RetentionSql::overdueGuard('i', $overdueOperator)
                 );
                 $stmt->execute([$supplierId]);
                 break;
@@ -3215,25 +3580,28 @@ final class CrmAggregationService
                 );
                 $stmt->execute([$supplierId]);
                 break;
+            case 'recurring_vat_review':
+                return (new \MyInvoice\Repository\RecurringTemplateRepository($this->db))->vatReviewIds($supplierId);
             case 'purchase_approvals_rejected':
                 return (new \MyInvoice\Repository\PurchaseInvoiceApprovalRepository($this->db))->rejectedInvoiceIds($supplierId);
             case 'churn_risk':
-                $stmt = $pdo->prepare(
-                    "WITH last_invoice AS (
-                        SELECT client_id, MAX(issue_date) AS last_date
-                          FROM invoices
-                         WHERE supplier_id = ?
-                           AND status NOT IN ('draft','cancelled')
-                         GROUP BY client_id
-                      )
-                      SELECT li.client_id FROM last_invoice li
-                      JOIN clients c ON c.id = li.client_id
-                     WHERE DATEDIFF(?, li.last_date) >= 90"
-                );
-                $stmt->execute([$supplierId, $today]);
-                break;
+                return $this->churnActionClientIds($supplierId, $today);
             case 'bank_notice_unprocessed':
                 return $this->unprocessedBankNoticeIds($supplierId, $today);
+            case 'proforma_awaiting_document':
+                return array_keys($this->proformasAwaitingDocument($supplierId));
+            case 'jmhz_unsent':
+                return $this->unsentJmhzIds($supplierId);
+            case 'vat_payment':
+                return array_keys($this->vatPaymentItemsBySubmission($supplierId, $now));
+            case 'accounting_period_missing':
+                $occurrence = $this->keepsJournal()
+                    ? self::accountingPeriodOccurrence((new AccountingPeriodHealthService($this->db))->diagnose($supplierId, $today))
+                    : null;
+                return $occurrence === null ? [] : [$occurrence];
+            case 'license':
+                $warning = $this->licenseWarning($now);
+                return $warning === null ? [] : [$warning['occurrence']];
             case 'tax_deadline':
             case 'kh_deadline':
             case 'shv_deadline':
@@ -3272,7 +3640,7 @@ final class CrmAggregationService
      *   total_in: float, total_out: float, total_net: float
      * }
      */
-    public function cashFlowForecast(int $supplierId, int $weeksAhead = 4, string $currency = 'CZK'): array
+    public function cashFlowForecast(int $supplierId, int $weeksAhead = 4, string $currency = 'CZK', bool $includeDrafts = false): array
     {
         $pdo = $this->db->pdo();
         $today = new \DateTimeImmutable('today');
@@ -3324,16 +3692,19 @@ final class CrmAggregationService
         // In: nezaplacené vystavené faktury s due_date v okně — očekávané inkaso =
         // zbývající částka (amount_to_pay - paid_total): částečné úhrady i odpočty
         // záloh už dorazily, podruhé nepřitečou (#89).
+        // Pozastávka přiteče až k vlastní splatnosti ({@see RetentionSql::trancheJoin()}).
+        $trancheDue = RetentionSql::trancheDueDate('i');
         $inStmt = $pdo->prepare(
-            "SELECT CASE{$buildCase('i')} END AS bucket,
-                    SUM(i.amount_to_pay - i.paid_total) AS amt
-               FROM invoices i
+            "SELECT CASE" . str_replace('i.due_date', $trancheDue, $buildCase('i')) . " END AS bucket,
+                    SUM(" . RetentionSql::trancheOutstanding('i') . ") AS amt
+               FROM invoices i" . RetentionSql::trancheJoin('i') . "
           LEFT JOIN currencies c ON c.id = i.currency_id
               WHERE i.supplier_id = ?
                 AND i.status IN ('issued', 'sent', 'reminded')
                 AND i.invoice_type NOT IN ('proforma','rent_calendar','advance_calendar')
                 AND (i.invoice_type NOT IN ('invoice','tax_document') OR i.amount_to_pay - i.paid_total > 0)
-                AND i.due_date BETWEEN ? AND ?
+                AND " . RetentionSql::trancheOpen('i') . "
+                AND {$trancheDue} BETWEEN ? AND ?
                 AND COALESCE(c.code, 'CZK') = ?
            GROUP BY bucket"
         );
@@ -3342,6 +3713,35 @@ final class CrmAggregationService
         foreach ($inStmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
             if ($r['bucket'] === null) continue;
             $inByBucket[(int) $r['bucket']] = (float) $r['amt'];
+        }
+
+        $draftByBucket = [];
+        $unscheduledDraftCount = 0;
+        if ($includeDrafts) {
+            // Pouze uložené částky konceptů; ruční přenos z výkazů se zde neopakuje.
+            $draftStmt = $pdo->prepare(
+                "SELECT CASE{$buildCase('i')} END AS bucket,
+                        SUM(i.amount_to_pay - i.paid_total) AS amt
+                   FROM invoices i
+              LEFT JOIN currencies c ON c.id = i.currency_id
+                  WHERE i.supplier_id = ? AND " . DraftCashFlow::eligibleSql() . "
+                    AND i.due_date BETWEEN ? AND ?
+                    AND COALESCE(c.code, 'CZK') = ?
+               GROUP BY bucket"
+            );
+            $draftStmt->execute([...$caseParams, $supplierId, $globalStart, $globalEnd, $currency]);
+            foreach ($draftStmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                if ($row['bucket'] !== null) $draftByBucket[(int) $row['bucket']] = (float) $row['amt'];
+            }
+            $unscheduled = $pdo->prepare(
+                "SELECT COUNT(*) FROM invoices i
+              LEFT JOIN currencies c ON c.id = i.currency_id
+                  WHERE i.supplier_id = ? AND " . DraftCashFlow::eligibleSql() . "
+                    AND (i.due_date IS NULL OR i.due_date < ?)
+                    AND COALESCE(c.code, 'CZK') = ?"
+            );
+            $unscheduled->execute([$supplierId, $globalStart, $currency]);
+            $unscheduledDraftCount = (int) $unscheduled->fetchColumn();
         }
 
         // Out: nezaplacené přijaté faktury s due_date v okně.
@@ -3362,6 +3762,16 @@ final class CrmAggregationService
         foreach ($outStmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
             if ($r['bucket'] === null) continue;
             $outByBucket[(int) $r['bucket']] = (float) $r['amt'];
+        }
+
+        $procurementOut = [];
+        foreach ((new ProcurementReport($this->db))->forecast($supplierId, $globalStart, $globalEnd, $currency) as $item) {
+            foreach ($bounds as $idx => [$start, $end]) {
+                if ($item['due_date'] < $start->format('Y-m-d') || $item['due_date'] > $end->format('Y-m-d')) continue;
+                $procurementOut[$idx] = ($procurementOut[$idx] ?? 0.0) + (float)$item['amount'];
+                $outByBucket[$idx] = ($outByBucket[$idx] ?? 0.0) + (float)$item['amount'];
+                break;
+            }
         }
 
         foreach ((new OtherItemForecastService($this->db))->dueBetween($supplierId, $globalStart, $globalEnd, $currency) as $item) {
@@ -3395,13 +3805,26 @@ final class CrmAggregationService
             ];
         }
 
-        return [
+        $forecast = [
             'currency'  => $currency,
             'weeks'     => $weeks,
             'total_in'  => round($totalIn, 2),
             'total_out' => round($totalOut, 2),
             'total_net' => round($totalIn - $totalOut, 2),
         ];
+        if ($procurementOut) {
+            $forecast['total_procurement_out'] = round(array_sum($procurementOut), 2);
+            foreach ($procurementOut as $idx => $amount) $forecast['weeks'][$idx]['procurement_out'] = round($amount, 2);
+        }
+        if ($includeDrafts) {
+            foreach ($forecast['weeks'] as $idx => &$week) {
+                $week['draft_in'] = round($draftByBucket[$idx] ?? 0.0, 2);
+            }
+            unset($week);
+            $forecast['total_draft_in'] = round(array_sum($draftByBucket), 2);
+            $forecast['unscheduled_draft_count'] = $unscheduledDraftCount;
+        }
+        return DraftCashFlow::withOutlook($forecast);
     }
 
     /**
@@ -3425,12 +3848,12 @@ final class CrmAggregationService
                 SELECT i.client_id,
                        i.due_date,
                        i.paid_at,
-                       DATEDIFF(i.paid_at, i.due_date) AS days_late
+                       DATEDIFF(i.paid_at, " . RetentionSql::finalDueDate('i') . ") AS days_late
                   FROM invoices i
                  WHERE i.supplier_id = ?
                    AND i.status = 'paid'
                    AND i.paid_at IS NOT NULL
-                   AND i.due_date IS NOT NULL
+                   AND " . RetentionSql::finalDueDate('i') . " IS NOT NULL
                    AND i.invoice_type NOT IN ('proforma','rent_calendar','advance_calendar')
               )
               SELECT pi.client_id,

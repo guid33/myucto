@@ -43,9 +43,10 @@ final class SyntheticAgenda
     public const SECOND_VENDOR_ICO = '22334459';
     public const ADVANCE_VENDOR_ICO = '33445567';
     public const SECOND_ADVANCE_VENDOR_ICO = '44556675';
+    public const ADVANCE_CUSTOMER_ICO = '55667783';
     public const VERSION = '26.600';
 
-    private const JOURNAL_FIELDS = [
+    public const JOURNAL_FIELDS = [
         ['Cislo', 'L', 4], ['Zdroj', 'C', 2], ['Doklad', 'C', 10], ['Datum', 'D', 2], ['DatPlnDPH', 'D', 2],
         ['Popis', 'C', 50], ['UcMD', 'C', 6], ['UcD', 'C', 6], ['Castka', 'E', 10], ['Stred', 'C', 10], ['Zakazka', 'C', 10], ['ParICO', 'C', 12], ['Del', 'B', 1],
     ];
@@ -111,7 +112,7 @@ final class SyntheticAgenda
      *
      * @return array<string,string>
      */
-    public static function files(): array
+    public static function files(bool $issuedCurrencyRounding = false): array
     {
         $vendor = [
             'D_ICO' => self::VENDOR_ICO, 'D_DIC' => 'CZ' . self::VENDOR_ICO, 'D_Nazev' => 'Dodavatel Alfa s.r.o.',
@@ -350,11 +351,14 @@ final class SyntheticAgenda
                 ['Doklad' => 'FP24001', 'PrijatDokl' => 'DF-2025-020', 'VarSymbol' => '2025020',
                     'Zaklad_2' => 300.0, 'DPH_2' => 63.0, 'CelkemSDPH' => 363.0, 'Popis' => 'Drobné služby'] + $purchaseDates('2025-05-06') + $vendor,
             ]),
-            'ROK.002/VFaktury.DAT' => Ms3FixtureWriter::table(self::ISSUED_FIELDS, [
+            'ROK.002/VFaktury.DAT' => Ms3FixtureWriter::table(
+                $issuedCurrencyRounding ? [...self::ISSUED_FIELDS, ['ValutyZak2', 'E', 10], ['ValutyDPH2', 'E', 10]] : self::ISSUED_FIELDS, [
                 ['Druh' => 'Z', 'Doklad' => 'ZV25001', 'VarSymbol' => '2025101',
                     'Zaklad_2' => 1000.0, 'DPH_2' => 210.0, 'CelkemSDPH' => 1210.0, 'Popis' => 'Záloha na poradenství'] + $issuedDates('2025-05-02') + $customer,
                 ['Doklad' => 'FV25001', 'VarSymbol' => '2025001',
-                    'Zaklad_2' => 1000.0, 'DPH_2' => 210.0, 'CelkemSDPH' => 1210.0, 'Popis' => 'Poradenství'] + $issuedDates('2025-05-20') + $customer,
+                    'Zaklad_2' => 1000.0, 'DPH_2' => 210.0, 'CelkemSDPH' => 1210.0, 'Popis' => 'Poradenství']
+                    + ($issuedCurrencyRounding ? ['Mena' => 'EUR', 'Kurs' => 25.0, 'PocetJedn' => 1, 'ValutyZak2' => 40.0, 'ValutyDPH2' => 8.39] : [])
+                    + $issuedDates('2025-05-20') + $customer,
             ]),
             'ROK.002/PoklKnih.DAT' => Ms3FixtureWriter::table(self::CASH_FIELDS, [
                 ['Doklad' => 'PV25001', 'Pokl' => 'PO', 'Vydej' => 1, 'PrKont' => 'PV001', 'DatVyst' => '2025-02-01', 'DatUcPr' => '2025-02-01', 'Popis' => 'Kancelářské potřeby', 'Celkem' => 800.0],
@@ -502,6 +506,22 @@ final class SyntheticAgenda
         return $files;
     }
 
+    /**
+     * Agenda, ve které má interní doklad řádek se syntetickým účtem na straně MD a jeho
+     * analytikou `000` na straně Dal (`311` / `311000`): v MyÚčtu je to tentýž účet.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithSameAccountRow(): array
+    {
+        $files = self::files();
+        $rows = iterator_to_array(Ms3Table::fromString($files['ROK.002/UcDenik.DAT'], 'UCDENIK')->rows(), false);
+        $rows[] = ['Cislo' => 501, 'Zdroj' => 'ID', 'Doklad' => 'ID25001', 'Datum' => '2025-01-01', 'Popis' => 'Přeúčtování na analytiku',
+            'UcMD' => '311', 'UcD' => '311000', 'Castka' => 100.0];
+        $files['ROK.002/UcDenik.DAT'] = Ms3FixtureWriter::table(self::JOURNAL_FIELDS, $rows);
+        return $files;
+    }
+
     public static function filesWithChangedDimensions(int $year = 2024): array
     {
         $files = self::files();
@@ -582,6 +602,71 @@ final class SyntheticAgenda
             ['Doklad' => 'BE25001', 'Ucet' => 'BE', 'Vydej' => 1, 'DatUcPr' => '2025-03-10', 'DatPlat' => '2025-03-10', 'Celkem' => 500.0,
                 'Popis' => 'Výdej z devizového účtu', 'Vypis' => 1, 'Mena' => 'EUR', 'Kurs' => 25.0, 'ValutyKUhr' => 20.0],
         ]);
+        return $files;
+    }
+
+    /**
+     * Agenda s valutovými pokladnami: POE v eurech (211002, počáteční stav 100 EUR kurzem
+     * 25 = 2 500 Kč) a POH ve forintech (211003, 50 000 HUF kurzem 6,20 za 100 HUF =
+     * 3 100 Kč). Money vede kurz forintu za 100 jednotek (`PSMnozstvi`, `PocetJedn`).
+     * Počáteční stavy jsou v deníku obou let (protiúčet 325000), řádky XP měnu nenesou.
+     * Rok 2025: příjem CPE250001 289,20 EUR × 24,35 = 7 042 Kč a výdej CVH250001
+     * 10 120 HUF × 6,121 / 100 = 619 Kč; řádky deníku nesou `Mena`, `Kurz` a `CastkaCM`.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithForeignCash(): array
+    {
+        $files = self::files();
+        $registerFields = array_merge(self::REGISTER_FIELDS, [['PocStav', 'E', 10], ['PSMnozstvi', 'L', 4]]);
+        $cashFields = array_merge(self::CASH_FIELDS, [['Mena', 'C', 3], ['Kurs', 'E', 10], ['PocetJedn', 'L', 4], ['ValutyKUhr', 'E', 10], ['ValutyZak0', 'E', 10]]);
+        $journalFields = array_merge(self::JOURNAL_FIELDS, [['Mena', 'C', 3], ['Kurz', 'E', 10], ['CastkaCM', 'E', 10]]);
+        $append = static function (string $path, array $fields, array $rows) use (&$files): void {
+            $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+            $existing = iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table($fields, array_merge($existing, $rows));
+        };
+        foreach (['ROK.001' => '2024', 'ROK.002' => '2025'] as $dir => $year) {
+            $append($dir . '/UcOsnova.DAT', self::CHART_FIELDS, [
+                ['Ucet' => '211002', 'Nazev' => 'Pokladna EUR'],
+                ['Ucet' => '211003', 'Nazev' => 'Pokladna HUF'],
+            ]);
+            $append($dir . '/SzUcPokl.DAT', $registerFields, [
+                ['Zkrat' => 'POE', 'Popis' => 'Pokladna EUR', 'UcPokl' => 'P', 'PrimUcet' => '211002', 'Mena' => 'EUR', 'PSKurz' => 25.0, 'PSMnozstvi' => 1, 'PocStav' => 100.0],
+                ['Zkrat' => 'POH', 'Popis' => 'Pokladna HUF', 'UcPokl' => 'P', 'PrimUcet' => '211003', 'Mena' => 'HUF', 'PSKurz' => 6.2, 'PSMnozstvi' => 100, 'PocStav' => 50000.0],
+            ]);
+            $append($dir . '/UcDenik.DAT', $journalFields, [
+                ['Cislo' => -201, 'Zdroj' => 'XP', 'Datum' => $year . '-01-01', 'Popis' => 'Počáteční stav roku ' . $year, 'UcMD' => '211002', 'UcD' => '701000', 'Castka' => 2500.0],
+                ['Cislo' => -202, 'Zdroj' => 'XP', 'Datum' => $year . '-01-01', 'Popis' => 'Počáteční stav roku ' . $year, 'UcMD' => '211003', 'UcD' => '701000', 'Castka' => 3100.0],
+                ['Cislo' => -203, 'Zdroj' => 'XP', 'Datum' => $year . '-01-01', 'Popis' => 'Počáteční stav roku ' . $year, 'UcMD' => '701000', 'UcD' => '325000', 'Castka' => 5600.0],
+            ]);
+        }
+        $append('ROK.002/UcDenik.DAT', $journalFields, [
+            ['Cislo' => 40, 'Zdroj' => 'PK', 'Doklad' => 'CPE250001', 'Datum' => '2025-04-10', 'Popis' => 'Tržba v eurech', 'UcMD' => '211002', 'UcD' => '602000', 'Castka' => 7042.0,
+                'Mena' => 'EUR', 'Kurz' => 24.35, 'CastkaCM' => 289.2],
+            ['Cislo' => 41, 'Zdroj' => 'PK', 'Doklad' => 'CVH250001', 'Datum' => '2025-04-12', 'Popis' => 'Nákup ve forintech', 'UcMD' => '501100', 'UcD' => '211003', 'Castka' => 619.0,
+                'Mena' => 'HUF', 'Kurz' => 6.121, 'CastkaCM' => 10120.0],
+        ]);
+        $append('ROK.002/PoklKnih.DAT', $cashFields, [
+            ['Doklad' => 'CPE250001', 'Pokl' => 'POE', 'Vydej' => 0, 'DatVyst' => '2025-04-10', 'DatUcPr' => '2025-04-10', 'Popis' => 'Tržba v eurech', 'Celkem' => 7042.0,
+                'Mena' => 'EUR', 'Kurs' => 24.35, 'PocetJedn' => 1, 'ValutyKUhr' => 289.2],
+            ['Doklad' => 'CVH250001', 'Pokl' => 'POH', 'Vydej' => 1, 'DatVyst' => '2025-04-12', 'DatUcPr' => '2025-04-12', 'Popis' => 'Nákup ve forintech', 'Celkem' => 619.0,
+                'Mena' => 'HUF', 'Kurs' => 6.121, 'PocetJedn' => 100, 'ValutyZak0' => 10120.0],
+        ]);
+        // Každá pokladna má v Money vlastní řadu; HUF zatím jen výdeje, příjmová řada CPH
+        // se pozná podle CVH. `Cislo` = příští číslo (CPE250002–3 Money už vydalo a smazalo).
+        $files['ROK.002/CisRady.DAT'] = Ms3FixtureWriter::table(
+            [['Rada', 'C', 10], ['Cislo', 'L', 4], ['PocetMist', 'L', 4], ['PP', 'B', 1], ['VP', 'B', 1]],
+            [
+                ['Rada' => 'PPrr', 'Cislo' => 3, 'PocetMist' => 3, 'PP' => 1],
+                ['Rada' => 'PVrr', 'Cislo' => 3, 'PocetMist' => 3, 'VP' => 1],
+                ['Rada' => 'CPErr', 'Cislo' => 4, 'PocetMist' => 4, 'PP' => 1],
+                ['Rada' => 'CVErr', 'Cislo' => 1, 'PocetMist' => 4, 'VP' => 1],
+                ['Rada' => 'CPHrr', 'Cislo' => 1, 'PocetMist' => 4, 'PP' => 1],
+                ['Rada' => 'CVHrr', 'Cislo' => 2, 'PocetMist' => 4, 'VP' => 1],
+                ['Rada' => 'BPrr', 'Cislo' => 4, 'PocetMist' => 3],
+            ],
+        );
         return $files;
     }
 
@@ -701,7 +786,7 @@ final class SyntheticAgenda
                 'DatZarazen' => '2023-01-10', 'PrUcMaj' => '022100', 'PrUcOpr' => '082100'],
             ['Cislo' => 9, 'TypMajetku' => 1, 'Nazev' => 'Elektromobil', 'InventCisl' => 'DM-009', 'Druh' => 'H', 'FL_LGMajSk' => 5,
                 'DatZarazen' => '2024-03-10', 'DatZDanOdp' => '2024-12-31', 'PrUcMaj' => '022100', 'PrUcOpr' => '082100'],
-            ['Cislo' => 10, 'TypMajetku' => 1, 'Nazev' => 'FVE', 'InventCisl' => 'DM-010', 'Druh' => 'H', 'FL_LGMajSk' => 20, 'UcRovnyDan' => 1,
+            ['Cislo' => 10, 'TypMajetku' => 1, 'Nazev' => 'FVE', 'InventCisl' => 'DM-010', 'Druh' => 'H', 'FL_LGMajSk' => 20, 'OdpisSkupi' => '4', 'UcRovnyDan' => 1,
                 'DatZarazen' => '2024-05-31', 'PrUcMaj' => '022100', 'PrUcOpr' => '082100'],
         ]);
         $moves = [];
@@ -791,6 +876,141 @@ final class SyntheticAgenda
             'Vystaveno' => '2025-10-01', 'DatUcPr' => '2025-10-01', 'PlnenoDPH' => '2025-10-01', 'Splatno' => '2025-10-15',
             'Zaklad_2' => -1000.0, 'DPH_2' => -210.0, 'CelkemSDPH' => -1210.0, 'Popis' => 'Dobropis poradenství',
         ]]);
+        return $files;
+    }
+
+    /** @return array<string,string> */
+    public static function filesWithVatRateAccounts(): array
+    {
+        $files = self::files();
+        $path = 'ROK.002/';
+        $chart = iterator_to_array(Ms3Table::fromString($files[$path . 'UcOsnova.DAT'], 'UcOsnova')->rows(), false);
+        foreach (['343310', '343320', '343110', '343120'] as $code) {
+            $chart[] = ['Ucet' => $code, 'Nazev' => 'Vzorová analytika DPH ' . $code];
+        }
+        $files[$path . 'UcOsnova.DAT'] = Ms3FixtureWriter::table(self::CHART_FIELDS, $chart);
+        $rules = iterator_to_array(Ms3Table::fromString($files[$path . 'UcPrKont.DAT'], 'UcPrKont')->rows(), false);
+        $files[$path . 'UcPrKont.DAT'] = Ms3FixtureWriter::table(
+            [...self::RULE_FIELDS, ['ZauctDPH', 'C', 10]],
+            [
+                ...$rules,
+                ['Zkrat' => 'VYS', 'Popis' => 'Vzorový výnos', 'UcMD' => '311000', 'UcD' => '602000', 'ZauctDPH' => 'DANVYS'],
+                ['Zkrat' => 'VYSP', 'Popis' => 'Vzorový výnos položky', 'UcMD' => '311000', 'UcD' => '602000', 'ZauctDPH' => 'DANPOL'],
+                ['Zkrat' => 'NAK', 'Popis' => 'Vzorový náklad', 'UcMD' => '518000', 'UcD' => '321000', 'ZauctDPH' => 'DANVST'],
+            ],
+        );
+        $files[$path . 'UcPrDPH.DAT'] = Ms3FixtureWriter::table(
+            [['Zkratka', 'C', 10], ['SDUcD', 'C', 6], ['ZDUcD', 'C', 6], ['SDUcMD', 'C', 6], ['ZDUcMD', 'C', 6]],
+            [
+                ['Zkratka' => 'DANVYS', 'SDUcD' => '343320', 'ZDUcD' => '343350'],
+                ['Zkratka' => 'DANPOL', 'ZDUcD' => '343310'],
+                ['Zkratka' => 'DANVST', 'SDUcMD' => '343120', 'ZDUcMD' => '343110'],
+            ],
+        );
+        $files[$path . 'VFaktPol.DAT'] = Ms3FixtureWriter::table(
+            [['Cislo', 'L', 4], ['SazbaDPH', 'E', 10], ['PredKontac', 'C', 6], ['Cena', 'E', 10]],
+            [['Cislo' => 1, 'SazbaDPH' => 21.0, 'PredKontac' => 'VYSP', 'Cena' => 1000.0]],
+        );
+        foreach (['VFaktury' => [self::ISSUED_FIELDS, 'VYS', self::KOD_DPH_SALE], 'PFaktury' => [self::PURCHASE_FIELDS, 'NAK', self::KOD_DPH_PURCHASE]] as $table => [$fields, $key, $vatCode]) {
+            $rows = iterator_to_array(Ms3Table::fromString($files[$path . $table . '.DAT'], $table)->rows(), false);
+            $files[$path . $table . '.DAT'] = Ms3FixtureWriter::table(
+                [...$fields, ['Cislo', 'L', 4], ['PredKontac', 'C', 6]],
+                [...$rows, [
+                    'Cislo' => 1, 'Doklad' => $key . '25001', 'PredKontac' => $key, 'Druh' => 'N', 'KodDPH' => $vatCode,
+                    'Vystaveno' => '2025-05-10', 'DatUcPr' => '2025-05-10', 'PlnenoDPH' => '2025-05-10', 'Splatno' => '2025-05-24',
+                    'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'Zaklad_1' => 1000.0, 'Zaklad_2' => 1000.0,
+                    'DPH_1' => 120.0, 'DPH_2' => 210.0, 'CelkemSDPH' => 2330.0,
+                ]],
+            );
+        }
+        // Převod přebírá do osnovy jen účty použité v deníku: daň dokladů na analytikách podle sazby.
+        $journal = iterator_to_array(Ms3Table::fromString($files[$path . 'UcDenik.DAT'], 'UcDenik')->rows(), false);
+        foreach ([
+            [101, 'FV', 'VYS25001', '311000', '343320', 120.0], [102, 'FV', 'VYS25001', '311000', '343310', 210.0],
+            [103, 'FP', 'NAK25001', '343120', '321000', 120.0], [104, 'FP', 'NAK25001', '343110', '321000', 210.0],
+        ] as [$number, $source, $docNo, $debit, $credit, $amount]) {
+            $journal[] = ['Cislo' => $number, 'Zdroj' => $source, 'Doklad' => $docNo, 'Datum' => '2025-05-10', 'DatPlnDPH' => '2025-05-10',
+                'Popis' => 'Vzorová daň podle sazby', 'UcMD' => $debit, 'UcD' => $credit, 'Castka' => $amount];
+        }
+        $files[$path . 'UcDenik.DAT'] = Ms3FixtureWriter::table(self::JOURNAL_FIELDS, $journal);
+        return $files;
+    }
+
+    /** @param list<string> $receivedAccounts účet z předkontace každé vydané zálohové faktury */
+    public static function filesWithAdvanceAccounts(array $receivedAccounts = ['324700']): array
+    {
+        $files = self::files();
+        $dir = 'ROK.002/';
+        $chartPath = $dir . 'UcOsnova.DAT';
+        $chart = iterator_to_array(Ms3Table::fromString($files[$chartPath], 'UcOsnova')->rows(), false);
+        foreach (array_unique(['324000', '324800', '314300', ...$receivedAccounts]) as $code) {
+            $chart[] = ['Ucet' => $code, 'Nazev' => 'Vzorová analytika zálohy ' . $code];
+        }
+        $files[$chartPath] = Ms3FixtureWriter::table(self::CHART_FIELDS, $chart);
+
+        $rulesPath = $dir . 'UcPrKont.DAT';
+        $rules = iterator_to_array(Ms3Table::fromString($files[$rulesPath], 'UcPrKont')->rows(), false);
+        foreach (array_unique(['324800', ...$receivedAccounts]) as $code) {
+            $rules[] = ['Zkrat' => $code, 'Popis' => 'Vzorová předkontace zálohy', 'UcMD' => '221001', 'UcD' => $code];
+        }
+        $files[$rulesPath] = Ms3FixtureWriter::table(self::RULE_FIELDS, $rules);
+
+        $invoicesPath = $dir . 'VFaktury.DAT';
+        [$advance, $final] = iterator_to_array(Ms3Table::fromString($files[$invoicesPath], 'VFaktury')->rows(), false);
+        $advance += ['Cislo' => 2];
+        $final += ['Cislo' => 1];
+        $issued = $receivedAccounts === [] ? [$final, $advance] : [$final + ['PredKontac' => '324800']];
+        foreach ($receivedAccounts as $n => $code) {
+            $issued[] = array_replace($advance, ['Cislo' => $n + 2, 'Doklad' => 'ZV2500' . ($n + 1), 'VarSymbol' => (string) (2025101 + $n),
+                'PredKontac' => $code, 'Druh' => ['Z', 'L', 'F'][$n % 3]]);
+        }
+        $files[$invoicesPath] = Ms3FixtureWriter::table([...self::ISSUED_FIELDS, ['Cislo', 'L', 4], ['PredKontac', 'C', 6]], $issued);
+
+        $date = '2025-05-08';
+        $receipt = ['Zdroj' => 'BK', 'Doklad' => 'BP25011', 'Datum' => $date, 'Popis' => 'Úhrada zálohové faktury', 'Castka' => 1210.0];
+        $files = self::patch($files, $dir . 'UcDenik.DAT', null, [
+            $receipt + ['Cislo' => 801, 'UcMD' => '221001', 'UcD' => '324000'],
+            $receipt + ['Cislo' => 802, 'UcMD' => '311000', 'UcD' => '324800'],
+            ['Cislo' => 803, 'Zdroj' => 'BK', 'Doklad' => 'BV25011', 'Datum' => $date,
+                'Popis' => 'Poskytnutá záloha', 'UcMD' => '314300', 'UcD' => '221001', 'Castka' => 1210.0],
+        ]);
+        $bank = ['Ucet' => 'BU', 'DatUcPr' => $date, 'DatPlat' => $date, 'Celkem' => 1210.0];
+        return self::patch($files, $dir . 'BankKnih.DAT', null, [
+            $bank + ['Doklad' => 'BP25011', 'VarSym' => '2025101', 'Popis' => 'Přijatá záloha'],
+            $bank + ['Doklad' => 'BV25011', 'Vydej' => 1, 'VarSym' => '2025101', 'Popis' => 'Poskytnutá záloha'],
+        ]);
+    }
+
+    public static function filesWithInvoiceItemDescriptions(): array
+    {
+        $files = self::files();
+        foreach ([
+            ['ROK.001/PFaktury.DAT', self::PURCHASE_FIELDS, 'FP24001', []],
+            ['ROK.002/PFaktury.DAT', self::PURCHASE_FIELDS, 'FP24001', []],
+            ['ROK.002/VFaktury.DAT', self::ISSUED_FIELDS, 'FV25001', ['Zaklad_0' => 400.0, 'CelkemSDPH' => 1610.0]],
+        ] as [$path, $fields, $docNo, $changes]) {
+            $rows = [];
+            foreach (Ms3Table::fromString($files[$path], pathinfo($path, PATHINFO_FILENAME))->rows() as $row) {
+                $rows[] = $row['Doklad'] === $docNo ? ['Cislo' => 73] + $changes + $row : $row;
+            }
+            $files[$path] = Ms3FixtureWriter::table([...$fields, ['Cislo', 'L', 4]], $rows);
+        }
+        $path = 'ROK.002/UcDenik.DAT';
+        $journal = iterator_to_array(Ms3Table::fromString($files[$path], 'UcDenik')->rows(), false);
+        $journal[] = ['Cislo' => 80, 'Zdroj' => 'FV', 'Doklad' => 'FV25001', 'Datum' => '2025-05-20', 'DatPlnDPH' => '2025-05-20',
+            'Popis' => 'Pronájem', 'UcMD' => '311000', 'UcD' => '602000', 'Castka' => 400.0];
+        $files[$path] = Ms3FixtureWriter::table(self::JOURNAL_FIELDS, $journal);
+
+        $fields = [['Cislo', 'L', 4], ['Popis', 'C', 60], ['SazbaDPH', 'E', 10], ['KodDPH', 'C', 12],
+            ['Cena', 'E', 10], ['CenaTyp', 'B', 1], ['PocetMJ', 'E', 10], ['Poradi', 'L', 4]];
+        $files['ROK.002/VFaktPol.DAT'] = Ms3FixtureWriter::table($fields, [
+            ['Cislo' => 73, 'Popis' => 'Pronájem', 'KodDPH' => '19Ř50', 'Cena' => 400.0, 'CenaTyp' => 3, 'PocetMJ' => 1.0, 'Poradi' => 1],
+            ['Cislo' => 73, 'Popis' => 'Servis', 'SazbaDPH' => 21.0, 'Cena' => 605.0, 'CenaTyp' => 4, 'PocetMJ' => 1.0, 'Poradi' => 3],
+            ['Cislo' => 73, 'Popis' => 'Dohled', 'SazbaDPH' => 21.0, 'Cena' => 605.0, 'CenaTyp' => 4, 'PocetMJ' => 1.0, 'Poradi' => 2],
+        ]);
+        $files['ROK.002/PFaktPol.DAT'] = Ms3FixtureWriter::table($fields, [
+            ['Cislo' => 73, 'Popis' => 'Revize zařízení', 'SazbaDPH' => 21.0, 'Cena' => 300.0, 'PocetMJ' => 1.0, 'Poradi' => 1],
+        ]);
         return $files;
     }
 
@@ -1089,6 +1309,301 @@ final class SyntheticAgenda
     }
 
     /**
+     * Úhrady, ke kterým převedená data nemají doklad úhrady ({@see filesWithSettlementGaps()} a navíc):
+     *   - vydaná FV25040 (1 210) a přijatá FP25040 (1 210, VS 2025650) Money uhradilo zápočtem
+     *     ID25040 (MD 321 / D 311) pod vlastním symbolem a bez čísel dokladů v popisu, takže ho
+     *     párovací symbol k dokladům nepřiřadí; obě mají v `UDoklad` ID25040 a datum úhrady
+     *     zápisu,
+     *   - přijatá FP25041 (605, VS 2025651) uhrazená bez čísla úhrady,
+     *   - vydaná FV25041 v eurech (100 + 21 EUR kurzem 25) uhrazená bez čísla úhrady,
+     *   - vydaná FV25042 (605) s datem úhrady 15. 1. 2026, po konci posledního převáděného
+     *     roku 2025,
+     *   - zálohová faktura ZV25050 jen s částkou bez sazby (`Zaklad_0` 1 210) zaplacená BP25050
+     *     a daňový doklad k přijaté platbě DD25050 (1 000 + 210 DPH) s popisem „Doklad k přijaté
+     *     platbě (záloha ZV25050)",
+     *   - zálohová faktura ZV25051 (`Zaklad_0` 605) uhrazená zápočtem ID25051 (MD 325 / D 324)
+     *     pod symbolem zálohy a DDKP DD25051 (500 + 105 DPH).
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithSettledWithoutPaymentDocument(): array
+    {
+        $files = self::filesWithSettlementGaps();
+        $journalFields = array_merge(self::JOURNAL_FIELDS, [['ParSym', 'C', 20]]);
+        $append = static function (string $path, array $fields, array $rows) use (&$files): void {
+            $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+            $existing = iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table($fields, array_merge($existing, $rows));
+        };
+        $n = 600;
+        $line = static function (string $zdroj, string $doklad, string $datum, string $popis, string $md, string $d, float $castka, string $sym, string $ico = '') use (&$n): array {
+            $row = ['Cislo' => $n++, 'Zdroj' => $zdroj, 'Doklad' => $doklad, 'Datum' => $datum, 'Popis' => $popis, 'UcMD' => $md, 'UcD' => $d, 'Castka' => $castka, 'ParSym' => $sym];
+            if (in_array($zdroj, ['FV', 'FP'], true)) {
+                $row['DatPlnDPH'] = $datum;
+            }
+            return $ico === '' ? $row : $row + ['ParICO' => $ico];
+        };
+        $append('ROK.002/UcDenik.DAT', $journalFields, [
+            $line('FV', 'FV25040', '2025-11-20', 'Prodej', '311000', '602000', 1000.0, '2025640'),
+            $line('FV', 'FV25040', '2025-11-20', 'Prodej', '311000', '343200', 210.0, '2025640'),
+            $line('FP', 'FP25040', '2025-11-21', 'Nákup', '518000', '321000', 1000.0, '2025650', self::VENDOR_ICO),
+            $line('FP', 'FP25040', '2025-11-21', 'Nákup', '343100', '321000', 210.0, '2025650', self::VENDOR_ICO),
+            $line('ID', 'ID25040', '2025-11-30', 'Vzájemný zápočet', '321000', '311000', 1210.0, '9999040'),
+            $line('FP', 'FP25041', '2025-11-24', 'Nákup', '518000', '321000', 500.0, '2025651', self::VENDOR_ICO),
+            $line('FP', 'FP25041', '2025-11-24', 'Nákup', '343100', '321000', 105.0, '2025651', self::VENDOR_ICO),
+            $line('FV', 'FV25041', '2025-11-22', 'Prodej EU', '311000', '602000', 2500.0, '2025641'),
+            $line('FV', 'FV25041', '2025-11-22', 'Prodej EU', '311000', '343200', 525.0, '2025641'),
+            $line('FV', 'FV25042', '2025-12-15', 'Prodej', '311000', '602000', 500.0, '2025642'),
+            $line('FV', 'FV25042', '2025-12-15', 'Prodej', '311000', '343200', 105.0, '2025642'),
+            $line('BK', 'BP25050', '2025-09-05', 'Úhrada zálohové faktury ZV25050', '221001', '324000', 1210.0, '25050'),
+            $line('FV', 'DD25050', '2025-09-05', 'DPH ze zálohy', '324000', '343200', 210.0, ''),
+            $line('ID', 'ID25051', '2025-09-10', 'Zápočet zálohy', '325000', '324000', 605.0, '25051'),
+            $line('FV', 'DD25051', '2025-09-10', 'DPH ze zálohy', '324000', '343200', 105.0, ''),
+        ]);
+        $customer = [
+            'O_ICO' => self::CUSTOMER_ICO, 'O_DIC' => 'CZ' . self::CUSTOMER_ICO, 'O_Nazev' => 'Odběratel Beta a.s.',
+            'O_Ulice' => 'Ukázková 7', 'O_Mesto' => 'Ostrava', 'O_Psc' => '702 00',
+            'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'Druh' => 'N', 'KodDPH' => self::KOD_DPH_SALE, 'Uhrada' => 'převodem',
+        ];
+        // Zálohy má jiný odběratel: otevřenou zálohu Odběratele Beta by čerpání podle saldokonta
+        // přiřadilo k odpočtu zálohy na FV25030.
+        $zeta = ['O_ICO' => self::ADVANCE_CUSTOMER_ICO, 'O_DIC' => 'CZ' . self::ADVANCE_CUSTOMER_ICO, 'O_Nazev' => 'Odběratel Zeta s.r.o.',
+            'O_Ulice' => 'Ukázková 9', 'O_Mesto' => 'Olomouc', 'O_Psc' => '779 00'] + $customer;
+        $dates = static fn (string $date): array => ['Vystaveno' => $date, 'DatUcPr' => $date, 'PlnenoDPH' => $date, 'Splatno' => $date];
+        $append('ROK.002/VFaktury.DAT', array_merge(self::ISSUED_FIELDS, [['Cislo', 'L', 4], ['ValutyZak2', 'E', 10], ['ValutyDPH2', 'E', 10]]), [
+            ['Cislo' => 640, 'Doklad' => 'FV25040', 'VarSymbol' => '2025640', 'Zaklad_2' => 1000.0, 'DPH_2' => 210.0,
+                'CelkemSDPH' => 1210.0, 'Uhrazeno' => '2025-11-30', 'UDoklad' => 'ID25040', 'Popis' => 'Prodej'] + $customer + $dates('2025-11-20'),
+            ['Cislo' => 641, 'Doklad' => 'FV25041', 'VarSymbol' => '2025641', 'Mena' => 'EUR', 'PocetJedn' => 1, 'Kurs' => 25.0,
+                'Zaklad_2' => 2500.0, 'DPH_2' => 525.0, 'CelkemSDPH' => 3025.0, 'ValutyZak2' => 100.0, 'ValutyDPH2' => 21.0,
+                'Uhrazeno' => '2025-12-20', 'Popis' => 'Prodej EU'] + $customer + $dates('2025-11-22'),
+            ['Cislo' => 642, 'Doklad' => 'FV25042', 'VarSymbol' => '2025642', 'Zaklad_2' => 500.0, 'DPH_2' => 105.0,
+                'CelkemSDPH' => 605.0, 'Uhrazeno' => '2026-01-15', 'Popis' => 'Prodej'] + $customer + $dates('2025-12-15'),
+            ['Cislo' => 650, 'Druh' => 'L', 'Doklad' => 'ZV25050', 'VarSymbol' => '25050', 'Zaklad_0' => 1210.0,
+                'CelkemSDPH' => 1210.0, 'Uhrazeno' => '2025-09-05', 'UDoklad' => 'BP25050', 'Popis' => 'Záloha'] + $zeta + $dates('2025-09-01'),
+            ['Cislo' => 651, 'Druh' => 'D', 'Doklad' => 'DD25050', 'VarSymbol' => '25050', 'Zaklad_2' => 1000.0, 'DPH_2' => 210.0,
+                'CelkemSDPH' => 1210.0, 'Popis' => 'Doklad k přijaté platbě (záloha ZV25050)'] + $zeta + $dates('2025-09-05'),
+            ['Cislo' => 652, 'Druh' => 'L', 'Doklad' => 'ZV25051', 'VarSymbol' => '25051', 'Zaklad_0' => 605.0,
+                'CelkemSDPH' => 605.0, 'Uhrazeno' => '2025-09-10', 'UDoklad' => 'ID25051', 'Popis' => 'Záloha'] + $zeta + $dates('2025-09-02'),
+            ['Cislo' => 653, 'Druh' => 'D', 'Doklad' => 'DD25051', 'VarSymbol' => '25051', 'Zaklad_2' => 500.0, 'DPH_2' => 105.0,
+                'CelkemSDPH' => 605.0, 'Popis' => 'Doklad k přijaté platbě (záloha ZV25051)'] + $zeta + $dates('2025-09-10'),
+        ]);
+        $append('ROK.002/PFaktury.DAT', array_merge(self::PURCHASE_FIELDS, [['Cislo', 'L', 4]]), [[
+            'D_ICO' => self::VENDOR_ICO, 'D_DIC' => 'CZ' . self::VENDOR_ICO, 'D_Nazev' => 'Dodavatel Alfa s.r.o.', 'D_Ulice' => 'Vzorová 1',
+            'D_Mesto' => 'Praha', 'D_Psc' => '110 00', 'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'KodDPH' => self::KOD_DPH_PURCHASE,
+            'Uhrada' => 'převodem', 'Druh' => 'N', 'Cislo' => 640, 'Doklad' => 'FP25040', 'PrijatDokl' => 'DF-2025-640', 'VarSymbol' => '2025650',
+            'Vystaveno' => '2025-11-21', 'DatUcPr' => '2025-11-21', 'PlnenoDPH' => '2025-11-21', 'Splatno' => '2025-12-05', 'Doruceno' => '2025-11-21',
+            'Zaklad_2' => 1000.0, 'DPH_2' => 210.0, 'CelkemSDPH' => 1210.0, 'Uhrazeno' => '2025-11-30', 'UDoklad' => 'ID25040', 'Popis' => 'Nákup',
+        ], [
+            'D_ICO' => self::VENDOR_ICO, 'D_DIC' => 'CZ' . self::VENDOR_ICO, 'D_Nazev' => 'Dodavatel Alfa s.r.o.', 'D_Ulice' => 'Vzorová 1',
+            'D_Mesto' => 'Praha', 'D_Psc' => '110 00', 'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'KodDPH' => self::KOD_DPH_PURCHASE,
+            'Uhrada' => 'převodem', 'Druh' => 'N', 'Cislo' => 641, 'Doklad' => 'FP25041', 'PrijatDokl' => 'DF-2025-641', 'VarSymbol' => '2025651',
+            'Vystaveno' => '2025-11-24', 'DatUcPr' => '2025-11-24', 'PlnenoDPH' => '2025-11-24', 'Splatno' => '2025-12-08', 'Doruceno' => '2025-11-24',
+            'Zaklad_2' => 500.0, 'DPH_2' => 105.0, 'CelkemSDPH' => 605.0, 'Uhrazeno' => '2025-12-01', 'Popis' => 'Nákup',
+        ]]);
+        $append('ROK.002/BankKnih.DAT', self::BANK_FIELDS, [[
+            'Doklad' => 'BP25050', 'Ucet' => 'BU', 'Vydej' => 0, 'DatUcPr' => '2025-09-05', 'DatPlat' => '2025-09-05', 'Celkem' => 1210.0,
+            'VarSym' => '25050', 'AdNazev' => 'Odběratel Zeta s.r.o.', 'Popis' => 'Úhrada zálohy', 'Vypis' => 30,
+        ]]);
+        return $files;
+    }
+
+    /**
+     * K agendě {@see filesWithSettledWithoutPaymentDocument()} zápisy interních dokladů ze dne
+     * úhrady dokladů bez čísla úhrady:
+     *   - ID25099 15. 12. přeúčtovává pohledávku jiného odběratele (Zeta) 605 Kč z 311 na 395
+     *     (pochybná pohledávka), týž den Money vede jako uhrazenou vydanou FV25045 Odběratele
+     *     Beta na 605 Kč bez čísla úhrady,
+     *   - vydané FV25043 a FV25044 (Beta, každá 605) Money vede jako uhrazené 12. 12. bez čísla
+     *     úhrady a týž den zápočty ID25043 a ID25044 na 605 (MD 325 / D 311) pod vlastními
+     *     symboly, každý s číslem své faktury v popisu.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithSettlementProposals(): array
+    {
+        $files = self::filesWithSettledWithoutPaymentDocument();
+        $journalFields = array_merge(self::JOURNAL_FIELDS, [['ParSym', 'C', 20]]);
+        $append = static function (string $path, array $fields, array $rows) use (&$files): void {
+            $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+            $existing = iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table($fields, array_merge($existing, $rows));
+        };
+        $n = 800;
+        $line = static function (string $zdroj, string $doklad, string $datum, string $popis, string $md, string $d, float $castka, string $sym, string $ico = '') use (&$n): array {
+            $row = ['Cislo' => $n++, 'Zdroj' => $zdroj, 'Doklad' => $doklad, 'Datum' => $datum, 'Popis' => $popis, 'UcMD' => $md, 'UcD' => $d, 'Castka' => $castka, 'ParSym' => $sym];
+            if ($zdroj === 'FV') {
+                $row['DatPlnDPH'] = $datum;
+            }
+            return $ico === '' ? $row : $row + ['ParICO' => $ico];
+        };
+        $rows = [];
+        foreach (['FV25043' => '2025643', 'FV25044' => '2025644', 'FV25045' => '2025645'] as $doc => $sym) {
+            $rows[] = $line('FV', $doc, '2025-12-02', 'Prodej', '311000', '602000', 500.0, $sym);
+            $rows[] = $line('FV', $doc, '2025-12-02', 'Prodej', '311000', '343200', 105.0, $sym);
+        }
+        $rows[] = $line('ID', 'ID25043', '2025-12-12', 'Zápočet FV25043', '325000', '311000', 605.0, '9999043');
+        $rows[] = $line('ID', 'ID25044', '2025-12-12', 'Zápočet FV25044', '325000', '311000', 605.0, '9999044');
+        $rows[] = $line('ID', 'ID25099', '2025-12-15', 'Pochybná pohledávka', '395000', '311000', 605.0, '2025699', self::ADVANCE_CUSTOMER_ICO);
+        $append('ROK.002/UcDenik.DAT', $journalFields, $rows);
+        $append('ROK.002/UcOsnova.DAT', self::CHART_FIELDS, [['Ucet' => '395000', 'Nazev' => 'Vnitřní zúčtování']]);
+        $customer = [
+            'O_ICO' => self::CUSTOMER_ICO, 'O_DIC' => 'CZ' . self::CUSTOMER_ICO, 'O_Nazev' => 'Odběratel Beta a.s.',
+            'O_Ulice' => 'Ukázková 7', 'O_Mesto' => 'Ostrava', 'O_Psc' => '702 00',
+            'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'Druh' => 'N', 'KodDPH' => self::KOD_DPH_SALE, 'Uhrada' => 'převodem',
+            'Vystaveno' => '2025-12-02', 'DatUcPr' => '2025-12-02', 'PlnenoDPH' => '2025-12-02', 'Splatno' => '2025-12-16',
+        ];
+        $invoices = [];
+        foreach (['FV25043' => ['2025643', '2025-12-12'], 'FV25044' => ['2025644', '2025-12-12'], 'FV25045' => ['2025645', '2025-12-15']] as $doc => [$sym, $paid]) {
+            $invoices[] = ['Cislo' => (int) substr($doc, -3), 'Doklad' => $doc, 'VarSymbol' => $sym, 'Zaklad_2' => 500.0, 'DPH_2' => 105.0,
+                'CelkemSDPH' => 605.0, 'Uhrazeno' => $paid, 'Popis' => 'Prodej'] + $customer;
+        }
+        $append('ROK.002/VFaktury.DAT', array_merge(self::ISSUED_FIELDS, [['Cislo', 'L', 4], ['ValutyZak2', 'E', 10], ['ValutyDPH2', 'E', 10]]), $invoices);
+        return $files;
+    }
+
+    /**
+     * K agendě {@see filesWithSettledWithoutPaymentDocument()} záloha ZV25053 (1 210 Kč), kterou
+     * Money vede jako uhrazenou interním dokladem ID25053 bez zápisu (číslo úhrady nevede na
+     * pohyb), a týž den bankovní příjem BP25053 na 324 se symbolem zálohy, který Money s dokladem
+     * nespárovalo. DDKP DD25053 (1 000 + 210 DPH). Symbol a protistranu příjmu lze změnit
+     * (`$symbol`, `$name`), `$secondAdvance` přidá druhou zálohu ZV25054 téhož odběratele na
+     * stejnou částku uhrazenou týž den interním dokladem ID25054.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithAdvanceBankReceiptUnlinked(string $symbol = '25053', string $name = 'Odběratel Zeta s.r.o.', bool $secondAdvance = false): array
+    {
+        $files = self::filesWithSettledWithoutPaymentDocument();
+        $journalFields = array_merge(self::JOURNAL_FIELDS, [['ParSym', 'C', 20]]);
+        $append = static function (string $path, array $fields, array $rows) use (&$files): void {
+            $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+            $existing = iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table($fields, array_merge($existing, $rows));
+        };
+        $append('ROK.002/UcDenik.DAT', $journalFields, [
+            ['Cislo' => 700, 'Zdroj' => 'BK', 'Doklad' => 'BP25053', 'Datum' => '2025-09-20', 'Popis' => 'Příjem zálohy', 'UcMD' => '221001', 'UcD' => '324000', 'Castka' => 1210.0, 'ParSym' => ''],
+            ['Cislo' => 701, 'Zdroj' => 'FV', 'Doklad' => 'DD25053', 'Datum' => '2025-09-20', 'DatPlnDPH' => '2025-09-20', 'Popis' => 'DPH ze zálohy', 'UcMD' => '324000', 'UcD' => '343200', 'Castka' => 210.0, 'ParSym' => ''],
+        ]);
+        $zeta = [
+            'O_ICO' => self::ADVANCE_CUSTOMER_ICO, 'O_DIC' => 'CZ' . self::ADVANCE_CUSTOMER_ICO, 'O_Nazev' => 'Odběratel Zeta s.r.o.',
+            'O_Ulice' => 'Ukázková 9', 'O_Mesto' => 'Olomouc', 'O_Psc' => '779 00',
+            'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'KodDPH' => self::KOD_DPH_SALE, 'Uhrada' => 'převodem',
+        ];
+        $dates = static fn (string $date): array => ['Vystaveno' => $date, 'DatUcPr' => $date, 'PlnenoDPH' => $date, 'Splatno' => $date];
+        $append('ROK.002/VFaktury.DAT', array_merge(self::ISSUED_FIELDS, [['Cislo', 'L', 4], ['ValutyZak2', 'E', 10], ['ValutyDPH2', 'E', 10]]), array_merge([
+            ['Cislo' => 660, 'Druh' => 'L', 'Doklad' => 'ZV25053', 'VarSymbol' => '25053', 'Zaklad_0' => 1210.0,
+                'CelkemSDPH' => 1210.0, 'Uhrazeno' => '2025-09-20', 'UDoklad' => 'ID25053', 'Popis' => 'Záloha'] + $zeta + $dates('2025-09-15'),
+            ['Cislo' => 661, 'Druh' => 'D', 'Doklad' => 'DD25053', 'VarSymbol' => '25053', 'Zaklad_2' => 1000.0, 'DPH_2' => 210.0,
+                'CelkemSDPH' => 1210.0, 'Popis' => 'Doklad k přijaté platbě (záloha ZV25053)'] + $zeta + $dates('2025-09-20'),
+        ], $secondAdvance ? [
+            ['Cislo' => 662, 'Druh' => 'L', 'Doklad' => 'ZV25054', 'VarSymbol' => '25054', 'Zaklad_0' => 1210.0,
+                'CelkemSDPH' => 1210.0, 'Uhrazeno' => '2025-09-20', 'UDoklad' => 'ID25054', 'Popis' => 'Záloha'] + $zeta + $dates('2025-09-16'),
+        ] : []));
+        $append('ROK.002/BankKnih.DAT', self::BANK_FIELDS, [[
+            'Doklad' => 'BP25053', 'Ucet' => 'BU', 'Vydej' => 0, 'DatUcPr' => '2025-09-20', 'DatPlat' => '2025-09-20', 'Celkem' => 1210.0,
+            'VarSym' => $symbol, 'AdNazev' => $name, 'Popis' => 'Příjem zálohy', 'Vypis' => 31,
+        ]]);
+        return $files;
+    }
+
+    /**
+     * K agendě {@see filesWithAdvanceBankReceiptUnlinked()} devizový účet BE (221003, EUR) a záloha
+     * ZV25055 v eurech (`$advanceEur` kurzem 25) Odběratele Zeta, kterou Money vede jako uhrazenou
+     * 22. 9. 2025 interním dokladem ID25055 bez zápisu. Týž den příjem BE25055 1 000 EUR
+     * (25 000 Kč) se symbolem zálohy, ze kterého jde na 324 jen 100 EUR (2 500 Kč) a zbytek
+     * na 311. Řádky deníku Money nesou valutu (`Mena`, `Kurz`, `CastkaCM`) jen s `$valuta`;
+     * `$symbol` = variabilní symbol příjmu.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithAdvanceForeignReceiptSplit(bool $valuta, float $advanceEur = 1000.0, string $symbol = '25055'): array
+    {
+        $files = self::filesWithAdvanceBankReceiptUnlinked();
+        $append = static function (string $path, array $fields, array $rows) use (&$files): void {
+            $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+            $existing = iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table($fields, array_merge($existing, $rows));
+        };
+        foreach (['ROK.001', 'ROK.002'] as $dir) {
+            $append($dir . '/UcOsnova.DAT', self::CHART_FIELDS, [['Ucet' => '221003', 'Nazev' => 'Devizový účet EUR']]);
+            $append($dir . '/SzUcPokl.DAT', self::REGISTER_FIELDS, [[
+                'Zkrat' => 'BE', 'Popis' => 'Devizový účet', 'UcPokl' => 'U', 'PrimUcet' => '221003',
+                'Ucet' => '5000000003', 'BKod' => '0100', 'Mena' => 'EUR', 'PSKurz' => 25.0,
+            ]]);
+        }
+        $fx = static fn (float $eur): array => $valuta ? ['Mena' => 'EUR', 'Kurz' => 25.0, 'CastkaCM' => $eur] : [];
+        $append('ROK.002/UcDenik.DAT', array_merge(self::JOURNAL_FIELDS, [['ParSym', 'C', 20], ['Mena', 'C', 3], ['Kurz', 'E', 10], ['CastkaCM', 'E', 10]]), [
+            ['Cislo' => 710, 'Zdroj' => 'BK', 'Doklad' => 'BE25055', 'Datum' => '2025-09-22', 'Popis' => 'Příjem zálohy', 'UcMD' => '221003', 'UcD' => '324000',
+                'Castka' => 2500.0, 'ParSym' => $symbol] + $fx(100.0),
+            ['Cislo' => 711, 'Zdroj' => 'BK', 'Doklad' => 'BE25055', 'Datum' => '2025-09-22', 'Popis' => 'Příjem úhrady', 'UcMD' => '221003', 'UcD' => '311000',
+                'Castka' => 22500.0, 'ParSym' => $symbol] + $fx(900.0),
+        ]);
+        $append('ROK.002/VFaktury.DAT', array_merge(self::ISSUED_FIELDS, [['Cislo', 'L', 4], ['ValutyZak2', 'E', 10], ['ValutyDPH2', 'E', 10], ['ValutyZak0', 'E', 10]]), [[
+            'Cislo' => 670, 'Druh' => 'L', 'Doklad' => 'ZV25055', 'VarSymbol' => '25055', 'Mena' => 'EUR', 'PocetJedn' => 1, 'Kurs' => 25.0,
+            'Zaklad_0' => $advanceEur * 25.0, 'ValutyZak0' => $advanceEur, 'CelkemSDPH' => $advanceEur * 25.0, 'Uhrazeno' => '2025-09-22', 'UDoklad' => 'ID25055',
+            'Popis' => 'Záloha', 'O_ICO' => self::ADVANCE_CUSTOMER_ICO, 'O_DIC' => 'CZ' . self::ADVANCE_CUSTOMER_ICO, 'O_Nazev' => 'Odběratel Zeta s.r.o.',
+            'O_Ulice' => 'Ukázková 9', 'O_Mesto' => 'Olomouc', 'O_Psc' => '779 00', 'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0,
+            'KodDPH' => self::KOD_DPH_SALE, 'Uhrada' => 'převodem',
+            'Vystaveno' => '2025-09-18', 'DatUcPr' => '2025-09-18', 'PlnenoDPH' => '2025-09-18', 'Splatno' => '2025-09-18',
+        ]]);
+        $append('ROK.002/BankKnih.DAT', self::BANK_FIELDS, [[
+            'Doklad' => 'BE25055', 'Ucet' => 'BE', 'Vydej' => 0, 'DatUcPr' => '2025-09-22', 'DatPlat' => '2025-09-22', 'Celkem' => 25000.0,
+            'VarSym' => $symbol, 'AdNazev' => 'Odběratel Zeta s.r.o.', 'Popis' => 'Příjem zálohy', 'Vypis' => 1, 'Mena' => 'EUR', 'Kurs' => 25.0, 'ValutyKUhr' => 1000.0,
+        ]]);
+        return $files;
+    }
+
+    /**
+     * {@see filesWithPartialPayments()} a neuhrazená záloha ZF25090 (1 210 Kč, bez DDKP), kterou konečná
+     * FP25090 za 1 710 Kč odečítá položkou i zápisem 321/314. Doplatek je 500 Kč; sazby dokladu nesou
+     * buď jen doplatek, nebo plnou cenu.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithUnpaidDeductedAdvance(bool $fullPrice, bool $advancePaid = false, bool $eur = false): array
+    {
+        // V eurech (kurz 25) odečítá faktura ze zálohy 1 210 jen 1 195, doplatek zůstává 500.
+        [$rate, $deducted] = $eur ? [25.0, 1195.0] : [1.0, 1210.0];
+        $fx = static fn (float $amount): array => $eur ? ['Mena' => 'EUR', 'Kurz' => 25.0, 'CastkaCM' => $amount] : [];
+        $files = self::filesWithPartialPayments();
+        $append = static function (string $path, array $fields, array $rows) use (&$files): void {
+            $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+            $existing = iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table($fields, array_merge($existing, $rows));
+        };
+        $line = ['Zdroj' => 'FP', 'Doklad' => 'FP25090', 'Datum' => '2025-11-20', 'ParSym' => '2025990', 'ParICO' => self::VENDOR_ICO];
+        $append('ROK.002/UcDenik.DAT', array_merge(self::JOURNAL_FIELDS, [['ParSym', 'C', 20], ['Mena', 'C', 3], ['Kurz', 'E', 10], ['CastkaCM', 'E', 10]]), [
+            $line + ['Cislo' => 190, 'Popis' => 'Služby', 'UcMD' => '518000', 'UcD' => '321000', 'Castka' => (500.0 + $deducted) * $rate] + $fx(500.0 + $deducted),
+            $line + ['Cislo' => 191, 'Popis' => 'Odpočet zálohy ZF25090', 'UcMD' => '321000', 'UcD' => '314000', 'Castka' => $deducted * $rate] + $fx($deducted),
+        ]);
+        $doc = static fn (int $cislo, string $druh, string $no, string $sym, string $date, float $base, float $total, float $advance): array => [
+            'D_ICO' => self::VENDOR_ICO, 'D_DIC' => 'CZ' . self::VENDOR_ICO, 'D_Nazev' => 'Dodavatel Alfa s.r.o.', 'D_Ulice' => 'Vzorová 1', 'D_Mesto' => 'Praha', 'D_Psc' => '110 00',
+            'KodDPH' => self::KOD_DPH_PURCHASE, 'Uhrada' => 'převodem', 'Cislo' => $cislo, 'Druh' => $druh, 'Doklad' => $no, 'PrijatDokl' => 'D-' . $no, 'VarSymbol' => $sym,
+            'Vystaveno' => $date, 'DatUcPr' => $date, 'PlnenoDPH' => $date, 'Splatno' => $date, 'Doruceno' => $date,
+            'Zaklad_0' => $base * $rate, 'CelkemSDPH' => $total * $rate, 'SumZaloha' => $advance * $rate, 'Popis' => 'Služby',
+        ] + ($eur ? ['Mena' => 'EUR', 'PocetJedn' => 1, 'Kurs' => 25.0, 'ValutyZak0' => $base] : []);
+        $append('ROK.002/PFaktury.DAT', array_merge(self::PURCHASE_FIELDS, [['Cislo', 'L', 4], ['SumZaloha', 'E', 10]]), [
+            $doc(90, 'Z', 'ZF25090', '2025989', '2025-11-01', 1210.0, 1210.0, 0.0) + ($advancePaid ? ['Uhrazeno' => '2025-11-05', 'UDoklad' => 'BV25090'] : []),
+            $doc(91, 'N', 'FP25090', '2025990', '2025-11-20', $fullPrice ? 500.0 + $deducted : 500.0, 500.0 + $deducted, $fullPrice ? 0.0 : -$deducted),
+        ]);
+        if ($advancePaid) {
+            $append('ROK.002/UcDenik.DAT', array_merge(self::JOURNAL_FIELDS, [['ParSym', 'C', 20]]), [
+                ['Cislo' => 192, 'Zdroj' => 'BK', 'Doklad' => 'BV25090', 'Datum' => '2025-11-05', 'Popis' => 'Záloha ZF25090', 'UcMD' => '314000', 'UcD' => '221001', 'Castka' => 1210.0],
+            ]);
+            $append('ROK.002/BankKnih.DAT', self::BANK_FIELDS, [
+                ['Doklad' => 'BV25090', 'Ucet' => 'BU', 'Vydej' => 1, 'DatUcPr' => '2025-11-05', 'DatPlat' => '2025-11-05', 'Celkem' => 1210.0, 'VarSym' => '2025989', 'AdNazev' => 'Dodavatel Alfa s.r.o.', 'Popis' => 'Záloha ZF25090', 'Vypis' => 16],
+            ]);
+        }
+        $append('ROK.002/PFaktPol.DAT', [
+            ['Cislo', 'L', 4], ['Popis', 'C', 60], ['Cena', 'E', 10], ['PocetMJ', 'E', 10], ['Zaloha', 'B', 1], ['CisloZaFak', 'L', 4], ['RokZaFak', 'C', 3],
+        ], [
+            ['Cislo' => 91, 'Popis' => 'Služby', 'Cena' => (500.0 + $deducted) * $rate, 'PocetMJ' => 1.0],
+            ['Cislo' => 91, 'Popis' => 'Odpočet zálohy ZF25090', 'Cena' => -$deducted * $rate, 'PocetMJ' => 1.0, 'Zaloha' => 1, 'CisloZaFak' => 90],
+        ]);
+        return $files;
+    }
+
+    /**
      * Agenda s čerpáním poskytnutých záloh, které Money vede bez odkazu na zálohu (řádek
      * konečné faktury na 314 se symbolem a IČO faktury). Převádí se od roku 2025, počáteční
      * stav 314 Money vede bez IČO:
@@ -1207,6 +1722,106 @@ final class SyntheticAgenda
     }
 
     /**
+     * Agenda s čerpáním přijatých záloh (proformy na 324), které Money vede bez vazby na
+     * všechny zálohy. Převádí se od roku 2025:
+     *   - Odběratel Zeta zaplatil proformy ZV25201 (1 000 Kč, BP25201) a ZV25202 (2 000 Kč,
+     *     BP25202). Konečná FV25201 odečítá obě jedním řádkem „MD 311 / D 324" se zápornou
+     *     částkou -3 000 pod symbolem první proformy; položka odpočtu odkazuje jen na ZV25201,
+     *     takže faktura dostane vazbu na ZV25201 a ZV25202 zůstane bez čerpání,
+     *   - Odběratel Éta (bez IČO) zaplatil ZV25211 (500 Kč) a ZV25212 (800 Kč). Konečná
+     *     FV25211 odečítá řádkem „MD 324 / D 311" 800 Kč s párovacím symbolem 25212 (číslice
+     *     čísla proformy ZV25212), ne nejstarší zálohu,
+     *   - Odběratel Théta (bez IČO) zaplatil proformu ZV25221 (1 210 Kč, BP25221) bez odkazu
+     *     na úhradu v proformě. Konečná FV25221 (k úhradě nula) ji čerpá celou řádkem
+     *     „MD 324 / D 311" pod symbolem 25221, takže úhrada i čerpání sdílejí skupinu symbolu
+     *     na 324 a konečná faktura v ní nemá vlastní předpis.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithIssuedAdvanceDeductions(): array
+    {
+        $files = self::files();
+        $journalFields = array_merge(self::JOURNAL_FIELDS, [['ParSym', 'C', 20]]);
+        $append = static function (string $path, array $fields, array $rows) use (&$files): void {
+            $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+            $existing = iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table($fields, array_merge($existing, $rows));
+        };
+        $n = 400;
+        $line = static function (string $zdroj, string $doklad, string $datum, string $popis, string $md, string $d, float $castka, string $sym, string $ico) use (&$n): array {
+            $row = ['Cislo' => $n++, 'Zdroj' => $zdroj, 'Doklad' => $doklad, 'Datum' => $datum, 'Popis' => $popis, 'UcMD' => $md, 'UcD' => $d,
+                'Castka' => $castka, 'ParSym' => $sym, 'ParICO' => $ico];
+            return $zdroj === 'FV' ? $row + ['DatPlnDPH' => $datum] : $row;
+        };
+        $zeta = self::ADVANCE_CUSTOMER_ICO;
+        $append('ROK.002/UcDenik.DAT', $journalFields, [
+            $line('BK', 'BP25201', '2025-03-05', 'Úhrada zálohové faktury ZV25201', '221001', '324000', 1000.0, '25201', $zeta),
+            $line('BK', 'BP25202', '2025-03-06', 'Úhrada zálohové faktury ZV25202', '221001', '324000', 2000.0, '25202', $zeta),
+            $line('FV', 'FV25201', '2025-04-10', 'Montáž', '311000', '602000', 4000.0, '2025210', $zeta),
+            $line('FV', 'FV25201', '2025-04-10', 'Montáž - DPH', '311000', '343200', 840.0, '2025210', $zeta),
+            $line('FV', 'FV25201', '2025-04-10', 'Odpočet záloh', '311000', '324000', -3000.0, '25201', $zeta),
+            $line('BK', 'BP25211', '2025-05-02', 'Úhrada zálohové faktury', '221001', '324000', 500.0, '25211', ''),
+            $line('BK', 'BP25212', '2025-05-03', 'Úhrada zálohové faktury', '221001', '324000', 800.0, '25212', ''),
+            $line('FV', 'FV25211', '2025-06-01', 'Servis', '311000', '602000', 1000.0, '2025221', ''),
+            $line('FV', 'FV25211', '2025-06-01', 'Servis - DPH', '311000', '343200', 210.0, '2025221', ''),
+            $line('FV', 'FV25211', '2025-06-01', 'Odpočet zálohy', '324000', '311000', 800.0, '25212', ''),
+            $line('BK', 'BP25221', '2025-07-02', 'Úhrada zálohové faktury', '221001', '324000', 1210.0, '25221', ''),
+            $line('FV', 'FV25221', '2025-07-15', 'Dodávka', '311000', '602000', 1000.0, '25221', ''),
+            $line('FV', 'FV25221', '2025-07-15', 'Dodávka - DPH', '311000', '343200', 210.0, '25221', ''),
+            $line('FV', 'FV25221', '2025-07-15', 'Odpočet zálohy', '324000', '311000', 1210.0, '25221', ''),
+        ]);
+        $append('ROK.002/UcOsnova.DAT', self::CHART_FIELDS, [['Ucet' => '324000', 'Nazev' => 'Přijaté zálohy']]);
+        $customer = static fn (string $ico, string $name): array => [
+            'O_ICO' => $ico, 'O_DIC' => $ico !== '' ? 'CZ' . $ico : '', 'O_Nazev' => $name,
+            'O_Ulice' => 'Ukázková 9', 'O_Mesto' => 'Olomouc', 'O_Psc' => '779 00',
+            'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'KodDPH' => self::KOD_DPH_SALE, 'Uhrada' => 'převodem',
+        ];
+        $proforma = static fn (array $partner, int $cislo, string $no, string $date, float $amount, string $bank): array => $partner + [
+            'Cislo' => $cislo, 'Druh' => 'Z', 'Doklad' => $no, 'VarSymbol' => substr($no, 2),
+            'Vystaveno' => $date, 'DatUcPr' => $date, 'PlnenoDPH' => $date, 'Splatno' => $date,
+            'Zaklad_0' => $amount, 'CelkemSDPH' => $amount, 'Uhrazeno' => $date, 'UDoklad' => $bank, 'Popis' => 'Záloha',
+        ];
+        $final = static fn (array $partner, int $cislo, string $no, string $sym, string $date, float $base, string $popis): array => $partner + [
+            'Cislo' => $cislo, 'Druh' => 'N', 'Doklad' => $no, 'VarSymbol' => $sym,
+            'Vystaveno' => $date, 'DatUcPr' => $date, 'PlnenoDPH' => $date, 'Splatno' => $date,
+            'Zaklad_2' => $base, 'DPH_2' => round($base * 0.21, 2), 'CelkemSDPH' => round($base * 1.21, 2), 'Popis' => $popis,
+        ];
+        $z = $customer($zeta, 'Odběratel Zeta s.r.o.');
+        $e = $customer('', 'Odběratelka Éta');
+        $t = $customer('', 'Odběratel Théta');
+        $append('ROK.002/VFaktury.DAT', array_merge(self::ISSUED_FIELDS, [['Cislo', 'L', 4]]), [
+            $proforma($z, 201, 'ZV25201', '2025-03-01', 1000.0, 'BP25201'),
+            $proforma($z, 202, 'ZV25202', '2025-03-02', 2000.0, 'BP25202'),
+            $final($z, 203, 'FV25201', '2025210', '2025-04-10', 4000.0, 'Montáž'),
+            $proforma($e, 211, 'ZV25211', '2025-05-01', 500.0, 'BP25211'),
+            $proforma($e, 212, 'ZV25212', '2025-05-02', 800.0, 'BP25212'),
+            $final($e, 213, 'FV25211', '2025221', '2025-06-01', 1000.0, 'Servis'),
+            $proforma($t, 221, 'ZV25221', '2025-07-01', 1210.0, ''),
+            ['CelkemSDPH' => 0.0] + $final($t, 223, 'FV25221', '25221', '2025-07-15', 1000.0, 'Dodávka'),
+        ]);
+        $files['ROK.002/VFaktPol.DAT'] = Ms3FixtureWriter::table([
+            ['Cislo', 'L', 4], ['Popis', 'C', 60], ['Cena', 'E', 10], ['PocetMJ', 'E', 10], ['Zaloha', 'B', 1], ['CisloZaFak', 'L', 4], ['RokZaFak', 'C', 3],
+        ], [
+            ['Cislo' => 203, 'Popis' => 'Montáž', 'Cena' => 4000.0, 'PocetMJ' => 1.0],
+            ['Cislo' => 203, 'Popis' => 'Odpočet zálohy ZV25201', 'Cena' => -3000.0, 'PocetMJ' => 1.0, 'Zaloha' => 1, 'CisloZaFak' => 201],
+            ['Cislo' => 223, 'Popis' => 'Dodávka', 'Cena' => 1000.0, 'PocetMJ' => 1.0],
+            ['Cislo' => 223, 'Popis' => 'Odpočet zálohy', 'Cena' => -1210.0, 'PocetMJ' => 1.0, 'Zaloha' => 1],
+        ]);
+        $bank = static fn (string $no, string $date, float $amount, string $vs, string $name, int $vypis): array => [
+            'Doklad' => $no, 'Ucet' => 'BU', 'Vydej' => 0, 'DatUcPr' => $date, 'DatPlat' => $date, 'Celkem' => $amount,
+            'VarSym' => $vs, 'AdNazev' => $name, 'Popis' => 'Úhrada zálohy', 'Vypis' => $vypis,
+        ];
+        $append('ROK.002/BankKnih.DAT', self::BANK_FIELDS, [
+            $bank('BP25201', '2025-03-05', 1000.0, '25201', 'Odběratel Zeta s.r.o.', 41),
+            $bank('BP25202', '2025-03-06', 2000.0, '25202', 'Odběratel Zeta s.r.o.', 42),
+            $bank('BP25211', '2025-05-02', 500.0, '25211', 'Odběratelka Éta', 43),
+            $bank('BP25212', '2025-05-03', 800.0, '25212', 'Odběratelka Éta', 44),
+            $bank('BP25221', '2025-07-02', 1210.0, '25221', 'Odběratel Théta', 45),
+        ]);
+        return $files;
+    }
+
+    /**
      * Agenda, ve které jeden pokladní doklad (PV25001, 800 Kč) hradí dvě přijaté faktury
      * (FP25010 a FP25011 po 400 Kč). Faktury Money nezaúčtovalo, jde jen o vazbu úhrady.
      *
@@ -1239,6 +1854,29 @@ final class SyntheticAgenda
      *
      * @return array<string,string>
      */
+    /**
+     * Agenda s přijatou FP25002 (1 000 + 210 Kč), jejíž hlavička má krácený nárok
+     * (`19Ř40,41 K`) a položka „Výroba" (400 Kč) vlastní členění s plným nárokem.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithMixedPurchaseDeduction(): array
+    {
+        $files = self::files();
+        $path = 'ROK.002/PFaktury.DAT';
+        $rows = [];
+        foreach (Ms3Table::fromString($files[$path], 'PFAKTURY')->rows() as $row) {
+            $rows[] = $row['Doklad'] === 'FP25002' ? ['Cislo' => 74, 'KodDPH' => self::KOD_DPH_PURCHASE . ' K'] + $row : $row;
+        }
+        $files[$path] = Ms3FixtureWriter::table([...self::PURCHASE_FIELDS, ['Cislo', 'L', 4]], $rows);
+        $files['ROK.002/PFaktPol.DAT'] = Ms3FixtureWriter::table([['Cislo', 'L', 4], ['Popis', 'C', 60], ['SazbaDPH', 'E', 10],
+            ['KodDPH', 'C', 12], ['Cena', 'E', 10], ['CenaTyp', 'B', 1], ['PocetMJ', 'E', 10], ['Poradi', 'L', 4]], [
+            ['Cislo' => 74, 'Popis' => 'Režie', 'SazbaDPH' => 21.0, 'Cena' => 600.0, 'PocetMJ' => 1.0, 'Poradi' => 1],
+            ['Cislo' => 74, 'Popis' => 'Výroba', 'SazbaDPH' => 21.0, 'KodDPH' => self::KOD_DPH_PURCHASE, 'Cena' => 200.0, 'PocetMJ' => 2.0, 'Poradi' => 2],
+        ]);
+        return $files;
+    }
+
     public static function filesWithFixedAssetCodes(): array
     {
         $files = self::files();
@@ -1253,6 +1891,30 @@ final class SyntheticAgenda
             unset($row);
             $files[$path] = Ms3FixtureWriter::table($fields, $rows);
         }
+        return $files;
+    }
+
+    /**
+     * Agenda vykupující elektřinu: FV25002 má členění `19Ř25` a číselník členění agendy
+     * (`UcClnDPH`) u něj vede předmět plnění 19 (dodání elektřiny obchodníkovi), ve starším
+     * účetním období ještě výchozí 5 (odpad).
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithElectricityReverseSale(): array
+    {
+        $files = self::filesWithDomesticReverseSale();
+        $path = 'ROK.002/VFaktury.DAT';
+        $rows = [];
+        foreach (Ms3Table::fromString($files[$path], 'VFAKTURY')->rows() as $row) {
+            $rows[] = $row['Doklad'] === 'FV25002' ? ['KodDPH' => '19Ř25', 'Popis' => 'Výkup elektřiny'] + $row : $row;
+        }
+        $files[$path] = Ms3FixtureWriter::table(self::ISSUED_FIELDS, $rows);
+        $files['UcClnDPH.DAT'] = Ms3FixtureWriter::table([['Zkrat', 'C', 20], ['PredmPln', 'C', 3], ['CisloObd', 'L', 4]], [
+            ['Zkrat' => '19Ř25', 'PredmPln' => '5', 'CisloObd' => 41],
+            ['Zkrat' => '19Ř25', 'PredmPln' => '19', 'CisloObd' => 47],
+            ['Zkrat' => '19Ř25_S', 'PredmPln' => '4', 'CisloObd' => 47],
+        ]);
         return $files;
     }
 
@@ -1281,6 +1943,75 @@ final class SyntheticAgenda
             'Vystaveno' => '2025-08-04', 'DatUcPr' => '2025-08-04', 'PlnenoDPH' => '2025-08-04', 'Splatno' => '2025-08-18',
             'Zaklad_2' => 1000.0, 'DPH_2' => 0.0, 'CelkemSDPH' => 1000.0, 'Popis' => 'Stavební práce',
         ]]);
+        return $files;
+    }
+
+    /**
+     * Agenda s vydanými fakturami v členění `19Ř26` (1 000 Kč bez daně): FV25026 tuzemskému
+     * odběrateli (dodání knih § 71i) a FV25027 slovenskému odběrateli (země z DIČ).
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithOtherSupplyLine26(): array
+    {
+        $files = self::files();
+        $append = static function (string $path, array $fields, array $rows) use (&$files): void {
+            $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+            $existing = iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table($fields, array_merge($existing, $rows));
+        };
+        $append('ROK.002/UcDenik.DAT', self::JOURNAL_FIELDS, [
+            ['Cislo' => 51, 'Zdroj' => 'FV', 'Doklad' => 'FV25026', 'Datum' => '2025-08-05', 'DatPlnDPH' => '2025-08-05', 'Popis' => 'Knihy', 'UcMD' => '311000', 'UcD' => '602000', 'Castka' => 1000.0],
+            ['Cislo' => 52, 'Zdroj' => 'FV', 'Doklad' => 'FV25027', 'Datum' => '2025-08-06', 'DatPlnDPH' => '2025-08-06', 'Popis' => 'Služby', 'UcMD' => '311000', 'UcD' => '602000', 'Castka' => 1000.0],
+        ]);
+        $invoice = static fn (string $number, string $vs, string $date, array $partner): array => $partner + [
+            'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'Druh' => 'N', 'KodDPH' => '19Ř26', 'Uhrada' => 'převodem',
+            'Doklad' => $number, 'VarSymbol' => $vs,
+            'Vystaveno' => $date, 'DatUcPr' => $date, 'PlnenoDPH' => $date, 'Splatno' => '2025-08-20',
+            'Zaklad_0' => 1000.0, 'DPH_2' => 0.0, 'CelkemSDPH' => 1000.0, 'Popis' => 'Plnění ř. 26',
+        ];
+        $append('ROK.002/VFaktury.DAT', self::ISSUED_FIELDS, [
+            $invoice('FV25026', '2025026', '2025-08-05', ['O_ICO' => self::CUSTOMER_ICO, 'O_DIC' => 'CZ' . self::CUSTOMER_ICO,
+                'O_Nazev' => 'Odběratel Beta a.s.', 'O_Ulice' => 'Ukázková 7', 'O_Mesto' => 'Ostrava', 'O_Psc' => '702 00']),
+            $invoice('FV25027', '2025027', '2025-08-06', ['O_DIC' => 'SK2020000000',
+                'O_Nazev' => 'Zahraničný odberateľ s.r.o.', 'O_Ulice' => 'Testovacia 1', 'O_Mesto' => 'Bratislava', 'O_Psc' => '811 01']),
+        ]);
+        return $files;
+    }
+
+    /**
+     * Vydaná faktura v EUR, dodání zboží do EU (`19Ř20`, ř. 20), se zaokrouhlením dokladu.
+     * Položky Money (`VFaktPol`) dávají 5 599,70 EUR, doklad je zaokrouhlený na 5 600,00 EUR.
+     * Money zaokrouhlení nevede zvlášť: je součástí základu sazby v měně (`ValutyZak0`
+     * 5 600,00) i v Kč (`Zaklad_0` 5 600,00 × 24,39 = 136 584,00), z něj staví přiznání.
+     * Tak vypadají cizoměnové doklady se zaokrouhlením v zálohách Money S3.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithForeignEuSupplyRounding(): array
+    {
+        $files = self::files();
+        $append = static function (string $path, array $fields, array $rows) use (&$files): void {
+            $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+            $existing = iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table($fields, array_merge($existing, $rows));
+        };
+        $date = '2025-06-10';
+        $append('ROK.002/VFaktury.DAT', array_merge(self::ISSUED_FIELDS, [['Cislo', 'L', 4], ['ValutyZak0', 'E', 10], ['ValutyKUhr', 'E', 10]]), [[
+            'Cislo' => 660, 'Doklad' => 'FV25060', 'VarSymbol' => '2025660', 'O_DIC' => 'PL5260000001',
+            'O_Nazev' => 'Odbiorca Delta Sp. z o.o.', 'O_Ulice' => 'Testowa 1', 'O_Mesto' => 'Warszawa', 'O_Psc' => '00-001',
+            'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'Druh' => 'N', 'KodDPH' => '19Ř20', 'Uhrada' => 'převodem',
+            'Vystaveno' => $date, 'DatUcPr' => $date, 'PlnenoDPH' => $date, 'Splatno' => '2025-06-24',
+            'Mena' => 'EUR', 'PocetJedn' => 1, 'Kurs' => 24.39, 'Zaklad_0' => 136584.0, 'CelkemSDPH' => 136584.0,
+            'ValutyZak0' => 5600.0, 'ValutyKUhr' => 5600.0, 'Popis' => 'Dodání zboží do EU',
+        ]]);
+        $files['ROK.002/VFaktPol.DAT'] = Ms3FixtureWriter::table([
+            ['Cislo', 'L', 4], ['CisloPoloz', 'L', 4], ['Popis', 'C', 50], ['TextMJ', 'C', 10], ['PocetMJ', 'E', 10],
+            ['SazbaDPH', 'E', 10], ['Cena', 'E', 10], ['Valuty', 'E', 10], ['KodDPH', 'C', 12],
+        ], [
+            ['Cislo' => 660, 'CisloPoloz' => 1, 'Popis' => 'Granulát A', 'TextMJ' => 'kg', 'PocetMJ' => 12662.0, 'SazbaDPH' => 0.0, 'Cena' => 8.5365, 'Valuty' => 0.35, 'KodDPH' => ''],
+            ['Cislo' => 660, 'CisloPoloz' => 2, 'Popis' => 'Granulát B', 'TextMJ' => 'kg', 'PocetMJ' => 4672.0, 'SazbaDPH' => 0.0, 'Cena' => 6.0975, 'Valuty' => 0.25, 'KodDPH' => ''],
+        ]);
         return $files;
     }
 
@@ -1326,6 +2057,28 @@ final class SyntheticAgenda
     }
 
     /**
+     * Agenda, ve které daňový doklad k přijaté platbě DPP25005 (tuzemská DPH 21 %) sdílí
+     * číslice s licencí z EU FP25005 a v `PFaktury` stojí před ní. Samovyměření „RCH k FP25005"
+     * patří jen FP25005.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithTaxDocumentSharingSelfAssessmentDigits(): array
+    {
+        $files = self::files();
+        $existing = iterator_to_array(Ms3Table::fromString($files['ROK.002/PFaktury.DAT'], 'PFAKTURY')->rows(), false);
+        $files['ROK.002/PFaktury.DAT'] = Ms3FixtureWriter::table(self::PURCHASE_FIELDS, array_merge([[
+            'D_ICO' => self::VENDOR_ICO, 'D_DIC' => 'CZ' . self::VENDOR_ICO, 'D_Nazev' => 'Dodavatel Alfa s.r.o.',
+            'D_Ulice' => 'Vzorová 1', 'D_Mesto' => 'Praha', 'D_Psc' => '110 00',
+            'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'Druh' => 'D', 'KodDPH' => self::KOD_DPH_PURCHASE, 'Uhrada' => 'převodem',
+            'Doklad' => 'DPP25005', 'PrijatDokl' => 'DD-2025-005', 'VarSymbol' => '2025505',
+            'Vystaveno' => '2025-07-12', 'DatUcPr' => '2025-07-12', 'PlnenoDPH' => '2025-07-12', 'Splatno' => '2025-07-12', 'Doruceno' => '2025-07-12',
+            'Zaklad_2' => 1000.0, 'DPH_2' => 210.0, 'CelkemSDPH' => 1210.0, 'Popis' => 'Doklad k přijaté platbě',
+        ]], $existing));
+        return $files;
+    }
+
+    /**
      * Agenda, ve které FP25005 nese příznak přenesené povinnosti (`RevCH`), ale interní
      * doklad se samovyměřením k ní v záloze není.
      *
@@ -1341,6 +2094,92 @@ final class SyntheticAgenda
         unset($r);
         $files['ROK.002/PFaktury.DAT'] = Ms3FixtureWriter::table(array_merge(self::PURCHASE_FIELDS, [['RevCH', 'B', 1]]), $rows);
         unset($files['ROK.002/IntDokl.DAT'], $files['ROK.002/PolUcDID.DAT']);
+        return $files;
+    }
+
+    /** @return array<string,string> */
+    public static function filesNonprofit(float $openingProfit = 95.0, bool $distributeResult = true, bool $groupRevenue = false): array
+    {
+        $files = array_filter(self::files(), static fn (string $path): bool =>
+            !str_starts_with($path, 'ROK.') || str_ends_with($path, '/SzUcPokl.DAT'), ARRAY_FILTER_USE_KEY);
+        $chart = [
+            '221001' => 'Běžný účet', '311000' => 'Odběratelé', '321000' => 'Dodavatelé', '343000' => 'DPH',
+            '518100' => 'Služby', '538000' => 'Ostatní daně',
+            '602000' => 'Tržby', '640000' => 'Ostatní výnosy', '682100' => 'Přijaté dary',
+            '901000' => 'Vlastní jmění', '961000' => 'Počáteční účet rozvažný',
+        ];
+        $row = static fn (string $date, string $source, string $doc, string $md, string $d, float $amount): array => [
+            'Datum' => $date, 'Zdroj' => $source, 'Doklad' => $doc, 'UcMD' => $md, 'UcD' => $d, 'Castka' => $amount,
+        ];
+        $journals = [
+            'ROK.001' => [
+                $row('2024-01-01', 'XP', '', '221001', '961000', 315),
+                $row('2024-01-01', 'XP', '', '961000', '901000', 307),
+                $row('2024-01-01', 'XP', '', '961000', '931100', 8),
+                $row('2024-01-19', 'ID', 'ID-N2401', '931100', '932013', 8),
+                $row('2024-02-12', 'FV', 'FV-N2401', '311000', '602000', 137),
+                $row('2024-03-12', 'BK', 'BK-N2401', '221001', '311000', 137),
+                $row('2024-05-08', 'ID', 'ID-N2402', '518100', '221001', 42),
+                $row('2024-12-31', 'XZ', '', '602000', '963000', 137),
+                $row('2024-12-31', 'XZ', '', '963000', '518100', 42),
+                $row('2024-12-31', 'XZ', '', '963000', '962000', 95),
+            ],
+            'ROK.002' => [
+                $row('2025-01-01', 'XP', '', '221001', '961000', 315 + $openingProfit),
+                $row('2025-01-01', 'XP', '', '961000', '901000', 307),
+                $row('2025-01-01', 'XP', '', '961000', '932000', 8),
+                $row('2025-01-01', 'XP', '', '961000', '931000', $openingProfit),
+                ...($distributeResult ? [$row('2025-01-23', 'ID', 'ID-N2501', '931000', '932000', $openingProfit)] : []),
+                $row('2025-02-18', 'BK', 'BK-N2501', '221001', '682100', 69),
+                ...($groupRevenue ? [$row('2025-03-03', 'ID', 'ID-N2502', '682100', '640000', 5)] : []),
+                $row('2025-07-19', 'FP', 'FP25071', '518100', '321000', 41),
+                $row('2025-07-19', 'ID', 'RC25071', '538000', '343000', 8.61),
+            ],
+        ];
+        foreach ($journals as $dir => $rows) {
+            $pending = $dir === 'ROK.001' ? '931100' : '931000';
+            $retained = $dir === 'ROK.001' ? '932013' : '932000';
+            $accounts = $chart + [$pending => 'Výsledek ve schvalovacím řízení', $retained => 'Nerozdělený výsledek'];
+            $files[$dir . '/UcOsnova.DAT'] = Ms3FixtureWriter::table(
+                array_merge(self::CHART_FIELDS, [['Typ', 'L', 4], ['DruhCin', 'L', 4]]),
+                array_map(static fn ($code, $name): array => ['Ucet' => $code, 'Nazev' => $name, 'Typ' => 1, 'DruhCin' => 1], array_keys($accounts), array_values($accounts)),
+            );
+            foreach ($rows as $index => &$line) {
+                $line['Cislo'] = $index + 1;
+            }
+            unset($line);
+            $files[$dir . '/UcDenik.DAT'] = Ms3FixtureWriter::table(self::JOURNAL_FIELDS, $rows);
+            $path = $dir . '/SzUcPokl.DAT';
+            $banks = iterator_to_array(Ms3Table::fromString($files[$path], 'SZUCPOKL')->rows(), false);
+            $files[$path] = Ms3FixtureWriter::table(self::REGISTER_FIELDS, array_values(array_filter($banks, static fn (array $bank): bool => $bank['Zkrat'] === 'BU')));
+        }
+        $files['ROK.001/VFaktury.DAT'] = Ms3FixtureWriter::table(self::ISSUED_FIELDS, [[
+            'Doklad' => 'FV-N2401', 'O_Nazev' => 'Syntetický odběratel', 'Druh' => 'N', 'Vystaveno' => '2024-02-12',
+            'DatUcPr' => '2024-02-12', 'Splatno' => '2024-03-12', 'Uhrazeno' => '2024-03-12', 'UDoklad' => 'BK-N2401',
+            'Zaklad_0' => 137, 'CelkemSDPH' => 137,
+        ]]);
+        $files['ROK.002/PFaktury.DAT'] = Ms3FixtureWriter::table(self::PURCHASE_FIELDS, [[
+            'Doklad' => 'FP25071', 'D_Nazev' => 'Syntetický dodavatel EU', 'D_DIC' => 'DE123456789',
+            'Druh' => 'N', 'KodDPH' => '19Ř00P', 'Vystaveno' => '2025-07-19', 'DatUcPr' => '2025-07-19',
+            'PlnenoDPH' => '2025-07-19', 'Splatno' => '2025-08-19', 'SazbaDPH2' => 21,
+            'Zaklad_2' => 41, 'CelkemSDPH' => 41,
+        ]]);
+        $files['ROK.002/IntDokl.DAT'] = Ms3FixtureWriter::table([
+            ['Cislo', 'L', 4], ['Doklad', 'C', 10], ['Popis', 'C', 50], ['DatUcPr', 'D', 2], ['DatUplDPH', 'D', 2],
+        ], [[
+            'Cislo' => 1, 'Doklad' => 'RC25071', 'Popis' => 'Samovyměření k FP25071',
+            'DatUcPr' => '2025-07-19', 'DatUplDPH' => '2025-07-19',
+        ]]);
+        $files['ROK.002/PolUcDID.DAT'] = Ms3FixtureWriter::table([
+            ['CISLO', 'L', 4], ['Cena', 'E', 10], ['SazbaDPH', 'E', 10], ['PocetMJ', 'L', 4], ['Cleneni', 'C', 12],
+        ], [[
+            'CISLO' => 1, 'Cena' => 41, 'SazbaDPH' => 21, 'PocetMJ' => 1, 'Cleneni' => '19Ř05,06',
+        ]]);
+        foreach (['ROK.001' => ['BK-N2401', '2024-03-12', 137], 'ROK.002' => ['BK-N2501', '2025-02-18', 69]] as $dir => [$doc, $date, $amount]) {
+            $files[$dir . '/BankKnih.DAT'] = Ms3FixtureWriter::table(self::BANK_FIELDS, [[
+                'Doklad' => $doc, 'Ucet' => 'BU', 'DatUcPr' => $date, 'DatPlat' => $date, 'Celkem' => $amount, 'Vypis' => 1,
+            ]]);
+        }
         return $files;
     }
 
@@ -1377,6 +2216,25 @@ final class SyntheticAgenda
             iterator_to_array(Ms3Table::fromString($files['ROK.002/PFaktury.DAT'], 'PFAKTURY')->rows(), false),
         );
         $files['ROK.002/PFaktury.DAT'] = Ms3FixtureWriter::table(self::PURCHASE_FIELDS, $rows);
+        return $files;
+    }
+
+    /**
+     * Agenda, ve které Money u korunové pokladny a bankovních účtů (`SzUcPokl`) vede měnu
+     * jako „Kč" místo prázdného pole, stejně jako ji píše do peněžního deníku.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithCurrencyWrittenAsKc(): array
+    {
+        $files = self::files();
+        foreach (['ROK.001', 'ROK.002'] as $dir) {
+            $rows = array_map(
+                static fn (array $r): array => ['Mena' => 'Kč'] + $r,
+                iterator_to_array(Ms3Table::fromString($files[$dir . '/SzUcPokl.DAT'], 'SZUCPOKL')->rows(), false),
+            );
+            $files[$dir . '/SzUcPokl.DAT'] = Ms3FixtureWriter::table(self::REGISTER_FIELDS, $rows);
+        }
         return $files;
     }
 
@@ -1503,6 +2361,204 @@ final class SyntheticAgenda
             ['OsCislo' => '1', 'Rok' => 2020, 'Mesic' => 9, 'HRUBA' => 25000.0],
             ['OsCislo' => '1', 'Rok' => 2020, 'Mesic' => 10, 'HRUBA' => 25000.0],
         ]);
+        return $files;
+    }
+
+    /**
+     * Agenda se starším rokem 2023 (adresář ROK.003) před prvním převáděným rokem 2024
+     * („Převést od roku" 2024). Doklady 2023 otevřené k 1. 1. 2024: FV23001 (1 210 Kč)
+     * uhrazená pohybem BP24010 v březnu 2024 a FP23001 (2 420 Kč) uhrazená pohybem BV24010
+     * v únoru 2024. FV23002 (605 Kč) Money vede bez data úhrady se zbytkem k úhradě (k ověření),
+     * FV23003 je uhrazená ještě v roce 2023. Počáteční stavy 2024 nesou 311 = 1 210 Kč
+     * a 321 = 2 420 Kč, počáteční stav 221 roku 2025 je o úhrady nižší (roky navazují).
+     *
+     * @param float $receivables počáteční stav 311 roku 2024 (pojistka proti počátečnímu stavu)
+     * @return array<string,string>
+     */
+    public static function filesWithDocumentsBeforeFirstYear(float $receivables = 1210.0): array
+    {
+        $files = self::files();
+        $issuedFields = array_merge(self::ISSUED_FIELDS, [['Proplatit', 'E', 10]]);
+        $purchaseFields = array_merge(self::PURCHASE_FIELDS, [['Proplatit', 'E', 10]]);
+        $customer = [
+            'O_ICO' => self::CUSTOMER_ICO, 'O_DIC' => 'CZ' . self::CUSTOMER_ICO,
+            'O_Nazev' => 'Odběratel Beta a.s.', 'O_Ulice' => 'Ukázková 7', 'O_Mesto' => 'Ostrava', 'O_Psc' => '702 00',
+            'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'Druh' => 'N', 'KodDPH' => self::KOD_DPH_SALE, 'Uhrada' => 'převodem',
+        ];
+        $vendor = [
+            'D_ICO' => self::VENDOR_ICO, 'D_DIC' => 'CZ' . self::VENDOR_ICO, 'D_Nazev' => 'Dodavatel Alfa s.r.o.',
+            'D_Ulice' => 'Vzorová 1', 'D_Mesto' => 'Praha', 'D_Psc' => '110 00',
+            'SazbaDPH1' => 12.0, 'SazbaDPH2' => 21.0, 'Druh' => 'N', 'KodDPH' => self::KOD_DPH_PURCHASE, 'Uhrada' => 'převodem',
+        ];
+        $dates = static fn (string $date): array => ['Vystaveno' => $date, 'DatUcPr' => $date, 'PlnenoDPH' => $date, 'Splatno' => $date];
+        $files['ROK.003/UcOsnova.DAT'] = $files['ROK.001/UcOsnova.DAT'];
+        $files['ROK.003/SzUcPokl.DAT'] = $files['ROK.001/SzUcPokl.DAT'];
+        $files['ROK.003/UcDenik.DAT'] = Ms3FixtureWriter::table(self::JOURNAL_FIELDS, [
+            ['Cislo' => 1, 'Zdroj' => 'FV', 'Doklad' => 'FV23001', 'Datum' => '2023-11-10', 'DatPlnDPH' => '2023-11-10', 'Popis' => 'Služby', 'UcMD' => '311000', 'UcD' => '602000', 'Castka' => 1000.0],
+            ['Cislo' => 2, 'Zdroj' => 'FV', 'Doklad' => 'FV23001', 'Datum' => '2023-11-10', 'DatPlnDPH' => '2023-11-10', 'Popis' => 'Služby', 'UcMD' => '311000', 'UcD' => '343200', 'Castka' => 210.0],
+            ['Cislo' => 3, 'Zdroj' => 'FP', 'Doklad' => 'FP23001', 'Datum' => '2023-12-01', 'DatPlnDPH' => '2023-12-01', 'Popis' => 'Nájem', 'UcMD' => '518000', 'UcD' => '321000', 'Castka' => 2000.0],
+            ['Cislo' => 4, 'Zdroj' => 'FP', 'Doklad' => 'FP23001', 'Datum' => '2023-12-01', 'DatPlnDPH' => '2023-12-01', 'Popis' => 'Nájem', 'UcMD' => '343100', 'UcD' => '321000', 'Castka' => 420.0],
+        ]);
+        $files['ROK.003/VFaktury.DAT'] = Ms3FixtureWriter::table($issuedFields, [
+            ['Doklad' => 'FV23001', 'VarSymbol' => '2023001', 'Zaklad_2' => 1000.0, 'DPH_2' => 210.0, 'CelkemSDPH' => 1210.0,
+                'Uhrazeno' => '2024-03-10', 'UDoklad' => 'BP24010', 'Popis' => 'Služby'] + $dates('2023-11-10') + $customer,
+            ['Doklad' => 'FV23002', 'VarSymbol' => '2023002', 'Zaklad_2' => 500.0, 'DPH_2' => 105.0, 'CelkemSDPH' => 605.0,
+                'Proplatit' => 605.0, 'Popis' => 'Služby bez úhrady'] + $dates('2023-06-15') + $customer,
+            ['Doklad' => 'FV23003', 'VarSymbol' => '2023003', 'Zaklad_2' => 100.0, 'DPH_2' => 21.0, 'CelkemSDPH' => 121.0,
+                'Uhrazeno' => '2023-12-20', 'UDoklad' => 'BP23099', 'Popis' => 'Uhrazeno v roce 2023'] + $dates('2023-12-01') + $customer,
+        ]);
+        $files['ROK.003/PFaktury.DAT'] = Ms3FixtureWriter::table($purchaseFields, [
+            ['Doklad' => 'FP23001', 'PrijatDokl' => 'NJ-2023-012', 'VarSymbol' => '2023012', 'Zaklad_2' => 2000.0, 'DPH_2' => 420.0, 'CelkemSDPH' => 2420.0,
+                'Uhrazeno' => '2024-02-05', 'UDoklad' => 'BV24010', 'Popis' => 'Nájem', 'Doruceno' => '2023-12-01'] + $dates('2023-12-01') + $vendor,
+        ]);
+        $files = self::patch($files, 'ROK.001/UcDenik.DAT', null, [
+            ['Cislo' => -11, 'Zdroj' => 'XP', 'Datum' => '2024-01-01', 'Popis' => 'Počáteční stav roku 2024', 'UcMD' => '311000', 'UcD' => '701000', 'Castka' => $receivables],
+            ['Cislo' => -12, 'Zdroj' => 'XP', 'Datum' => '2024-01-01', 'Popis' => 'Počáteční stav roku 2024', 'UcMD' => '701000', 'UcD' => '321000', 'Castka' => 2420.0],
+            ['Cislo' => -13, 'Zdroj' => 'XP', 'Datum' => '2024-01-01', 'Popis' => 'Počáteční stav roku 2024', 'UcMD' => '701000', 'UcD' => '411000', 'Castka' => $receivables - 2420.0],
+            ['Cislo' => 301, 'Zdroj' => 'BK', 'Doklad' => 'BV24010', 'Datum' => '2024-02-05', 'Popis' => 'Úhrada FP23001', 'UcMD' => '321000', 'UcD' => '221001', 'Castka' => 2420.0],
+            ['Cislo' => 302, 'Zdroj' => 'BK', 'Doklad' => 'BP24010', 'Datum' => '2024-03-10', 'Popis' => 'Úhrada FV23001', 'UcMD' => '221001', 'UcD' => '311000', 'Castka' => 1210.0],
+        ]);
+        $files = self::patch($files, 'ROK.001/BankKnih.DAT', null, [
+            ['Doklad' => 'BV24010', 'Ucet' => 'BU', 'Vydej' => 1, 'DatUcPr' => '2024-02-05', 'DatPlat' => '2024-02-05', 'Celkem' => 2420.0, 'VarSym' => '2023012', 'AdNazev' => 'Dodavatel Alfa s.r.o.', 'Popis' => 'Úhrada FP23001', 'Vypis' => 11],
+            ['Doklad' => 'BP24010', 'Ucet' => 'BU', 'Vydej' => 0, 'DatUcPr' => '2024-03-10', 'DatPlat' => '2024-03-10', 'Celkem' => 1210.0, 'VarSym' => '2023001', 'AdNazev' => 'Odběratel Beta a.s.', 'Popis' => 'Úhrada FV23001', 'Vypis' => 12],
+        ]);
+        // Rok 2025 navazuje: 221 je o úhrady roku 2024 nižší, 311 a 321 se vyrovnaly, 411 nese rozdíl počátečních stavů.
+        return self::patch($files, 'ROK.002/UcDenik.DAT', static function (array $r) use ($receivables): array {
+            if ($r['Zdroj'] === 'XP' && (string) $r['UcMD'] === '221001') {
+                return ['Castka' => 62150.0 - 1210.0] + $r;
+            }
+            if ($r['Zdroj'] === 'XP' && (string) $r['UcD'] === '411000') {
+                return ['Castka' => 60000.0 + $receivables - 2420.0] + $r;
+            }
+            return $r;
+        });
+    }
+
+    /**
+     * Mzdy za prosinec 2024, jak je vede mzdový modul Money: interní doklad hrubých mezd
+     * (521/331 30 000 Kč) a závazky `KnihZav` s příznakem mzdového dokladu za 12/2024 - sociální
+     * pojištění (331 a 524/336200, 9 570 Kč), zdravotní pojištění (331 a 524/336100, 4 050 Kč),
+     * záloha na daň (331/342100, 3 810 Kč), čistá mzda na témž účtu 331/331 (22 710 Kč) a exekuce
+     * (331/379000, 500 Kč). Pojistné a mzdu Money uhradilo až v lednu 2025 (`UhDatum`), daň
+     * zůstává neuhrazená (`UhZbyva`), zdravotní pojištění 2023 je uhrazené ještě v prosinci 2024.
+     * `$extra` přidá další neuhrazené závazky 100 Kč s vlastním zápisem KZ 524/336200 (objem dat).
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithPayrollLiabilities(int $extra = 0): array
+    {
+        $files = self::files();
+        $chart = iterator_to_array(Ms3Table::fromString($files['ROK.001/UcOsnova.DAT'], 'UCOSNOVA')->rows(), false);
+        $files['ROK.001/UcOsnova.DAT'] = Ms3FixtureWriter::table(self::CHART_FIELDS, array_merge($chart, [
+            ['Ucet' => '331000', 'Nazev' => 'Zaměstnanci'],
+            ['Ucet' => '336100', 'Nazev' => 'Zúčtování s institucemi 1'],
+            ['Ucet' => '336200', 'Nazev' => 'Zúčtování s institucemi 2'],
+            ['Ucet' => '342100', 'Nazev' => 'Záloha na daň ze závislé činnosti'],
+            ['Ucet' => '379000', 'Nazev' => 'Jiné závazky'],
+            ['Ucet' => '521000', 'Nazev' => 'Mzdové náklady'],
+            ['Ucet' => '524100', 'Nazev' => 'Zákonné sociální pojištění'],
+            ['Ucet' => '524200', 'Nazev' => 'Zákonné zdravotní pojištění'],
+        ]));
+        $date = '2024-12-31';
+        $kz = static fn (int $no, string $doc, string $text, string $md, string $d, float $amount): array =>
+            ['Cislo' => $no, 'Zdroj' => 'KZ', 'Doklad' => $doc, 'Datum' => $date, 'Popis' => $text, 'UcMD' => $md, 'UcD' => $d, 'Castka' => $amount];
+        $files = self::patch($files, 'ROK.001/UcDenik.DAT', null, [
+            ['Cislo' => 501, 'Zdroj' => 'ID', 'Doklad' => 'IDM2412', 'Datum' => $date, 'Popis' => 'Hrubé mzdy', 'UcMD' => '521000', 'UcD' => '331000', 'Castka' => 30000.0],
+            $kz(502, 'ZA241201', 'Sociální pojištění', '331000', '336200', 2130.0),
+            $kz(503, 'ZA241201', 'Sociální pojištění', '524100', '336200', 7440.0),
+            $kz(504, 'ZA241202', 'Zdravotní pojištění', '331000', '336100', 1350.0),
+            $kz(505, 'ZA241202', 'Zdravotní pojištění', '524200', '336100', 2700.0),
+            $kz(506, 'ZA241203', 'Daň z příjmů zálohová', '331000', '342100', 3810.0),
+            $kz(507, 'ZA241204', 'Vyúčtování mzdy', '331000', '331000', 22210.0),
+            $kz(508, 'ZA241205', 'Exekuce', '331000', '379000', 500.0),
+            ...array_map(static fn (int $i): array => $kz(600 + $i, sprintf('ZP24%04d', $i), 'Pojištění dohody', '524100', '336200', 100.0), $extra > 0 ? range(1, $extra) : []),
+        ]);
+        $mz = static fn (int $code): array => ['MZTyp' => 1, 'MZRok' => 2024, 'MZMesic' => 12, 'MZDI_Zauct' => $code];
+        $row = static fn (int $no, string $doc, string $text, float $total, float $left, ?string $paid, string $partner, string $vs, int $code, string $paidBy = ''): array =>
+            ['Cislo' => $no, 'Doklad' => $doc, 'Popis' => $text, 'AdNazev' => $partner, 'DatUcPr' => $date, 'DatVyst' => $date, 'DatSpl' => '2025-01-20',
+             'Celkem' => $total, 'UhZbyva' => $left, 'UhDatum' => $paid, 'UDoklad' => $paidBy, 'VarSym' => $vs] + $mz($code);
+        $files['ROK.001/KnihZav.DAT'] = Ms3FixtureWriter::table([
+            ['Cislo', 'L', 4], ['Doklad', 'C', 10], ['Popis', 'C', 50], ['AdCislo', 'L', 4], ['AdNazev', 'C', 60], ['DatUcPr', 'D', 2], ['DatVyst', 'D', 2],
+            ['DatSpl', 'D', 2], ['Celkem', 'E', 10], ['UhZbyva', 'E', 10], ['UhDatum', 'D', 2], ['UDoklad', 'C', 10], ['VarSym', 'C', 20], ['Storno', 'B', 1],
+            ['MZTyp', 'V', 1], ['MZRok', 'W', 2], ['MZMesic', 'V', 1], ['MZDI_Zauct', 'V', 1],
+        ], [
+            $row(1, 'ZA241201', 'Sociální pojištění - Prosinec 2024', 9570.0, 0.0, '2025-01-12', 'Správa sociálního zabezpečení', '1000000005', 7, 'BV25011'),
+            $row(2, 'ZA241202', 'Zdravotní pojištění - Prosinec 2024', 4050.0, 0.0, '2025-01-12', 'Zdravotní pojišťovna', '12345679', 10, 'BV25012'),
+            $row(3, 'ZA241203', 'Daň z příjmů zálohová - Prosinec 2024', 3810.0, 3810.0, null, 'Finanční úřad', '12345679', 5),
+            $row(4, 'ZA241204', 'Vyúčtování mzdy - Prosinec 2024', 22210.0, 0.0, '2025-01-12', 'Zaměstnanec Vzorový', '1212', 1, 'BV25013'),
+            $row(5, 'ZA241205', 'Exekuce - Prosinec 2024', 500.0, 0.0, '2025-01-12', 'Exekutorský úřad', '555', 14, 'BV25014'),
+            // Zdravotní pojištění za listopad uhrazené ještě v prosinci: ke konci roku otevřené není.
+            $row(6, 'ZA241101', 'Zdravotní pojištění - Listopad 2024', 4050.0, 0.0, '2024-12-12', 'Zdravotní pojišťovna', '12345679', 10, 'BV24011'),
+            ...array_map(static fn (int $i): array => $row(100 + $i, sprintf('ZP24%04d', $i), 'Pojištění dohody - Prosinec 2024', 100.0, 100.0, null,
+                'Správa sociálního zabezpečení', '1000000005', 7), $extra > 0 ? range(1, $extra) : []),
+        ]);
+        return $files;
+    }
+
+    /**
+     * Mzdové závazky za 12/2024 ({@see filesWithPayrollLiabilities()}) s rokem 2025: počáteční
+     * stavy 2025 nesou zůstatky mzdových účtů (VH 2024 snížený o mzdové náklady) a v lednu
+     * Money uhradilo bankou sociální pojištění (BV25011, 336.200) a čistou mzdu (BV25013, 331).
+     * Úhrada zdravotního pojištění (BV25012) v bance není.
+     *
+     * @return array<string,string>
+     */
+    public static function filesWithPayrollLiabilitiesPaidNextYear(): array
+    {
+        $files = self::filesWithPayrollLiabilities();
+        $chart = iterator_to_array(Ms3Table::fromString($files['ROK.002/UcOsnova.DAT'], 'UCOSNOVA')->rows(), false);
+        $payrollChart = array_values(array_filter(
+            iterator_to_array(Ms3Table::fromString($files['ROK.001/UcOsnova.DAT'], 'UCOSNOVA')->rows(), false),
+            static fn (array $r): bool => in_array(substr((string) $r['Ucet'], 0, 3), ['331', '336', '342', '379', '521', '524'], true),
+        ));
+        $files['ROK.002/UcOsnova.DAT'] = Ms3FixtureWriter::table(self::CHART_FIELDS, array_merge($chart, $payrollChart));
+        $xp = static fn (int $no, string $md, string $d, float $amount): array =>
+            ['Cislo' => $no, 'Zdroj' => 'XP', 'Datum' => '2025-01-01', 'Popis' => 'Počáteční stav roku 2025', 'UcMD' => $md, 'UcD' => $d, 'Castka' => $amount];
+        $bk = static fn (int $no, string $doc, string $text, string $md, float $amount): array =>
+            ['Cislo' => $no, 'Zdroj' => 'BK', 'Doklad' => $doc, 'Datum' => '2025-01-12', 'Popis' => $text, 'UcMD' => $md, 'UcD' => '221001', 'Castka' => $amount];
+        $files = self::patch($files, 'ROK.002/UcDenik.DAT', null, [
+            $xp(-201, '701000', '331000', 22210.0),
+            $xp(-202, '701000', '336100', 4050.0),
+            $xp(-203, '701000', '336200', 9570.0),
+            $xp(-204, '701000', '342100', 3810.0),
+            $xp(-205, '701000', '379000', 500.0),
+            $xp(-206, '431000', '701000', 40140.0),
+            $bk(501, 'BV25011', 'Sociální pojištění 12/2024', '336200', 9570.0),
+            $bk(502, 'BV25013', 'Mzda 12/2024', '331000', 22210.0),
+        ]);
+        return self::patch($files, 'ROK.002/BankKnih.DAT', null, [
+            ['Doklad' => 'BV25011', 'Ucet' => 'BU', 'Vydej' => 1, 'DatUcPr' => '2025-01-12', 'DatPlat' => '2025-01-12', 'Celkem' => 9570.0, 'VarSym' => '1000000005',
+                'AdNazev' => 'Správa sociálního zabezpečení', 'Popis' => 'Sociální pojištění 12/2024', 'Vypis' => 11],
+            ['Doklad' => 'BV25013', 'Ucet' => 'BU', 'Vydej' => 1, 'DatUcPr' => '2025-01-12', 'DatPlat' => '2025-01-12', 'Celkem' => 22210.0, 'VarSym' => '1212',
+                'AdNazev' => 'Zaměstnanec Vzorový', 'Popis' => 'Mzda 12/2024', 'Vypis' => 11],
+        ]);
+    }
+
+    /**
+     * Úprava tabulky agendy pro opakovaný převod novější zálohy: `$change` vrací upravený
+     * řádek (null = řádek v záloze už není), `$append` přidá nové řádky.
+     *
+     * @param array<string,string> $files
+     * @param (callable(array<string,mixed>):?array<string,mixed>)|null $change
+     * @param list<array<string,mixed>> $append
+     * @return array<string,string>
+     */
+    public static function patch(array $files, string $path, ?callable $change, array $append = []): array
+    {
+        $table = strtoupper(pathinfo($path, PATHINFO_FILENAME));
+        $fields = match ($table) {
+            'UCDENIK' => self::JOURNAL_FIELDS,
+            'PFAKTURY' => self::PURCHASE_FIELDS,
+            'VFAKTURY' => self::ISSUED_FIELDS,
+            'BANKKNIH' => self::BANK_FIELDS,
+            'POKLKNIH' => self::CASH_FIELDS,
+            'SZUCPOKL' => self::REGISTER_FIELDS,
+        };
+        $rows = isset($files[$path]) ? iterator_to_array(Ms3Table::fromString($files[$path], $table)->rows(), false) : [];
+        if ($change !== null) {
+            $rows = array_values(array_filter(array_map($change, $rows), static fn (?array $r): bool => $r !== null));
+        }
+        $files[$path] = Ms3FixtureWriter::table($fields, array_merge($rows, $append));
         return $files;
     }
 

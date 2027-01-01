@@ -27,17 +27,20 @@ Nepřepočítávají se a nic se z nich znovu neúčtuje ani nepodává.
 | Kdy | Co udělat | Kde v aplikaci |
 |---|---|---|
 | při zapnutí mezd | Nastavit první mzdové období | `Mzdy → Přehled mezd` |
-| před první mzdou | Převzít mzdy a počáteční stavy | `Mzdy → Importy`, záložka **Převzaté mzdy** |
+| před první mzdou | Převzít mzdy a počáteční stavy | `Mzdy → Nastavení mezd → Přechod z jiného programu`, záložka **Převzaté mzdy** |
 | před první mzdou | Prohlášení, děti a invalidita od ledna | karta osoby, zákonná evidence |
-| před první mzdou | Identifikátory ČSSZ | karta vztahu; `Mzdy → Importy`, záložky **JMHZ** a **OIČ z POHODY** |
-| po převzetí a před koncem roku | Zkontrolovat převzetí | `Mzdy → Importy`, záložka **Kontrola převzetí** |
+| před první mzdou | Identifikátory ČSSZ | karta vztahu, `Mzdy → Podání a hlášení → Import podání ČSSZ` nebo `Mzdy → Zaměstnanci → Importy → OIČ z POHODY` |
+| po převzetí a před koncem roku | Zkontrolovat převzetí | `Mzdy → Nastavení mezd → Přechod z jiného programu`, záložka **Kontrola převzetí** |
 
 ## 113.2 Než začnete
 
 1. **První mzdové období** je nastavené při zapnutí mezd na
    `Mzdy → Přehled mezd`. Za převzaté se považují měsíce roku zahájení před
    tímto obdobím. Když mzdy začínají lednem, převzatá část roku neexistuje
-   a nic z této kapitoly se neukáže.
+   a nic z této kapitoly se neukáže. První období jde změnit volbou
+   **Změnit první mzdové období** v nabídce „…" na téže stránce. Po aktivaci
+   lze volbou posunout začátek dozadu jen před prvním zpracováním mezd
+   (viz [75.7](75_Uplne_mzdy.md)).
 2. **Zaměstnanci a pracovní vztahy** jsou založené (ručně nebo převodem).
    Převod z [PAMICA](108_Prechod_z_PAMICA.md), [PREMIER](109_Prechod_z_PREMIER.md)
    nebo [import hlášení JMHZ](90_Nastaveni_mezd.md#9010-krok-za-krokem-import-zamestnancu-z-jmhz-a-registraci)
@@ -50,7 +53,7 @@ Nepřepočítávají se a nic se z nich znovu neúčtuje ani nepodává.
 
 Použijte pro měsíce, ze kterých nemáte export ani hlášení.
 
-1. Otevřete `Mzdy → Importy`, záložku **Převzaté mzdy**, blok **Ruční
+1. Otevřete `Mzdy → Nastavení mezd → Přechod z jiného programu`, záložku **Převzaté mzdy**, blok **Ruční
    zadání převzatých mezd**.
 2. Vyberte zaměstnance. Formulář nabídne jeho vztahy, které v převzatých
    měsících trvaly, a měsíce, za které se převzetí čeká.
@@ -64,6 +67,36 @@ Použijte pro měsíce, ze kterých nemáte export ani hlášení.
 
 **Jak poznáte, že je hotovo:** Uložení zapíše převzaté mzdy i počáteční
 stavy najednou a kontrola převzetí u osoby nehlásí chybějící měsíce.
+
+### Doplnění z přijatých hlášení JMHZ
+
+Máte-li přijatá hlášení předchozího programu naimportovaná na záložce **JMHZ**,
+nemusíte čísla opisovat. Hodí se to i k doplnění měsíců, které jste zadali jen
+zčásti.
+
+1. V bloku **Ruční zadání převzatých mezd** vyberte zaměstnance.
+2. Klikněte na **Doplnit z přijatých hlášení**. Formulář doplní prázdná pole:
+   sociální pojištění, zdravotní pojištění zaměstnance, zálohu, dny pojištění
+   a odpracovanou dobu. Čísla, která už vyplněná jsou, nechá být.
+3. Přečtěte si poznámku pod tabulkou. Co hlášení nenese, aplikace dopočítá
+   stejně jako ve vlastním mzdovém běhu a vyjmenuje to: **ZP zaměstnavatel**,
+   **Základ ZP**, **Dopočet ZP do minima** a **Čistá mzda**. Zaměstnanci
+   se souběhem vztahů se tyto údaje nedopočítávají a vyplníte je sami.
+4. Zkontrolujte čísla a klikněte na **Uložit převzaté měsíce**. Tlačítko samo
+   nic neukládá.
+
+**Jak poznáte, že je hotovo:** Na záložce **Kontrola převzetí** zmizí nález
+o ručně převzatém měsíci bez dnů účasti nebo pojistného.
+
+> [!TIP]
+> Po podaném měsíčním hlášení už nejde změnit základ sociálního pojištění a daň
+> převzatých měsíců, protože z nich podané hlášení vyšlo. Dny, odvody, zdravotní
+> pojištění a čistou mzdu doplnit lze. Formulář to řekne v poznámce nad tabulkou.
+
+Převzatý běh je neměnný snímek. Chcete-li, aby doložení plateb ukazovalo opravená
+čísla, zrušte a znovu převezměte měsíc podle
+[§ 80.9](80_Mzdove_behy.md#809-krok-za-krokem-prevzate-mesice-roku-prechodu).
+Evidenční list ani daňové doklady z převzatého běhu nečerpají.
 
 ## 113.4 Krok za krokem: import převzatých mezd ze souboru
 
@@ -80,6 +113,57 @@ stavy najednou a kontrola převzetí u osoby nehlásí chybějící měsíce.
 
 **Jak poznáte, že je hotovo:** Kontrola převzetí neukazuje měsíce **Převzatá
 mzda bez počátečního stavu**.
+
+### 113.4.1 Sestava Money S3 „Vyúčtování mezd“
+
+Money S3 vede mzdy osob v šifrované databázi agendy, takže převod ze zálohy
+převezme jen úhrny celé firmy (viz [§ 106.10.2.2](106_Prechod_z_Money_S3.md#1061022-mzdy)).
+Převzaté mzdy po zaměstnancích nahrajete z tiskové sestavy **Vyúčtování mezd**,
+kterou Money umí uložit jako XML i CSV.
+
+1. V Money S3 vytiskněte za měsíc sestavu **Vyúčtování mezd** pro všechny
+   zaměstnance a všechna střediska a z náhledu ji exportujte do XML nebo CSV.
+   Jeden soubor je jeden měsíc.
+2. Na záložce **Převzaté mzdy** zvolte zdroj **Money S3** a vyberte soubor.
+   Sestavu MyÚčto pozná podle obsahu, takže projde i se zdrojem **Jiný mzdový
+   systém**; uloží se vždy pod zdrojem Money S3.
+3. Do pole **Měsíc sestavy Money** zadejte mzdové období. Sestava měsíc nenese;
+   když pole necháte prázdné, vezme se z názvu souboru (například
+   `Vyúčtování mezd_10-2026.xml`).
+4. Klikněte na **Zkontrolovat**. Náhled ukáže období, osoby s hrubou mzdou
+   a k výplatě, přeskočené měsíce a body k ověření.
+5. Je-li náhled bez chyb, klikněte na **Nahrát**. Postup opakujte pro každý
+   měsíc.
+
+Jak import sestavu čte:
+
+- **Osoba** se páruje s kartou zaměstnance podle rodného čísla, pak podle OIČ
+  a nakonec podle jména, příjmení a data narození. Osobu, která ve firmě není,
+  náhled ohlásí jako chybu a soubor se nezapíše; založte ji nebo ji převezměte
+  importem registrací a sestavu zkontrolujte znovu.
+- **Pracovní vztah** se páruje podle data začátku pracovního poměru. Když má
+  osoba v sestavě jediný poměr a v evidenci jediný vztah trvající v daném
+  měsíci, spárují se i bez shody data.
+- **Částky** jsou z pracovního poměru (hrubá mzda, vyměřovací základy,
+  pojistné zaměstnance po slevě a zaměstnavatele) a z vyúčtování osoby (čistá
+  mzda, srážky, k výplatě, záloha na daň, daňový bonus, srážková daň). Má-li
+  osoba víc poměrů, vyúčtování osoby se převezme u prvního z nich a náhled to
+  ohlásí.
+- **Doby:** druh činnosti je první znak kódu ELDP. Účast na důchodovém
+  pojištění dokládá kód ELDP nebo nenulový vyměřovací základ a dny pojištění
+  jsou trvání vztahu v měsíci podle evidence. Vyloučené doby sestava nenese,
+  zapíšou se jako nula; měsíc s nepřítomností náhled ohlásí k ověření a dny
+  opravíte ručním zadáním ([§ 113.3](#1133-krok-za-krokem-rucni-zadani-prevzatych-mezd)).
+  Odpracované dny a hodiny jsou převzaté, jak je vede Money (včetně placeného
+  svátku). Výplatní termín sestava nenese.
+- **Kontrola úplnosti:** součet hrubých mezd zaměstnanců musí dát úhrn sestavy.
+  Jinak je soubor neúplný a nezapíše se.
+- **Přeskočené měsíce:** měsíc, od kterého mzdy počítá MyÚčto, a měsíc vztahu
+  převzatý už z jiného zdroje (typicky z importu hlášení JMHZ) se nepřevezmou,
+  aby se převzetí nesečetlo. Náhled je vypíše s důvodem.
+
+**Jak poznáte, že je hotovo:** Přehled převzatých měsíců ukazuje u měsíce zdroj
+Money S3 a počet osob odpovídá sestavě.
 
 ## 113.5 Krok za krokem: počáteční stavy na kartě pracovního vztahu
 
@@ -98,20 +182,23 @@ mzda bez počátečního stavu**.
    přechodu.
 2. Na kartě pracovního vztahu doplňte identifikátory JMHZ (OIČ a ID
    pojistného vztahu) z předchozího programu. Hromadně je převezmete
-   v `Mzdy → Importy` na záložce **JMHZ** nebo **OIČ z POHODY**.
+   v `Mzdy → Podání a hlášení → Import podání ČSSZ` nebo v `Mzdy → Zaměstnanci → Importy → OIČ z POHODY`.
 3. Zapište čerpání dovolené za část roku v předchozím programu ručním
    záznamem v knize dovolené (`Mzdy → Absence a dovolená`, záložka
    **Dovolená**), ať zůstatek sedí od prvního měsíce.
 4. Pro první čtvrtletí po přechodu zkontrolujte a schvalte návrh průměrného
    výdělku u každého vztahu (`Mzdy → Absence a dovolená`, záložka
    **Průměrný výdělek**).
+5. Rozběhnuté exekuce založte v `Mzdy → Zaměstnanci → Srážky → Srážky a exekuce`
+   s částkou, která **zbývá srazit** k prvnímu měsíci v MyÚčtu, a s původním dnem
+   doručení prvnímu plátci ([§ 88.3](88_Srazky_a_exekuce.md#883-krok-za-krokem-nova-exekuce)).
 
 **Jak poznáte, že je hotovo:** Potvrzení o zdanitelných příjmech jde vystavit
 a první měsíční hlášení z MyÚčta navazuje na převzaté identifikátory.
 
 ## 113.7 Krok za krokem: kontrola převzaté části roku
 
-1. Otevřete `Mzdy → Importy`, záložku **Kontrola převzetí** (stejná
+1. Otevřete `Mzdy → Nastavení mezd → Přechod z jiného programu`, záložku **Kontrola převzetí** (stejná
    kontrola je i pod záložkou **Převzaté mzdy**) a zvolte rok.
 2. Projděte sekce **Kontrola převzaté části roku**: chybějící počáteční
    stavy, rozpory mezi vrstvami, měsíce jen s jednou vrstvou, odhadnutý
@@ -123,6 +210,32 @@ a první měsíční hlášení z MyÚčta navazuje na převzaté identifikátor
    tlačítkem **Nástup je správně**.
 5. Splňte úkoly, které převzetí založilo na vztazích: **Zaevidovat srážky
    ze mzdy** a **Ověřit rozběhnutou nemoc, PPM nebo ošetřovné**.
+6. V sekci **Převzaté mzdy proti účetnictví** porovnejte převzaté mzdy
+   s deníkem. Za každý převzatý měsíc vidíte částku **Převzato**,
+   **Účetnictví**, **Rozdíl** a stav **Sedí**, **Rozdíl** nebo
+   **Nezaúčtováno**:
+
+   | Veličina | Převzato | Účetnictví |
+   |---|---|---|
+   | Hrubé příjmy zaměstnanců a dohod | hrubé příjmy pracovních poměrů a dohod | obrat MD − D účtu mezd (521) |
+   | Odměny statutárů a společníků | odměny statutárních orgánů a společníků, jen když je firma účtuje jinam než mzdy | obrat MD − D 522 a 523 |
+   | Pojistné zaměstnavatele | sociální a zdravotní pojistné zaměstnavatele | obrat MD − D 524 |
+   | Pojistné celkem (předpis) | pojistné zaměstnance i zaměstnavatele | obrat Dal 336 |
+   | Záloha a srážková daň (předpis) | záloha na daň a srážková daň | obrat Dal 342 |
+
+   Účty jsou podle předkontací mezd firmy a berou se včetně analytik.
+   Započítají se zaúčtované zápisy s datem v měsíci mzdy, bez storno
+   dvojic, počátečních stavů a uzávěrky. Nepočítají se ani pohyby z banky,
+   pokladny a úhrad mezd. Vratka daně nebo pojistného zaúčtovaná interním
+   dokladem se také vynechá, pokud má na straně Má dáti výhradně bankovní
+   nebo pokladní účty. U závazků se bere jen strana Dal,
+   protože na Má dáti jsou úhrady a daňový bonus. Rozdíl do 1 Kč je
+   zaokrouhlení. Řádek **Převzaté měsíce celkem** vyrovná předpis
+   zaúčtovaný v sousedním měsíci.
+
+   Typické příčiny rozdílu: plnění mimo převzatou hrubou mzdu (náhrada mzdy
+   za nemoc, odměny dohod nebo osob, které převzetí nemá), pojistné za
+   měsíc zaúčtované až v dalším měsíci a měsíc, který v deníku chybí.
 
 **Jak poznáte, že je hotovo:** Kontrola nic nehlásí, nebo zbývají jen
 vysvětlené rozdíly (například osvobozený příjem v hrubé mzdě). Uzávěrka roku
@@ -145,6 +258,15 @@ a finanční správa ale mají jiné údaje.
 
 **Jak poznáte, že je hotovo:** Po přijetí opravného hlášení a jeho importu
 nález zmizí. Převod ani uzávěrku nález neblokuje.
+
+### Ručně převzaté mzdě chybí údaje z hlášení
+
+Nález **Ručně převzaté mzdě chybí údaje z přijatého hlášení JMHZ** znamená, že
+ČSSZ má z hlášení správná čísla a nula je jen v ručně zadané převzaté mzdě.
+Opravné hlášení kvůli tomu nepodávejte. Klikněte u nálezu na **Převzatá mzda**
+a doplňte měsíce podle [§ 113.3](#1133-krok-za-krokem-rucni-zadani-prevzatych-mezd).
+Podat opravné hlášení má smysl jen tehdy, když je nula v převzaté mzdě opravdu
+správná.
 
 ## 113.9 Když něco nejde
 
@@ -217,6 +339,11 @@ by hlášení vzniklo. Opravu podejte tam, odkud šlo řádné hlášení (před
 program nebo portál ČSSZ). Opravené úhrny potom promítněte do převzatých mezd
 i počátečních stavů, ať roční doklady odpovídají podanému.
 
+Odlišný případ je měsíc s vlastním schváleným vypočteným během v MyÚčtu,
+za který řádné hlášení odeslal jiný program. Na něj lze navázat opravu
+z původního XML nebo GUID, viz [§ 85.14.14.1](85_Podani_a_hlaseni.md#8514141-navazani-opravy-na-radne-podani-z-jineho-programu).
+Pouhý import historických úhrnů tento předpoklad nesplňuje.
+
 ### 113.10.6 Co kontrola převzetí hlídá
 
 - **Chybějící počáteční stavy:** komu v převzatých měsících trval vztah, ale
@@ -267,12 +394,15 @@ z hlášení JMHZ, se se svým hlášením neporovnává.
 Nález je jen upozornění s rozpadem rozdílů a prokliky na kartu osoby,
 převzatou mzdu a importované hlášení. Převod ani uzávěrku neblokuje.
 
+Ručně nebo tabulkou převzatý měsíc, kterému v rozdílných veličinách jen chybí
+číslo, se ukáže zvlášť jako neúplná převzatá mzda s pokynem mzdu doplnit.
+
 #### Úkoly založené převzetím
 
 Hlášení JMHZ nese u srážek ze mzdy jen příznak, ne jejich druh ani výši.
 Vykazuje-li je poslední převzaté hlášení, převzetí založí na vztahu úkol
 **Zaevidovat srážky ze mzdy** s termínem prvního měsíce vedení mezd v MyÚčtu
-a tlačítkem do `Mzdy → Srážky a exekuce`. Úkol se splní sám, jakmile je
+a tlačítkem do `Mzdy → Zaměstnanci → Srážky → Srážky a exekuce`. Úkol se splní sám, jakmile je
 u osoby zaevidovaná exekuce, insolvence nebo dohoda o srážce. Zdravotní
 pojišťovnu hlášení nenese vůbec; doplňte ji hromadně.
 

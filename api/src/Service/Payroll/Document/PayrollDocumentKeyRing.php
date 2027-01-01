@@ -54,7 +54,7 @@ final class PayrollDocumentKeyRing
             if ($row['destroyed_at'] !== null) {
                 throw new PayrollDocumentKeyDestroyedException(sprintf(
                     'Datový klíč mzdových dokumentů subjektu %d byl zahozen '
-                        . 'při výmazu osobních údajů — nový dokument už '
+                        . 'při výmazu osobních údajů; nový dokument už '
                         . 'vydat nelze.',
                     $subjectId,
                 ));
@@ -116,7 +116,7 @@ final class PayrollDocumentKeyRing
         }
         if ($row['destroyed_at'] !== null) {
             throw new PayrollDocumentKeyDestroyedException(sprintf(
-                'Mzdové dokumenty subjektu %d jsou nečitelné — jejich datový '
+                'Mzdové dokumenty subjektu %d jsou nečitelné: jejich datový '
                     . 'klíč byl zahozen při výmazu osobních údajů '
                     . '(%s).',
                 $subjectId,
@@ -292,6 +292,16 @@ final class PayrollDocumentKeyRing
         }
 
         return $decoded;
+    }
+
+    public static function wrapFreshKey(SecretEncryption $encryption, int $supplierId, int $subjectId): string
+    {
+        self::assertIdentity($supplierId, $subjectId);
+
+        return $encryption->encryptFor(
+            base64_encode(random_bytes(self::KEY_BYTES)),
+            self::context($supplierId, $subjectId),
+        );
     }
 
     private static function context(int $supplierId, int $subjectId): string

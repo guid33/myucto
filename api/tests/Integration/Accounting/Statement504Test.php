@@ -7,9 +7,13 @@ namespace MyInvoice\Tests\Integration\Accounting;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Repository\StatementDefinitionRepository;
+use MyInvoice\Repository\StatementOverrideRepository;
+use MyInvoice\Service\Accounting\Dimension\DimensionFilter;
 use MyInvoice\Service\Accounting\Dimension\SystemDimensionCatalog;
 use MyInvoice\Service\Accounting\Reports\FinancialStatementService;
 use MyInvoice\Service\Accounting\Reports\ReportException;
+use MyInvoice\Service\Accounting\Reports\Statement504Catalog;
 use PHPUnit\Framework\TestCase;
 
 final class Statement504Test extends TestCase
@@ -41,7 +45,7 @@ final class Statement504Test extends TestCase
         foreach (['221' => 'asset', '022' => 'asset', '082' => 'asset', '315' => 'asset', '379' => 'liability',
             '901' => 'equity', '931' => 'equity', '932' => 'equity', '933' => 'equity',
             '501' => 'expense', '518' => 'expense', '551' => 'expense', '602' => 'revenue',
-            '649' => 'revenue', '682' => 'revenue', '684' => 'revenue', '691' => 'revenue'] as $code => $type) {
+            '640' => 'revenue', '649' => 'revenue', '682' => 'revenue', '684' => 'revenue', '691' => 'revenue'] as $code => $type) {
             $this->pdo->prepare('INSERT INTO chart_of_accounts (supplier_id,account_code,name,account_type) VALUES (?,?,?,?)')
                 ->execute([$this->supplier, (string) $code, 'Synthetic ' . $code, $type]);
             $this->accounts[$code] = (int) $this->pdo->lastInsertId();
@@ -69,6 +73,13 @@ final class Statement504Test extends TestCase
         }
         $this->pdo->prepare('UPDATE journal_entries SET posted_at = NOW() WHERE id = ?')->execute([$entry]);
         return $entry;
+    }
+
+    /** Výkaz k porovnání bez času sestavení: je na minuty a běh testu přes celou minutu by shodu rozbil. */
+    private static function comparable(array $report): string
+    {
+        unset($report['entity']['prepared_at']);
+        return serialize($report);
     }
 
     private function reference(): void
@@ -141,7 +152,7 @@ final class Statement504Test extends TestCase
             $this->statements->balanceSheet($this->supplier, $this->period, '2099-06-30', 'full'),
             $this->statements->incomeStatement($this->supplier, $this->period, '2099-06-30', 'full'),
         ];
-        self::assertSame(serialize($before), serialize($after));
+        self::assertSame(array_map(self::comparable(...), $before), array_map(self::comparable(...), $after));
         self::assertSame(1000.0, $after[1]['checks']['profit_current']);
     }
 
@@ -152,6 +163,11 @@ final class Statement504Test extends TestCase
         self::assertSame('management', $view['view_kind']);
         self::assertSame(100.0, $view['checks']['unresolved_pending_result']);
         self::assertSame(0.0, $view['checks']['reconciliation_difference']);
+        // Rozložení tisku platí jen pro výkaz po účtech podle 500; sestava 504 má vlastní šablonu na výšku.
+        foreach (['side', 'stack'] as $layout) {
+            $pdf = (new \MyInvoice\Service\Pdf\AccountViewPdfRenderer())->render($view + ['part' => 'balance', 'unit' => 'czk', 'layout' => $layout]);
+            self::assertMatchesRegularExpression('#/MediaBox \[0 0 595\.28\d* 841\.89#', $pdf);
+        }
         try {
             $this->statements->balanceSheet($this->supplier, $this->period, '2098-08-01', 'full');
             self::fail('An official balance sheet cannot omit 931.');
@@ -203,6 +219,63 @@ final class Statement504Test extends TestCase
         }
     }
 
+    public function testActivityCombinedWithAnotherDimensionFiltersTheSameLine(): void
+    {
+        $this->pdo->prepare("INSERT INTO dimension_types (supplier_id,code,name,kind) VALUES (?,'test_project','Synthetic project','custom')")->execute([$this->supplier]);
+        $type = (int) $this->pdo->lastInsertId();
+        $projects = [];
+        foreach (['a', 'b'] as $code) {
+            $this->pdo->prepare('INSERT INTO dimension_values (type_id,supplier_id,code,name) VALUES (?,?,?,?)')
+                ->execute([$type, $this->supplier, $code, 'Synthetic ' . $code]);
+            $projects[$code] = (int) $this->pdo->lastInsertId();
+        }
+        foreach ([[100, 'main', 'a'], [40, 'economic', 'a'], [7, 'main', 'b']] as [$amount, $activity, $project]) {
+            $entry = $this->post('2099-01-01', '518', '221', $amount, $activity);
+            $this->pdo->prepare("INSERT INTO journal_entry_line_dimensions (supplier_id,line_id,dimension_type_id,dimension_value_id)
+                SELECT supplier_id, id, ?, ? FROM journal_entry_lines WHERE entry_id = ? AND side = 'debit'")
+                ->execute([$type, $projects[$project], $entry]);
+        }
+        $main = $this->activity['values']['main'];
+        // Projekt jako první podmínka: činnost se musí najít i mezi dalšími podmínkami filtru.
+        $filter = \MyInvoice\Service\Accounting\Dimension\DimensionFilter::all([
+            new \MyInvoice\Service\Accounting\Dimension\DimensionFilter($type, $projects['a'], [$projects['a']]),
+            new \MyInvoice\Service\Accounting\Dimension\DimensionFilter($this->activity['id'], $main, [$main]),
+        ]);
+        $rows = array_column($this->statements->incomeStatement($this->supplier, $this->period, '2099-06-30', 'full', $filter)['rows'], null, 'row_code');
+        self::assertSame(100.0, $rows['UT.8']['total']);
+        self::assertSame(100.0, $rows['UT.8']['main']);
+        self::assertSame(0.0, $rows['UT.8']['economic']);
+    }
+
+    /**
+     * Nulová regrese výkazů 504 bez filtru a s jednou hodnotou (činnosti i jiného
+     * typu) po zavedení filtru na víc dimenzí. Čísla platí i pro kód před ním.
+     */
+    public function testSingleValueFiltersKeepTheirResults(): void
+    {
+        $this->reference();
+        $this->pdo->prepare("INSERT INTO dimension_types (supplier_id,code,name,kind) VALUES (?,'test_one','Synthetic project','custom')")->execute([$this->supplier]);
+        $type = (int) $this->pdo->lastInsertId();
+        $this->pdo->prepare('INSERT INTO dimension_values (type_id,supplier_id,code,name) VALUES (?,?,?,?)')->execute([$type, $this->supplier, 'p', 'Synthetic p']);
+        $project = (int) $this->pdo->lastInsertId();
+        foreach ([[1_000, 'main'], [400, 'economic']] as [$amount, $activity]) {
+            $entry = $this->post('2099-02-01', '518', '221', $amount, $activity);
+            $this->pdo->prepare("INSERT INTO journal_entry_line_dimensions (supplier_id,line_id,dimension_type_id,dimension_value_id)
+                SELECT supplier_id, id, ?, ? FROM journal_entry_lines WHERE entry_id = ? AND side = 'debit'")
+                ->execute([$type, $project, $entry]);
+        }
+        $result = function (?DimensionFilter $filter): array {
+            $rows = array_column($this->statements->incomeStatement($this->supplier, $this->period, '2099-06-30', 'full', $filter)['rows'], null, 'row_code');
+            return [$rows['UT.8']['total'], $rows['UT.8']['main'], $rows['UT.8']['economic'], $rows['UT.63']['total']];
+        };
+        self::assertSame([116_400.0, 101_000.0, 15_400.0, 129_000.0], $result(null));
+        $main = $this->activity['values']['main'];
+        self::assertSame([101_000.0, 101_000.0, 0.0, 84_400.0], $result(new DimensionFilter($this->activity['id'], $main, [$main])));
+        self::assertSame([1_400.0, 1_000.0, 400.0, -1_400.0], $result(new DimensionFilter($type, $project, [$project])));
+        $bs = $this->statements->balanceSheet($this->supplier, $this->period, '2099-06-30', 'full');
+        self::assertSame(486_600.0, $bs['totals']['assets_end']);
+    }
+
     public function testReceivableAndOwnerCreditAreNeverCompensated(): void
     {
         $this->post('2099-01-01', '315', '379', 10000);
@@ -211,6 +284,31 @@ final class Statement504Test extends TestCase
         $liabilities = array_column($out['liabilities'], null, 'row_code');
         self::assertSame(10000.0, $assets['UR.57']['end']);
         self::assertSame(10000.0, $liabilities['US.38']['end']);
+    }
+
+    public function testInventoryAdvancesAndLongTermAccruedLiabilitiesHaveTheirOwnRows(): void
+    {
+        foreach (['151' => 'asset', '152' => 'asset', '389' => 'liability'] as $code => $type) {
+            $this->pdo->prepare('INSERT INTO chart_of_accounts (supplier_id,account_code,name,account_type) VALUES (?,?,?,?)')
+                ->execute([$this->supplier, (string) $code, 'Synthetic ' . $code, $type]);
+            $this->accounts[(string) $code] = (int) $this->pdo->lastInsertId();
+        }
+        $this->pdo->prepare("INSERT INTO chart_of_accounts (supplier_id,account_code,name,account_type,is_synthetic,parent_id) VALUES (?,'389.900','Dlouhodobé',?,0,?)")
+            ->execute([$this->supplier, 'liability', $this->accounts['389']]);
+        $this->accounts['389.900'] = (int) $this->pdo->lastInsertId();
+
+        $this->post('2098-07-01', '221', '901', 50_000, null, 'opening');
+        $this->post('2099-01-01', '151', '221', 3_000);
+        $this->post('2099-01-01', '152', '221', 2_000);
+        $this->post('2099-01-01', '221', '389.900', 7_000);
+        $this->post('2099-01-01', '221', '389', 1_000);
+
+        $out = $this->statements->balanceSheet($this->supplier, $this->period, '2099-06-30', 'full');
+        $assets = array_column($out['assets'], null, 'row_code');
+        $liabilities = array_column($out['liabilities'], null, 'row_code');
+        self::assertSame(5_000.0, $assets['UR.51']['end']);
+        self::assertSame(7_000.0, $liabilities['US.19']['end']);
+        self::assertSame(1_000.0, $liabilities['US.43']['end']);
     }
 
     public function testLargeEntityCannotForceReduced504Scope(): void
@@ -235,7 +333,7 @@ final class Statement504Test extends TestCase
         $before = $this->statements->balanceSheet($this->supplier, $this->period, '2099-06-30', 'full');
         $this->post('2099-06-30', '933', '518', 115_000, null, 'closing');
         $after = $this->statements->balanceSheet($this->supplier, $this->period, '2099-06-30', 'full');
-        self::assertSame(serialize($before), serialize($after));
+        self::assertSame(self::comparable($before), self::comparable($after));
     }
 
     public function test504OverrideEditorDoesNotExposeA500Map(): void
@@ -266,6 +364,21 @@ final class Statement504Test extends TestCase
         }
     }
 
+    public function testGroupAccountKeepsCompanyOverrideWithinItsGroup(): void
+    {
+        $container = Bootstrap::buildContainer();
+        $version = $container->get(StatementDefinitionRepository::class)->findVersion('income_statement', '2099-06-30', 'cz_504');
+        $container->get(StatementOverrideRepository::class)->create($this->supplier, $version['id'], [
+            'account_prefix' => '640', 'row_code' => 'UT.51', 'target' => 'gross',
+            'balance_condition' => 'any', 'sign' => -1, 'note' => 'Synthetic interest override',
+        ], null);
+        $this->post('2099-01-01', '221', '640', 100, 'main');
+        $statement = $this->statements->incomeStatement($this->supplier, $this->period, '2099-06-30', 'full');
+        $rows = array_column($statement['rows'], 'main', 'row_code');
+        self::assertSame(100.0, $rows['UT.51']);
+        self::assertSame(0.0, $rows['UT.54']);
+    }
+
     public function testWrongAccountTypeCannotHideExpenseFromActivityChecks(): void
     {
         $this->pdo->prepare("UPDATE chart_of_accounts SET account_type='asset' WHERE id=?")->execute([$this->accounts['518']]);
@@ -280,11 +393,25 @@ final class Statement504Test extends TestCase
 
     public function test504DefinitionsAreDatedAndDoNotDisplace500(): void
     {
-        $definitions = Bootstrap::buildContainer()->get(\MyInvoice\Repository\StatementDefinitionRepository::class);
+        $definitions = Bootstrap::buildContainer()->get(StatementDefinitionRepository::class);
         foreach (['balance_sheet', 'income_statement'] as $type) {
             self::assertSame('vyhl500-2002/2024', $definitions->findVersion($type, '2026-12-31')['version_code']);
             self::assertSame('vyhl504-2002/2016', $definitions->findVersion($type, '2026-12-31', 'cz_504')['version_code']);
             self::assertNull($definitions->findVersion($type, '2023-12-31', 'cz_504'));
+        }
+    }
+
+    public function test504DatabaseMapsMatchCatalog(): void
+    {
+        $definitions = Bootstrap::buildContainer()->get(StatementDefinitionRepository::class);
+        foreach (['balance_sheet', 'income_statement'] as $type) {
+            $version = $definitions->findVersion($type, '2024-01-01', 'cz_504');
+            self::assertNotNull($version, $type);
+            $actual = array_map(static function (array $entry): array {
+                unset($entry['id']);
+                return $entry;
+            }, $definitions->accountMap($version['id']));
+            self::assertEqualsCanonicalizing(Statement504Catalog::accountMap($type), $actual, $type);
         }
     }
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Unit\Tax\Return;
 
+use MyInvoice\Service\Report\CzechWorkingDays;
 use MyInvoice\Service\Tax\Return\HealthInsuranceCalculator;
 use MyInvoice\Service\Tax\Return\SocialInsuranceCalculator;
 use MyInvoice\Service\Tax\TaxConstants;
@@ -100,6 +101,85 @@ final class InsuranceCalculatorTest extends TestCase
         self::assertNotSame('', $r['note']);
     }
 
+    /**
+     * Nová záloha z přehledu za 2026 se platí v roce 2027, takže minimum je z konstant 2027:
+     * Zadání pro programátory OSVC26, ř. 35 min. 18 083 Kč, ř. 36 min. 5 281 Kč
+     * (dřív 5 005 Kč z minima roku přehledu).
+     */
+    public function testNewAdvanceFromPrehled2026UsesMinimumOf2027(): void
+    {
+        $r = $this->social->compute(0, false, 0, false, null, TaxConstants::forYear(2026), [], TaxConstants::forYear(2027));
+        self::assertSame(205668.0, $r['assessment_base']);
+        self::assertSame(18083.0, $r['monthly_advance_base']);
+        self::assertSame(5281.0, $r['monthly_advance']);
+        self::assertSame(5281.0, $r['monthly_advance_minimum']);
+
+        $secondary = $this->social->compute(150000, true, 0, false, null, TaxConstants::forYear(2026), [], TaxConstants::forYear(2027));
+        self::assertTrue($secondary['participates']);
+        // ř. 35 = ⌈150 000 × 55 % / 12⌉ = 6 875 (nad min. 5 683); ř. 36 = ⌈6 875 × 29,2 %⌉ = 2 008.
+        self::assertSame(6875.0, $secondary['monthly_advance_base']);
+        self::assertSame(2008.0, $secondary['monthly_advance']);
+        self::assertSame(1660.0, $secondary['monthly_advance_minimum']);
+    }
+
+    /** Vzor OSVC26: daňový základ 600 000 Kč za celý rok → ř. 35 = 27 500, ř. 36 = 8 030. */
+    public function testNewAdvanceMatchesOfficialSample2026(): void
+    {
+        $r = $this->social->compute(600000, false, 72000, false, null, TaxConstants::forYear(2026), [], TaxConstants::forYear(2027));
+        self::assertSame(330000.0, $r['assessment_base']);
+        self::assertSame(96360.0, $r['insurance']);
+        self::assertSame(24360.0, $r['balance_due']);
+        self::assertSame(27500.0, $r['monthly_advance_base']);
+        self::assertSame(8030.0, $r['monthly_advance']);
+    }
+
+    /**
+     * ř. 35 dělí daňový základ počtem měsíců výkonu (ř. 21), ne dvanácti: hlavní činnost
+     * od července, základ 300 000 → 300 000 × 55 % / 6 = 27 500 → záloha 8 030 Kč.
+     */
+    public function testNewAdvanceDividesByMonthsOfActivity(): void
+    {
+        $months = [];
+        for ($m = 1; $m <= 12; $m++) {
+            $months[] = ['month' => $m, 'activity_status' => $m >= 7 ? 'main' : 'inactive', 'social_participates' => $m >= 7];
+        }
+        $r = $this->social->compute(300000, false, 0, false, null, TaxConstants::forYear(2026), $months, TaxConstants::forYear(2027));
+        self::assertSame(165000.0, $r['assessment_base']);
+        self::assertSame(27500.0, $r['monthly_advance_base']);
+        self::assertSame(8030.0, $r['monthly_advance']);
+    }
+
+    /**
+     * Rozhodná částka pro vedlejší SVČ vykonávanou jen část roku podle tabulky ČSSZ
+     * „OSVC26 Rozhodné částky": 6 měsíců = 117 521 − 6 × 9 794 = 58 757 Kč
+     * (prostá dvanáctina 58 760,50 Kč nechávala základ 58 758 Kč bez účasti).
+     */
+    public function testSecondaryPartialYearThresholdFollowsCsszTable(): void
+    {
+        $months = [];
+        for ($m = 1; $m <= 12; $m++) {
+            $months[] = ['month' => $m, 'activity_status' => $m >= 7 ? 'secondary' : 'inactive', 'social_participates' => $m >= 7];
+        }
+        $c = TaxConstants::forYear(2026);
+        self::assertTrue($this->social->compute(58757, true, 0, false, null, $c, $months)['participates']);
+        self::assertFalse($this->social->compute(58756, true, 0, false, null, $c, $months)['participates']);
+
+        $one = [['month' => 12, 'activity_status' => 'secondary', 'social_participates' => true]];
+        self::assertTrue($this->social->compute(9787, true, 0, false, null, $c, $one)['participates']);   // tabulka: 1 měsíc = 9 787
+        self::assertFalse($this->social->compute(9786, true, 0, false, null, $c, $one)['participates']);
+    }
+
+    /**
+     * Zadání pro programátory OSVC26, ř. 40: přehled za 2026 po elektronickém přiznání do
+     * 3. 6. 2027 (lhůta přiznání 3. 5. 2027 + měsíc), s daňovým poradcem do 2. 8. 2027.
+     */
+    public function testPrehled2026DeadlinesFollowCssz(): void
+    {
+        $rules = TaxConstants::forYear(2026)['filing_deadlines'];
+        self::assertSame('2027-06-03', CzechWorkingDays::deadlineFromMonthDay(2027, $rules['insurance_electronic']));
+        self::assertSame('2027-08-02', CzechWorkingDays::deadlineFromMonthDay(2027, $rules['insurance_advisor']));
+    }
+
     public function testSocialSecondaryAboveThreshold(): void
     {
         // Vedlejší, zisk 150k ≥ 111 736 → VZ 82 500, pojistné 24 090.
@@ -182,6 +262,26 @@ final class InsuranceCalculatorTest extends TestCase
         self::assertTrue($r['min_applies']);
         // Min. měsíční záloha ceil(279342/12 × 0,135) = 3143.
         self::assertSame(3143.0, $r['monthly_advance']);
+    }
+
+    /**
+     * Nová zdravotní záloha z přehledu za 2026 se platí v roce 2027, minimum je z konstant
+     * 2027: 309 978 / 12 × 13,5 % = 3 487,25 → 3 488 Kč (VZP), ne 3 306 Kč z roku 2026.
+     */
+    public function testHealthNewAdvanceFromPrehled2026UsesMinimumOf2027(): void
+    {
+        $r = $this->health->compute(0, false, 0, TaxConstants::forYear(2026), [], TaxConstants::forYear(2027));
+        self::assertSame(293802.0, $r['assessment_base']);
+        self::assertSame(3488.0, $r['monthly_advance_minimum']);
+        self::assertSame(3488.0, $r['monthly_advance']);
+
+        // Nad minimem rozhoduje pojistné / 12: základ 800 000 → VZ 400 000 → 54 000 / 12 = 4 500.
+        $high = $this->health->compute(800000, false, 0, TaxConstants::forYear(2026), [], TaxConstants::forYear(2027));
+        self::assertSame(4500.0, $high['monthly_advance']);
+
+        // Vedlejší při souběhu se zaměstnáním: minimum se neuplatní ani pro novou zálohu.
+        $secondary = $this->health->compute(0, true, 0, TaxConstants::forYear(2026), [], TaxConstants::forYear(2027));
+        self::assertSame(0.0, $secondary['monthly_advance_minimum']);
     }
 
     public function testHealthMainAboveMinimum(): void

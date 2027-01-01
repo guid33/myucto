@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Service\Migration\Pohoda\PohodaException;
+use PDO;
 
 /**
  * Převody z POHODY: běhy průvodce s protokolem (`pohoda_imports`) a mapa „co už
@@ -15,6 +16,8 @@ use MyInvoice\Service\Migration\Pohoda\PohodaException;
 final class PohodaImportRepository extends AbstractMigrationImportRepository
 {
     public const KIND_PERIOD = 'period';
+    /** Rok agendy převedené jako daňová evidence ({@see \MyInvoice\Service\Migration\Pohoda\PohodaTaxEvidenceImporter}): rok => rok. */
+    public const KIND_TAX_EVIDENCE_YEAR = 'tax_evidence_year';
     public const KIND_ACCOUNT = 'account';
     public const KIND_JOURNAL_ENTRY = 'journal_entry';
     public const KIND_CLIENT = 'client';
@@ -48,6 +51,8 @@ final class PohodaImportRepository extends AbstractMigrationImportRepository
     public const KIND_BANK_PROPOSAL_RULE = 'bank_proposal_rule';
     /** Hlavička interního dokladu nad převzatým zápisem: journal_entries.id => internal_documents.id. */
     public const KIND_INTERNAL_DOCUMENT = 'internal_document';
+    /** Zakázka MyÚčta u partnera zakázky POHODY: číslo zakázky => projects.id. */
+    public const KIND_PROJECT = 'project';
     public const KIND_ASSET = 'asset';
     public const KIND_SMALL_ASSET = 'small_asset';
     /** Sklad podle kódu skladu v POHODĚ => warehouses.id. */
@@ -60,12 +65,92 @@ final class PohodaImportRepository extends AbstractMigrationImportRepository
     public const KIND_STOCK_PRICE_LEVEL = 'stock_price_level';
     /** Větev členění skladu (otisk cesty názvů) => stock_categories.id. */
     public const KIND_STOCK_CATEGORY = 'stock_category';
+    /** Otevřená vydaná objednávka POHODY podle čísla => purchase_orders.id. */
+    public const KIND_PURCHASE_ORDER = 'purchase_order';
+    /** Otevřená přijatá objednávka POHODY podle čísla => sales_orders.id. */
+    public const KIND_SALES_ORDER = 'sales_order';
     /** Převedený měsíc mezd: `období|otisk sešitu` => id dávky importu docházky. */
     public const KIND_PAYROLL_MONTH = 'payroll_month';
     /** Převedená trvalá srážka: reference srážky v PAMICA => id případu nebo dohody. */
     public const KIND_PAYROLL_DEDUCTION = 'payroll_deduction';
     /** Převzatá věta registrace ČSSZ: `RegZAM:id:id věty` => id vztahu (nebo osoby). */
     public const KIND_PAYROLL_REGISTRATION = 'payroll_registration';
+
+    private const COMPLETED_IMPORT = "mode = 'import' AND status IN ('completed', 'completed_with_warnings')";
+
+    /** @return list<int> firmy s dokončeným převodem z POHODY */
+    public function completedSuppliers(): array
+    {
+        return array_map('intval', $this->db->pdo()->query(
+            'SELECT DISTINCT supplier_id FROM pohoda_imports WHERE ' . self::COMPLETED_IMPORT . ' ORDER BY supplier_id'
+        )->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    public function hasCompletedImport(int $supplierId): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT 1 FROM pohoda_imports WHERE supplier_id = ? AND ' . self::COMPLETED_IMPORT . ' LIMIT 1');
+        $stmt->execute([$supplierId]);
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * Převzal převod z POHODY zaúčtování mezd měsíce? Převzatý zápis deníku s předpisem na 331
+     * (Dal) v rozsahu `[from, until)`. Stejné pravidlo jako u Money S3
+     * ({@see MoneyS3ImportRepository::payrollMonthConverted()}): načtení mezd z PAMICY za
+     * takový měsíc by předpis mezd i mzdové závazky zdvojilo.
+     */
+    public function payrollMonthConverted(int $supplierId, string $from, string $until): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT 1 FROM journal_entries e
+               JOIN journal_entry_lines l ON l.entry_id = e.id AND l.supplier_id = e.supplier_id
+               JOIN chart_of_accounts ca ON ca.id = l.account_id AND ca.supplier_id = l.supplier_id
+              WHERE e.supplier_id = ? AND e.entry_date >= ? AND e.entry_date < ?
+                AND e.source_type NOT IN ('opening', 'closing') AND e.reversed_by IS NULL
+                AND l.side = 'credit' AND (ca.account_code = '331' OR ca.account_code LIKE '331.%')
+                AND EXISTS (SELECT 1 FROM journal_entry_lines d
+                              JOIN chart_of_accounts da ON da.id = d.account_id AND da.supplier_id = d.supplier_id
+                             WHERE d.entry_id = e.id AND d.supplier_id = e.supplier_id AND d.side = 'debit'
+                               AND da.account_code LIKE '52%')
+                AND EXISTS (SELECT 1 FROM pohoda_import_map m
+                             WHERE m.supplier_id = e.supplier_id AND m.kind = 'journal_entry' AND m.target_id = e.id)
+              LIMIT 1"
+        );
+        $stmt->execute([$supplierId, $from, $until]);
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * Zápis převedený z POHODY, který už nese pohledávku z mezd (typicky daňový bonus
+     * MD 342 / Dal 331) v téže částce a měsíci.
+     *
+     * @param list<int> $exclude zápisy už přiřazené jiné pohledávce téhož souboru
+     * @return array{id:int,document_no:string}|null
+     */
+    public function convertedPayrollReceivable(int $supplierId, string $from, string $until, string $debitSynthetic, string $creditSynthetic, float $amount, array $exclude = []): ?array
+    {
+        $excluded = $exclude === [] ? '' : ' AND e.id NOT IN (' . implode(',', array_map('intval', $exclude)) . ')';
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT e.id, e.document_no FROM journal_entries e
+              WHERE e.supplier_id = ? AND e.entry_date >= ? AND e.entry_date < ?
+                AND e.source_type NOT IN ('opening', 'closing') AND e.reversed_by IS NULL{$excluded}
+                AND EXISTS (SELECT 1 FROM journal_entry_lines d
+                              JOIN chart_of_accounts da ON da.id = d.account_id AND da.supplier_id = d.supplier_id
+                             WHERE d.entry_id = e.id AND d.supplier_id = e.supplier_id AND d.side = 'debit'
+                               AND da.account_code LIKE ? AND ABS(d.amount - ?) < 0.005)
+                AND EXISTS (SELECT 1 FROM journal_entry_lines c
+                              JOIN chart_of_accounts ca ON ca.id = c.account_id AND ca.supplier_id = c.supplier_id
+                             WHERE c.entry_id = e.id AND c.supplier_id = e.supplier_id AND c.side = 'credit'
+                               AND ca.account_code LIKE ? AND ABS(c.amount - ?) < 0.005)
+                AND EXISTS (SELECT 1 FROM pohoda_import_map m
+                             WHERE m.supplier_id = e.supplier_id AND m.kind = 'journal_entry' AND m.target_id = e.id)
+              ORDER BY e.entry_date, e.id
+              LIMIT 1"
+        );
+        $stmt->execute([$supplierId, $from, $until, $debitSynthetic . '%', $amount, $creditSynthetic . '%', $amount]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        return $row === false ? null : ['id' => (int) $row['id'], 'document_no' => (string) $row['document_no']];
+    }
 
     protected function runsTable(): string
     {

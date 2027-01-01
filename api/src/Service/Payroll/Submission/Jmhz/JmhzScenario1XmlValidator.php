@@ -16,19 +16,19 @@ use MyInvoice\Service\Payroll\Submission\Jmhz\Xml2027\JmhzScenario1Xml2027Serial
  * dala by se fail-closed vrstva obejít tím, že se resolver prostě nezavolá.
  *
  * Serializér a schéma volí vykazované období dokumentu ({@see JmhzSpecVersion}):
- * do 12/2026 verze 2026 beze změny, od 01/2027 serializér XSD 1.5.0.3. Verze,
+ * do 12/2026 verze 2026 beze změny, od 01/2027 serializér XSD 1.5.0.4. Verze,
  * kterou instalace ještě neumí sestavit, se zastaví branou
- * {@see JmhzSpecPackageCatalog::requireBuildable()}; testy ji nahrazují
+ * {@see JmhzSpecPackageCatalog::requireBuildableForPeriod()}; testy ji nahrazují
  * vlastní bránou v konstruktoru.
  */
 final readonly class JmhzScenario1XmlValidator
 {
-    /** @var \Closure(JmhzSpecVersion):void */
+    /** @var \Closure(JmhzSpecVersion,string):void */
     private \Closure $buildableGate;
 
     /**
-     * @param (\Closure(JmhzSpecVersion):void)|null $buildableGate brána sestavitelnosti
-     *        verze 2027; `null` = {@see JmhzSpecPackageCatalog::requireBuildable()}
+     * @param (\Closure(JmhzSpecVersion,string):void)|null $buildableGate brána sestavitelnosti
+     *        verze 2027; `null` = {@see JmhzSpecPackageCatalog::requireBuildableForPeriod()}
      */
     public function __construct(
         private JmhzSchemaCatalog $schemas = new JmhzSchemaCatalog(),
@@ -37,7 +37,7 @@ final readonly class JmhzScenario1XmlValidator
         ?\Closure $buildableGate = null,
     ) {
         $this->buildableGate = $buildableGate
-            ?? static fn (JmhzSpecVersion $version) => JmhzSpecPackageCatalog::requireBuildable($version);
+            ?? static fn (JmhzSpecVersion $version, string $period) => JmhzSpecPackageCatalog::requireBuildableForPeriod($period);
     }
 
     public function packageFormLimit(): int
@@ -215,7 +215,23 @@ final readonly class JmhzScenario1XmlValidator
      */
     public function validateFrozen(string $xml): array
     {
-        $schema = $this->schemaFor($this->frozenVersion($xml));
+        $version = $this->frozenVersion($xml);
+        if ($version !== JmhzSpecVersion::V2026) {
+            $identity = JmhzFrozenSubmissionIdentity::read($xml);
+            ($this->buildableGate)($version, sprintf('%04d-%02d-01', $identity->year, $identity->month));
+        }
+
+        return $this->validateReportSchema($xml, $version);
+    }
+
+    public function validateImportedReport(string $xml): array
+    {
+        return $this->validateReportSchema($xml, $this->frozenVersion($xml));
+    }
+
+    private function validateReportSchema(string $xml, JmhzSpecVersion $version): array
+    {
+        $schema = $this->schemaFor($version);
         $this->assertSchemaValid($xml, $schema['path']);
 
         return [
@@ -239,7 +255,7 @@ final readonly class JmhzScenario1XmlValidator
         }
         $version = JmhzSpecVersion::forPeriod($year, $month);
         if ($version !== JmhzSpecVersion::V2026) {
-            ($this->buildableGate)($version);
+            ($this->buildableGate)($version, sprintf('%04d-%02d-01', $year, $month));
         }
 
         return $version;
@@ -256,12 +272,8 @@ final readonly class JmhzScenario1XmlValidator
         $version = $loaded
             ? JmhzSpecVersion::fromDocumentNamespace((string) $dom->documentElement?->namespaceURI)
             : null;
-        if ($version === null || $version === JmhzSpecVersion::V2026) {
-            return JmhzSpecVersion::V2026;
-        }
-        ($this->buildableGate)($version);
 
-        return $version;
+        return $version ?? JmhzSpecVersion::V2026;
     }
 
     /** @return array{path:string,package_key:string,data_version:string,bundle_sha256:string} */
@@ -311,7 +323,7 @@ final readonly class JmhzScenario1XmlValidator
             ));
             throw new JmhzXmlException(
                 'jmhz_xsd_validation_failed',
-                'XML měsíčního hlášení neprošlo připnutým XSD: '
+                'XML měsíčního hlášení neprošlo předepsaným schématem: '
                     . implode('; ', $messages),
             );
         }

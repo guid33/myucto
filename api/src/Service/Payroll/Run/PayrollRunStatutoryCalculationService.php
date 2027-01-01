@@ -10,6 +10,7 @@ use MyInvoice\Service\Payroll\HealthInsurance\HealthCalculationStatus;
 use MyInvoice\Service\Payroll\HealthInsurance\HealthInsuranceMonthCalculator;
 use MyInvoice\Service\Payroll\IncomeTax\MonthlyEmploymentIncomeTaxCalculator;
 use MyInvoice\Service\Payroll\IncomeTax\TaxCalculationStatus;
+use MyInvoice\Service\Payroll\Net\DeductionAgreementTerms;
 use MyInvoice\Service\Payroll\Net\NetRelationshipIncome;
 use MyInvoice\Service\Payroll\Net\PayrollDeductionRequest;
 use MyInvoice\Service\Payroll\Net\PayrollNetCalculator;
@@ -58,7 +59,7 @@ final class PayrollRunStatutoryCalculationService
      *
      * @param array<string,mixed> $snapshot
      * @param array<string,mixed> $baseResult
-     * @param (callable(array<int,int>):array<int,int>)|null $voluntaryDeductionCapacities
+     * @param (callable(array<int,int>,array<int,array<string,int>>):array<int,int>)|null $voluntaryDeductionCapacities
      * @return array<string,mixed>
      */
     public function calculateAndPersist(
@@ -68,6 +69,8 @@ final class PayrollRunStatutoryCalculationService
         array $snapshot,
         array $baseResult,
         ?callable $voluntaryDeductionCapacities = null,
+        bool $persist = true,
+        bool $includePostingSets = false,
     ): array {
         $period = self::object($snapshot['statutory_period'] ?? null, 'statutory_period');
         $inactive = [];
@@ -100,11 +103,9 @@ final class PayrollRunStatutoryCalculationService
         // vyplácejí s touhle mzdou. Nejsou vstupem výpočtu — nevstupují do
         // žádného základu — ale musí být v běhu, jinak by se přeplatek
         // zaměstnanci nikdy nevrátil a odvod záloh by se o něj nesnížil.
-        $annualSettlements = $this->annualSettlements?->payoutsForRevision(
-            $supplierId,
-            $revisionId,
-            $periodStart,
-        ) ?? [];
+        $annualSettlements = ($persist
+            ? $this->annualSettlements?->payoutsForRevision($supplierId, $revisionId, $periodStart)
+            : $this->annualSettlements?->pendingPayoutsForPeriod($supplierId, $periodStart)) ?? [];
 
         $bundle = $this->inputs->assemble($snapshot);
         if ($bundle->globalIssues() !== []) {
@@ -231,6 +232,7 @@ final class PayrollRunStatutoryCalculationService
             $statutoryShares[$employeeId] = [
                 'advance_tax_minor_units' => $advanceTax === null ? 0 : $advanceTax->taxAfterCreditsMinorUnits,
                 'withholding_tax_minor_units' => $taxPerson->withholdingTaxMinorUnits,
+                'tax_bonus_minor_units' => $advanceTax?->taxBonusMinorUnits ?? 0,
                 'employee_social_minor_units' => $socialPerson->employeeContributionMinorUnits ?? 0,
                 'employee_health_minor_units' => $healthPerson->employeeContributionMinorUnits ?? 0,
             ];
@@ -297,7 +299,7 @@ final class PayrollRunStatutoryCalculationService
         // z nich firemní souhrny. S vyřazenou osobou se proto neukládá nic —
         // stejně jako dřív u zablokovaného výpočtu; revize jde znovu spočítat,
         // až se evidence doplní.
-        if ($blocked === [] && $social !== null && $health !== null) {
+        if ($persist && $blocked === [] && $social !== null && $health !== null) {
             $ids = $this->persister->persist(
                 $supplierId,
                 $revisionId,
@@ -348,6 +350,13 @@ final class PayrollRunStatutoryCalculationService
             )
             ? 'calculated'
             : 'manual_review';
+        $socialCapEvidence = [];
+        foreach ($snapshot['people'] as $person) {
+            $allocation = $person[PayrollRunSocialCapAllocation::FIELD] ?? null;
+            if ($allocation !== null) {
+                $socialCapEvidence[$person['employee']['id']] = $allocation['evidence_reference'];
+            }
+        }
         $people = [];
         foreach ($netByEmployee as $employeeId => $netResult) {
             $personStatus = $netResult instanceof PayrollStatutoryBlockedPerson
@@ -365,6 +374,9 @@ final class PayrollRunStatutoryCalculationService
                 // Osoba vyřazená už na vstupu pojistné ani daň spočítané nemá;
                 // její důvody nese `net_pay`.
                 'social_insurance' => ($socialPeople[$employeeId] ?? null)?->jsonSerialize(),
+                ...(isset($socialCapEvidence[$employeeId])
+                    ? ['social_cap_allocation_evidence_reference' => $socialCapEvidence[$employeeId]]
+                    : []),
                 'health_insurance' => ($healthPeople[$employeeId] ?? null)?->jsonSerialize(),
                 'income_tax' => ($taxByEmployee[$employeeId] ?? null)?->jsonSerialize(),
                 'net_pay' => $netResult->jsonSerialize(),
@@ -374,6 +386,12 @@ final class PayrollRunStatutoryCalculationService
                         : $netResult->netPayableMinorUnits,
             ];
         }
+
+        $preview = !$persist && $includePostingSets && $status === 'calculated'
+            ? ['posting_sets' => $this->persister->prepareSets(
+                $supplierId, $snapshot, $social, $health, $taxByEmployee, $netByEmployee,
+            )]
+            : [];
 
         return [
             'schema_version' => 'payroll-run-statutory-result.v1',
@@ -415,7 +433,7 @@ final class PayrollRunStatutoryCalculationService
             'risky_savings_period_start' => $periodStart,
             'risky_savings' => $riskySavings,
             'people' => $people,
-        ];
+        ] + $preview;
     }
 
     /**
@@ -519,9 +537,11 @@ final class PayrollRunStatutoryCalculationService
             $person['deduction_agreements'] ?? null,
             'deduction_agreements',
         ) as $agreement) {
-            $total = self::nullableNonNegativeInt($agreement, 'total_limit_minor');
-            $withheld = self::nonNegativeInt($agreement, 'withheld_total_minor');
-            $remaining = $total === null ? null : max(0, $total - $withheld);
+            $remaining = DeductionAgreementTerms::remainingLimitMinor(
+                self::nullableNonNegativeInt($agreement, 'total_limit_minor'),
+                self::nonNegativeInt($agreement, 'withheld_total_minor'),
+                self::nonNegativeInt($agreement + ['taken_over_withheld_minor' => 0], 'taken_over_withheld_minor'),
+            );
             $result[] = new PayrollDeductionRequest(
                 'agreement:' . self::positiveInt($agreement, 'id'),
                 self::nonNegativeInt($agreement, 'priority_no'),

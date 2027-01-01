@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Invoice;
 
+use MyInvoice\Service\Integration\InvoiceWebhookEvents;
+use MyInvoice\Service\Migration\MoneyS3\IssuedPaymentRecorder;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\ClientBankAccountRepository;
@@ -11,6 +13,7 @@ use MyInvoice\Service\Accounting\GoPay\GoPayPendingService;
 use MyInvoice\Service\Eet\PaymentEventReconciliation;
 use MyInvoice\Service\Pdf\InvoicePdfRenderer;
 use MyInvoice\Service\Stats\StatsRecomputer;
+use MyInvoice\Service\Validation\InvoiceAmountPolicy;
 use PDO;
 
 /**
@@ -36,6 +39,7 @@ final class InvoicePaymentService
 
     /** Typy dokladů, na které lze evidovat platbu. */
     private const PAYABLE_TYPES = ['invoice', 'proforma'];
+    private const PAYABLE_STATUSES = ['issued', 'sent', 'reminded', 'paid'];
 
     /**
      * Zdroje plateb, které smí párování banky dodatečně navázat na bankovní pohyb
@@ -114,9 +118,12 @@ final class InvoicePaymentService
     public function listFor(int $invoiceId): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT p.*,
+            'SELECT p.*, (' . TakenOverPayment::isTaxDeclaredByOriginSql('p') . ') AS tax_declared_by_origin,
                     td.varsymbol AS tax_document_varsymbol, td.status AS tax_document_status,
-                    bt.statement_id AS bank_statement_id, bt.counterparty_name AS bank_counterparty_name
+                    bt.statement_id AS bank_statement_id, bt.counterparty_name AS bank_counterparty_name,
+                    (SELECT cd.doc_number FROM cash_documents cd
+                      WHERE cd.supplier_id = p.supplier_id AND cd.invoice_payment_id = p.id AND cd.status <> \'reversed\'
+                      LIMIT 1) AS cash_document_number
                FROM invoice_payments p
           LEFT JOIN invoices td ON td.id = p.tax_document_invoice_id
           LEFT JOIN bank_transactions bt ON bt.id = p.bank_transaction_id
@@ -165,10 +172,43 @@ final class InvoicePaymentService
     /** @return array<string,mixed>|null */
     public function findPayment(int $paymentId): ?array
     {
-        $stmt = $this->db->pdo()->prepare('SELECT * FROM invoice_payments WHERE id = ?');
+        $stmt = $this->db->pdo()->prepare('SELECT p.*, (' . TakenOverPayment::isTaxDeclaredByOriginSql('p') . ') AS tax_declared_by_origin
+              FROM invoice_payments p WHERE p.id = ?');
         $stmt->execute([$paymentId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         return $row === false ? null : self::castPayment($row);
+    }
+
+    /**
+     * Proč vydaný doklad platbu nepřijímá (hláška s cestou v UI), null = druh dokladu platby
+     * přijímá (faktura, zálohová faktura). Stav dokladu a doklad k vyplacení posuzuje
+     * {@see recordPayment()} zvlášť.
+     *
+     * Kladný opravný doklad (vrubopis, `credit_note` s kladnou částkou) je sice pohledávka,
+     * ale platby se k němu záměrně neevidují: párování podle VS hledá jen faktury a zálohové
+     * faktury, ruční označení úhrady ho odmítá ({@see markRefunded()}) a evidence plateb
+     * dobropisů nese jen zápočty. Platba evidovaná jedinou cestou by se s ostatními rozešla
+     * (stav, upomínky, saldo 311), proto se odmítne s vysvětlením.
+     *
+     * @param array<string,mixed> $invoice řádek dokladu (invoice_type, amount_to_pay, varsymbol)
+     */
+    public static function notPayableReason(array $invoice): ?string
+    {
+        $type = (string) ($invoice['invoice_type'] ?? '');
+        if (in_array($type, self::PAYABLE_TYPES, true)) {
+            return null;
+        }
+        $label = trim((string) ($invoice['varsymbol'] ?? ''));
+        $label = $label !== '' ? $label : '#' . (int) ($invoice['id'] ?? 0);
+        return match ($type) {
+            'tax_document' => 'Doklad ' . $label . ' je daňový doklad k přijaté platbě a platbu nepřijímá: platba patří na zálohovou '
+                . 'fakturu, ke které doklad vznikl. Spárujte pohyb se zálohovou fakturou.',
+            'credit_note' => 'Doklad ' . $label . ' je opravný daňový doklad. Platby se evidují jen u faktur a zálohových faktur, '
+                . 'kladný opravný doklad (vrubopis) proto spárovat nejde. Pohyb zaúčtujte bez párování (u pohybu Zaúčtovat…, '
+                . 'protiúčet 311 a partner dokladu), nebo doplatek vyfakturujte běžnou fakturou a pohyb spárujte s ní.',
+            default => 'Doklad ' . $label . ' platby nepřijímá, evidují se jen u faktur a zálohových faktur. Spárujte pohyb s fakturou, '
+                . 'ke které doklad patří, nebo ho zaúčtujte bez párování (u pohybu Zaúčtovat…).',
+        };
     }
 
     /**
@@ -181,8 +221,13 @@ final class InvoicePaymentService
      * ze součtu plateb, ne z uloženého stavu — faktura s platbou, která ztratila
      * vazbu na pohyb, může mít stav `issued` a přesto být zaplacená.
      *
+     * `proforma_document_mode` přebije režim firmy ({@see ProformaPaymentDocuments::modes()})
+     * pro doklad, který po úhradě zálohy vznikne. Volí ho jen serverový kód, který doklad
+     * výslovně slibuje (zálohy z bankovních plateb vystavují vždy daňový doklad k platbě).
+     *
      * @param array{variable_symbol?: ?string, bank_reference?: ?string, note?: ?string,
-     *              source?: string, bank_transaction_id?: ?int, created_by?: ?int} $opts
+     *              source?: string, bank_transaction_id?: ?int, created_by?: ?int,
+     *              proforma_document_mode?: ?string} $opts
      * @return array{payment_id: int, amount: float, became_paid: bool, remaining: float,
      *               final_draft_id: int|null, tax_document_id: int|null}
      * @throws InvoiceAlreadySettledException bankovní platba na plně uhrazenou fakturu
@@ -206,7 +251,7 @@ final class InvoicePaymentService
         $pdo = $this->db->pdo();
         $stmt = $pdo->prepare(
             'SELECT i.id, i.supplier_id, i.client_id, i.invoice_type, i.status, i.amount_to_pay, i.paid_total,
-                    i.parent_invoice_id, cur.code AS currency
+                    i.parent_invoice_id, i.varsymbol, cur.code AS currency
                FROM invoices i
                JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.id = ?'
@@ -216,10 +261,11 @@ final class InvoicePaymentService
         if ($invoice === false) {
             throw new \RuntimeException('Faktura nenalezena.');
         }
-        if (!in_array((string) $invoice['invoice_type'], self::PAYABLE_TYPES, true)) {
-            throw new \RuntimeException('Platby lze evidovat jen u faktur a zálohových faktur.');
+        $notPayable = self::notPayableReason($invoice);
+        if ($notPayable !== null) {
+            throw new InvoiceNotPayableException($notPayable);
         }
-        if (!in_array((string) $invoice['status'], ['issued', 'sent', 'reminded', 'paid'], true)) {
+        if (!in_array((string) $invoice['status'], self::PAYABLE_STATUSES, true)) {
             throw new \RuntimeException('Platby lze evidovat jen u vystaveného dokladu.');
         }
         // Přijatá platba by fakturu k vyplacení „uhradila" (paid_total >= záporný dluh).
@@ -297,7 +343,22 @@ final class InvoicePaymentService
             $pdo->beginTransaction();
         }
         try {
-            $pdo->prepare('SELECT id FROM invoices WHERE id = ? FOR UPDATE')->execute([$invoiceId]);
+            $locked = $pdo->prepare('SELECT status, other_item_id, amount_to_pay, paid_total FROM invoices WHERE id = ? FOR UPDATE');
+            $locked->execute([$invoiceId]);
+            $current = $locked->fetch(PDO::FETCH_ASSOC);
+            if ($current === false || !in_array((string) $current['status'], self::PAYABLE_STATUSES, true)) {
+                throw new \RuntimeException('Platby lze evidovat jen u vystaveného dokladu.');
+            }
+            // Úhrada faktury kryté ostatní pohledávkou patří pohledávce (migrace 2246); faktura
+            // ji jen zrcadlí ({@see InvoiceOtherItemPayments}). Jiná platba by ji přeplatila.
+            if ($current['other_item_id'] !== null) {
+                throw new \RuntimeException('Faktura je navázaná na ostatní pohledávku. Úhradu spárujte s pohledávkou, faktura ji převezme.');
+            }
+            if (($opts['source'] ?? '') === 'mark_paid'
+                && ($current['status'] === 'paid' || round((float) $current['amount_to_pay'] - (float) $current['paid_total'], 2) !== $amount)
+            ) {
+                throw new \RuntimeException('Mezitím se změnila zbývající částka k úhradě. Obnovte seznam faktur.');
+            }
             if (($opts['source'] ?? '') === 'bank') {
                 $amount = $this->settleableBankAmount($pdo, $invoiceId, $amount);
             }
@@ -350,6 +411,7 @@ final class InvoicePaymentService
                 isset($opts['created_by']) ? (int) $opts['created_by'] : 0,
                 $paidOn,
                 $pdo,
+                self::proformaDocumentMode($opts),
             );
 
             if ($ownsTransaction) {
@@ -363,6 +425,62 @@ final class InvoicePaymentService
         }
 
         return [$paymentId, $amount, $transition, $documents];
+    }
+
+    public function setSettledStatus(int $invoiceId, int $supplierId, ?string $paidOn, ?string $reason): void
+    {
+        $pdo = $this->db->pdo();
+        $own = !$pdo->inTransaction();
+        if ($own) {
+            $pdo->beginTransaction();
+        }
+        try {
+            if ($paidOn === null) {
+                $change = $pdo->prepare(
+                    "UPDATE invoices SET status = IF(sent_at IS NOT NULL, 'sent', 'issued'), paid_at = NULL
+                      WHERE supplier_id = ? AND id = ? AND status = 'paid'"
+                );
+                $change->execute([$supplierId, $invoiceId]);
+                $event = InvoiceWebhookEvents::PAYMENT_REVERSED;
+            } else {
+                $change = $pdo->prepare(
+                    "UPDATE invoices SET status = 'paid', paid_at = ?
+                      WHERE supplier_id = ? AND id = ? AND status IN ('issued', 'sent', 'reminded')"
+                );
+                $change->execute([$paidOn, $supplierId, $invoiceId]);
+                $event = InvoiceWebhookEvents::PAID;
+            }
+            if ($change->rowCount() === 1 && $reason !== null) {
+                InvoiceWebhookEvents::publish($pdo, $invoiceId, $event, $reason);
+            }
+            if ($own) {
+                $pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($own && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Stav uhrazenosti po opravě vystaveného dokladu, která fakturu vynulovala, nebo z nulové
+     * udělala kladnou či zápornou. Na nulové není co platit (uhrazená ke dni vystavení),
+     * jinak se znovu otevře. Doklady s platbou řídí {@see recomputeLocked()}.
+     *
+     * @param array<string,mixed> $before doklad před opravou
+     * @param array<string,mixed> $after  týž doklad po uložení a přepočtu
+     */
+    public function syncZeroInvoice(array $before, array $after): void
+    {
+        $isZero = InvoiceAmountPolicy::isZeroInvoice($after);
+        if ($isZero === InvoiceAmountPolicy::isZeroInvoice($before)
+            || abs((float) ($after['paid_total'] ?? 0)) >= 0.005
+            || (!$isZero && InvoiceAmountPolicy::shouldAutoMarkPaidOnIssue($after))) {
+            return;
+        }
+        $this->setSettledStatus((int) $after['id'], (int) $after['supplier_id'], $isZero ? (string) $after['issue_date'] : null, null);
     }
 
     /** @deprecated Použij {@see markRefunded()}; zůstává kvůli volajícím z doby jen dobropisů. */
@@ -437,7 +555,9 @@ final class InvoicePaymentService
      * nenavázanou platbu, kterou lze navázat ({@see bankReconcilableSql()}: zápočet ani
      * pokladna bankou podruhé neodúčtují 311); 0 = faktura už je spárovaná
      * s jinou transakcí, >1 = nejednoznačné (rekonciliaci proveď ručně). Tím je
-     * zaručeno, že nikdy neporušíme UNIQUE(bank_transaction_id, invoice_id).
+     * zaručeno, že nikdy neporušíme UNIQUE(bank_transaction_id, invoice_id). Doklad převzatý
+     * z Money S3, jehož úhradu nese jen výplň bez dokladu úhrady, dostane bankovní platbu
+     * místo výplně ({@see replaceMoneyS3Filler()}).
      *
      * Musí běžet uvnitř transakce volajícího (faktura by měla být zamčená FOR UPDATE).
      *
@@ -454,6 +574,9 @@ final class InvoicePaymentService
         );
         $sel->execute([$invoiceId]);
         $rows = $sel->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        if (count($rows) === 0 && ($replaced = $this->replaceMoneyS3Filler($pdo, $invoiceId, $txId, $opts)) !== null) {
+            return $replaced;
+        }
         if (count($rows) === 0) {
             throw new \RuntimeException(
                 'Faktura nemá nenavázanou platbu k rekonciliaci (je už spárovaná s jinou transakcí, nebo uhrazená zápočtem či pokladnou).'
@@ -483,18 +606,75 @@ final class InvoicePaymentService
     }
 
     /**
+     * Bankovní pohyb za úhradu, kterou převod z Money S3 nesl jen výplní bez dokladu úhrady
+     * ({@see TakenOverPayment::isMoneyS3Filler()}): pohyb se zaeviduje jako bankovní platba
+     * převzatá z Money (poznámka převodu s odkazem na výplň, vazba výplně na DDKP) a výplň se
+     * o její částku zmenší (nebo zruší). Uhrazená částka i stav dokladu se nemění.
+     * Částka je menší z výplně a pohybu (pohyb v jiné měně než doklad se bere celou výplní).
+     *
+     * @param array{variable_symbol?: ?string, bank_reference?: ?string} $opts
+     * @return array{payment_id: int, amount: float}|null null = doklad výplň nemá
+     */
+    private function replaceMoneyS3Filler(PDO $pdo, int $invoiceId, int $txId, array $opts): ?array
+    {
+        $filler = $pdo->prepare('SELECT p.id, p.supplier_id, p.amount, p.currency, p.note, p.tax_document_invoice_id FROM invoice_payments p
+              WHERE p.invoice_id = ? AND ' . TakenOverPayment::moneyS3FillerSql('p') . ' ORDER BY p.id LIMIT 1 FOR UPDATE');
+        $filler->execute([$invoiceId]);
+        $f = $filler->fetch(PDO::FETCH_ASSOC);
+        if ($f === false) {
+            return null;
+        }
+        $tx = $pdo->prepare('SELECT t.amount, t.currency, t.bank_ref, DATE(t.posted_at) AS posted_on FROM bank_transactions t WHERE t.id = ?');
+        $tx->execute([$txId]);
+        $t = $tx->fetch(PDO::FETCH_ASSOC);
+        if ($t === false) {
+            return null;
+        }
+        $fillerAmount = round((float) $f['amount'], 2);
+        $amount = strtoupper((string) ($t['currency'] ?? '')) === strtoupper((string) $f['currency'])
+            ? round(min($fillerAmount, abs((float) $t['amount'])), 2)
+            : $fillerAmount;
+        $whole = $fillerAmount - $amount < 0.01;
+        // Platba nese touž úhradu z Money jako výplň: poznámku převodu (zůstává převzatou
+        // platbou Money, predikát zdanění ji pozná) s odkazem na nahrazenou výplň a u celé
+        // náhrady i vazbu výplně na DDKP. Bez toho by k úplatě zdaněné DDKP z Money šel
+        // vystavit druhý DDKP.
+        $paymentNo = trim((string) ($t['bank_ref'] ?? '')) !== '' ? trim((string) $t['bank_ref']) : '#' . $txId;
+        $note = mb_substr(IssuedPaymentRecorder::note('bank', $paymentNo) . ' – nahrazuje: ' . (string) $f['note'], 0, 255);
+        if ($whole && $f['tax_document_invoice_id'] !== null) {
+            // Vazba na DDKP je jedinečná: výplň ji uvolní dřív, než ji převezme platba.
+            $pdo->prepare('UPDATE invoice_payments SET tax_document_invoice_id = NULL WHERE id = ?')->execute([(int) $f['id']]);
+        }
+        $pdo->prepare('INSERT INTO invoice_payments (supplier_id, invoice_id, paid_on, amount, currency, variable_symbol, bank_reference, note, source, bank_transaction_id, tax_document_invoice_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, "bank", ?, ?)')
+            ->execute([(int) $f['supplier_id'], $invoiceId, (string) $t['posted_on'], number_format($amount, 2, '.', ''), (string) $f['currency'],
+                self::trimOrNull($opts['variable_symbol'] ?? null, 20), self::trimOrNull($opts['bank_reference'] ?? null, 120), $note, $txId,
+                $whole ? $f['tax_document_invoice_id'] : null]);
+        $paymentId = (int) $pdo->lastInsertId();
+        if ($whole) {
+            $pdo->prepare('DELETE FROM invoice_payments WHERE id = ?')->execute([(int) $f['id']]);
+        } else {
+            $pdo->prepare('UPDATE invoice_payments SET amount = ? WHERE id = ?')->execute([number_format($fillerAmount - $amount, 2, '.', ''), (int) $f['id']]);
+        }
+        $this->clientBankAccounts->captureForInvoiceTransaction($invoiceId, $txId);
+        return ['payment_id' => $paymentId, 'amount' => $amount];
+    }
+
+    /**
      * Smaže platbu a přepočítá paid_total + status (může revertovat 'paid').
      *
      * Guardy (vynechatelné přes $skipBankGuard pro bank-unmatch flow, který maže
      * platbu navázané transakce záměrně):
      *   - platba s bankovní vazbou → mazat přes „Zrušit spárování" v detailu výpisu
      *   - platba s vystaveným daňovým dokladem → nejdřív smazat/stornovat doklad
+     *   - platba ze zaúčtovaného pokladního dokladu → storno dokladu v Pokladně
+     *     (to smaže i platbu; doklad ji před smazáním odpojí)
      *   - GoPay úhrada potvrzená vyúčtováním → nejdřív smazat vyúčtování; zápis
      *     čekající GoPay úhrady se maže s ní ({@see GoPayPendingService::releaseForPayment()})
      *
      * @return array{became_unpaid: bool, remaining: float}
      */
-    public function deletePayment(int $paymentId, bool $skipBankGuard = false): array
+    public function deletePayment(int $paymentId, bool $skipBankGuard = false, bool $allowMoneyS3Filler = false): array
     {
         $payment = $this->findPayment($paymentId);
         if ($payment === null) {
@@ -504,6 +684,14 @@ final class InvoicePaymentService
             throw new \RuntimeException(
                 'Platba je navázaná na bankovní transakci. Zruš spárování v detailu výpisu.'
             );
+        }
+        if ($payment['source'] === InvoiceOtherItemPayments::SOURCE) {
+            throw new \RuntimeException(
+                'Platba je úhradou navázané ostatní pohledávky. Odpojte úhradu v detailu pohledávky, nebo fakturu od pohledávky odpojte.'
+            );
+        }
+        if (TakenOverPayment::isProtected($payment) && !($allowMoneyS3Filler && TakenOverPayment::isMoneyS3Filler($payment))) {
+            throw new TakenOverPaymentException(TakenOverPayment::protectedMessage($payment));
         }
         if ($payment['tax_document_invoice_id'] !== null) {
             $pdo = $this->db->pdo();
@@ -526,6 +714,7 @@ final class InvoicePaymentService
             // Pojistka EET až pod zámkem faktury: souběžný platební příkaz zakládá tržbu
             // se zámkem téže faktury, takže kontrola před transakcí by ji nemusela vidět.
             $pdo->prepare('SELECT id FROM invoices WHERE id = ? FOR UPDATE')->execute([(int) $payment['invoice_id']]);
+            $this->assertNoCashDocument('p.id = ?', [$paymentId]);
             $this->assertNoEetRecord('a.invoice_payment_id = ?', [$paymentId]);
             $this->goPayPending->releaseForPayment($paymentId);
             $this->eetReconciliation->releaseInvoicePayment((int) $payment['supplier_id'], $paymentId);
@@ -553,8 +742,11 @@ final class InvoicePaymentService
     /**
      * Smaže VŠECHNY platby faktury (unmark-paid flow). Guardy (bankovní vazby,
      * daňové doklady) ověřuje volající. Vrací počet smazaných plateb.
+     *
+     * Zůstává zrcadlo úhrad ostatní pohledávky (peníze patří pohledávce, ne faktuře)
+     * a platba převzatá bez protějšku v MyÚčtu ({@see TakenOverPayment::isProtected()}).
      */
-    public function deleteAllForInvoice(int $invoiceId): int
+    public function deleteAllForInvoice(int $invoiceId, bool $allowMoneyS3Filler = false): int
     {
         $pdo = $this->db->pdo();
         $ownsTransaction = !$pdo->inTransaction();
@@ -563,16 +755,18 @@ final class InvoicePaymentService
         }
         try {
             $pdo->prepare('SELECT id FROM invoices WHERE id = ? FOR UPDATE')->execute([$invoiceId]);
+            $deletable = 'p.source <> ? AND NOT ' . TakenOverPayment::isProtectedSql('p', $allowMoneyS3Filler);
+            $this->assertNoCashDocument("p.invoice_id = ? AND {$deletable}", [$invoiceId, InvoiceOtherItemPayments::SOURCE]);
             $this->assertNoEetRecord('a.invoice_payment_id IN (SELECT p.id FROM invoice_payments p WHERE p.invoice_id = ?)', [$invoiceId]);
             $this->goPayPending->releaseForInvoice($invoiceId);
-            $payments = $pdo->prepare('SELECT id, supplier_id FROM invoice_payments WHERE invoice_id = ?');
-            $payments->execute([$invoiceId]);
+            $payments = $pdo->prepare("SELECT p.id, p.supplier_id FROM invoice_payments p WHERE p.invoice_id = ? AND {$deletable}");
+            $payments->execute([$invoiceId, InvoiceOtherItemPayments::SOURCE]);
             foreach ($payments->fetchAll(PDO::FETCH_ASSOC) ?: [] as $p) {
                 $this->eetReconciliation->releaseInvoicePayment((int) $p['supplier_id'], (int) $p['id']);
             }
             self::releaseCreditNotes($pdo, 'p.invoice_id = ?', [$invoiceId]);
-            $del = $pdo->prepare('DELETE FROM invoice_payments WHERE invoice_id = ?');
-            $del->execute([$invoiceId]);
+            $del = $pdo->prepare("DELETE p FROM invoice_payments p WHERE p.invoice_id = ? AND {$deletable}");
+            $del->execute([$invoiceId, InvoiceOtherItemPayments::SOURCE]);
             $count = $del->rowCount();
             $transition = $this->recomputeLocked($pdo, $invoiceId);
             if ($ownsTransaction) {
@@ -708,7 +902,7 @@ final class InvoicePaymentService
      *
      * @return array{became_paid: bool, became_unpaid: bool, remaining: float, paid_total: float}
      */
-    private function recomputeLocked(PDO $pdo, int $invoiceId): array
+    public static function recomputeLocked(PDO $pdo, int $invoiceId): array
     {
         $pdo->prepare(
             'UPDATE invoices i
@@ -718,7 +912,7 @@ final class InvoicePaymentService
         )->execute([$invoiceId]);
 
         $stmt = $pdo->prepare(
-            'SELECT status, amount_to_pay, paid_total, sent_at FROM invoices WHERE id = ?'
+            'SELECT status, amount_to_pay, paid_total, sent_at, invoice_type, parent_invoice_id FROM invoices WHERE id = ?'
         );
         $stmt->execute([$invoiceId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -729,7 +923,9 @@ final class InvoicePaymentService
         $due       = (float) $row['amount_to_pay'];
         $paidTotal = (float) $row['paid_total'];
         $remaining = round($due - $paidTotal, 2);
-        $covered   = $paidTotal > 0 && $paidTotal >= $due - self::TOLERANCE;
+        // Doklad k vyplacení (přeplatek vyúčtování, dobropis) přijatou platbou uhrazený být nemůže:
+        // přijaté peníze dluh vůči odběrateli jen zvětší ({@see RefundDocument}).
+        $covered   = $paidTotal > 0 && $paidTotal >= $due - self::TOLERANCE && !RefundDocument::isRefundDocument($row);
 
         $becamePaid = false;
         $becameUnpaid = false;
@@ -743,6 +939,9 @@ final class InvoicePaymentService
                   WHERE id = ?'
             )->execute([$invoiceId]);
             $becamePaid = true;
+            if ($due > 0) {
+                InvoiceWebhookEvents::publish($pdo, $invoiceId, InvoiceWebhookEvents::PAID, InvoiceWebhookEvents::PAYMENT);
+            }
         } elseif (!$covered && (string) $row['status'] === 'paid' && $due > 0) {
             // Revert jen u dokladů s reálnou částkou k úhradě — finální doklady kryté
             // zálohou (amount_to_pay <= 0, auto-paid při vystavení) se nerevertují.
@@ -753,6 +952,7 @@ final class InvoicePaymentService
                   WHERE id = ? AND status = 'paid'"
             )->execute([$invoiceId]);
             $becameUnpaid = true;
+            InvoiceWebhookEvents::publish($pdo, $invoiceId, InvoiceWebhookEvents::PAYMENT_REVERSED, InvoiceWebhookEvents::PAYMENT);
         }
         CalendarInstalmentService::syncCalendarStatus($pdo, $invoiceId);
 
@@ -798,6 +998,31 @@ final class InvoicePaymentService
         // cache se dopočte při nejbližší přímé akci / cronu).
         if ($committed) {
             $this->stats->recomputeAfterCommit($invoiceId);
+        }
+    }
+
+    /**
+     * Platbu ze zaúčtovaného pokladního dokladu ruší jen storno (nebo smazání) dokladu
+     * v Pokladně. Smazáním samotné platby by doklad zůstal v pokladně i pokladní knize
+     * a odkazoval na neexistující platbu. Pokladní doklad ji před smazáním odpojí.
+     *
+     * @param list<int|string> $params
+     */
+    private function assertNoCashDocument(string $paymentWhere, array $params): void
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT cd.doc_number
+               FROM invoice_payments p
+               JOIN cash_documents cd ON cd.supplier_id = p.supplier_id AND cd.invoice_payment_id = p.id
+              WHERE {$paymentWhere} AND cd.status <> 'reversed'
+              LIMIT 1"
+        );
+        $stmt->execute($params);
+        $docNumber = $stmt->fetchColumn();
+        if ($docNumber !== false) {
+            throw new \RuntimeException(
+                'Platba je z pokladního dokladu ' . $docNumber . '. Zrušte ji stornem dokladu v Pokladně, storno smaže i platbu.'
+            );
         }
     }
 
@@ -867,7 +1092,20 @@ final class InvoicePaymentService
         if (array_key_exists('bank_statement_id', $row)) {
             $row['bank_statement_id'] = $row['bank_statement_id'] !== null ? (int) $row['bank_statement_id'] : null;
         }
+        $row['taken_over'] = TakenOverPayment::isTakenOver($row);
+        $row['taken_over_locked'] = TakenOverPayment::isProtected($row);
+        $row['prior_year'] = TakenOverPayment::isPriorYear($row);
+        // Doložení zdanění potřebuje data (DDKP, podané období): počítá ho SQL výběru platby.
+        $row['tax_declared_by_origin'] = (bool) ($row['tax_declared_by_origin'] ?? false);
+        $row['money_s3_filler'] = TakenOverPayment::isMoneyS3Filler($row);
         return $row;
+    }
+
+    /** @param array<string,mixed> $opts */
+    private static function proformaDocumentMode(array $opts): ?string
+    {
+        $mode = $opts['proforma_document_mode'] ?? null;
+        return is_string($mode) && in_array($mode, ProformaPaymentDocuments::modes(), true) ? $mode : null;
     }
 
     private static function trimOrNull(mixed $value, int $maxLen): ?string

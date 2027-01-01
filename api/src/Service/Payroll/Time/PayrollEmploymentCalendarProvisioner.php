@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Time;
 
+use MyInvoice\Http\IsoDate;
 use MyInvoice\Repository\Payroll\PayrollAbsenceRepository;
 use MyInvoice\Repository\Payroll\PayrollTimeLockedException;
 use MyInvoice\Repository\Payroll\PayrollTimeRepository;
@@ -30,6 +31,16 @@ final class PayrollEmploymentCalendarProvisioner
     public const ISSUE_NOT_IN_PERIOD = 'employment_not_in_period';
     public const ISSUE_MONTH_APPROVED = 'time_month_approved';
     public const ISSUE_FUND_MISMATCH = 'import_fund_mismatch';
+
+    private const ISSUE_MESSAGES = [
+        self::ISSUE_WEEKLY_HOURS_MISSING =>
+            'Pracovní vztah nemá v podmínkách týdenní pracovní dobu, pracovní kalendář se proto nezaložil '
+            . 'a fond za měsíc chybí. Doplňte úvazek na kartě vztahu.',
+        self::ISSUE_NOT_IN_PERIOD =>
+            'Pracovní vztah v období netrvá ani den, pracovní kalendář se nezaložil.',
+        self::ISSUE_MONTH_APPROVED =>
+            'Pracovní měsíc je schválený, pracovní kalendář se nezaložil.',
+    ];
 
     /** Shodné s PayrollJmhzWorkMonthSummaryBuilder::isAgreement(). */
     private const AGREEMENTS = ['dpp', 'dpc'];
@@ -136,6 +147,60 @@ final class PayrollEmploymentCalendarProvisioner
             PayrollTimeValue::int($calendar['id'] ?? null, 'id'),
             $this->monthlyFund->minutes($supplierId, $employmentId, $period),
         );
+    }
+
+    /** @return array<string,mixed> */
+    public function versionDraft(int $supplierId, int $employmentId, string $date, bool $fromTerms): array
+    {
+        if (!IsoDate::isValid($date)) {
+            throw new \InvalidArgumentException('Zadejte platné datum účinnosti kalendáře.');
+        }
+        $rangeEnd = (new \DateTimeImmutable($date))->modify($fromTerms ? 'first day of next month' : '+1 day')->format('Y-m-d');
+        $facts = $this->repository->calendarProvisioningFacts($supplierId, $employmentId, $date, $rangeEnd)
+            ?? throw new \InvalidArgumentException('Pracovní vztah nebyl nalezen.');
+        $validFrom = $facts['first_day'];
+        if ($validFrom === null) {
+            throw new \InvalidArgumentException(self::issueMessage(self::ISSUE_NOT_IN_PERIOD));
+        }
+        $current = $this->repository->calendar($supplierId, $employmentId, $validFrom);
+        $weeklyMinutes = PayrollAbsenceRepository::weeklyMinutesFromHours($facts['weekly_hours']);
+        $manualAgreement = !$fromTerms && $current === null && in_array($facts['relation_type'], self::AGREEMENTS, true);
+        if (!$manualAgreement && ($fromTerms || $current === null) && $weeklyMinutes === null) {
+            throw new \InvalidArgumentException(self::issueMessage(self::ISSUE_WEEKLY_HOURS_MISSING));
+        }
+
+        $validTo = $current['valid_to'] ?? null;
+        if ($current === null) {
+            $next = $this->repository->calendars($supplierId, $employmentId, $validFrom, '9999-12-31')[0] ?? null;
+            if ($next !== null) {
+                $validTo = (new \DateTimeImmutable($next['valid_from']))->modify('-1 day')->format('Y-m-d');
+            }
+        }
+        $month = $this->repository->monthState($supplierId, $employmentId, substr($validFrom, 0, 7) . '-01');
+        $useCurrent = !$fromTerms && $current !== null;
+        $exceptionsUntil = $validTo === null ? '9999-12-31' : (new \DateTimeImmutable($validTo))->modify('+1 day')->format('Y-m-d');
+        $days = $current === null ? [] : array_map(static fn (array $day): array => [
+            'day_date' => $day['day_date'], 'day_kind' => $day['day_kind'],
+            'planned_minutes' => (int) $day['planned_minutes'], 'holiday_code' => $day['holiday_code'],
+            'holiday_name' => $day['holiday_name'], 'note' => $day['note'],
+        ], $this->repository->calendarDays($supplierId, (int) $current['id'], $validFrom, $exceptionsUntil));
+
+
+        return [
+            'name' => $useCurrent ? $current['name'] : ($manualAgreement
+                ? 'Pracovní kalendář dohody'
+                : sprintf(self::NAME_PREFIX . '%s h týdně', self::hours($weeklyMinutes))),
+            'timezone' => $current['timezone_name'] ?? 'Europe/Prague',
+            'schedule_type' => $useCurrent ? $current['schedule_type'] : 'regular',
+            'valid_from' => $validFrom,
+            'valid_to' => $validTo,
+            'row_version' => (int) ($current['row_version'] ?? 0),
+            'month_row_version' => (int) ($month['row_version'] ?? 0),
+            'week_pattern' => $useCurrent ? $current['week_pattern'] : self::weekPattern($manualAgreement ? 0 : $weeklyMinutes),
+            'days' => $days,
+            'month_open' => ($month['status'] ?? 'open') === 'open',
+            'current_valid_from' => $current['valid_from'] ?? null,
+        ];
     }
 
     /**
@@ -271,6 +336,12 @@ final class PayrollEmploymentCalendarProvisioner
     }
 
     /** @return array{created:bool,issue:?string,skipped:?string,calendar_id:?int,fund_minutes:?int} */
+    /** Věta pro účetní k důvodu, proč se kalendář nezaložil. */
+    public static function issueMessage(string $issue): string
+    {
+        return self::ISSUE_MESSAGES[$issue] ?? $issue;
+    }
+
     private static function result(bool $created, ?string $issue, ?string $skipped, ?int $calendarId, ?int $fund): array
     {
         return [

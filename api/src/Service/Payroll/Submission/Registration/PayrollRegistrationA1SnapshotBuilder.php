@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Registration;
 
+use MyInvoice\Service\Payroll\Employment\PayrollOpenAgreements;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 
 /**
@@ -133,7 +134,7 @@ final class PayrollRegistrationA1SnapshotBuilder
             // by pole, které na obrazovce neexistuje.
             $this->invalid(
                 'registration_regzec_a1_required_field_missing',
-                'Podklad registrace chybí — formulář se neuložil celý. '
+                'Podklad registrace chybí; formulář se neuložil celý. '
                     . 'Zavřete ho, otevřete registraci znovu a uložte ji ještě '
                     . 'jednou; pokud se hláška vrátí, jde o chybu aplikace.',
                 'source',
@@ -275,7 +276,7 @@ final class PayrollRegistrationA1SnapshotBuilder
                     'registration_regzec_a1_foreign_data_missing',
                     'Doklad totožnosti a rozhodnutí o přístupu na trh práce chybí. '
                         . 'U zaměstnance bez českého státního občanství je ČSSZ '
-                        . 'vyžaduje. Vyplňte obojí přímo v tomhle formuláři.',
+                        . 'vyžaduje. Vyplňte obojí ' . PayrollRegistrationFieldVocabulary::IN_FORM . '.',
                     'proof_identity',
                 );
             }
@@ -319,9 +320,9 @@ final class PayrollRegistrationA1SnapshotBuilder
             $this->invalid(
                 'registration_regzec_a1_czech_residence_missing',
                 'Adresa pobytu v ČR chybí. Zaměstnanec s trvalým pobytem mimo '
-                . 'ČR ji musí mít vyplněnou — výjimka platí jen pro dojíždějící '
-                . 'z Německa, Rakouska, Polska a Slovenska. Vyplňte ji přímo '
-                . 'v tomhle formuláři.',
+                . 'ČR ji musí mít vyplněnou; výjimka platí jen pro dojíždějící '
+                . 'z Německa, Rakouska, Polska a Slovenska. Vyplňte ji '
+                . PayrollRegistrationFieldVocabulary::IN_FORM . '.',
                 'czech_residence_address',
             );
         }
@@ -336,7 +337,7 @@ final class PayrollRegistrationA1SnapshotBuilder
                 'registration_regzec_a1_tax_residence_address_missing',
                 'Adresa bydliště ve státě daňové rezidence chybí. U daňového '
                 . 'rezidenta jiného státu než ČR ji ČSSZ vyžaduje. Vyplňte ji '
-                . 'přímo v tomhle formuláři.',
+                . PayrollRegistrationFieldVocabulary::IN_FORM . '.',
                 'tax_residency.residence_address',
             );
         }
@@ -378,7 +379,7 @@ final class PayrollRegistrationA1SnapshotBuilder
         if (preg_match('/^[a-f0-9]{64}$/D', $hash) !== 1) {
             $this->invalid(
                 'registration_regzec_a1_source_invalid',
-                'Kontrolní otisk uložených údajů registrace nesouhlasí — záznam '
+                'Kontrolní otisk uložených údajů registrace nesouhlasí; záznam '
                     . 'se mezitím změnil jinde. Zavřete formulář, otevřete ho '
                     . 'znovu a zkuste to zopakovat.',
                 'source.reference_hash',
@@ -427,14 +428,14 @@ final class PayrollRegistrationA1SnapshotBuilder
         if ($actualStart !== '' && $actualStart !== $effectiveOn) {
             $this->invalid(
                 'registration_regzec_a1_start_date_invalid',
-                "Skutečné datum nástupu ({$actualStart}) se liší ode dne, ke "
-                    . "kterému se registrace podává ({$effectiveOn}). Srovnejte "
+                "Skutečné datum nástupu (" . PayrollOpenAgreements::czechDate($actualStart) . ") se liší ode dne, ke "
+                    . "kterému se registrace podává (" . PayrollOpenAgreements::czechDate($effectiveOn) . "). Srovnejte "
                     . 'obojí na kartě pracovního vztahu.',
                 'employment.actual_start_on',
             );
         }
 
-        return [
+        $employment = [
             'activity_code' => $this->text($input, 'activity_code', 3),
             'relationship_detail_code' => $this->optionalText(
                 $input,
@@ -457,6 +458,53 @@ final class PayrollRegistrationA1SnapshotBuilder
             'position_name' => $this->optionalText($input, 'position_name', 255),
             'leadership' => $this->optionalBool($input, 'leadership'),
         ];
+        $this->assertCodebookValues($employment, $effectiveOn);
+
+        return $employment;
+    }
+
+    /**
+     * Obec pracoviště a CZ-ISCO proti číselníkům, ze kterých je EDV přebírá
+     * ({@see PayrollRegistrationA1CodebookValues}).
+     *
+     * @param array<string,mixed> $employment
+     */
+    private function assertCodebookValues(array $employment, string $effectiveOn): void
+    {
+        $municipality = $employment['workplace_municipality_code'];
+        if (is_string($municipality) && preg_match('/^\d{6}$/D', $municipality) === 1) {
+            $problem = PayrollRegistrationA1CodebookValues::municipalityProblem($municipality, $effectiveOn);
+            if ($problem !== null) {
+                $this->malformed(
+                    'workplace_municipality_code',
+                    $problem['fallback']
+                        ? 'není v číselníku obcí CISOB, teď je „' . $municipality . '". Číselník obcí pro rok '
+                            . substr($effectiveOn, 0, 4) . ' ještě není vyhlášený a kód neplatil ani k '
+                            . $problem['checked_on'] . '. Vyberte kód obce z nabídky.'
+                        : 'není v číselníku obcí CISOB k ' . $problem['checked_on'] . ', teď je „'
+                            . $municipality . '". Vyberte kód obce z nabídky.',
+                    'codebook',
+                    ['value' => $municipality, 'codebook' => 'CISOB'],
+                );
+            }
+        }
+        $profession = $employment['profession_code'];
+        if (is_string($profession)
+            && PayrollRegistrationProfessionCode::isRegistrable($profession)
+        ) {
+            $status = PayrollRegistrationA1CodebookValues::professionProblem($profession, $effectiveOn);
+            if ($status !== null) {
+                $this->malformed(
+                    'profession_code',
+                    ($status === 'retired'
+                        ? 'je v klasifikaci CZ-ISCO vyřazený'
+                        : 'není v klasifikaci CZ-ISCO')
+                        . ', teď je „' . $profession . '". Vyberte platnou kategorii CZ-ISCO z nabídky na kartě vztahu.',
+                    'codebook',
+                    ['value' => $profession, 'codebook' => 'CZ-ISCO'],
+                );
+            }
+        }
     }
 
     /** @param array<string,mixed> $employment @return array<string,mixed> */
@@ -489,7 +537,7 @@ final class PayrollRegistrationA1SnapshotBuilder
             $this->malformed(
                 'employment.small_scale',
                 'nesmí být u druhu činnosti „' . $employment['activity_code']
-                    . '" (dohoda o provedení práce) zapnuté — zaměstnání malého '
+                    . '" (dohoda o provedení práce) zapnuté; zaměstnání malého '
                     . 'rozsahu se u dohod nepoužívá.',
                 'small_scale_dpp',
                 ['activity' => (string) $employment['activity_code']],
@@ -548,9 +596,9 @@ final class PayrollRegistrationA1SnapshotBuilder
         if (PayrollRegistrationMinimumAge::isUnderage($birthDate, $start)) {
             $this->invalid(
                 'registration_regzec_a1_underage',
-                'Zaměstnanci je k datu nástupu ' . $start . ' méně než '
+                'Zaměstnanci je k datu nástupu ' . PayrollOpenAgreements::czechDate($start) . ' méně než '
                     . PayrollRegistrationMinimumAge::YEARS . ' let (narozen '
-                    . $birthDate . ') a ČSSZ takové podání zamítne na vstupu. '
+                    . PayrollOpenAgreements::czechDate($birthDate) . ') a ČSSZ takové podání zamítne na vstupu. '
                     . 'Zkontrolujte datum narození na kartě osoby a datum '
                     . 'nástupu na kartě pracovního vztahu.',
                 'employment.actual_start_on',
@@ -580,7 +628,7 @@ final class PayrollRegistrationA1SnapshotBuilder
             $this->fail(
                 'registration_regzec_a1_required_field_missing',
                 PayrollRegistrationFieldVocabulary::label($key)
-                    . ' chybí — registraci na ČSSZ (REGZEC A1) bez toho podat '
+                    . ' chybí; registraci na ČSSZ (REGZEC A1) bez toho podat '
                     . 'nejde. ' . PayrollRegistrationFieldVocabulary::describe($key),
                 'identity.' . $key,
                 'missing',
@@ -777,7 +825,9 @@ final class PayrollRegistrationA1SnapshotBuilder
      */
     private function employmentStatus(array $input): ?string
     {
-        $value = $this->optionalText($input, 'employment_status_code', 16);
+        $value = PayrollRegistrationEmploymentStatusCodebook::normalize(
+            $this->optionalText($input, 'employment_status_code', 16),
+        );
         if ($value === null) {
             return null;
         }
@@ -794,7 +844,7 @@ final class PayrollRegistrationA1SnapshotBuilder
 
             return null;
         }
-        if (!PayrollRegistrationEmploymentStatusCodebook::isKnown($value)) {
+        if (!PayrollRegistrationEmploymentStatusCodebook::isKnown($value, $this->specVersion)) {
             $this->malformed(
                 'employment_status_code',
                 'není v číselníku Klasifikace postavení v zaměstnání (NKPZ), '
@@ -1035,7 +1085,7 @@ final class PayrollRegistrationA1SnapshotBuilder
         if (count($normalized) > 1) {
             $this->malformed(
                 'health_restrictions',
-                'smí obsahovat jediné omezení — ČSSZ jich v jedné přihlášce '
+                'smí obsahovat jediné omezení; ČSSZ jich v jedné přihlášce '
                     . 'nepřijme víc, teď jich je ' . count($normalized)
                     . '. Ponechte omezení platné ke dni nástupu.',
                 'health_restrictions_max',
@@ -1205,7 +1255,7 @@ final class PayrollRegistrationA1SnapshotBuilder
             if ($data !== '' && base64_decode($data, true) === false) {
                 $this->invalid(
                     'registration_regzec_a1_attachments_invalid',
-                    'Obsah přílohy se nepodařilo přečíst — soubor se cestou porušil. '
+                    'Obsah přílohy se nepodařilo přečíst; soubor se cestou porušil. '
                     . 'Odeberte přílohu a připojte ji znovu.',
                     'attachments.data_base64',
                 );
@@ -1357,6 +1407,9 @@ final class PayrollRegistrationA1SnapshotBuilder
         // Stejný důvod jako u `code()`: „CZE" má dostat hlášku o dvoupísmenné
         // zkratce, ne o překročené délce.
         $value = strtoupper($this->text($input, $key, 16));
+        if ($key === 'citizenship_country_code' && $value === PayrollRegistrationCodebooks::STATELESS_CITIZENSHIP) {
+            return $value;
+        }
         if ($value !== '' && preg_match('/^[A-Z]{2}$/D', $value) !== 1) {
             $this->malformed(
                 $key,
@@ -1490,7 +1543,7 @@ final class PayrollRegistrationA1SnapshotBuilder
         $this->fail(
             'registration_regzec_a1_required_field_missing',
             PayrollRegistrationFieldVocabulary::label($path)
-                . ' chybí — registraci na ČSSZ (REGZEC A1) bez toho podat nejde. '
+                . ' chybí; registraci na ČSSZ (REGZEC A1) bez toho podat nejde. '
                 . PayrollRegistrationFieldVocabulary::describe($path),
             $path,
             'missing',

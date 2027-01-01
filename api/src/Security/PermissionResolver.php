@@ -6,6 +6,7 @@ namespace MyInvoice\Security;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Service\Tenant\SupplierAccessResolver;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -21,6 +22,26 @@ final class PermissionResolver
     ) {}
 
     public function resolve(Request $request): EffectiveRole
+    {
+        $roleId = $request->getAttribute(AuthMiddleware::ATTR_API_TOKEN)['role_id'] ?? null;
+        $owner = $this->resolveOwner($request);
+        if ($roleId === null) {
+            return $owner;
+        }
+
+        $role = $this->forRoleId($roleId);
+        if (!$owner->isActive || (!$owner->isSuperadmin() && $owner->type !== 'staff')
+            || !$role->isActive || $role->type !== 'staff' || $role->isCompanyAdmin()) {
+            return EffectiveRole::denied();
+        }
+        $permissions = [];
+        foreach ($role->permissions as $key => $level) {
+            $permissions[$key] = min($level, $owner->level($key)->value);
+        }
+        return new EffectiveRole($role->id, $role->name, $role->type, true, $permissions, $role->systemKey);
+    }
+
+    private function resolveOwner(Request $request): EffectiveRole
     {
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
         $userId = (int) ($user['id'] ?? 0);
@@ -59,11 +80,20 @@ final class PermissionResolver
                 return EffectiveRole::denied();
             }
         }
+        if (($access->myeetLicense['state'] ?? null) === 'readonly'
+            || $request->getAttribute(SupplierScopeMiddleware::ATTR_MYEET_READONLY_SUPPLIER_ID) === $access->supplierId) {
+            return new EffectiveRole($resolved->id, 'Pouze čtení', $resolved->type, $resolved->isActive,
+                array_map(static fn (int $level): int => min($level, AccessLevel::READ->value), $resolved->permissions),
+                $resolved->type === 'staff' ? 'readonly' : null);
+        }
         return $resolved;
     }
 
     public function resolveDefault(Request $request): EffectiveRole
     {
+        if (($request->getAttribute(AuthMiddleware::ATTR_API_TOKEN)['role_id'] ?? null) !== null) {
+            return EffectiveRole::denied();
+        }
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
         $userId = (int) ($user['id'] ?? 0);
         if ($userId <= 0) return EffectiveRole::denied();
@@ -86,6 +116,15 @@ final class PermissionResolver
                 'superadmin',
             );
         }
+        return $roleId > 0 ? $this->load($roleId) : EffectiveRole::denied();
+    }
+
+    /**
+     * Výchozí role uživatele i s oprávněními, bez requestu. Pro akce, které ověřují
+     * uživatele samy a nemají přihlášené sezení (výměna hesla za API token).
+     */
+    public function forRoleId(int $roleId): EffectiveRole
+    {
         return $roleId > 0 ? $this->load($roleId) : EffectiveRole::denied();
     }
 
@@ -117,12 +156,11 @@ final class PermissionResolver
 
         // Stejná hranice jako v PermissionCheckeru platí i pro matici vrácenou UI.
         // Poškozený nebo historický grant nesmí nabízet zakázané akce v prohlížeči.
-        if ($type === 'client') {
-            if (($permissions['reports.submissions'] ?? 0) > 0) {
-                $permissions['reports.submissions'] = AccessLevel::READ->value;
-            } else {
-                unset($permissions['reports.submit']);
-            }
+        if (($permissions['reports.submissions'] ?? 0) > 0) {
+            $permissions['reports.submissions'] = AccessLevel::READ->value;
+        } elseif ($type === 'client') {
+            // Interní role si legacy `reports.submit` bez archivu ponechává (viz PermissionChecker).
+            unset($permissions['reports.submit']);
         }
 
         return new EffectiveRole(

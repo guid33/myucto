@@ -10,13 +10,29 @@ use PHPUnit\Framework\TestCase;
 
 final class NonprofitDppoNativeWorkflowTest extends TestCase
 {
+    use \MyInvoice\Tests\Support\PagedJ6AssessmentTrait;
     private NonprofitDppoDataProviderTest $fixture;private Connection $db;private \DI\Container $container;private int $supplier;private int $period;private int $actor;
     protected function setUp():void
     {
+        $this->prepareWorkflow();
+    }
+
+    private function prepareWorkflow(string $formCode = 'dppdp9', ?string $startsOn = null): void
+    {
         $this->fixture=new NonprofitDppoDataProviderTest('testCanonicalJ6AndNativeStatementsUseTrueFiscalInterval');(new \ReflectionMethod($this->fixture,'setUp'))->invoke($this->fixture);
         foreach(['db','container','supplier','period','actor']as$key)$this->$key=(new \ReflectionProperty($this->fixture,$key))->getValue($this->fixture);
-        $this->invoke('profile');$this->invoke('post','602','800000.00');$this->invoke('confirm');
-        \MyInvoice\Tests\Support\NonprofitDppoAcceptanceFixture::accept($this->db,$this->supplier,$this->actor);
+        $entryDate = '2025-08-01';
+        if ($formCode === 'dppd10') {
+            $this->db->pdo()->prepare("UPDATE accounting_periods SET starts_on='2026-01-01', ends_on='2026-12-31' WHERE id=?")
+                ->execute([$this->period]);
+            $entryDate = '2026-08-01';
+        }
+        if ($startsOn !== null) {
+            $this->db->pdo()->prepare('UPDATE accounting_periods SET starts_on=? WHERE id=?')->execute([$startsOn, $this->period]);
+            $entryDate = $startsOn;
+        }
+        $this->invoke('profile');$this->invoke('post','602','800000.00',$entryDate);$this->invoke('confirm');
+        \MyInvoice\Tests\Support\NonprofitDppoAcceptanceFixture::accept($this->db,$this->supplier,$this->actor,$formCode);
         $notes=$this->container->get(\MyInvoice\Service\Accounting\Reports\StatementNotesService::class);$read=$notes->build($this->supplier,$this->period);foreach($read['sections']as$section)$notes->saveSection($this->supplier,2026,$section['key'],'Synthetic reviewed statutory disclosure',$this->actor);
     }
     protected function tearDown():void
@@ -51,11 +67,159 @@ final class NonprofitDppoNativeWorkflowTest extends TestCase
         self::assertNotSame($record['filing_proof_hash'],NonprofitDppoStoredProof::filingProofHash($later));self::assertNotSame(NonprofitDppoStoredProof::comparisonHash($record),NonprofitDppoStoredProof::comparisonHash($later));
         $unknown=$record;$unknown['proof_hash_mode']='unknown';try{NonprofitDppoStoredProof::filingProofHash($unknown);self::fail('Unknown proof hash mode was accepted');}catch(TaxReturnException $e){self::assertSame('nonprofit_dppo_stored_proof_invalid',$e->errorCode);}
     }
+    /** Rozhodnutý typ M projde celou cestou 504; starší důkazy bez typu mají A a stejné porovnání. */
+    public function testFoundationTypeReachesFinal504XmlAndKeepsComparisonHash(): void
+    {
+        $service = $this->container->get(TaxReturnService::class);
+        $draft = $this->draft();
+        self::assertArrayNotHasKey('return_type', $draft['podklady']['nonprofit_calculation']);
+        $draft = $service->saveInputs($this->supplier, 2026, 'po', ['return_type' => 'M', 'nonprofit' => ['reduction_kc' => 0, 'reduction_evidence' => 'Synthetic foundation period']], $draft['return']['row_version'], $this->actor, partial: true);
+        $record = $draft['podklady']['nonprofit_calculation'];
+        self::assertSame('M', $record['return_type']);
+        $withoutType = $record;
+        unset($withoutType['return_type']);
+        self::assertSame(NonprofitDppoStoredProof::comparisonHash($record), NonprofitDppoStoredProof::comparisonHash($withoutType));
+
+        $final = $service->finalize($this->supplier, 2026, 'po', $draft['return']['row_version'], $this->actor, expectedNonprofitFilingProofHash: $draft['nonprofit_filing_proof_hash']);
+        self::assertSame('final', $final['return']['status']);
+        $xml = $service->buildXml($this->supplier, 2026, 'po')['xml'];
+        self::assertStringContainsString('typ_dapdpp="M"', $xml);
+        $stored = (new TaxReturnRepository($this->db))->snapshot($this->supplier, (int) $final['return']['final_snapshot_id']);
+        $this->expectException(TaxReturnException::class);
+        NonprofitDppoStoredProof::verify($stored['snapshot_json'], $stored['source_manifest'], str_replace('typ_dapdpp="M"', 'typ_dapdpp="A"', $xml));
+    }
+
+    /** Typ poplatníka 2 (nerezident) se do přiznání 504 nedostane, uživatel to musí vidět stejně jako v rámci 500. */
+    public function testNonresidentTaxpayerTypeIsReportedIn504(): void
+    {
+        $this->db->pdo()->prepare("UPDATE supplier SET epo_taxpayer_code = '2' WHERE id = ?")->execute([$this->supplier]);
+        $draft = $this->draft();
+        $finding = array_column($draft['prefinalize_check']['checks'], null, 'key')['unsupported_taxpayer_type_unsupported'] ?? null;
+        self::assertNotNull($finding);
+        self::assertStringContainsString('typ 2', $finding['value']['message']);
+        self::assertStringContainsString('nerezident', $finding['value']['message']);
+        self::assertStringContainsString('Nastavení → Daně a účetnictví', $finding['value']['action']);
+        self::assertContains('taxpayer_type_unsupported', array_column($this->container->get(TaxReturnService::class)->previewXml($this->supplier, 2026, 'po')['unsupported_cases'], 'key'));
+
+        $this->db->pdo()->prepare("UPDATE supplier SET epo_taxpayer_code = '3' WHERE id = ?")->execute([$this->supplier]);
+        $keys = array_column($this->container->get(TaxReturnService::class)->getReturn($this->supplier, 2026, 'po', $this->actor)['prefinalize_check']['checks'], 'key');
+        self::assertNotContains('unsupported_taxpayer_type_unsupported', $keys);
+    }
+    /** Kategorie ÚJ v důkazu (kat_uj) nemění porovnání: důkazy finalizované bez ní nevyjdou jako změněné podklady. */
+    public function testEntityCategoryDoesNotChangeComparisonHash():void
+    {
+        $record=$this->draft()['podklady']['nonprofit_calculation'];self::assertArrayHasKey('category',$record['entity_proof']);
+        $legacy=$record;unset($legacy['entity_proof']['category']);
+        self::assertSame(NonprofitDppoStoredProof::comparisonHash($record),NonprofitDppoStoredProof::comparisonHash($legacy));
+    }
     public function testLegacyRawV3SnapshotRemainsCurrentAcrossPresentationMinute():void
     {
         $service=$this->container->get(TaxReturnService::class);$read=$service->getReturn($this->supplier,2026,'po',$this->actor);$draft=$service->saveInputs($this->supplier,2026,'po',['nonprofit'=>['reduction_kc'=>0,'reduction_evidence'=>'Synthetic legacy raw proof without tax saving']],$read['return']['row_version'],$this->actor,partial:true);$final=$service->finalize($this->supplier,2026,'po',$draft['return']['row_version'],$this->actor,expectedNonprofitFilingProofHash:$draft['nonprofit_filing_proof_hash']);$built=$service->buildXml($this->supplier,2026,'po');$snapshotId=(int)$final['return']['final_snapshot_id'];$stored=(new TaxReturnRepository($this->db))->snapshot($this->supplier,$snapshotId);$snapshot=$stored['snapshot_json'];$manifest=$stored['source_manifest'];$record=$snapshot['podklady']['nonprofit_calculation'];unset($record['proof_hash_mode'],$record['filing_proof_hash']);$record['filing_proof_hash']=NonprofitTaxRules::hash($record);$snapshot['podklady']['nonprofit_calculation']=$record;$manifest['nonprofit_filing_proof_hash']=$record['filing_proof_hash'];$snapshotJson=json_encode($snapshot,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);$manifestJson=json_encode($manifest,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
         $q=$this->db->pdo()->prepare('UPDATE income_tax_return_snapshots SET snapshot_json=?,source_manifest=?,source_sha256=? WHERE supplier_id=? AND id=?');$q->execute([$snapshotJson,$manifestJson,hash('sha256',$manifestJson),$this->supplier,$snapshotId]);
         $proof=(new NonprofitDppoFilingGate($this->db))->submission($this->supplier,['form_code'=>'dppdp9','period_year'=>2026,'xml_content'=>$built['xml']],true);self::assertSame($record['filing_proof_hash'],$proof['filing_proof_hash']);self::assertSame(NonprofitDppoStoredProof::comparisonHash($record),$proof['comparison_hash']);
+    }
+    /**
+     * Období s označením jiného roku, než ve kterém začalo, finalizované s konstantami podle označení: přiznání jde dál
+     * číst, k podání ho hláška pošle vrátit a znovu finalizovat a potom projde.
+     */
+    public function testReturnFinalizedWithConstantsOfTheLabelYearStaysReadableAndAsksForNewFinalization(): void
+    {
+        $this->tearDown();
+        $this->prepareWorkflow('dppdp9', '2025-11-01');
+        $service = $this->container->get(TaxReturnService::class);
+        $inputs = ['nonprofit' => ['reduction_kc' => 0, 'reduction_evidence' => 'Synthetic short first fiscal period']];
+        $read = $service->getReturn($this->supplier, 2026, 'po', $this->actor);
+        $draft = $service->saveInputs($this->supplier, 2026, 'po', $inputs, $read['return']['row_version'], $this->actor, partial: true);
+        $final = $service->finalize($this->supplier, 2026, 'po', $draft['return']['row_version'], $this->actor, expectedNonprofitFilingProofHash: $draft['nonprofit_filing_proof_hash']);
+        $snapshotId = (int) $final['return']['final_snapshot_id'];
+        $stored = (new TaxReturnRepository($this->db))->snapshot($this->supplier, $snapshotId);
+        $snapshot = $stored['snapshot_json'];
+        $manifest = $stored['source_manifest'];
+        $record = $snapshot['podklady']['nonprofit_calculation'];
+        self::assertSame(2025, $record['constants']['year']);
+
+        $record['constants'] = $this->container->get(\MyInvoice\Repository\TaxConstantsRepository::class)->forYear(2026);
+        $record['filing_proof_hash'] = NonprofitDppoStoredProof::filingProofHash($record);
+        $snapshot['podklady']['nonprofit_calculation'] = $record;
+        $manifest['nonprofit_filing_proof_hash'] = $record['filing_proof_hash'];
+        $flags = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES;
+        $manifestJson = json_encode($manifest, $flags);
+        $this->db->pdo()->prepare('UPDATE income_tax_return_snapshots SET snapshot_json=?,source_manifest=?,source_sha256=? WHERE supplier_id=? AND id=?')
+            ->execute([json_encode($snapshot, $flags), $manifestJson, hash('sha256', $manifestJson), $this->supplier, $snapshotId]);
+        $this->db->pdo()->prepare('UPDATE income_tax_returns SET computed=? WHERE supplier_id=? AND final_snapshot_id=?')
+            ->execute([json_encode($snapshot, $flags), $this->supplier, $snapshotId]);
+
+        $read = $service->getReturn($this->supplier, 2026, 'po', $this->actor);
+        self::assertSame('final', $read['return']['status']);
+        self::assertEquals($final['computed'], $read['computed']);
+        $submission = ['form_code' => 'dppdp9', 'period_year' => 2026, 'xml_content' => $service->buildXml($this->supplier, 2026, 'po')['xml']];
+        $gate = new NonprofitDppoFilingGate($this->db);
+        self::assertSame($record['filing_proof_hash'], $gate->submission($this->supplier, $submission, false)['filing_proof_hash']);
+        try {
+            $gate->submission($this->supplier, $submission, true);
+            self::fail('Přiznání s konstantami jiného roku prošlo k podání.');
+        } catch (TaxReturnException $e) {
+            self::assertSame('nonprofit_dppo_filing_sources_changed', $e->errorCode);
+            self::assertStringContainsString('Nepodané přiznání vraťte do rozpracovaného stavu, zkontrolujte ho a znovu finalizujte. Podané přiznání opravte opravným nebo dodatečným přiznáním.', $e->getMessage());
+        }
+
+        $draft = $service->reopen($this->supplier, 2026, 'po', (int) $read['return']['row_version'], $this->actor);
+        $final = $service->finalize($this->supplier, 2026, 'po', $draft['return']['row_version'], $this->actor, expectedNonprofitFilingProofHash: $draft['nonprofit_filing_proof_hash']);
+        self::assertSame('final', $final['return']['status']);
+        $submission['xml_content'] = $service->buildXml($this->supplier, 2026, 'po')['xml'];
+        self::assertSame($draft['nonprofit_filing_proof_hash'], $gate->submission($this->supplier, $submission, true)['filing_proof_hash']);
+    }
+    /** Zabalený snímek velkého posouzení čte přiznání, kontrola podání i evidence úspory stejně jako nezabalený. */
+    public function testPackedSnapshotIsReadLikeThePlainOne(): void
+    {
+        $service = $this->container->get(TaxReturnService::class);
+        $read = $service->getReturn($this->supplier, 2026, 'po', $this->actor);
+        $draft = $service->saveInputs($this->supplier, 2026, 'po', ['nonprofit' => ['reduction_kc' => 0, 'reduction_evidence' => 'Synthetic packed snapshot']], $read['return']['row_version'], $this->actor, partial: true);
+        $final = $service->finalize($this->supplier, 2026, 'po', $draft['return']['row_version'], $this->actor, expectedNonprofitFilingProofHash: $draft['nonprofit_filing_proof_hash']);
+        $snapshotId = (int) $final['return']['final_snapshot_id'];
+        $returns = new TaxReturnRepository($this->db);
+        $plain = $returns->snapshot($this->supplier, $snapshotId)['snapshot_json'];
+        $submission = ['form_code' => 'dppdp9', 'period_year' => 2026, 'xml_content' => $service->buildXml($this->supplier, 2026, 'po')['xml']];
+        $gate = new NonprofitDppoFilingGate($this->db);
+        $proof = $gate->submission($this->supplier, $submission, true);
+
+        $packed = \MyInvoice\Service\Tax\Return\TaxReturnSnapshotJson::encode($plain, 1);
+        self::assertArrayHasKey('packed', json_decode($packed, true));
+        $this->db->pdo()->prepare('UPDATE income_tax_return_snapshots SET snapshot_json=? WHERE supplier_id=? AND id=?')->execute([$packed, $this->supplier, $snapshotId]);
+        $this->db->pdo()->prepare('UPDATE income_tax_returns SET computed=? WHERE supplier_id=? AND final_snapshot_id=?')->execute([$packed, $this->supplier, $snapshotId]);
+
+        self::assertSame($plain, $returns->snapshot($this->supplier, $snapshotId)['snapshot_json']);
+        self::assertSame($plain, $returns->find($this->supplier, 2026, 'po')['computed']);
+        self::assertSame($final['computed'], $service->getReturn($this->supplier, 2026, 'po', $this->actor)['computed']);
+        self::assertSame($proof, $gate->submission($this->supplier, $submission, true));
+        $finalProof = new \ReflectionMethod(\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxSavingsLedger::class, 'finalProof');
+        self::assertSame($snapshotId, $finalProof->invoke(new \MyInvoice\Service\Tax\Nonprofit\NonprofitTaxSavingsLedger($this->db), $this->supplier, $snapshotId)['snapshot_id']);
+    }
+    /** Dodatečné 504 počítá rozdíl proti podané dani, ne proti řádnému přepočtenému po podání. */
+    public function testAdditionalReturnComparesWithTheFiledTax(): void
+    {
+        $service = $this->container->get(TaxReturnService::class);
+        $finalize = function (string $variant, int $reduction) use ($service): array {
+            $read = $service->getReturn($this->supplier, 2026, 'po', $this->actor, $variant);
+            $inputs = ['nonprofit' => ['reduction_kc' => $reduction, 'reduction_evidence' => 'Synthetic explicit next-period cost election']];
+            if ($variant === 'dodatecne') $inputs += ['d_zjist' => '2027-09-01', 'amend_reason' => 'Synthetic reason'];
+            $draft = $service->saveInputs($this->supplier, 2026, 'po', $inputs, $read['return']['row_version'], $this->actor, $variant, partial: true);
+            return $service->finalize($this->supplier, 2026, 'po', $draft['return']['row_version'], $this->actor, $variant, expectedNonprofitFilingProofHash: $draft['nonprofit_filing_proof_hash']);
+        };
+        $filed = $finalize('radne', 300000);
+        $submission = (int) $service->generateXml($this->supplier, 2026, 'po', $this->actor)['submission_id'];
+        (new \MyInvoice\Repository\TaxSubmissionRepository($this->db))->markSubmitted($submission, $this->supplier, '2027-03-01 10:00:00', 'TEST-1', $this->actor);
+        $service->reopen($this->supplier, 2026, 'po', (int) $service->getReturn($this->supplier, 2026, 'po', $this->actor)['return']['row_version'], $this->actor);
+        $recalculated = $finalize('radne', 200000);
+        $filedTax = (float) $filed['computed']['summary']['total_tax'];
+        $newTax = (float) $recalculated['computed']['summary']['total_tax'];
+        self::assertGreaterThan($filedTax, $newTax);
+
+        $block = $finalize('dodatecne', 200000)['computed']['amendment'];
+        self::assertSame([$filedTax, $newTax - $filedTax], [(float) $block['last_known_tax'], (float) $block['tax_difference']]);
+        $xml = $service->buildXml($this->supplier, 2026, 'po', 'dodatecne')['xml'];
+        self::assertStringContainsString('kc_dppiv2="' . (int) $filedTax . '"', $xml);
+        self::assertStringContainsString('kc_dppiv3="' . (int) ($newTax - $filedTax) . '"', $xml);
     }
     public function testLegacyV2SnapshotUsesOnlyItsSupportedCurrentComparisonLayer():void
     {
@@ -97,6 +261,63 @@ final class NonprofitDppoNativeWorkflowTest extends TestCase
         $resolver=$this->container->get(\MyInvoice\Service\Submission\DefaultSubmissionArtifactResolver::class);self::assertSame($built['xml'],$resolver->resolve($this->supplier,'tax_submission',$artifact)['bytes']);$this->db->pdo()->prepare('UPDATE supplier SET company_name=? WHERE id=?')->execute(['Synthetic changed after finalization',$this->supplier]);
         try{$resolver->resolve($this->supplier,'tax_submission',$artifact);self::fail('Queued DPPO 504 ignored changed current proof');}catch(\MyInvoice\Service\Submission\Channel\SubmissionChannelException $e){self::assertSame('nonprofit_dppo_filing_sources_changed',$e->errorCode);self::assertSame(409,$e->httpStatus);}
     }
+    /** Lehká kontrola při zabrání pokusu: znovuotevřené přiznání 504 ani totéž XML z jiného řádku neodejde. */
+    public function testRecheckBeforeDispatchRejectsReopenedAndAlreadyFiled504():void
+    {
+        $draft = $this->draft();
+        $service = $this->container->get(TaxReturnService::class);
+        $service->finalize($this->supplier, 2026, 'po', $draft['return']['row_version'], $this->actor, expectedNonprofitFilingProofHash: $draft['nonprofit_filing_proof_hash']);
+        $xml = $service->buildXml($this->supplier, 2026, 'po')['xml'];
+        $archive = new \MyInvoice\Repository\TaxSubmissionRepository($this->db);
+        [$first, $second] = [
+            $archive->archive($this->supplier, 'dppdp9', 2026, null, null, $xml, [], 'passed', [], null),
+            $archive->archive($this->supplier, 'dppdp9', 2026, null, null, $xml, [], 'passed', [], null),
+        ];
+        $gate = new \MyInvoice\Service\Tax\Return\IncomeTaxSubmissionGate($this->db);
+        $row = $archive->find($second, $this->supplier);
+        $gate->assertReady($this->supplier, $row);
+        $gate->assertStillCurrent($this->supplier, $row, 'epo');
+        $rejected = function (callable $check, string $code): void {
+            try {
+                $check();
+                self::fail('Přiznání 504 nesmí odejít.');
+            } catch (TaxReturnException $e) {
+                self::assertSame($code, $e->errorCode);
+            }
+        };
+
+        $attempt = fn (int $id) => $this->db->pdo()->prepare("INSERT INTO tax_submission_attempts (supplier_id, tax_submission_id, idempotency_key, request_sha256, channel, status, epo_environment)
+            SELECT supplier_id, id, CONCAT('f15-504-', id), xml_sha256, 'epo_direct', 'uncertain', 'production' FROM tax_submissions WHERE id = ?")->execute([$id]);
+        $attempt($second);
+        $gate->assertStillCurrent($this->supplier, $row, 'epo');
+        $rejected(fn () => $gate->assertStillCurrent($this->supplier, $row, 'isds'), 'submission_outcome_unresolved');
+        $this->db->pdo()->prepare("UPDATE tax_submission_attempts SET status = 'cancelled' WHERE tax_submission_id = ?")->execute([$second]);
+        // Nejisté opravné vrácené do konceptu: účinné je zase řádné, přesto nesmí předběhnout.
+        $later = $archive->archive($this->supplier, 'dppdp9', 2026, null, null, str_replace('dapdpp_forma="B"', 'dapdpp_forma="O"', $xml), [], 'passed', [], null);
+        self::assertNotSame($xml, $archive->find($later, $this->supplier)['xml_content']);
+        $attempt($later);
+        $rejected(fn () => $gate->assertReady($this->supplier, $row), 'submission_outcome_unresolved');
+        $rejected(fn () => $gate->assertStillCurrent($this->supplier, $row, 'epo'), 'submission_outcome_unresolved');
+        $this->db->pdo()->prepare("UPDATE tax_submission_attempts SET status = 'cancelled' WHERE tax_submission_id = ?")->execute([$later]);
+        $gate->assertStillCurrent($this->supplier, $row, 'epo');
+        // Podané opravné vrácené do konceptu a jiné XML podaného řádného: pro rámec 504 platí totéž co pro 500.
+        $other = $archive->archive($this->supplier, 'dppdp9', 2026, null, null, $xml . "\n", [], 'passed', [], null);
+        foreach ([$later => 'income_tax_filing_superseded', $other => 'income_tax_filing_variant_filed'] as $filed => $code) {
+            $this->db->pdo()->exec('SAVEPOINT f15_filed');
+            $archive->markSubmitted($filed, $this->supplier, '2026-10-01 10:00:00', 'TEST-2', $this->actor);
+            $rejected(fn () => $gate->assertReady($this->supplier, $row), $code);
+            $rejected(fn () => $gate->assertStillCurrent($this->supplier, $row, 'epo'), $code);
+            $this->db->pdo()->exec('ROLLBACK TO SAVEPOINT f15_filed');
+        }
+
+        $archive->markSubmitted($first, $this->supplier, '2026-10-01 10:00:00', 'TEST-1', $this->actor);
+        $rejected(fn () => $gate->assertReady($this->supplier, $row), 'already_submitted');
+        $rejected(fn () => $gate->assertStillCurrent($this->supplier, $row, 'epo'), 'already_submitted');
+
+        $version = (int) (new TaxReturnRepository($this->db))->find($this->supplier, 2026, 'po')['row_version'];
+        $service->reopen($this->supplier, 2026, 'po', $version, $this->actor);
+        $rejected(fn () => $gate->assertStillCurrent($this->supplier, $row, 'epo'), 'nonprofit_dppo_filing_snapshot_stale');
+    }
     public function testSameMoneyLegalRefreshRejectsStaleFilingConsentWithoutPartialWrite():void
     {
         $draft=$this->draft();$legal=new \MyInvoice\Service\Tax\Nonprofit\NonprofitLegalProfileService($this->db);$record=$legal->read($this->supplier,$this->period)['latest'];$p=$record['profile'];unset($p['ruleset'],$p['reduction_band']);$legal->confirm($this->supplier,$this->period,['expected_revision'=>1,'idempotency_key'=>'refresh-legal','reason'=>'Synthetic second legal review','profile'=>$p],$this->actor);
@@ -135,14 +356,22 @@ final class NonprofitDppoNativeWorkflowTest extends TestCase
         $line=(int)$this->db->pdo()->query('SELECT l.id FROM journal_entry_lines l JOIN chart_of_accounts c ON c.id=l.account_id WHERE l.entry_id='.(int)$entry." AND c.account_code='911'")->fetchColumn();
         $policy=['kind'=>'fund','source_line_id'=>$line,'asset_id'=>null,'provider_id'=>null,'revenue_tax_regime_id'=>$catalog['tax_regime']['values']['subject'],'title'=>'Synthetic approved statutory fund','purpose'=>'Synthetic statutory nonbusiness costs','evidence'=>'Synthetic fund conditions','decision_authority'=>'Synthetic governing board','valid_from'=>'2026-07-01','valid_to'=>'2027-06-30','activity_kind_ids'=>[$kind],'account_prefixes'=>['518']];$owner=new \MyInvoice\Service\Nonprofit\Capital\CapitalService($this->db,$this->container->get(\MyInvoice\Service\Accounting\PostingService::class));$p=$owner->previewSource($this->supplier,$policy);$source=$owner->confirmSource($this->supplier,$policy,$p['input_hash'],'Synthetic explicit fund approval','cross-fund',$this->actor);return[$owner,$source];
     }
+    /** Nové posouzení J6 dalšího období po přijetí na fond nebo jeho čerpání (stránkovaná ruční metoda). */
     private function refreshNext(int $next):void
     {
-        $j6=$this->container->get(\MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentService::class);$read=$j6->read($this->supplier,$next);$a=$read['latest']['assessment'];$a['decisions']=[];
-        foreach($read['snapshot']['sources']as$row)$a['decisions'][$row['id']]=['title'=>$row['kind']==='expense'?'nonbusiness_cost':'other_taxable','deductible_cents'=>0,'final_regime'=>'subject','final_method'=>$row['kind']==='revenue'?'return':'cost','evidence'=>'Synthetic refreshed native owner evidence','legal_basis'=>'zdp_18_25'];$j6->confirm($this->supplier,$next,$a,$read['snapshot']['input_hash'],'Synthetic reviewed new fund release','refresh-next',$this->actor,$read['latest']['id']);
+        $kind=(new \ReflectionProperty($this->fixture,'kind'))->getValue($this->fixture);
+        $this->confirmPagedJ6($this->container,$this->supplier,$next,$this->actor,['kind'=>'documented','entity_kind'=>'narrow_vpp','evidence'=>'Synthetic supported legal form'],
+            ['mode'=>'documented_manual','valid_from'=>'2026-07-01','valid_to'=>'2027-06-30','evidence'=>'Synthetic documented future-period classification','legal_basis'=>'zdp_18a_24_25'],
+            [$kind=>['evidence'=>'Synthetic statutory nonbusiness activity']],
+            static fn(array $row):array=>match($row['kind']){
+                'expense'=>['title'=>'nonbusiness_cost','deductible_cents'=>0,'final_regime'=>'subject','evidence'=>'Synthetic qualifying statutory expense','legal_basis'=>'zdp_25'],
+                'receipt'=>['title'=>'not_income','final_regime'=>'out_of_scope','final_method'=>'none','evidence'=>'Synthetic approved fund allocation','legal_basis'=>'zdp_18_2'],
+                default=>['title'=>'other_taxable','final_regime'=>'subject','final_method'=>'return','evidence'=>'Synthetic reviewed new fund release','legal_basis'=>'zdp_18_25'],
+            },'refresh-next');
     }
     public function testSavingsFirstCannotBeCoveredAgainByFund911():void
     {
-        $f=$this->savingFixture();[$capital,$fund]=$this->fund($f);$owner=new NonprofitTaxSavingsService($this->db);$input=['cost_line_id'=>$f['line'],'amount_cents'=>'2000000','purpose'=>'nonbusiness','evidence'=>'Synthetic proven cost-use'];$p=$owner->previewUse($this->supplier,$f['source']['source']['id'],$input);$owner->confirmUse($this->supplier,$f['source']['source']['id'],$input,$p['preview_hash'],$p['head_hash'],'saving-use',$this->actor);
+        $f=$this->savingFixture();[$capital,$fund]=$this->fund($f);$this->refreshNext($f['next']);$owner=new NonprofitTaxSavingsService($this->db);$input=['cost_line_id'=>$f['line'],'amount_cents'=>'2000000','purpose'=>'nonbusiness','evidence'=>'Synthetic proven cost-use'];$p=$owner->previewUse($this->supplier,$f['source']['source']['id'],$input);$owner->confirmUse($this->supplier,$f['source']['source']['id'],$input,$p['preview_hash'],$p['head_hash'],'saving-use',$this->actor);
         $this->expectException(\MyInvoice\Service\Nonprofit\Capital\CapitalException::class);$capital->previewFund($this->supplier,$fund['id'],$f['line'],9000000,'2026-08-02');
     }
     public function testFund911FirstRestrictsSavingUseOnTheSameNativeCost():void

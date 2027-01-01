@@ -27,7 +27,8 @@
  * Mlčky vynechaná položka je horší než položka s důvodem: uživatel neví,
  * jestli na ni zapomněl, nebo ji aplikace neumí.
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { promptDialog } from '@/composables/useConfirmDialog'
 import { useI18n } from 'vue-i18n'
 import EnvironmentSwitch from '@/components/ui/EnvironmentSwitch.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
@@ -52,11 +53,14 @@ import PayrollPossiblyDeliveredNotice from '@/components/payroll/PayrollPossibly
 import { useProductionSendConfirm } from '@/composables/useProductionSendConfirm'
 import PayrollDispatchModeSelect from '@/components/payroll/PayrollDispatchModeSelect.vue'
 import IsdsBatchSendMethods from '@/components/submission/IsdsBatchSendMethods.vue'
+import PayrollRegzecA1PreviewDialog from './PayrollRegzecA1PreviewDialog.vue'
 import { dataBoxApi, type MobileKeyBatchItemResult } from '@/api/dataBox'
 import { useWindowRefresh } from '@/composables/useWindowRefresh'
 
-const props = defineProps<{ environment: PayrollRegzelEnvironment }>()
-const emit = defineEmits<{ 'update:environment': [PayrollRegzelEnvironment] }>()
+const props = defineProps<{ environment: PayrollRegzelEnvironment; targetSubmission?: number | null }>()
+const emit = defineEmits<{ 'update:environment': [PayrollRegzelEnvironment]; 'clear-target': [] }>()
+let loadSequence = 0
+let contextVersion = 0
 
 const { t } = useI18n()
 /*
@@ -90,7 +94,7 @@ const offset = ref(0)
 const agendaFilter = ref<string | null>(null)
 const sort = ref<PayrollSubmissionQueueSort>('due')
 const agendas = ref<{ agenda_code: string; count: number }[]>([])
-const summary = ref({ total: 0, ready: 0, blocked: 0, overdue: 0 })
+const summary = ref({ total: 0, ready: 0, waiting: 0, blocked: 0, overdue: 0 })
 const loading = ref(true)
 const error = ref('')
 const selected = ref<Set<number>>(new Set())
@@ -172,6 +176,8 @@ const environmentModel = computed({
  * a chyba se jen předá dál, ať se obnova zkusí při dalším návratu.
  */
 async function load(silent = false): Promise<void> {
+  if (silent && loading.value) return
+  const request = ++loadSequence
   if (!silent) {
     loading.value = true
     error.value = ''
@@ -182,7 +188,9 @@ async function load(silent = false): Promise<void> {
       offset: offset.value,
       agenda_code: agendaFilter.value,
       sort: sort.value,
+      ...(props.targetSubmission ? { submission_id: props.targetSubmission } : {}),
     })
+    if (request !== loadSequence) return
     items.value = response.items
     total.value = response.total
     summary.value = response.summary
@@ -197,12 +205,13 @@ async function load(silent = false): Promise<void> {
       [...selected.value].filter(id => stillSelectable.has(id)),
     )
   } catch (exception) {
+    if (request !== loadSequence) return
     if (silent) throw exception
     error.value = apiErrorMessage(exception, t('payroll.submissions.queue.load_failed'))
     items.value = []
     total.value = 0
   } finally {
-    if (!silent) loading.value = false
+    if (!silent && request === loadSequence) loading.value = false
   }
 }
 
@@ -215,6 +224,20 @@ const expandedDetail = ref<PayrollSubmissionDetail | null>(null)
 const expandedLoading = ref(false)
 const expandedError = ref('')
 const downloadingArtifactId = ref<number | null>(null)
+const registrationPreview = ref<{
+  submission: PayrollSubmissionDetail['submission']
+  artifact: PayrollSubmissionDetail['artifacts'][number]
+  employmentId: number | null
+} | null>(null)
+const registrationArtifact = computed(() => expandedDetail.value?.artifacts.find(artifact => artifact.artifact_kind === 'outbound_xml'))
+
+function openRegistrationPreview(item: PayrollSubmissionQueueItem): void {
+  const submission = expandedDetail.value?.submission
+  const artifact = registrationArtifact.value
+  if (!submission || !artifact || submission.id !== item.submission_id || item.registration_action !== 'A1') return
+  const reference = /^payroll_employment:([1-9]\d*)$/u.exec(submission.subject_reference)
+  registrationPreview.value = { submission, artifact, employmentId: reference ? Number(reference[1]) : null }
+}
 
 async function toggleDetail(item: PayrollSubmissionQueueItem): Promise<void> {
   if (expandedId.value === item.submission_id) {
@@ -226,14 +249,18 @@ async function toggleDetail(item: PayrollSubmissionQueueItem): Promise<void> {
   expandedError.value = ''
   expandedLoading.value = true
   try {
-    expandedDetail.value = await payrollApi.submissionDetail(item.submission_id)
+    const detail = await payrollApi.submissionDetail(item.submission_id)
+    if (expandedId.value === item.submission_id && detail.submission.environment === props.environment) {
+      expandedDetail.value = detail
+    }
   } catch (exception) {
+    if (expandedId.value !== item.submission_id) return
     expandedError.value = apiErrorMessage(
       exception,
       t('payroll.submissions.overview.detail_load_failed'),
     )
   } finally {
-    expandedLoading.value = false
+    if (expandedId.value === item.submission_id) expandedLoading.value = false
   }
 }
 
@@ -321,11 +348,15 @@ async function abandon(item: PayrollSubmissionQueueItem): Promise<void> {
   const suggested = item.attempt?.error_message
     ?? item.dispatch.blocked_reason
     ?? ''
-  const reason = window.prompt(
-    t('payroll.submissions.queue.abandon_prompt'),
-    suggested,
-  )
-  if (reason === null || reason.trim() === '') return
+  const reason = await promptDialog({
+    title: t('payroll.submissions.queue.abandon'),
+    message: t('payroll.submissions.queue.abandon_prompt'),
+    inputLabel: t('common.reason_label'),
+    inputValue: suggested,
+    confirmLabel: t('payroll.submissions.queue.abandon'),
+    variant: 'danger',
+  })
+  if (reason === null || abandoning.value !== null || batch.value !== null) return
 
   abandoning.value = item.submission_id
   error.value = ''
@@ -353,6 +384,49 @@ async function abandon(item: PayrollSubmissionQueueItem): Promise<void> {
   }
 }
 
+/**
+ * „Zrušit přípravu": řádné měsíční hlášení je zmrazené, ale ještě se
+ * neodesílalo. Po opravě mzdy ho účetní zruší a připraví znovu z opravené
+ * revize; bez toho by musela odeslat hlášení se starými částkami a hned po
+ * přijetí poslat opravné. Odeslané hlášení se tudy zrušit nedá (server to
+ * hlídá znovu).
+ */
+const withdrawing = ref<number | null>(null)
+
+function canWithdraw(item: PayrollSubmissionQueueItem): boolean {
+  return item.can_withdraw === true
+}
+
+async function withdraw(item: PayrollSubmissionQueueItem): Promise<void> {
+  if (withdrawing.value !== null || abandoning.value !== null || batch.value !== null) return
+  // Potvrzení i důvod v jednom kroku: věta říká, co účetní potvrzuje.
+  const reason = await promptDialog({
+    title: t('payroll.submissions.queue.withdraw'),
+    message: t('payroll.submissions.queue.withdraw_prompt'),
+    inputLabel: t('common.reason_label'),
+    confirmLabel: t('payroll.submissions.queue.withdraw'),
+    cancelLabel: t('common.close'),
+    variant: 'danger',
+  })
+  if (reason === null || withdrawing.value !== null || abandoning.value !== null || batch.value !== null) return
+
+  withdrawing.value = item.submission_id
+  error.value = ''
+  try {
+    await payrollApi.withdrawUnsentSubmissionInQueue(
+      props.environment,
+      item.submission_id,
+      item.submission_row_version,
+      reason.trim(),
+    )
+    await load()
+  } catch (e) {
+    error.value = apiErrorMessage(e, t('payroll.submissions.queue.withdraw_failed'))
+  } finally {
+    withdrawing.value = null
+  }
+}
+
 async function sendSelected(): Promise<void> {
   await sendMany([...selected.value])
 }
@@ -361,11 +435,13 @@ async function sendMany(ids: number[]): Promise<void> {
   if (ids.length === 0 || batch.value !== null) {
     return
   }
+  const environment = props.environment
+  const context = contextVersion
   const confirmed = await confirmProductionSend(
-    props.environment,
+    environment,
     t('payroll.production_send.queue', { count: ids.length }),
   )
-  if (!confirmed || batch.value !== null) return
+  if (!confirmed || batch.value !== null || context !== contextVersion) return
   batchResult.value = null
   isdsPending.value = null
   isdsSentSummary.value = ''
@@ -379,9 +455,10 @@ async function sendMany(ids: number[]): Promise<void> {
 
   try {
     for (const part of chunk(ids, PAYROLL_QUEUE_BATCH_SIZE)) {
+      if (context !== contextVersion) break
       try {
         const response = await payrollApi.dispatchSubmissionBatch(
-          props.environment,
+          environment,
           part.map(id => {
             const item = byId.get(id)
             return {
@@ -422,21 +499,23 @@ async function sendMany(ids: number[]): Promise<void> {
     }
   } finally {
     batch.value = null
-    batchResult.value = { sent, failed, failures }
-    selected.value = new Set()
-    modeChoice.value = {}
-    if (outboxIds.length > 0) isdsPending.value = { ids: outboxIds, transport }
-    // Fronta se načte znovu vždy, i po chybě: neúspěšný pokus se zapíše do
-    // evidence a mění to, co u řádku stojí.
-    await load()
+    if (context === contextVersion) {
+      batchResult.value = { sent, failed, failures }
+      selected.value = new Set()
+      modeChoice.value = {}
+      if (outboxIds.length > 0) isdsPending.value = { ids: outboxIds, transport }
+      await load()
+    }
   }
 }
 
 async function detectChanges(): Promise<void> {
+  const context = contextVersion
   sweeping.value = true
   sweepResult.value = null
   try {
     const result = await payrollApi.detectPayrollChangesForCompany(props.environment)
+    if (context !== contextVersion) return
     sweepResult.value = result.has_more
       ? t('payroll.submissions.queue.sweep_partial', {
         scanned: result.scanned,
@@ -448,18 +527,19 @@ async function detectChanges(): Promise<void> {
       })
     await load()
   } catch (exception) {
+    if (context !== contextVersion) return
     sweepResult.value = apiErrorMessage(
       exception,
       t('payroll.submissions.queue.sweep_failed'),
     )
   } finally {
-    sweeping.value = false
+    if (context === contextVersion) sweeping.value = false
   }
 }
 
 function deadlineClass(item: PayrollSubmissionQueueItem): string {
   if (item.deadline.is_overdue) {
-    return 'bg-rose-100 text-rose-800'
+    return 'bg-danger-100 text-danger-800'
   }
   if (item.deadline.phase === 'due_today' || item.deadline.phase === 'due_soon') {
     return 'bg-amber-100 text-amber-800'
@@ -478,9 +558,31 @@ function dueLabel(item: PayrollSubmissionQueueItem): string {
   return t('payroll.submissions.queue.due_in', { days })
 }
 
-watch(() => props.environment, () => {
+onBeforeUnmount(() => {
+  contextVersion++
+  loadSequence++
+})
+
+watch([() => props.environment, () => props.targetSubmission], () => {
+  contextVersion++
+  sweeping.value = false
+  items.value = []
+  total.value = 0
+  summary.value = { total: 0, ready: 0, waiting: 0, blocked: 0, overdue: 0 }
+  isdsPending.value = null
+  isdsSentSummary.value = ''
+  batchResult.value = null
+  sweepResult.value = null
+  modeChoice.value = {}
+  registrationPreview.value = null
+  expandedId.value = null
+  expandedDetail.value = null
   offset.value = 0
   selected.value = new Set()
+  if (agendaFilter.value !== null) {
+    agendaFilter.value = null
+    return
+  }
   void load()
 })
 
@@ -493,7 +595,7 @@ void load()
 // Podání připravené nebo odeslané v jiném okně (měsíční přehled, datová
 // schránka) mění frontu; dávka a zahazování se nepřepisují pod rukama.
 useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
-  && abandoning.value === null && !sweeping.value && isdsPending.value === null)
+  && abandoning.value === null && !sweeping.value && isdsPending.value === null, { partial: true })
 </script>
 
 <template>
@@ -503,7 +605,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
         <h2 class="text-lg font-semibold text-neutral-900">
           {{ t('payroll.submissions.queue.title') }}
         </h2>
-        <p class="mt-1 max-w-2xl text-sm text-neutral-600">
+        <p v-if="!targetSubmission" class="mt-1 max-w-2xl text-sm text-neutral-600">
           {{ t('payroll.submissions.queue.subtitle') }}
         </p>
       </div>
@@ -539,7 +641,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
       </div>
     </header>
 
-    <div v-if="error" class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
+    <div v-if="error" class="rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-800">
       {{ error }}
     </div>
     <div
@@ -582,7 +684,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
       :class="[
         'rounded-lg border p-3 text-sm',
         batchResult.failed === 0
-          ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+          ? 'border-success-200 bg-success-50 text-success-800'
           : 'border-amber-200 bg-amber-50 text-amber-900',
       ]"
       data-test="queue-batch-result"
@@ -630,35 +732,45 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
       {{ isdsSentSummary }}
     </div>
 
-    <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-      <div class="rounded-xl border border-neutral-200 bg-white p-3">
+    <div v-if="!targetSubmission" class="grid grid-cols-2 gap-3 sm:grid-cols-5">
+      <div class="rounded-xl border border-neutral-200 bg-surface p-3">
         <div class="text-xs uppercase text-neutral-500">
           {{ t('payroll.submissions.queue.summary_total') }}
         </div>
         <div class="mt-1 text-2xl font-semibold text-neutral-900">{{ summary.total }}</div>
       </div>
-      <div class="rounded-xl border border-neutral-200 bg-white p-3">
+      <div class="rounded-xl border border-neutral-200 bg-surface p-3">
         <div class="text-xs uppercase text-neutral-500">
           {{ t('payroll.submissions.queue.summary_ready') }}
         </div>
-        <div class="mt-1 text-2xl font-semibold text-emerald-700">{{ summary.ready }}</div>
+        <div class="mt-1 text-2xl font-semibold text-success-800">{{ summary.ready }}</div>
       </div>
-      <div class="rounded-xl border border-neutral-200 bg-white p-3">
+      <div class="rounded-xl border border-neutral-200 bg-surface p-3">
+        <div class="text-xs uppercase text-neutral-500">
+          {{ t('payroll.submissions.queue.summary_waiting') }}
+        </div>
+        <div class="mt-1 text-2xl font-semibold text-neutral-700" data-test="queue-summary-waiting">{{ summary.waiting }}</div>
+      </div>
+      <div class="rounded-xl border border-neutral-200 bg-surface p-3">
         <div class="text-xs uppercase text-neutral-500">
           {{ t('payroll.submissions.queue.summary_blocked') }}
         </div>
         <div class="mt-1 text-2xl font-semibold text-neutral-700">{{ summary.blocked }}</div>
       </div>
-      <div class="rounded-xl border border-neutral-200 bg-white p-3">
+      <div class="rounded-xl border border-neutral-200 bg-surface p-3">
         <div class="text-xs uppercase text-neutral-500">
           {{ t('payroll.submissions.queue.summary_overdue') }}
         </div>
-        <div class="mt-1 text-2xl font-semibold text-rose-700">{{ summary.overdue }}</div>
+        <div class="mt-1 text-2xl font-semibold text-danger-700">{{ summary.overdue }}</div>
       </div>
     </div>
 
-    <div class="flex flex-wrap items-center gap-3 rounded-xl border border-neutral-200 bg-white p-3">
-      <label class="flex items-center gap-2 text-sm">
+    <div class="flex flex-wrap items-center gap-3 rounded-xl border border-neutral-200 bg-surface p-3">
+      <button v-if="targetSubmission" type="button" :class="btnOutlineSm('neutral')"
+        data-test="queue-clear-target" :disabled="batch !== null" @click="emit('clear-target')">
+        {{ t('payroll.submissions.queue.show_all_for_target', { id: targetSubmission }) }}
+      </button>
+      <label v-else class="flex items-center gap-2 text-sm">
         <span class="text-neutral-600">{{ t('payroll.submissions.queue.filter_agenda') }}</span>
         <select v-model="agendaFilter" class="rounded border-neutral-300 text-sm" data-test="queue-filter-agenda">
           <option :value="null">{{ t('payroll.submissions.queue.filter_all') }}</option>
@@ -667,7 +779,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
           </option>
         </select>
       </label>
-      <label class="flex items-center gap-2 text-sm">
+      <label v-if="!targetSubmission" class="flex items-center gap-2 text-sm">
         <span class="text-neutral-600">{{ t('payroll.submissions.queue.sort') }}</span>
         <select v-model="sort" class="rounded border-neutral-300 text-sm" data-test="queue-sort">
           <option value="due">{{ t('payroll.submissions.queue.sort_due') }}</option>
@@ -703,8 +815,8 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
 
     <EmptyState
       v-else-if="items.length === 0"
-      :title="t('payroll.submissions.queue.empty_title')"
-      :message="t('payroll.submissions.queue.empty_description')"
+      :title="targetSubmission ? t('payroll.submissions.queue.target_missing', { id: targetSubmission }) : t('payroll.submissions.queue.empty_title')"
+      :message="targetSubmission ? '' : t('payroll.submissions.queue.empty_description')"
     />
 
     <template v-else>
@@ -733,7 +845,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
           <tbody class="divide-y divide-neutral-100">
             <template v-for="item in items" :key="item.submission_id">
             <tr
-              :class="item.deadline.is_overdue ? 'bg-rose-50/50' : ''"
+              :class="item.deadline.is_overdue ? 'bg-danger-50/50' : ''"
               data-test="queue-row"
             >
               <td class="px-3 py-2 align-top">
@@ -784,6 +896,8 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
               <td class="px-3 py-2 align-top whitespace-nowrap">
                 <div>{{ formatDate(item.due_on) }}</div>
                 <span
+                  v-if="!item.awaiting_response"
+                  data-test="queue-due-label"
                   :class="['mt-1 inline-block rounded px-1.5 py-0.5 text-xs', deadlineClass(item)]"
                 >
                   {{ dueLabel(item) }}
@@ -807,7 +921,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
                 </p>
                 <p
                   v-if="item.attempt?.error_message"
-                  class="mt-1 max-w-md text-xs text-rose-700"
+                  class="mt-1 max-w-md text-xs text-danger-700"
                   data-test="queue-attempt-error"
                 >
                   {{ t('payroll.submissions.queue.last_attempt_failed', {
@@ -853,7 +967,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
                     <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.isds_continue') }}</span>
                   </button>
                   <button
-                    v-else
+                    v-else-if="!item.awaiting_response"
                     type="button"
                     :class="btnFilledSm('primary')"
                     :disabled="!item.dispatch.dispatchable || batch !== null"
@@ -898,6 +1012,24 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
                         : t('payroll.submissions.queue.abandon') }}
                     </span>
                   </button>
+                  <button
+                    v-if="canWithdraw(item)"
+                    type="button"
+                    :class="btnOutlineSm('danger')"
+                    :disabled="withdrawing !== null || abandoning !== null || batch !== null"
+                    :title="t('payroll.submissions.queue.withdraw_hint')"
+                    data-test="queue-withdraw"
+                    @click="withdraw(item)"
+                  >
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path :d="ICONS.x" />
+                    </svg>
+                    <span class="whitespace-nowrap">
+                      {{ withdrawing === item.submission_id
+                        ? t('payroll.submissions.queue.withdrawing')
+                        : t('payroll.submissions.queue.withdraw') }}
+                    </span>
+                  </button>
                 </div>
               </td>
             </tr>
@@ -918,6 +1050,18 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
                   <h4 class="text-sm font-semibold text-neutral-900">
                     {{ t('payroll.submissions.overview.detail_artifacts', { count: expandedDetail.artifacts.length }) }}
                   </h4>
+                  <button
+                    v-if="item.registration_action === 'A1' && registrationArtifact"
+                    type="button"
+                    :class="[btnOutlineSm('primary'), 'mt-2']"
+                    data-test="queue-regzec-preview"
+                    @click="openRegistrationPreview(item)"
+                  >
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path :d="ICONS.eye" />
+                    </svg>
+                    <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.regzec_preview.open') }}</span>
+                  </button>
                   <p v-if="expandedDetail.artifacts.length === 0" class="mt-2 text-sm text-neutral-500">
                     {{ t('payroll.submissions.overview.detail_none') }}
                   </p>
@@ -949,7 +1093,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
         <article
           v-for="item in items"
           :key="item.submission_id"
-          class="rounded-xl border border-neutral-200 bg-white p-3"
+          class="rounded-xl border border-neutral-200 bg-surface p-3"
         >
           <div class="flex items-start justify-between gap-2">
             <label class="flex items-start gap-2">
@@ -964,7 +1108,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
                 {{ submissionAgendaLabel(item.agenda_code) }}
               </span>
             </label>
-            <span :class="['rounded px-1.5 py-0.5 text-xs', deadlineClass(item)]">
+            <span v-if="!item.awaiting_response" :class="['rounded px-1.5 py-0.5 text-xs', deadlineClass(item)]">
               {{ dueLabel(item) }}
             </span>
           </div>
@@ -1033,7 +1177,7 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
             <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.isds_continue') }}</span>
           </button>
           <button
-            v-else
+            v-else-if="!item.awaiting_response"
             type="button"
             :class="[btnFilledSm('primary'), 'mt-3 w-full justify-center']"
             :disabled="!item.dispatch.dispatchable || batch !== null"
@@ -1059,6 +1203,17 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
             <p v-if="expandedLoading" class="text-neutral-500">{{ t('common.loading') }}</p>
             <p v-if="expandedError" class="text-danger-700" role="alert">{{ expandedError }}</p>
             <div v-if="expandedDetail" class="flex flex-wrap gap-2">
+              <button
+                v-if="item.registration_action === 'A1' && registrationArtifact"
+                type="button"
+                :class="btnOutlineSm('primary')"
+                @click="openRegistrationPreview(item)"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path :d="ICONS.eye" />
+                </svg>
+                <span class="whitespace-nowrap">{{ t('payroll.submissions.queue.regzec_preview.open') }}</span>
+              </button>
               <button
                 v-for="artifact in expandedDetail.artifacts"
                 :key="artifact.id"
@@ -1090,6 +1245,23 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
                 : t('payroll.submissions.queue.abandon') }}
             </span>
           </button>
+          <button
+            v-if="canWithdraw(item)"
+            type="button"
+            :class="[btnOutlineSm('danger'), 'mt-2 w-full justify-center']"
+            :disabled="withdrawing !== null || abandoning !== null || batch !== null"
+            :title="t('payroll.submissions.queue.withdraw_hint')"
+            @click="withdraw(item)"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path :d="ICONS.x" />
+            </svg>
+            <span class="whitespace-nowrap">
+              {{ withdrawing === item.submission_id
+                ? t('payroll.submissions.queue.withdrawing')
+                : t('payroll.submissions.queue.withdraw') }}
+            </span>
+          </button>
         </article>
       </div>
 
@@ -1106,6 +1278,13 @@ useWindowRefresh(() => load(true), () => !loading.value && batch.value === null
       :message="sendConfirmRequest.message"
       @confirm="settleSendConfirm(true)"
       @cancel="settleSendConfirm(false)"
+    />
+    <PayrollRegzecA1PreviewDialog
+      v-if="registrationPreview"
+      :submission="registrationPreview.submission"
+      :artifact="registrationPreview.artifact"
+      :employment-id="registrationPreview.employmentId"
+      @close="registrationPreview = null"
     />
   </section>
 </template>

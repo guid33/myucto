@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\PurchaseInvoice;
 
+use MyInvoice\Action\Admin\Import\AiExtractPdfAction;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SubmitsDocumentOriginals;
 use MyInvoice\Http\SupplierGuard;
@@ -11,6 +12,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\DocumentRepository;
 use MyInvoice\Repository\PurchaseInvoiceSubmissionRepository;
+use MyInvoice\Repository\PurchaseManagedIntakeRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\CrossSupplierAuthorization;
 use MyInvoice\Security\RequestAuthorization;
@@ -23,6 +25,7 @@ use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\PurchaseInvoice\PurchaseInvoiceSubmissionException;
 use MyInvoice\Service\PurchaseInvoice\PurchaseInvoiceSubmissionDeletionService;
 use MyInvoice\Service\PurchaseInvoice\PurchaseInvoiceSubmissionProcessingService;
+use MyInvoice\Service\PurchaseInvoice\PurchaseInvoiceSubmissionPdfService;
 use MyInvoice\Service\PurchaseInvoice\PurchaseInvoiceSubmissionUploadService;
 use MyInvoice\Service\PurchaseInvoice\SubmissionDimensions;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -34,9 +37,11 @@ final class PurchaseInvoiceSubmissionAction
     use SubmitsDocumentOriginals;
 
     private const STATUSES = ['submitted', 'processing', 'needs_information', 'processed', 'rejected'];
+    private const SOURCES = ['portal', 'document_request', 'staff', 'email', 'cloud', 'folder'];
 
     public function __construct(
         private readonly PurchaseInvoiceSubmissionRepository $submissions,
+        private readonly PurchaseManagedIntakeRepository $intake,
         private readonly PurchaseInvoiceSubmissionProcessingService $processing,
         private readonly PurchaseInvoiceSubmissionUploadService $upload,
         private readonly DocumentRepository $documents,
@@ -49,6 +54,7 @@ final class PurchaseInvoiceSubmissionAction
         private readonly CrossSupplierAuthorization $crossSupplier,
         private readonly DocumentAddresseeResolver $addressees,
         private readonly DocumentStorage $storage,
+        private readonly PurchaseInvoiceSubmissionPdfService $pdf,
     ) {}
 
     /**
@@ -157,24 +163,21 @@ final class PurchaseInvoiceSubmissionAction
     {
         $flagged = array_filter($items, static fn (array $item): bool => !empty($item['detected_buyer_ic']) || !empty($item['detected_buyer_dic']));
         $targets = $flagged !== [] ? $this->moveTargetIds($request, $supplierId) : [];
-        $names = [];
-        foreach ($this->crossSupplier->describe($targets) as $firm) {
-            $names[$firm['id']] = $firm['name'];
-        }
+        $firms = $targets === [] ? [] : array_column($this->crossSupplier->describe([$supplierId, ...$targets]), null, 'id');
         foreach ($items as &$item) {
             $item['move_suggestion'] = null;
             if ($targets === [] || (empty($item['detected_buyer_ic']) && empty($item['detected_buyer_dic']))
                 || PurchaseInvoiceSubmissionTransferService::blockReason($item) !== null) {
                 continue;
             }
-            $match = $this->addressees->byBuyer(
+            $match = $this->addressees->matchBuyer(
                 isset($item['detected_buyer_ic']) ? (string) $item['detected_buyer_ic'] : null,
                 isset($item['detected_buyer_dic']) ? (string) $item['detected_buyer_dic'] : null,
-                [$supplierId, ...$targets],
+                $firms,
             );
             $target = $match['supplier_id'];
-            if ($target !== null && $target !== $supplierId && isset($names[$target])) {
-                $item['move_suggestion'] = ['supplier_id' => $target, 'supplier_name' => $names[$target]];
+            if ($target !== null && $target !== $supplierId && isset($firms[$target])) {
+                $item['move_suggestion'] = ['supplier_id' => $target, 'supplier_name' => $firms[$target]['name']];
             }
         }
         return $items;
@@ -212,6 +215,9 @@ final class PurchaseInvoiceSubmissionAction
             }
         }
         $userId = $this->userId($request);
+        $batchId = $body['intake_batch'] ?? null;
+        $deliveryRef = is_string($batchId) && preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/D', $batchId) === 1
+            ? $userId . ':' . $batchId : bin2hex(random_bytes(16));
         // Rozdělení dávky mezi firmy podle odběratele. Cílem smí být jen firma, kde
         // uživatel zapisuje příchozí doklady; s jedinou takovou se nahrává postaru.
         $candidates = !empty($body['distribute'])
@@ -224,6 +230,7 @@ final class PurchaseInvoiceSubmissionAction
                 $userId > 0 ? $userId : null,
                 isset($body['note']) ? (string) $body['note'] : null,
                 isset($body['document_kind_hint']) ? (string) $body['document_kind_hint'] : null,
+                deliveryRef: $deliveryRef,
             )
             : $this->submitOriginals(
                 $files,
@@ -232,6 +239,7 @@ final class PurchaseInvoiceSubmissionAction
                 'staff',
                 isset($body['note']) ? (string) $body['note'] : null,
                 isset($body['document_kind_hint']) ? (string) $body['document_kind_hint'] : null,
+                deliveryRef: $deliveryRef,
             );
         $items = $batch['items'];
         $errors = $batch['errors'];
@@ -302,15 +310,19 @@ final class PurchaseInvoiceSubmissionAction
         $q = $request->getQueryParams();
         $status = isset($q['status']) && in_array((string) $q['status'], self::STATUSES, true)
             ? (string) $q['status'] : null;
+        $via = isset($q['via']) && in_array((string) $q['via'], self::SOURCES, true)
+            ? (string) $q['via'] : null;
         $supplierId = SupplierGuard::currentId($request);
         $page = $this->submissions->paginate(
             $supplierId,
             $status,
             (int) ($q['limit'] ?? 50),
             (int) ($q['offset'] ?? 0),
+            $via,
         );
         $page['items'] = $this->submissionDimensions->attach($supplierId, $page['items']);
         $page['items'] = $this->withMoveSuggestions($request, $supplierId, $page['items']);
+        if ($this->intake->enabled($supplierId)) $page['managed_intake'] = true;
         return Json::ok($response, $page);
     }
 
@@ -359,13 +371,39 @@ final class PurchaseInvoiceSubmissionAction
         $supplierId = SupplierGuard::currentId($request);
         $id = (int) ($args['id'] ?? 0);
         $userId = $this->userId($request);
+        $body = (array) ($request->getParsedBody() ?? []);
+        // Vytěžení čeká na AI až do limitu poskytovatele; PHP nesmí skončit dřív, jinak
+        // podání zůstane ve stavu zpracování a uživatel nedostane čitelnou chybu.
+        @set_time_limit(\MyInvoice\Service\Import\AiTransportError::REQUEST_TIME_LIMIT);
         try {
-            $result = $this->processing->extract(
-                $id,
-                $supplierId,
-                $userId,
-                RequestAuthorization::allows($request, 'purchase_invoices.scan', AccessLevel::WRITE),
-            );
+            $allowAi = RequestAuthorization::allows($request, 'purchase_invoices.scan', AccessLevel::WRITE);
+            $withoutItems = AiExtractPdfAction::withoutItemsRequested($body);
+            if (array_key_exists('pdf_page_ai', $body)
+                && (!is_bool($body['pdf_page_ai']) || ($body['pdf_page_plan'] ?? false) !== true)) {
+                return Json::error($response, 'invalid_page_ranges', 'AI návrh lze vyžádat pouze při náhledu rozsahů.', 422);
+            }
+            if (array_key_exists('pdf_page_plan', $body)) {
+                if ($body['pdf_page_plan'] !== true || array_key_exists('pdf_page_ranges', $body)) {
+                    return Json::error($response, 'invalid_page_ranges', 'Neplatný požadavek na náhled rozsahů.', 422);
+                }
+                $aiPlan = $body['pdf_page_ai'] ?? false;
+                if ($aiPlan && !$allowAi) {
+                    return Json::error($response, 'ai_permission_required', 'Pro AI návrh chybí oprávnění.', 403);
+                }
+                return Json::ok($response, $this->pdf->plan($id, $supplierId, $aiPlan));
+            }
+            if (array_key_exists('pdf_page_ranges', $body)) {
+                $ranges = $body['pdf_page_ranges'];
+                if (!is_array($ranges) || !array_is_list($ranges)) {
+                    return Json::error($response, 'invalid_page_ranges', 'Rozsahy stran musí být seznam.', 422);
+                }
+                $result = $this->pdf->extract($id, $supplierId, $userId, $ranges, $allowAi, $withoutItems);
+            } else {
+                $result = $this->processing->extract($id, $supplierId, $userId, $allowAi, $withoutItems,
+                    requireReview: ($body['require_review'] ?? false) === true);
+            }
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'invalid_page_ranges', $e->getMessage(), 422);
         } catch (PurchaseInvoiceSubmissionException $e) {
             $this->audit($request, 'purchase_invoice_submission.extraction_failed', $id, [
                 'code' => $e->errorCode,
@@ -373,10 +411,13 @@ final class PurchaseInvoiceSubmissionAction
             ]);
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         }
-        $this->audit($request, 'purchase_invoice_submission.processed', $id, $result);
-        return Json::ok($response, (array) $this->findWithDimensions($id, $supplierId) + [
-            'duplicate' => (bool) $result['duplicate'],
-        ]);
+        $this->audit($request, 'purchase_invoice_submission.processed', $id, array_intersect_key($result, array_flip(['source','duplicate','purchase_invoice_id'])));
+        $row = (array) $this->findWithDimensions($id, $supplierId);
+        if (isset($result['pdf_parts'])) {
+            $row['pdf_parts'] = $result['pdf_parts'];
+            $row['purchase_invoice_id'] = $result['purchase_invoice_id'];
+        }
+        return Json::ok($response, $row + ['duplicate' => (bool) $result['duplicate']]);
     }
 
     /**
@@ -496,6 +537,8 @@ final class PurchaseInvoiceSubmissionAction
     private function deny(Request $request, Response $response, bool $write = false): ?Response
     {
         $level = $write ? AccessLevel::WRITE : AccessLevel::READ;
+        // Příchozí fronta je strana účetní. Interní role s `documents.submit` předává
+        // přes portál (PortalPurchaseInvoiceSubmissionAction); sem ji pustí jen `documents.inbox`.
         if (RequestAuthorization::isClientType($request)
             || !RequestAuthorization::allows($request, 'documents.inbox', $level)) {
             return Json::error($response, 'forbidden', 'K příchozím dokladům nemáte oprávnění.', 403);
@@ -522,7 +565,7 @@ final class PurchaseInvoiceSubmissionAction
      *   first_error:?PurchaseInvoiceSubmissionException
      * }
      */
-    private function submitDistributed(array $files, array $candidates, ?int $userId, ?string $note, ?string $kindHint): array
+    private function submitDistributed(array $files, array $candidates, ?int $userId, ?string $note, ?string $kindHint, string $deliveryRef): array
     {
         $items = [];
         $errors = [];
@@ -540,7 +583,7 @@ final class PurchaseInvoiceSubmissionAction
                 } catch (\Throwable) {
                     $target = null;
                 }
-                $items[] = $this->upload->submitBytes($bytes, $name, $target ?? $candidates[0], $userId, 'staff', $note, $kindHint);
+                $items[] = $this->upload->submitBytes($bytes, $name, $target ?? $candidates[0], $userId, 'staff', $note, $kindHint, deliveryRef: $deliveryRef);
             } catch (PurchaseInvoiceSubmissionException $e) {
                 $firstError ??= $e;
                 $errors[] = ['filename' => $name, 'code' => $e->errorCode, 'message' => $e->getMessage()];

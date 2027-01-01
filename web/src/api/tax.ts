@@ -21,6 +21,12 @@ export interface TaxProfile {
   disability_12_months: number
   disability_3_months: number
   ztpp_months: number
+  /** § 16ab odst. 4 ZDP, od 2027: měsíce přihlášení k přirážce EET OFF. */
+  eet_surcharge_months?: number
+  /** § 35be ZDP, od 2027: první rok povinné evidence tržeb. */
+  sales_evidence_credit?: boolean
+  /** § 35bc ZDP, od 2027: měsíce, na jejichž počátku poplatník splňoval podmínky slevy na studenta. */
+  student_months?: number
   donations: number
   activities: TaxActivity[]
   children: TaxChild[]
@@ -50,6 +56,8 @@ export interface TaxFamilyIdentity {
 export interface TaxChild extends TaxFamilyIdentity {
   first_name: string; last_name: string; birth_date?: string | null
   shared_household_proved: boolean; other_parent_not_claimed_proved: boolean; evidence_ref?: string | null
+  /** § 35bd ZDP, od 2027: výdaje za umístění v předškolním zařízení za rok (Kč). */
+  preschool_expenses?: number
   months: TaxChildMonth[]
 }
 export interface SpouseClaim extends TaxFamilyIdentity {
@@ -143,6 +151,19 @@ export interface LastMonthEstimate {
   net_income: number
 }
 
+export interface EetOffTerms {
+  monthly_surcharge: number
+  prior_income_limit: number
+}
+
+export interface EetOffProjection {
+  months: number
+  monthly_base_advance: number
+  monthly_with_surcharge: number
+  monthly_surcharge: number
+  total_surcharge: number
+}
+
 export interface TaxAnalysis {
   year: number
   mode: 'retrospective' | 'forecast'
@@ -157,11 +178,13 @@ export interface TaxAnalysis {
   /** YoY: příjem + konstanty předchozího roku (jen v retrospektivě, pokud loni byl příjem). */
   prev?: { year: number; income: number; constants: TaxConstantsData } | null
   last_month: LastMonthEstimate
+  eet_off_terms?: EetOffTerms
 }
 
 export const taxApi = {
-  analysis: (year: number) =>
-    api.get<TaxAnalysis>('/tax/analysis', { params: { year } }).then(r => r.data),
+  analysis: (year: number) => api.get<TaxAnalysis>('/tax/analysis', { params: { year } }).then(r => r.data),
+  projectEetOff: (payload: { year: number; months: number; prior_income: number }) =>
+    api.post<EetOffProjection>('/tax/eet-off/projection', payload).then(r => r.data),
   saveProfile: (payload: Partial<TaxProfile> & { year: number }) =>
     api.put<{ profile: TaxProfile }>('/tax/profile', payload).then(r => r.data.profile),
   /**

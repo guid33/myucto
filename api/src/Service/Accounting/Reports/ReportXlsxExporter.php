@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Accounting\Reports;
 
+use MyInvoice\Service\Accounting\Dimension\DimensionValueLabel;
 use MyInvoice\Service\Accounting\JournalLineAmount;
 use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
+use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
@@ -47,6 +49,12 @@ final class ReportXlsxExporter
         $sub = 'Období: ' . $this->czDate((string) ($data['from'] ?? '')) . ' – ' . $this->czDate((string) ($data['to'] ?? ''));
         if (!empty($data['analytics'])) {
             $sub .= ' (rozpad po analytikách)';
+        }
+        // Kód „0“ (třída 0) je platná mez, proto porovnání s prázdným řetězcem, ne empty().
+        $accountFrom = (string) ($data['account_from'] ?? '');
+        $accountTo = (string) ($data['account_to'] ?? '');
+        if ($accountFrom !== '' || $accountTo !== '') {
+            $sub .= ' · Účty: ' . ($accountFrom !== '' ? $accountFrom : '…') . ' - ' . ($accountTo !== '' ? $accountTo : '…');
         }
         $sheet->setCellValue('A2', $sub);
         if ((int) ($data['draft_count'] ?? 0) > 0) {
@@ -177,11 +185,12 @@ final class ReportXlsxExporter
     }
 
     /**
-     * Inventarizace rozvahových účtů (§29–30 ZoÚ, T2) — soupis účtů tříd 0–4 s KZ MD/D,
-     * návrhem způsobu doložení a prázdnými sloupci pro ruční doplnění skutečného stavu
-     * a rozdílu po provedené inventuře.
+     * Inventarizace rozvahových účtů (§29–30 ZoÚ) a časové rozlišení. Z {@see BalanceInventoryService::buildWithSaved()}
+     * jde vyplněný protokol se skutečným stavem, rozdílem, poznámkou a podpisy; nenapočítaný
+     * účet má pole prázdná k ručnímu doplnění. Hodnoty protokolu jsou orientované jako na
+     * obrazovce, ne jako MD − D, jinak by podepsaný rozdíl pasivního účtu měl opačné znaménko.
      *
-     * @param array<string,mixed> $data výstup BalanceInventoryService::build()
+     * @param array<string,mixed> $data výstup BalanceInventoryService::build() nebo buildWithSaved()
      * @return array{bytes:string, filename:string, mime:string}
      */
     public function balanceInventory(array $data): array
@@ -195,40 +204,216 @@ final class ReportXlsxExporter
         $sheet->setCellValue('A1', $title . ' k rozvahovému dni ' . $this->czDate($asOf));
         $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
         $this->entityHeader($sheet, $data);
-        $sheet->setCellValue('A5', 'Datum provedení inventarizace: _________________ · Inventarizační komise: _________________');
-        $sheet->getStyle('A5')->getFont()->setItalic(true);
 
-        $headers = ['Účet', 'Název', 'KZ MD', 'KZ D', 'Skutečný stav', 'Rozdíl', 'Způsob doložení'];
+        $inv = $data['inventory'] ?? null;
+        $sheet->setCellValueExplicit('A5', sprintf(
+            'Odpovědná osoba: %s · Datum inventury: %s · Protokol: %s · Stav: %s',
+            (string) (($inv['responsible_person'] ?? '') ?: '_________________'),
+            ($inv['inventory_date'] ?? null) ? $this->czDate((string) $inv['inventory_date']) : '_________________',
+            (string) (($inv['protocol_ref'] ?? '') ?: '_________________'),
+            match ($inv['status'] ?? 'not_started') {
+                'completed' => 'dokončeno',
+                'in_progress' => 'rozpracováno',
+                default => 'bez uložené inventury',
+            },
+        ), DataType::TYPE_STRING);
+        $sheet->getStyle('A5')->getFont()->setItalic(true);
+        if (($inv['note'] ?? null) !== null) {
+            $sheet->setCellValueExplicit('A6', 'Poznámka: ' . (string) $inv['note'], DataType::TYPE_STRING);
+        }
+
+        $headers = ['Účet', 'Název', 'Strana', 'KZ MD', 'KZ D', 'Skutečný stav', 'Rozdíl', 'Vyřešeno', 'Poznámka', 'Způsob doložení'];
         $cols = count($headers);
         $head = 7;
         $this->headerRow($sheet, $head, $headers);
 
+        $sideLabel = static fn (array $row): string => array_key_exists('normal_side', $row)
+            ? match ($row['normal_side']) { 'debit' => 'MD', 'credit' => 'Dal', default => '±' }
+            : '';
         $r = $head + 1;
-        foreach ($data['rows'] ?? [] as $row) {
-            $sheet->setCellValueExplicit([1, $r], (string) $row['account_code'], DataType::TYPE_STRING);
+        foreach ($data['protocol_rows'] ?? $data['rows'] ?? [] as $row) {
+            $kind = (string) ($row['kind'] ?? 'account');
+            $sheet->setCellValueExplicit([1, $r], ($kind === 'analytic' ? '    ' : '') . (string) $row['account_code'], DataType::TYPE_STRING);
             $sheet->setCellValueExplicit([2, $r], (string) $row['name'], DataType::TYPE_STRING);
-            $sheet->setCellValue([3, $r], (float) $row['ks_md']);
-            $sheet->setCellValue([4, $r], (float) $row['ks_d']);
-            $sheet->setCellValueExplicit([5, $r], '', DataType::TYPE_STRING);
-            $sheet->setCellValueExplicit([6, $r], '', DataType::TYPE_STRING);
-            $sheet->setCellValueExplicit([7, $r], (string) $row['documentation_hint'], DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([3, $r], $sideLabel($row), DataType::TYPE_STRING);
+            $sheet->setCellValue([4, $r], (float) $row['ks_md']);
+            $sheet->setCellValue([5, $r], (float) $row['ks_d']);
+            if (($row['counted_display'] ?? null) !== null) {
+                $sheet->setCellValue([6, $r], (float) $row['counted_display']);
+                $sheet->setCellValue([7, $r], (float) $row['difference_display']);
+            } else {
+                $sheet->setCellValueExplicit([6, $r], '', DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([7, $r], '', DataType::TYPE_STRING);
+            }
+            $sheet->setCellValueExplicit([8, $r], array_key_exists('resolved', $row) ? ($row['resolved'] ? 'ano' : 'ne') : '', DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([9, $r], (string) ($row['item_note'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([10, $r], (string) $row['documentation_hint'], DataType::TYPE_STRING);
+            if ($kind === 'synthetic') {
+                $this->boldRow($sheet, $r, $cols);
+            }
             $r++;
         }
 
         $t = $data['totals'] ?? [];
         $sheet->setCellValue([1, $r], 'CELKEM (' . (int) ($data['count'] ?? 0) . ' účtů)');
-        $sheet->setCellValue([3, $r], (float) ($t['ks_md'] ?? 0));
-        $sheet->setCellValue([4, $r], (float) ($t['ks_d'] ?? 0));
+        $sheet->setCellValue([4, $r], (float) ($t['ks_md'] ?? 0));
+        $sheet->setCellValue([5, $r], (float) ($t['ks_d'] ?? 0));
         $this->boldRow($sheet, $r, $cols);
-        $this->finishTable($sheet, $head, $r, $cols, 3);
+        $this->finishTable($sheet, $head, $r, $cols, 4);
 
+        $nr = $r + 2;
         if ((int) ($data['draft_count'] ?? 0) > 0) {
-            $nr = $r + 2;
             $sheet->setCellValue("A{$nr}", 'V období je ' . (int) $data['draft_count'] . ' nezaúčtovaných konceptů — nejsou zahrnuty do zůstatků.');
             $sheet->getStyle("A{$nr}")->getFont()->setItalic(true);
+            $nr++;
         }
+        if (($inv['status'] ?? 'not_started') === 'not_started') {
+            $sheet->setCellValue("A{$nr}", 'Podklad z účetních zůstatků. Doložte skutečný stav inventurním soupisem.');
+            $sheet->getStyle("A{$nr}")->getFont()->setBold(true);
+            $nr++;
+        }
+        if ($inv !== null) {
+            $sheet->setCellValue("A{$nr}", 'Účetní zůstatky jsou v KZ MD a KZ D. Skutečný stav a rozdíl jsou na normální straně účtu; účet se stranou ± znaménkově (kladně MD, záporně Dal).');
+            $nr++;
+        }
+        $nr++;
+        $sheet->setCellValueExplicit("A{$nr}", 'Inventarizaci provedl (datum, podpis): ______________________________', DataType::TYPE_STRING);
+        $nr += 2;
+        $sheet->setCellValueExplicit("A{$nr}", 'Schválil, odpovědná osoba' . (($inv['responsible_person'] ?? '') !== '' && ($inv['responsible_person'] ?? null) !== null ? ' ' . (string) $inv['responsible_person'] : '') . ' (datum, podpis): ______________________________', DataType::TYPE_STRING);
 
         return $this->out($ss, 'inventarizace-uctu-' . $fy . '.xlsx');
+    }
+
+    /**
+     * Soupis otevřených položek k inventarizaci.
+     *
+     * @param array<string,mixed> $data výstup OpenItemsService::listing()
+     * @return array{bytes:string, filename:string, mime:string}
+     */
+    public function openItemsList(array $data): array
+    {
+        $ss = new Spreadsheet();
+        $sheet = $ss->getActiveSheet();
+        $asOf = (string) ($data['as_of'] ?? '');
+        $sheet->setTitle('Otevřené položky');
+        $sheet->setCellValue('A1', 'Soupis otevřených položek k ' . $this->czDate($asOf));
+        $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+        $this->entityHeader($sheet, $data);
+        $sheet->setCellValue('A5', 'Zůstatek účtu je se znaménkem podle typu účtu.');
+
+        $headers = ['Účet', 'Datum', 'Doklad', 'Popis', 'Partner', 'VS', 'Protiúčet', 'Okruh', 'Otevřeno MD', 'Otevřeno Dal'];
+        $cols = count($headers);
+        $head = 7;
+        $this->headerRow($sheet, $head, $headers);
+        $r = $head + 1;
+        foreach ($data['accounts'] ?? [] as $acc) {
+            $sheet->setCellValueExplicit([1, $r], (string) $acc['account']['code'] . ' ' . (string) $acc['account']['name'], DataType::TYPE_STRING);
+            $this->boldRow($sheet, $r, $cols);
+            $r++;
+            foreach ($acc['items'] as $item) {
+                $sheet->setCellValueExplicit([1, $r], (string) $item['account_code'], DataType::TYPE_STRING);
+                $sheet->setCellValue([2, $r], $this->czDate((string) $item['entry_date']));
+                $sheet->setCellValueExplicit([3, $r], (string) $item['document_no'], DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([4, $r], (string) $item['description'], DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([5, $r], (string) ($item['partner'] ?? ''), DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([6, $r], (string) ($item['variable_symbol'] ?? ''), DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([7, $r], (string) ($item['counter_accounts'] ?? ''), DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([8, $r], !empty($item['pairing_id']) ? '#' . $item['pairing_id'] : '', DataType::TYPE_STRING);
+                $sheet->setCellValue([$item['side'] === 'debit' ? 9 : 10, $r], (float) $item['open_amount']);
+                $r++;
+            }
+            $sheet->setCellValue([1, $r], 'Celkem ' . (string) $acc['account']['code'] . ' · otevřených položek ' . (int) $acc['open_count']
+                . ' · zůstatek účtu ' . $this->czMoney((float) $acc['balance_signed'])
+                . ($acc['matches'] ? '' : ' · rozdíl proti zůstatku ' . $this->czMoney((float) $acc['difference'])));
+            $sheet->setCellValue([9, $r], (float) $acc['open_md']);
+            $sheet->setCellValue([10, $r], (float) $acc['open_d']);
+            $this->boldRow($sheet, $r, $cols);
+            $r++;
+        }
+        $this->finishTable($sheet, $head, $r - 1, $cols, 9);
+
+        return $this->out($ss, 'otevrene-polozky-' . $asOf . '.xlsx');
+    }
+
+    /**
+     * Nevyúčtované zálohy k datu: řádky záloh, součty po měnách a srovnání se zálohovým účtem.
+     *
+     * @param array<string,mixed> $data výstup UnsettledAdvancesService::exportData()
+     * @return array{bytes:string, filename:string, mime:string}
+     */
+    public function unsettledAdvances(array $data): array
+    {
+        $ss = new Spreadsheet();
+        $sheet = $ss->getActiveSheet();
+        $asOf = (string) ($data['as_of'] ?? '');
+        $issued = ($data['side'] ?? '') === UnsettledAdvancesService::SIDE_ISSUED;
+        $sheet->setTitle($issued ? 'Vydané zálohy' : 'Přijaté zálohy');
+        $sheet->setCellValue('A1', ($issued ? 'Nevyúčtované vydané zálohy k ' : 'Nevyúčtované přijaté zálohy k ') . $this->czDate($asOf));
+        $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+        $recon = $data['reconciliation'] ?? null;
+        if (is_array($recon)) {
+            $sheet->setCellValue('A2', 'Zůstatek účtu ' . $recon['account_code'] . ': ' . $this->czMoney((float) $recon['balance'])
+                . ' · zálohy na účtu celkem: ' . $this->czMoney((float) $recon['documents_total_czk'])
+                . ($recon['matches'] ? ' · souhlasí' : ' · rozdíl ' . $this->czMoney((float) $recon['difference'])));
+        }
+        if (!empty($data['truncated'])) {
+            $sheet->setCellValue('A3', 'Export obsahuje jen prvních ' . UnsettledAdvancesService::EXPORT_MAX_ROWS . ' řádků.');
+        }
+
+        $headers = ['Doklad', 'Interní číslo', $issued ? 'Odběratel' : 'Dodavatel', 'VS platby', 'Vystaveno', 'Splatnost', 'Měna',
+            'Částka', 'Uhrazeno', 'Datum úhrady', 'Neuhrazeno', 'DDKP', 'Konečné faktury', 'Vyúčtováno', 'Zbývá',
+            'Zbývá základ (DDKP)', 'Zbývá DPH (DDKP)', 'Zbývá na zálohovém účtu', 'Zbývá na účtu v Kč', 'Stáří (dny)', 'Stav'];
+        $cols = count($headers);
+        $head = 5;
+        $this->headerRow($sheet, $head, $headers);
+        $r = $head + 1;
+        $money = static function (Worksheet $sheet, int $col, int $row, mixed $v): void {
+            if ($v !== null) {
+                $sheet->setCellValue([$col, $row], (float) $v);
+            }
+        };
+        foreach ($data['items'] ?? [] as $item) {
+            $sheet->setCellValueExplicit([1, $r], (string) $item['number'], DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([2, $r], (string) ($item['internal_number'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([3, $r], (string) $item['partner_name'], DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([4, $r], (string) ($item['payment_vs'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValue([5, $r], $this->czDate((string) $item['issue_date']));
+            $sheet->setCellValue([6, $r], $this->czDate((string) $item['due_date']));
+            $sheet->setCellValueExplicit([7, $r], (string) $item['currency'], DataType::TYPE_STRING);
+            $money($sheet, 8, $r, $item['amount']);
+            $money($sheet, 9, $r, $item['paid']);
+            $sheet->setCellValue([10, $r], $this->czDate((string) ($item['paid_on'] ?? '')));
+            $money($sheet, 11, $r, $item['unpaid']);
+            $sheet->setCellValueExplicit([12, $r], implode(', ', array_column($item['tax_documents'], 'number')), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([13, $r], implode(', ', array_column($item['finals'], 'number')), DataType::TYPE_STRING);
+            $money($sheet, 14, $r, $item['drawn']);
+            $money($sheet, 15, $r, $item['remaining']);
+            $money($sheet, 16, $r, $item['remaining_base']);
+            $money($sheet, 17, $r, $item['remaining_vat']);
+            $money($sheet, 18, $r, $item['remaining_on_account']);
+            $money($sheet, 19, $r, $item['remaining_czk']);
+            $sheet->setCellValue([20, $r], (int) $item['age_days']);
+            $sheet->setCellValueExplicit([21, $r], UnsettledAdvancesService::stateLabel((string) $item['state']), DataType::TYPE_STRING);
+            $r++;
+        }
+        foreach ($data['totals'] ?? [] as $t) {
+            $sheet->setCellValueExplicit([1, $r], 'Celkem ' . $t['currency'] . ' (' . (int) $t['count'] . ')', DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([7, $r], (string) $t['currency'], DataType::TYPE_STRING);
+            $money($sheet, 8, $r, $t['amount']);
+            $money($sheet, 9, $r, $t['paid']);
+            $money($sheet, 11, $r, $t['unpaid']);
+            $money($sheet, 14, $r, $t['drawn']);
+            $money($sheet, 15, $r, $t['remaining']);
+            $money($sheet, 16, $r, $t['remaining_base']);
+            $money($sheet, 17, $r, $t['remaining_vat']);
+            $money($sheet, 18, $r, $t['remaining_on_account']);
+            $money($sheet, 19, $r, $t['remaining_czk']);
+            $this->boldRow($sheet, $r, $cols);
+            $r++;
+        }
+        $this->finishTable($sheet, $head, $r - 1, $cols, 8);
+
+        return $this->out($ss, UnsettledAdvancesService::exportFilename((string) ($data['side'] ?? ''), $asOf) . '.xlsx');
     }
 
     /**
@@ -294,7 +479,16 @@ final class ReportXlsxExporter
         $sheet->setCellValue('A1', 'Opis účtu ' . $code . ' — ' . (string) ($acc['name'] ?? ''));
         $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
         $sheet->setCellValue('A2', 'Období: ' . $this->czDate($from) . ' – ' . $this->czDate($to));
-        $sheet->setCellValue('A3', 'Počáteční zůstatek: ' . $this->czMoney((float) ($data['opening_balance'] ?? 0)));
+        $sheet->setCellValue('A3', 'Počáteční zůstatek: ' . $this->czMoney((float) ($data['opening_balance_signed'] ?? $data['opening_balance'] ?? 0))
+            . ' · zůstatek se znaménkem podle typu účtu');
+        $filter = $data['counter_filter'] ?? null;
+        $notes = $data['scope_notes'] ?? [];
+        if ($filter !== null) {
+            $notes[] = 'Filtr protiúčtu: ' . (string) $filter['account_code'] . ' ' . (string) $filter['name'];
+        }
+        if ($notes !== []) {
+            $sheet->setCellValueExplicit('A4', implode(' · ', $notes), DataType::TYPE_STRING);
+        }
 
         $headers = ['Datum', 'Doklad', 'Popis', 'Partner', 'VS', 'Protiúčet', 'MD', 'D', 'Zůstatek', 'Okruh'];
         $cols = count($headers);
@@ -308,13 +502,18 @@ final class ReportXlsxExporter
             $sheet->setCellValueExplicit([3, $r], (string) $item['description'], DataType::TYPE_STRING);
             $sheet->setCellValueExplicit([4, $r], (string) ($item['partner'] ?? ''), DataType::TYPE_STRING);
             $sheet->setCellValueExplicit([5, $r], (string) ($item['variable_symbol'] ?? ''), DataType::TYPE_STRING);
-            $sheet->setCellValueExplicit([6, $r], (string) ($item['counter_accounts'] ?? ''), DataType::TYPE_STRING);
+            // Jednoduchý zápis: složený zápis M : N, který nejde rozložit, nese značku.
+            $counterLabel = (string) ($item['counter_accounts'] ?? '') . (($item['pair_status'] ?? null) === JournalLineContext::PAIR_STATUS_COMPOSITE ? ' (M : N)' : '');
+            $sheet->setCellValueExplicit([6, $r], $counterLabel, DataType::TYPE_STRING);
             if (($item['side'] ?? '') === 'debit') {
                 $sheet->setCellValue([7, $r], (float) $item['amount']);
             } else {
                 $sheet->setCellValue([8, $r], (float) $item['amount']);
             }
-            $sheet->setCellValue([9, $r], (float) $item['balance']);
+            $sheet->setCellValue([9, $r], (float) ($item['balance_signed'] ?? $item['balance']));
+            if (!empty($item['balance_unusual'])) {
+                $sheet->getStyle([9, $r])->getFont()->getColor()->setRGB('B91C1C');
+            }
             if (!empty($item['pairing_id'])) {
                 $sheet->setCellValueExplicit([10, $r], '#' . $item['pairing_id'], DataType::TYPE_STRING);
             }
@@ -324,12 +523,61 @@ final class ReportXlsxExporter
         $sheet->setCellValue([1, $r], 'Obraty / konečný zůstatek');
         $sheet->setCellValue([7, $r], (float) ($data['turnover_md'] ?? 0));
         $sheet->setCellValue([8, $r], (float) ($data['turnover_d'] ?? 0));
-        $sheet->setCellValue([9, $r], (float) ($data['closing_balance'] ?? 0));
+        $sheet->setCellValue([9, $r], (float) ($data['closing_balance_signed'] ?? $data['closing_balance'] ?? 0));
         $this->boldRow($sheet, $r, $cols);
 
         $this->finishTable($sheet, $head, $r, $cols, 7);
 
+        if (($data['counter_totals'] ?? []) !== []) {
+            $tr = $r + 2;
+            $sheet->setCellValue("A{$tr}", ($data['layout'] ?? null) === 'pairs'
+                ? 'Součty podle protiúčtu (dvojice jednoduchého zápisu celou částkou, starší zápisy po dílech, M : N poměrem)'
+                : 'Součty podle protiúčtu (dvojice se shodnou částkou patří své dvojici, ostatní řádky se dělí poměrem)');
+            $sheet->getStyle("A{$tr}")->getFont()->setBold(true);
+            $tr++;
+            foreach ($data['counter_totals'] as $row) {
+                $sheet->setCellValueExplicit([6, $tr], (string) ($row['account_code'] ?? 'bez protiúčtu'), DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([3, $tr], (string) ($row['name'] ?? ''), DataType::TYPE_STRING);
+                $sheet->setCellValue([7, $tr], (float) $row['md']);
+                $sheet->setCellValue([8, $tr], (float) $row['d']);
+                $tr++;
+            }
+        }
+
+        if (isset($data['dimension_breakdown'])) {
+            $this->accountStatementDimensionSheet($ss->createSheet(), $data['dimension_breakdown'], $notes);
+            $ss->setActiveSheetIndex(0);
+        }
+
         return $this->out($ss, 'opis-uctu-' . $code . '-' . $from . '-' . $to . '.xlsx');
+    }
+
+    private function accountStatementDimensionSheet(Worksheet $sheet, array $breakdown, array $notes): void
+    {
+        $sheet->setTitle('Rozpad podle dimenze');
+        $sheet->setCellValueExplicit('A1', 'Rozpad podle: ' . $breakdown['type_name'], DataType::TYPE_STRING);
+        $sheet->getStyle('A1')->getFont()->setBold(true);
+        if ($notes !== []) {
+            $sheet->setCellValueExplicit('A2', implode(' · ', $notes), DataType::TYPE_STRING);
+        }
+        if (!$breakdown['matches']) {
+            $sheet->setCellValue('A3', 'Součet rozpadu nesouhlasí se součtem výpisu účtu.');
+            $sheet->getStyle('A3')->getFont()->getColor()->setRGB('B91C1C');
+        }
+        $head = 4;
+        $this->headerRow($sheet, $head, ['Hodnota dimenze', 'Počáteční stav', 'Obrat MD', 'Obrat D', 'Konečný stav']);
+        $r = $head + 1;
+        $rows = [...$breakdown['rows'], $breakdown['totals'] + ['value_id' => null]];
+        foreach ($rows as $index => $row) {
+            $label = $row['value_id'] !== null ? trim($row['code'] . ' ' . $row['name'])
+                : ($index === array_key_last($rows) ? 'Celkem' : 'Bez dimenze');
+            $sheet->setCellValueExplicit([1, $r], $label, DataType::TYPE_STRING);
+            $sheet->fromArray([$row['opening_balance_signed'], $row['turnover_md'], $row['turnover_d'], $row['closing_balance_signed']], null, 'B' . $r, true);
+            $r++;
+        }
+        $this->boldRow($sheet, $r - 1, 5);
+        $this->finishTable($sheet, $head, $r - 1, 5, 2);
+        $sheet->getStyle("B" . ($head + 1) . ":E" . ($r - 1))->getNumberFormat()->setFormatCode('#,##0.00');
     }
 
     /**
@@ -624,6 +872,14 @@ final class ReportXlsxExporter
         '4' => 'Kapitálové účty a dlouhodobé závazky',
     ];
 
+    private const ACCOUNT_RESULT_LABELS = [
+        'operating_profit'  => 'Provozní výsledek hospodaření',
+        'financial_profit'  => 'Finanční výsledek hospodaření',
+        'profit_before_tax' => 'Výsledek hospodaření před zdaněním',
+        'profit_after_tax'  => 'Výsledek hospodaření po zdanění',
+        'profit_row'        => 'Výsledek hospodaření',
+    ];
+
     private const ACCOUNT_SECTION_LABELS = [
         'operating'  => 'Provozní činnost',
         'financial'  => 'Finanční činnost',
@@ -633,9 +889,10 @@ final class ReportXlsxExporter
     ];
 
     /**
-     * Rozvaha nebo výsledovka po účtech (pracovní sestava, ne zákonný výkaz).
+     * Rozvaha nebo výsledovka po účtech (pracovní sestava, ne zákonný výkaz) ve stejném tvaru
+     * jako na obrazovce: řádky `columns.*.lines` z {@see StatementAccountColumns} beze změny.
      *
-     * @param array<string,mixed> $data výstup FinancialStatementService::accountView()
+     * @param array<string,mixed> $data výstup FinancialStatementService::accountView() se sloupci
      * @param 'balance'|'profit_loss' $part
      * @param 'czk'|'thousands' $unit
      * @return array{bytes:string, filename:string, mime:string}
@@ -644,6 +901,7 @@ final class ReportXlsxExporter
     {
         if (Statement504Presentation::accepts($data)) return (new Statement504XlsxExporter())->export($data, $unit, $part);
         StatementExportPolicy::assertSupported($data);
+        $columns = $data['columns'] ?? throw new \LogicException('Export po účtech potřebuje sloupcový pohled.');
         $thousands = $unit === 'thousands';
         $amount = fn (float|int $v): float|int => $thousands ? $this->toThousands($v) : (float) $v;
 
@@ -656,76 +914,93 @@ final class ReportXlsxExporter
             . ' ke dni ' . $this->czDate($asOf) . ($thousands ? ' (v celých tisících Kč)' : ' (v Kč)'));
         $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
         $this->entityHeader($sheet, $data);
-        $sheet->setCellValue('A5', 'Zůstatky účtů před uzavřením účetních knih (bez uzávěrkového zápisu).');
+        $sheet->setCellValue('A5', 'Zůstatky účtů před uzavřením účetních knih (bez uzávěrkového zápisu), se znaménkem podle typu účtu. Červeně = neobvyklá strana.'
+            . (!empty($data['accrual_spread']['applied']) || !empty($data['inventory_valuation']['applied'])
+                ? ' Žlutě a hvězdičkou = účet obsahuje úpravu mimo deník ('
+                    . implode(', ', array_filter([
+                        !empty($data['accrual_spread']['applied']) ? 'průběžné časové rozlišení a odpisy' : null,
+                        !empty($data['inventory_valuation']['applied']) ? 'průběžné ocenění zásob' : null,
+                    ])) . ').'
+                : ''));
         $sheet->getStyle('A5')->getFont()->setSize(9)->setItalic(true);
         $this->dimensionLine($sheet, 'A6', $data);
+        $this->accrualSpreadLine($sheet, 'A6', $data);
 
-        $head = 7;
-        $this->headerRow($sheet, $head, $isBalance
-            ? ['Účet', 'Název', 'Zůstatek MD', 'Zůstatek D']
-            : ['Účet', 'Název', 'Náklady (MD)', 'Výnosy (D)']);
+        $head = 8;
+        $sheet->setCellValue([1, $head - 1], $isBalance ? 'AKTIVA' : 'NÁKLADY');
+        $sheet->setCellValue([7, $head - 1], $isBalance ? 'PASIVA' : 'VÝNOSY');
+        $sheet->getStyle('A' . ($head - 1) . ':L' . ($head - 1))->getFont()->setBold(true);
+        $monthLabel = 'Obrat ' . substr((string) $columns['month_from'], 5, 2) . '/' . substr((string) $columns['month_from'], 0, 4);
+        $ytdLabel = 'Obrat od ' . $this->czDate((string) $columns['ytd_from']);
+        $side = ['Účet', 'Název', 'Počáteční stav', $monthLabel, $ytdLabel, 'Konečný stav'];
+        $this->headerRow($sheet, $head, [...$side, ...$side]);
+
         $r = $head + 1;
-
-        $write = function (array $acc, bool $analytic, bool $net) use ($sheet, &$r, $amount): void {
-            $md = (float) $acc['md'];
-            $d = (float) $acc['d'];
-            if ($net) {
-                [$md, $d] = [max(0.0, $md - $d), max(0.0, $d - $md)];
+        $writeAmounts = function (array $values, int $firstCol) use ($sheet, &$r, $amount): void {
+            foreach (['ps', 'month', 'ytd', 'ks'] as $i => $k) {
+                $sheet->setCellValue([$firstCol + $i, $r], $amount($values[$k]));
             }
-            $sheet->setCellValueExplicit([1, $r], ($analytic ? '    ' : '') . (string) $acc['account_code'], DataType::TYPE_STRING);
-            $sheet->setCellValueExplicit([2, $r], (string) $acc['name'], DataType::TYPE_STRING);
-            $sheet->setCellValue([3, $r], $amount($md));
-            $sheet->setCellValue([4, $r], $amount($d));
-            $r++;
         };
-        $label = function (string $text, float|int|null $md = null, float|int|null $d = null) use ($sheet, &$r, $amount): void {
-            $sheet->setCellValue([1, $r], $text);
-            if ($md !== null) {
-                $sheet->setCellValue([3, $r], $amount($md));
+        $writeCell = function (?array $cell, int $firstCol) use ($sheet, &$r, $writeAmounts): void {
+            if ($cell === null) {
+                return;
             }
-            if ($d !== null) {
-                $sheet->setCellValue([4, $r], $amount($d));
+            if ($cell['kind'] === 'class') {
+                $class = (string) $cell['class'];
+                $sheet->setCellValueExplicit([$firstCol, $r], 'Třída ' . $class . ' · ' . (self::ACCOUNT_CLASS_LABELS[$class] ?? ''), DataType::TYPE_STRING);
+            } else {
+                $sheet->setCellValueExplicit([$firstCol, $r], ($cell['kind'] === 'analytic' ? '    ' : '') . (string) $cell['account_code']
+                    . (isset($cell['spread']) ? ' *' : ''), DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([$firstCol + 1, $r], (string) $cell['name'], DataType::TYPE_STRING);
             }
-            $this->boldRow($sheet, $r, 4);
-            $r++;
-        };
-
-        if ($isBalance) {
-            foreach ($data['balance']['classes'] ?? [] as $class) {
-                $label('Třída ' . $class['class'] . ' · ' . (self::ACCOUNT_CLASS_LABELS[(string) $class['class']] ?? ''));
-                foreach ($class['accounts'] as $acc) {
-                    $write($acc, false, false);
-                    foreach ($acc['analytics'] as $an) {
-                        $write($an, true, false);
+            if (isset($cell['spread']) && $cell['kind'] !== 'class') {
+                $sheet->getStyle([$firstCol + 3, $r, $firstCol + 5, $r])->getFill()->setFillType(Fill::FILL_SOLID)->getStartColor()->setRGB('FEF3C7');
+            }
+            $writeAmounts($cell, $firstCol + 2);
+            if ($cell['kind'] !== 'analytic') {
+                for ($c = $firstCol; $c < $firstCol + 6; $c++) {
+                    if ($sheet->cellExists([$c, $r])) {
+                        $sheet->getStyle([$c, $r])->getFont()->setBold(true);
                     }
                 }
-                $label('Celkem třída ' . $class['class'], (float) $class['md'], (float) $class['d']);
             }
-            $label('Součet rozvahových účtů', (float) ($data['balance']['md'] ?? 0), (float) ($data['balance']['d'] ?? 0));
-            $label('Výsledek hospodaření', (float) ($data['balance']['profit'] ?? 0));
-        } else {
-            $pl = $data['profit_loss'] ?? [];
-            foreach ($pl['sections'] ?? [] as $section) {
-                if ($section['expenses'] === [] && $section['revenues'] === []) {
-                    continue;
+            foreach (['ps' => 2, 'ks' => 5] as $k => $offset) {
+                if (!empty($cell[$k . '_unusual'])) {
+                    $sheet->getStyle([$firstCol + $offset, $r])->getFont()->getColor()->setRGB('B91C1C');
                 }
-                $name = self::ACCOUNT_SECTION_LABELS[(string) $section['key']] ?? (string) $section['key'];
-                $label($name);
-                foreach (array_merge($section['expenses'], $section['revenues']) as $acc) {
-                    $write($acc, false, true);
-                    foreach ($acc['analytics'] as $an) {
-                        $write($an, true, false);
-                    }
-                }
-                $label('Výsledek: ' . $name, (float) $section['expense_total'], (float) $section['revenue_total']);
             }
-            $label('Provozní výsledek hospodaření', (float) ($pl['operating_profit'] ?? 0));
-            $label('Finanční výsledek hospodaření', (float) ($pl['financial_profit'] ?? 0));
-            $label('Výsledek hospodaření před zdaněním', (float) ($pl['profit_before_tax'] ?? 0));
-            $label('Výsledek hospodaření po zdanění', (float) ($pl['profit_after_tax'] ?? 0));
-            $label('Výsledek hospodaření za účetní období', (float) ($pl['profit'] ?? 0));
+        };
+
+        foreach ($columns[$isBalance ? 'balance' : 'profit_loss']['lines'] as $line) {
+            switch ($line['kind']) {
+                case 'cells':
+                    $writeCell($line['left'], 1);
+                    $writeCell($line['right'], 7);
+                    break;
+                case 'section':
+                    $sheet->setCellValue([1, $r], self::ACCOUNT_SECTION_LABELS[(string) $line['key']] ?? (string) $line['key']);
+                    $this->boldRow($sheet, $r, 12);
+                    break;
+                case 'total':
+                    $sheet->setCellValue([1, $r], self::accountColumnsLabel($line, 'left'));
+                    $writeAmounts($line['left'], 3);
+                    $sheet->setCellValue([7, $r], self::accountColumnsLabel($line, 'right'));
+                    $writeAmounts($line['right'], 9);
+                    $this->boldRow($sheet, $r, 12);
+                    break;
+                case 'result':
+                    $sheet->setCellValue([7, $r], $line['key'] === 'profit_row'
+                        ? 'Výsledek hospodaření k ' . $this->czDate($asOf)
+                        : (self::ACCOUNT_RESULT_LABELS[(string) $line['key']] ?? (string) $line['key']));
+                    $writeAmounts($line['amounts'], 9);
+                    $this->boldRow($sheet, $r, 12);
+                    break;
+            }
+            $r++;
         }
-        $this->finishTable($sheet, $head, $r - 1, 4, 3);
+        $this->finishTable($sheet, $head, $r - 1, 12, 1);
+        $sheet->getStyle("A{$head}:B" . ($r - 1))->getAlignment()->setHorizontal(Alignment::HORIZONTAL_LEFT);
+        $sheet->getStyle("G{$head}:H" . ($r - 1))->getAlignment()->setHorizontal(Alignment::HORIZONTAL_LEFT);
 
         if (empty($data['checks']['profit_matches'])) {
             $cr = $r + 1;
@@ -737,6 +1012,17 @@ final class ReportXlsxExporter
         }
 
         return $this->out($ss, ($isBalance ? 'rozvaha' : 'vysledovka') . '-po-uctech-' . $asOf . '.xlsx');
+    }
+
+    /** @param array<string,mixed> $line */
+    private static function accountColumnsLabel(array $line, string $side): string
+    {
+        return match ($line['key']) {
+            'balance' => $side === 'left' ? 'Aktiva celkem' : 'Pasiva celkem',
+            'balance_with_result' => $side === 'left' ? 'Aktiva celkem' : 'Pasiva s výsledkem hospodaření',
+            'activities' => $side === 'left' ? 'Náklady celkem za všechny činnosti' : 'Výnosy celkem za všechny činnosti',
+            default => $side === 'left' ? 'Náklady celkem' : 'Výnosy celkem',
+        };
     }
 
     /**
@@ -792,7 +1078,7 @@ final class ReportXlsxExporter
             $head = $wr + 1;
         }
 
-        $headers = ['Datum', 'Doklad', 'Protistrana', 'Popis', 'Příjem', 'Výdaj', 'Zůstatek', 'Klasifikace'];
+        $headers = ['Datum', 'Doklad', 'Protistrana', 'Popis', 'Příjem', 'Výdaj', 'Zůstatek', 'Klasifikace', 'Číslo dodavatele'];
         $cols = count($headers);
         $this->headerRow($sheet, $head, $headers);
 
@@ -810,6 +1096,7 @@ final class ReportXlsxExporter
             }
             $sheet->setCellValue([7, $r], (float) ($row['running_balance'] ?? 0));
             $sheet->setCellValueExplicit([8, $r], $labels[$row['bucket'] ?? ''] ?? (string) ($row['bucket'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([9, $r], (string) ($row['vendor_doc_no'] ?? ''), DataType::TYPE_STRING);
             $r++;
         }
         $this->finishTable($sheet, $head, $r - 1, $cols, 5);
@@ -828,6 +1115,7 @@ final class ReportXlsxExporter
             'Převody'            => (float) ($t['prevody'] ?? 0),
             'Soukromé'           => (float) ($t['private'] ?? 0),
             'Nezařazeno'         => (float) ($t['nezarazeno'] ?? 0),
+            ...(!empty($data['balance_changes']) ? ['Změny počátečních stavů' => (float) $data['balance_adjustment']] : []),
             'Konečný zůstatek'   => (float) ($data['closing_balance'] ?? 0),
         ] as $label => $val) {
             $tr++;
@@ -840,6 +1128,24 @@ final class ReportXlsxExporter
         $sheet->setCellValue("B{$tr}", (float) ($t['net'] ?? 0));
         $sheet->getStyle("A{$tr}:B{$tr}")->getFont()->setBold(true);
         $sheet->getStyle("B{$tr}")->getAlignment()->setHorizontal(Alignment::HORIZONTAL_RIGHT);
+
+        if (!empty($data['balance_changes'])) {
+            $head = $tr + 2;
+            $sheet->setCellValue("A{$head}", 'Změny počátečních stavů mimo příjmy a výdaje');
+            $sheet->getStyle("A{$head}")->getFont()->setBold(true);
+            $this->headerRow($sheet, ++$head, ['Platí od', 'Účet nebo pokladna', 'Měna', 'Původní stav v Kč', 'Nový stav v Kč', 'Rozdíl v Kč']);
+            $r = $head;
+            foreach ($data['balance_changes'] as $change) {
+                ++$r;
+                $sheet->setCellValue([1, $r], $this->czDate($change['effective_on']));
+                $sheet->setCellValueExplicit([2, $r], $change['label'], DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([3, $r], $change['currency'], DataType::TYPE_STRING);
+                $sheet->setCellValue([4, $r], $change['previous_czk']);
+                $sheet->setCellValue([5, $r], $change['amount_czk']);
+                $sheet->setCellValue([6, $r], $change['difference_czk']);
+            }
+            $this->finishTable($sheet, $head, $r, 6, 4);
+        }
 
         return $this->out($ss, 'penezni-denik-' . $year . '.xlsx');
     }
@@ -1111,6 +1417,9 @@ final class ReportXlsxExporter
      */
     public function journal(array $data): array
     {
+        if (($data['layout'] ?? null) === 'pairs') {
+            return $this->journalPairs($data);
+        }
         $ss = new Spreadsheet();
         $sheet = $ss->getActiveSheet();
         $sheet->setTitle('Účetní deník');
@@ -1119,9 +1428,9 @@ final class ReportXlsxExporter
         $entity = $data['entity'] ?? [];
         $sheet->setCellValueExplicit('A2', (string) ($entity['name'] ?? '') . ' — IČO: ' . (string) ($entity['ico'] ?? ''), DataType::TYPE_STRING);
         $filters = $data['filters'] ?? [];
-        $sub = 'Období: ' . $this->czDate((string) ($filters['date_from'] ?? '')) . ' – ' . $this->czDate((string) ($filters['date_to'] ?? ''));
+        $sub = 'Období: ' . JournalSourceLabel::period($this->czDate((string) ($filters['date_from'] ?? '')), $this->czDate((string) ($filters['date_to'] ?? '')));
         if (!empty($filters['source_type'])) {
-            $sub .= ' · Zdroj: ' . (string) $filters['source_type'];
+            $sub .= ' · Zdroj: ' . JournalSourceLabel::label((string) $filters['source_type']);
         }
         $sheet->setCellValue('A3', $sub);
 
@@ -1179,6 +1488,361 @@ final class ReportXlsxExporter
         $sheet->setCellValue("G{$tr}", (float) ($t['debit'] ?? 0));
         $sheet->setCellValue("H{$tr}", (float) ($t['credit'] ?? 0));
         $sheet->getStyle("G{$tr}:H{$tr}")->getFont()->setBold(true);
+
+        return $this->out($ss, 'ucetni-denik-' . (string) ($filters['date_from'] ?? '') . '_' . (string) ($filters['date_to'] ?? '') . '.xlsx');
+    }
+
+    /**
+     * Soupiska dokladů z filtru Deníku (#356) — výstup JournalDocumentListService::build().
+     * Jeden řádek na prvotní doklad; hlavička nese filtr, datum vytvoření a stav podkladu.
+     * Soupiska zdroje financování (buildFromShares()) má místo filtru hlavičku zdroje, a sčítá-li
+     * vazby ke kontrole zvlášť, sloupec Ke kontrole. Soupiska z Deníku se tím nemění.
+     *
+     * @param array<string,mixed> $data
+     * @return array{bytes:string, filename:string, mime:string}
+     */
+    public function journalDocumentList(array $data): array
+    {
+        $ss = new Spreadsheet();
+        $sheet = $ss->getActiveSheet();
+        $sheet->setTitle('Soupiska dokladů');
+        $headers = ['Pořadí', 'Druh dokladu', 'Naše číslo', 'Číslo protistrany', 'Datum', 'Protistrana', 'IČO', 'Popis',
+            'Účty', 'Zápisy deníku', 'K ověření', 'Měna', 'Celkem dokladu', 'DPH reverse charge (Kč)', 'K doložení (Kč)'];
+        $funding = isset($data['funding']) && is_array($data['funding']) ? $data['funding'] : null;
+        $review = (bool) ($funding['separate_review'] ?? false);
+        if ($review) {
+            $headers[] = 'Ke kontrole (Kč)';
+        }
+        $base = count($headers);
+        // Soupiska v balíčku podkladů (JournalDocumentPackageService) má navíc odkaz na složku
+        // s originály, stav podkladu a úhradu; samostatná soupiska XLSX zůstává beze změny.
+        $package = isset($data['package']) && is_array($data['package']) ? $data['package'] : null;
+        if ($package !== null) {
+            array_push($headers, 'Podklady v balíčku', 'Stav podkladu', 'Úhrada', 'Doložení úhrady');
+        }
+        $cols = count($headers);
+        $lastCol = Coordinate::stringFromColumnIndex($cols);
+
+        $entity = $data['entity'] ?? [];
+        $filters = $data['filters'] ?? [];
+        $sub = 'Období: ' . JournalSourceLabel::period($this->czDate((string) ($filters['date_from'] ?? '')), $this->czDate((string) ($filters['date_to'] ?? '')))
+            . ' · Účty soupisky: ' . (string) ($filters['line_account_from'] ?? '') . ' až ' . (string) ($filters['line_account_to'] ?? '');
+        if (!empty($filters['dimension'])) {
+            // Popisek filtru už nese „(vč. podřízených)“, má-li hodnota podřízené (DimensionService::filter).
+            $sub .= ' · Dimenze: ' . (string) $filters['dimension']
+                . (($filters['dimension_descendants'] ?? true) ? '' : ' (bez podřízených)');
+        }
+        $journal = (array) ($filters['journal'] ?? []);
+        $intro = $funding !== null ? $this->fundingIntro($funding, $entity) : [
+            ['Soupiska dokladů', true],
+            [(string) ($entity['name'] ?? '') . ' — IČO: ' . (string) ($entity['ico'] ?? ''), false],
+            [$sub, false],
+            ['Další filtr Deníku: ' . ($journal === [] ? 'žádný' : implode(' · ', $journal)), false],
+            ['Pracovní podklad, stav k ' . (string) ($entity['prepared_at'] ?? '')
+                . (!empty($entity['prepared_by']) ? ' · Vytvořil: ' . (string) $entity['prepared_by'] : '')
+                . ((int) ($filters['drafts_excluded'] ?? 0) > 0 ? ' · Nezaúčtované koncepty (nezahrnuty): ' . (int) $filters['drafts_excluded'] : ''), false],
+            ['Částka k doložení vychází ze zaúčtovaných řádků deníku v rozsahu účtů soupisky a v dimenzi filtru (u rozpadu jen díl dimenze); '
+                . 'u výnosových účtů Dal − MD, u ostatních MD − Dal, vratky a storna se znaménkem. '
+                . 'Doklady s nulovou částkou (úplné storno), koncepty a uzavření a otevření knih soupiska vynechává.', false],
+        ];
+        foreach ($intro as $i => [$text, $title]) {
+            $row = $i + 1;
+            $sheet->setCellValueExplicit("A{$row}", $text, DataType::TYPE_STRING);
+            // Sloučení přes šířku tabulky: dlouhý text jinak roztáhne úzký sloupec Pořadí.
+            $sheet->mergeCells("A{$row}:{$lastCol}{$row}");
+            $sheet->getStyle("A{$row}")->getAlignment()->setWrapText(true)->setVertical(Alignment::VERTICAL_TOP);
+            if ($title) {
+                $sheet->getStyle("A{$row}")->getFont()->setBold(true)->setSize(14);
+            }
+        }
+        if ($funding !== null) {
+            // Volné texty zdroje (účel, doložení): sloučené buňce Excel výšku sám nepřizpůsobí.
+            foreach ($intro as $i => [$text, $title]) {
+                if (!$title) $sheet->getRowDimension($i + 1)->setRowHeight(min(405, 15 * array_sum(array_map(
+                    static fn(string $line): int => max(1, (int) ceil(mb_strlen($line) / 150)), explode("\n", $text)))));
+            }
+        }
+        $sheet->getRowDimension(count($intro))->setRowHeight(30);
+
+        $head = count($intro) + 2;
+        $this->headerRow($sheet, $head, $headers);
+
+        $r = $head + 1;
+        foreach ($data['documents'] ?? [] as $i => $doc) {
+            $sheet->setCellValue([1, $r], $i + 1);
+            $sheet->setCellValueExplicit([2, $r], (string) $doc['kind_label'], DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([3, $r], (string) ($doc['our_no'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([4, $r], (string) ($doc['counterparty_no'] ?? ''), DataType::TYPE_STRING);
+            $date = (string) ($doc['date'] ?? '');
+            if ($date !== '') {
+                // Skutečné datum, aby šlo v Excelu řadit a filtrovat; u zápisu bez dokladu je to
+                // datum zápisu (sloupec K ověření to uvádí).
+                $sheet->setCellValue([5, $r], ExcelDate::PHPToExcel(new \DateTimeImmutable($date)));
+                $sheet->getStyle([5, $r])->getNumberFormat()->setFormatCode('dd.mm.yyyy');
+            }
+            $sheet->setCellValueExplicit([6, $r], (string) ($doc['partner_name'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([7, $r], (string) ($doc['partner_ic'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([8, $r], (string) ($doc['description'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([9, $r], (string) ($doc['accounts'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([10, $r], (string) ($doc['entry_labels'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([11, $r], implode('; ', $doc['checks'] ?? []), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([12, $r], (string) ($doc['document_currency'] ?? ''), DataType::TYPE_STRING);
+            if (($doc['document_total'] ?? null) !== null) {
+                $sheet->setCellValue([13, $r], (float) $doc['document_total']);
+            }
+            if (($doc['self_assessed_vat'] ?? null) !== null) {
+                $sheet->setCellValue([14, $r], (float) $doc['self_assessed_vat']);
+            }
+            $sheet->setCellValue([15, $r], (float) $doc['amount']);
+            if ($review) {
+                $sheet->setCellValue([16, $r], (float) $doc['review_amount']);
+            }
+            if ($package !== null) {
+                $row = $package['rows'][$i] ?? [];
+                $folder = $row['folder'] ?? null;
+                if (is_string($folder) && $folder !== '') {
+                    // Relativní odkaz: funguje po rozbalení ZIPu, soupiska leží v jeho kořeni.
+                    $sheet->setCellValueExplicit([$base + 1, $r], $folder, DataType::TYPE_STRING);
+                    $sheet->getCell([$base + 1, $r])->getHyperlink()->setUrl($folder);
+                }
+                $sheet->setCellValueExplicit([$base + 2, $r], (string) ($row['status'] ?? ''), DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([$base + 3, $r], (string) ($row['payment'] ?? ''), DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([$base + 4, $r], (string) ($row['evidence'] ?? ''), DataType::TYPE_STRING);
+            }
+            $r++;
+        }
+        if (($data['documents'] ?? []) === []) {
+            $sheet->setCellValueExplicit("A{$r}", $funding !== null ? 'Zdroj nemá přiřazený žádný doklad.' : 'Filtru neodpovídá žádný doklad s částkou k doložení.', DataType::TYPE_STRING);
+            $sheet->mergeCells("A{$r}:{$lastCol}{$r}");
+            $r++;
+        }
+        $this->finishTable($sheet, $head, max($head, $r - 1), $cols, 13);
+        if ($package !== null) {
+            $sheet->getStyle([$base + 1, $head, $cols, max($head, $r - 1)])->getAlignment()->setHorizontal(Alignment::HORIZONTAL_LEFT);
+        }
+
+        $t = $data['totals'] ?? [];
+        $tr = $r + 1;
+        $sheet->setCellValue("A{$tr}", 'Počet dokladů: ' . (int) ($t['count'] ?? 0) . ' · k ověření: ' . (int) ($t['to_check'] ?? 0));
+        $sheet->mergeCells("A{$tr}:L{$tr}");
+        $sheet->getStyle("A{$tr}")->getFont()->setBold(true);
+        $sheet->setCellValue("O{$tr}", (float) ($t['amount'] ?? 0));
+        $sheet->getStyle("O{$tr}")->getFont()->setBold(true);
+        if ($review) {
+            $sheet->setCellValue("P{$tr}", (float) ($t['review'] ?? 0));
+            $sheet->getStyle("P{$tr}")->getFont()->setBold(true);
+        }
+
+        if ($package !== null) {
+            $check = $ss->createSheet();
+            $check->setTitle('Kontrolní seznam');
+            $check->setCellValue('A1', 'Kontrolní seznam balíčku podkladů');
+            $check->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+            $check->setCellValueExplicit('A2', 'Doklady jsou uvedené pořadím a naším číslem ze soupisky. Stav k '
+                . (string) ($entity['prepared_at'] ?? '') . '.', DataType::TYPE_STRING);
+            $this->headerRow($check, 4, ['Kontrola', 'Počet', 'Doklady']);
+            $cr = 5;
+            foreach ((array) ($package['checklist'] ?? []) as [$text, $count, $docs]) {
+                $check->setCellValueExplicit([1, $cr], (string) $text, DataType::TYPE_STRING);
+                $check->setCellValue([2, $cr], (int) $count);
+                $check->setCellValueExplicit([3, $cr], (string) $docs, DataType::TYPE_STRING);
+                $check->getStyle([1, $cr, 3, $cr])->getAlignment()->setWrapText(true)->setVertical(Alignment::VERTICAL_TOP);
+                $cr++;
+            }
+            $check->getColumnDimension('A')->setWidth(70);
+            $check->getColumnDimension('B')->setWidth(10);
+            $check->getColumnDimension('C')->setWidth(80);
+            $this->documentPayments($ss->createSheet(), (array) ($package['payments'] ?? []), (bool) ($package['payment_files'] ?? false));
+            $ss->setActiveSheetIndex(0);
+        }
+
+        // Data filtru ověřila akce (IsoDate), meze období jdou z databáze.
+        return $this->out($ss, 'soupiska-dokladu-' . ((string) ($filters['date_from'] ?? '') ?: 'vse') . '_' . ((string) ($filters['date_to'] ?? '') ?: 'vse') . '.xlsx');
+    }
+
+    /**
+     * Úvodní řádky soupisky zdroje financování; uvádí jen údaje, které evidence zdroje má.
+     *
+     * @param array<string,mixed> $funding hlavička z FundingDocumentListService
+     * @param array<string,mixed> $entity
+     * @return list<array{0:string, 1:bool}>
+     */
+    private function fundingIntro(array $funding, array $entity): array
+    {
+        $kc = static fn(float $value): string => number_format($value, 2, ',', ' ') . ' Kč';
+        $join = static fn(array $parts): string => implode(' · ', array_filter($parts, static fn(?string $part): bool => $part !== null));
+        $optional = static fn(string $label, ?string $value): ?string => $value === null || trim($value) === '' ? null : $label . ': ' . trim($value);
+        $range = fn(string $from, string $to): string => JournalSourceLabel::period($this->czDate($from), $this->czDate($to));
+        $review = (bool) $funding['separate_review'];
+        $notCurrent = (float) ($funding['not_current'] ?? 0);
+        return [
+            ['Soupiska dokladů zdroje', true],
+            [(string) ($entity['name'] ?? '') . ' — IČO: ' . (string) ($entity['ico'] ?? ''), false],
+            [$join(['Zdroj: ' . $funding['title'] . ' (' . $funding['kind'] . ')', $optional('Účel', $funding['purpose'])]), false],
+            [$join([$optional('Poskytovatel', $funding['provider']), $optional('IČO poskytovatele', $funding['provider_ic']),
+                $optional('Smlouva nebo rozhodnutí', $funding['contract'] ?? $funding['evidence'])]), false],
+            [$join([$funding['period_from'] === null ? null : 'Účetní období: ' . $range((string) $funding['period_from'], (string) $funding['period_to']),
+                'Způsobilé náklady: ' . $range((string) $funding['valid_from'], (string) $funding['valid_to'])]), false],
+            [$join(['Rozpočet: ' . $kc((float) $funding['budget']), 'Čerpání: ' . $kc((float) $funding['drawdown']), 'Zbývá: ' . $kc((float) $funding['remaining']),
+                $notCurrent !== 0.0 ? 'Z čerpání připadá na neaktuální posouzení: ' . $kc($notCurrent) : null]), false],
+            [$join(['Druh podkladu: ' . $funding['basis'], 'Stav: ' . $funding['status'], 'Vytvořeno: ' . (string) ($entity['prepared_at'] ?? ''),
+                $optional('Vytvořil', $entity['prepared_by'] ?? null)]), false],
+            ['Částka k doložení je díl nákladu přiřazený tomuto zdroji, celková částka dokladu zůstává celá. '
+                . ($review ? 'Vazby ke kontrole se do ní nepočítají, jejich součet je ve sloupci Ke kontrole a důvod ve sloupci K ověření.'
+                    : 'Zahrnuje i použití z posouzení, které už není aktuální; takový doklad má důvod ve sloupci K ověření.'), false],
+        ];
+    }
+
+    /**
+     * List „Úhrady“ balíčku podkladů: řádek na úhradu dokladu soupisky ({@see JournalDocumentPaymentsService}).
+     * Částka, na kterou chybí právo, je v buňce textem.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @param bool $withFiles balíček přikládá doklady o úhradě: navíc sloupec s nimi
+     */
+    private function documentPayments(Worksheet $sheet, array $rows, bool $withFiles): void
+    {
+        $sheet->setTitle('Úhrady');
+        $sheet->setCellValue('A1', 'Úhrady dokladů soupisky');
+        $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+        $columns = [
+            ['Pořadí', 'index'], ['Naše číslo', 'our_no'], ['Způsob', 'channel'], ['Datum', 'date'], ['Započteno na doklad', 'amount'],
+            ['Úhrada zálohy', 'advance_amount'], ['Měna', 'currency'], ['Částka pohybu', 'movement_amount'], ['Díl pro doklad', 'movement_part'],
+            ['Měna pohybu', 'movement_currency'], ['Plátce', 'payer'], ['Příjemce', 'payee'], ['Účet protistrany', 'account'],
+            ['Variabilní symbol', 'variable_symbol'], ['Zpráva', 'message'], ['Číslo výpisu / dokladu / dohody', 'reference'], ['Poznámka', 'notes'],
+        ];
+        if ($withFiles) {
+            $columns[] = ['Doklad o úhradě', 'files'];
+        }
+        $cols = count($columns);
+        $lastCol = Coordinate::stringFromColumnIndex($cols);
+        $sheet->mergeCells("A1:{$lastCol}1"); // dlouhý text jinak roztáhne úzký sloupec Pořadí
+        foreach ([
+            2 => 'Údaje jsou z evidence úhrad v MyÚčtu. ' . ($withFiles
+                ? 'Soubory připojené k bankovnímu pohybu, pokladnímu dokladu nebo zápisu platby jsou ve složce dokladu v podsložce uhrady. Soubor platby společné pro víc dokladů je jen u prvního z nich, ostatní uvádějí jeho cestu. PDF výpisu z banky ani vyúčtování GoPay se nepřikládá.'
+                : 'Balíček doklady o úhradě (potvrzení o platbě, výpis z banky) nepřikládá.'),
+            3 => 'Započtená částka je v měně dokladu, částka a díl pohybu v měně pohybu, bez přepočtu; platba dodavateli nebo úhrada závazku kladně, vratka záporně, u pohledávky kladně přijatá platba. '
+                . 'Sloupec Úhrada zálohy uvádí úhrady zálohové faktury v plné výši, i když ji čerpá víc dokladů, proto ho nesčítejte.',
+        ] as $row => $text) {
+            $sheet->setCellValueExplicit("A{$row}", $text, DataType::TYPE_STRING);
+            $sheet->mergeCells("A{$row}:{$lastCol}{$row}");
+            $sheet->getStyle("A{$row}")->getAlignment()->setWrapText(true)->setVertical(Alignment::VERTICAL_TOP);
+        }
+        $head = 5;
+        $this->headerRow($sheet, $head, array_column($columns, 0));
+        $r = $head + 1;
+        foreach ($rows as $row) {
+            foreach ($columns as $c => [, $key]) {
+                $value = $key === 'notes' ? implode('; ', $row['notes']) : $row[$key];
+                if ($value === null || $value === '') {
+                    continue;
+                }
+                if ($key === 'date') {
+                    $sheet->setCellValue([$c + 1, $r], ExcelDate::PHPToExcel(new \DateTimeImmutable((string) $value)));
+                    $sheet->getStyle([$c + 1, $r])->getNumberFormat()->setFormatCode('dd.mm.yyyy');
+                } elseif (is_int($value) || is_float($value)) {
+                    $sheet->setCellValue([$c + 1, $r], $value);
+                } else {
+                    $sheet->setCellValueExplicit([$c + 1, $r], (string) $value, DataType::TYPE_STRING);
+                    if ($key === 'files') {
+                        $sheet->getCell([$c + 1, $r])->getHyperlink()->setUrl((string) $row['files_folder']);
+                    }
+                }
+            }
+            $r++;
+        }
+        if ($rows === []) {
+            $sheet->setCellValueExplicit("A{$r}", 'K dokladům soupisky není žádná zobrazitelná úhrada.', DataType::TYPE_STRING);
+            $sheet->mergeCells("A{$r}:{$lastCol}{$r}");
+            $r++;
+        }
+        $this->finishTable($sheet, $head, $r - 1, $cols, 5);
+        $sheet->getStyle("J{$head}:{$lastCol}" . ($r - 1))->getAlignment()->setHorizontal(Alignment::HORIZONTAL_LEFT);
+        foreach ($withFiles ? ['message', 'notes', 'files'] : ['message', 'notes'] as $key) { // volný text by automatickou šířkou roztáhl list
+            $col = Coordinate::stringFromColumnIndex((int) array_search($key, array_column($columns, 1), true) + 1);
+            $sheet->getColumnDimension($col)->setAutoSize(false)->setWidth(45);
+            $sheet->getStyle("{$col}{$head}:{$col}" . ($r - 1))->getAlignment()->setWrapText(true)->setVertical(Alignment::VERTICAL_TOP);
+        }
+    }
+
+    /**
+     * Účetní deník jednoduchého zápisu (`layout = 'pairs'`, JournalExportService::build()):
+     * hlavička zápisu a pod ní jeden řádek na dvojici se sloupci Účet MD, Účet Dal a Částka.
+     * Zápis M : N, který jde jen v původním tvaru, má v popisu značku a řádky po účtech
+     * (účet ve sloupci své strany). Červené storno má zápornou částku.
+     *
+     * @param array<string,mixed> $data
+     * @return array{bytes:string, filename:string, mime:string}
+     */
+    private function journalPairs(array $data): array
+    {
+        $ss = new Spreadsheet();
+        $sheet = $ss->getActiveSheet();
+        $sheet->setTitle('Účetní deník');
+        $sheet->setCellValue('A1', 'Účetní deník');
+        $sheet->getStyle('A1')->getFont()->setBold(true)->setSize(14);
+        $entity = $data['entity'] ?? [];
+        $sheet->setCellValueExplicit('A2', (string) ($entity['name'] ?? '') . ' — IČO: ' . (string) ($entity['ico'] ?? ''), DataType::TYPE_STRING);
+        $filters = $data['filters'] ?? [];
+        $sub = 'Období: ' . JournalSourceLabel::period($this->czDate((string) ($filters['date_from'] ?? '')), $this->czDate((string) ($filters['date_to'] ?? '')));
+        if (!empty($filters['source_type'])) {
+            $sub .= ' · Zdroj: ' . JournalSourceLabel::label((string) $filters['source_type']);
+        }
+        $sheet->setCellValue('A3', $sub);
+
+        $headers = ['Datum', 'Doklad', 'Popis', 'Původ', 'Dvojice', 'Účet MD', 'Název MD', 'Účet Dal', 'Název Dal', 'Částka', 'Text', 'Středisko'];
+        $cols = count($headers);
+        $head = 5;
+        $this->headerRow($sheet, $head, $headers);
+
+        $r = $head + 1;
+        foreach ($data['entries'] ?? [] as $entry) {
+            $desc = (string) ($entry['description'] ?? '');
+            if (!empty($entry['reversed_by'])) $desc .= ' [stornováno #' . (int) $entry['reversed_by'] . ']';
+            if (empty($entry['posted_at'])) $desc .= ' [koncept]';
+            $composite = ($entry['pair_status'] ?? null) === JournalLineContext::PAIR_STATUS_COMPOSITE;
+            if ($composite) $desc .= ' [složený zápis M : N]';
+
+            $sheet->setCellValue([1, $r], $this->czDate((string) $entry['entry_date']));
+            $sheet->setCellValueExplicit([2, $r], (string) ($entry['document_no'] ?? ''), DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([3, $r], $desc, DataType::TYPE_STRING);
+            $sheet->setCellValueExplicit([4, $r], (string) ($entry['automation_origin'] ?? 'ručně'), DataType::TYPE_STRING);
+            // Stejný význam částky hlavičky jako v deníku po řádcích (viz journal()).
+            $sheet->setCellValue([10, $r], (float) $entry['amount']);
+            $this->boldRow($sheet, $r, $cols);
+            $r++;
+
+            if (!$composite) {
+                foreach ($entry['pairs'] ?? [] as $pair) {
+                    $sheet->setCellValue([5, $r], (int) $pair['pair_no']);
+                    $sheet->setCellValueExplicit([6, $r], (string) $pair['debit_account_code'], DataType::TYPE_STRING);
+                    $sheet->setCellValueExplicit([7, $r], (string) $pair['debit_account_name'], DataType::TYPE_STRING);
+                    $sheet->setCellValueExplicit([8, $r], (string) $pair['credit_account_code'], DataType::TYPE_STRING);
+                    $sheet->setCellValueExplicit([9, $r], (string) $pair['credit_account_name'], DataType::TYPE_STRING);
+                    $sheet->setCellValue([10, $r], (float) $pair['amount']);
+                    $sheet->setCellValueExplicit([11, $r], (string) ($pair['text'] ?? ''), DataType::TYPE_STRING);
+                    $sheet->setCellValueExplicit([12, $r], (string) ($pair['cost_center'] ?? ''), DataType::TYPE_STRING);
+                    $r++;
+                }
+                continue;
+            }
+            foreach ($entry['lines'] ?? [] as $line) {
+                $debit = ($line['side'] ?? '') === 'debit';
+                $sheet->setCellValueExplicit([$debit ? 6 : 8, $r], (string) ($line['account_code'] ?? ''), DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit([$debit ? 7 : 9, $r], (string) ($line['account_name'] ?? ''), DataType::TYPE_STRING);
+                $sheet->setCellValue([10, $r], JournalLineAmount::signed($line));
+                $sheet->setCellValueExplicit([12, $r], (string) ($line['cost_center'] ?? ''), DataType::TYPE_STRING);
+                $r++;
+            }
+        }
+        $this->finishTable($sheet, $head, max($head, $r - 1), $cols, 10);
+
+        $t = $data['totals'] ?? [];
+        $tr = $r + 1;
+        $sheet->setCellValue("A{$tr}", 'Počet zápisů: ' . (int) ($t['count'] ?? 0));
+        $sheet->getStyle("A{$tr}")->getFont()->setBold(true);
+        $sheet->setCellValue("J{$tr}", (float) ($t['debit'] ?? 0));
+        $sheet->getStyle("J{$tr}")->getFont()->setBold(true);
 
         return $this->out($ss, 'ucetni-denik-' . (string) ($filters['date_from'] ?? '') . '_' . (string) ($filters['date_to'] ?? '') . '.xlsx');
     }
@@ -1426,7 +2090,29 @@ final class ReportXlsxExporter
         }
 
         $head = 6;
-        $this->headerRow($sheet, $head, ['Kód', $typeName !== '' ? $typeName : 'Hodnota', 'Odpovědná osoba', 'Výnosy', 'Náklady', 'Výsledek']);
+        // Odhad do konce roku: sloupce za výsledkem, v hlavičce označené jako nezaúčtované.
+        $estimate = ($data['estimate']['applicable'] ?? false) === true;
+        $estimateColumns = [];
+        if ($estimate) {
+            if (($data['estimate']['posted_later_from'] ?? null) !== null) {
+                $estimateColumns['posted_later'] = 'Zaúčtováno od ' . $this->czDate((string) $data['estimate']['posted_later_from']);
+            }
+            $estimateColumns['accruals'] = 'Odhad časového rozlišení (nezaúčtováno)';
+            $estimateColumns['depreciation'] = 'Odhad odpisů (nezaúčtováno)';
+            if (!empty($data['estimate']['has_other'])) {
+                $estimateColumns['other'] = 'Odhad ostatní uzávěrky (nezaúčtováno)';
+            }
+            $estimateColumns['result'] = 'Odhad VH do konce roku (odhad, nezaúčtováno)';
+            $sheet->setCellValue('A5', 'Sloupce odhadu nejsou v účetnictví: přebírají náhled uzávěrky a plán odpisů, daň z příjmů se po hodnotách nerozpočítává.');
+        }
+        $cols = 6 + count($estimateColumns);
+        $this->headerRow($sheet, $head, ['Kód', $typeName !== '' ? $typeName : 'Hodnota', 'Odpovědná osoba', 'Výnosy', 'Náklady', 'Výsledek', ...array_values($estimateColumns)]);
+        $writeEstimate = function (int $r, ?array $values) use ($sheet, $estimateColumns): void {
+            $c = 7;
+            foreach (array_keys($estimateColumns) as $key) {
+                $sheet->setCellValue([$c++, $r], (float) ($values[$key] ?? 0));
+            }
+        };
         $r = $head + 1;
         foreach ($data['rows'] ?? [] as $row) {
             $sheet->setCellValueExplicit([1, $r], (string) $row['code'], DataType::TYPE_STRING);
@@ -1435,8 +2121,11 @@ final class ReportXlsxExporter
             $sheet->setCellValue([4, $r], (float) $row['total']['revenue']);
             $sheet->setCellValue([5, $r], (float) $row['total']['cost']);
             $sheet->setCellValue([6, $r], (float) $row['total']['result']);
+            if ($estimate) {
+                $writeEstimate($r, $row['estimate']['total'] ?? null);
+            }
             if (!empty($row['has_children'])) {
-                $this->boldRow($sheet, $r, 6);
+                $this->boldRow($sheet, $r, $cols);
             }
             $r++;
         }
@@ -1445,14 +2134,20 @@ final class ReportXlsxExporter
             $sheet->setCellValue([4, $r], (float) ($data['unassigned']['revenue'] ?? 0));
             $sheet->setCellValue([5, $r], (float) ($data['unassigned']['cost'] ?? 0));
             $sheet->setCellValue([6, $r], (float) ($data['unassigned']['result'] ?? 0));
+            if ($estimate) {
+                $writeEstimate($r, $data['unassigned_estimate'] ?? null);
+            }
             $r++;
         }
         $sheet->setCellValue([2, $r], 'Celkem');
         $sheet->setCellValue([4, $r], (float) ($data['totals']['revenue'] ?? 0));
         $sheet->setCellValue([5, $r], (float) ($data['totals']['cost'] ?? 0));
         $sheet->setCellValue([6, $r], (float) ($data['totals']['result'] ?? 0));
-        $this->boldRow($sheet, $r, 6);
-        $this->finishTable($sheet, $head, $r, 6, 4);
+        if ($estimate) {
+            $writeEstimate($r, $data['totals_estimate'] ?? null);
+        }
+        $this->boldRow($sheet, $r, $cols);
+        $this->finishTable($sheet, $head, $r, $cols, 4);
 
         $matrix = $data['matrix'] ?? null;
         if (is_array($matrix)) {
@@ -1461,8 +2156,10 @@ final class ReportXlsxExporter
             $ms->setCellValue('A1', 'Rozpad po účtech — ' . $typeName . ', ' . $this->czDate($from) . ' – ' . $this->czDate($to));
             $ms->getStyle('A1')->getFont()->setBold(true)->setSize(14);
             $headers = ['Účet', 'Název'];
-            foreach ($matrix['columns'] ?? [] as $col) {
-                $headers[] = $col['value_id'] === null ? 'Bez hodnoty' : trim((string) $col['code'] . ' ' . (string) $col['name']);
+            $columns = $matrix['columns'] ?? [];
+            $labels = DimensionValueLabel::fullAll(array_filter($columns, static fn (array $col): bool => $col['value_id'] !== null));
+            foreach ($columns as $i => $col) {
+                $headers[] = $col['value_id'] === null ? 'Bez hodnoty' : $labels[$i];
             }
             $headers[] = 'Celkem';
             $cols = count($headers);
@@ -1594,23 +2291,68 @@ final class ReportXlsxExporter
     }
 
     /**
-     * Poznámka výkazu s průběžným časovým rozlišením mimo deník. Výkaz za hodnotu dimenze
-     * volbu neuplatní, takže řádek dimenze a tahle poznámka se v buňce nepotkají.
+     * Poznámka výkazu s průběžným časovým rozlišením a průběžným oceněním zásob mimo deník
+     * (obě volby do jedné buňky). Výkaz za hodnotu dimenze volby neuplatní, takže řádek
+     * dimenze a tahle poznámka se v buňce nepotkají.
      *
      * @param array<string,mixed> $data
      */
     private function accrualSpreadLine(Worksheet $sheet, string $cell, array $data): void
     {
         $spread = $data['accrual_spread'] ?? null;
+        $inventory = self::inventoryValuationText($data);
         if (!is_array($spread) || empty($spread['applied'])) {
+            if ($inventory !== null) {
+                $sheet->setCellValueExplicit($cell, $inventory, DataType::TYPE_STRING);
+                $sheet->getStyle($cell)->getFont()->setBold(true);
+            }
             return;
         }
         $money = static fn (mixed $v): string => number_format((float) $v, 2, ',', ' ') . ' Kč';
-        $sheet->setCellValueExplicit($cell, 'Průběžné časové rozlišení mimo deník: náklady a výnosy dokladů s obdobím od–do'
+        $depreciation = (float) ($spread['depreciation'] ?? 0);
+        $later = is_array($spread['later_dated'] ?? null) ? $spread['later_dated'] : null;
+        $sheet->setCellValueExplicit($cell, 'Průběžné časové rozlišení a odpisy mimo deník: náklady a výnosy dokladů s obdobím od–do'
             . ' rozložené poměrně podle dnů do rozvahového dne, zbytek jako náklady příštích období ('
             . $money($spread['prepaid_expense'] ?? 0) . ') a výnosy příštích období (' . $money($spread['deferred_revenue'] ?? 0)
-            . '). Úprava není zaúčtovaná v deníku, nejde o výkaz účetní závěrky.', DataType::TYPE_STRING);
+            . ').' . ((int) round($depreciation * 100) !== 0
+                ? ' Účetní odpisy majetku za uplynulé měsíce, které ještě nejsou zaúčtované: ' . $money($depreciation) . '.'
+                : '')
+            . ($later !== null && (int) ($later['entries'] ?? 0) > 0
+                ? ' Rozpuštění a odpisy zaúčtované s datem po rozvahovém dni jsou započtené za uplynulou dobu: výnosy příštích období '
+                    . $money($later['deferred_revenue'] ?? 0) . ', náklady příštích období ' . $money($later['prepaid_expense'] ?? 0)
+                    . ', odpisy ' . $money($later['depreciation'] ?? 0) . '.'
+                : '')
+            . (isset($spread['vh_effect']) ? ' Výsledek hospodaření se úpravou mění o ' . $money($spread['vh_effect']) . '.' : '')
+            . ' Úprava není zaúčtovaná v deníku, nejde o výkaz účetní závěrky.'
+            . ($inventory !== null ? ' ' . $inventory : ''), DataType::TYPE_STRING);
         $sheet->getStyle($cell)->getFont()->setBold(true);
+    }
+
+    /**
+     * Text poznámky průběžného ocenění zásob ({@see InterimInventoryAdjustment}); null, když
+     * volba není zapnutá. Stejné sdělení jako PDF (`_inventory_valuation_note.twig`).
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function inventoryValuationText(array $data): ?string
+    {
+        $iv = $data['inventory_valuation'] ?? null;
+        if (!is_array($iv) || empty($iv['requested'])) {
+            return null;
+        }
+        $money = static fn (mixed $v): string => number_format((float) $v, 2, ',', ' ') . ' Kč';
+        return match ((string) ($iv['status'] ?? '')) {
+            'applied' => 'Průběžné ocenění zásob mimo deník: zásoby ze skladové evidence k datu výkazu, jako by proběhl krok uzávěrky Zásoby'
+                . ' (materiál ' . $money($iv['closing']['material'] ?? 0) . ', zboží ' . $money($iv['closing']['goods'] ?? 0)
+                . ', výrobky ' . $money($iv['closing']['product'] ?? 0) . ').'
+                . ((int) round(((float) ($iv['shortage'] ?? 0)) * 100) !== 0 || (int) round(((float) ($iv['surplus'] ?? 0)) * 100) !== 0
+                    ? ' Inventurní manka ' . $money($iv['shortage'] ?? 0) . ' na 549, přebytky ' . $money($iv['surplus'] ?? 0) . ' na 648.'
+                    : '')
+                . ' Výsledek hospodaření se úpravou mění o ' . $money($iv['vh_effect'] ?? 0) . '. Úprava není zaúčtovaná v deníku.',
+            'unavailable' => 'Průběžné ocenění zásob není k dispozici: skladová evidence k datu výkazu není úplná. Výkaz je bez ocenění zásob.',
+            'posted' => 'Krok uzávěrky Zásoby za toto období už proběhl, zásoby nese deník a výkaz je neupravuje.',
+            default => null,
+        };
     }
 
     /**
@@ -1661,6 +2403,7 @@ final class ReportXlsxExporter
     {
         $tmp = tempnam(sys_get_temp_dir(), 'repexp_') . '.xlsx';
         (new XlsxWriter($ss))->save($tmp);
+        XlsxFloatCells::normalize($tmp);
         $bytes = (string) file_get_contents($tmp);
         @unlink($tmp);
         $ss->disconnectWorksheets();

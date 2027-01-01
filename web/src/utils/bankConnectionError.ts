@@ -1,5 +1,23 @@
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
-import type { BankReconciliationCandidate } from '@/api/bankConnections'
+import type { BankProviderError, BankReconciliationCandidate } from '@/api/bankConnections'
+
+/**
+ * Důvod odmítnutí, jak ho vrátila banka: text hlášky banky (nebo náš překlad známého
+ * kódu), doplněný kódem a polem požadavku, např. „Chybný počet desetinných míst v částce.
+ * (kód WRONG_DECIMAL_PLACES, pole amount.instructedAmount.value)“.
+ */
+export function bankProviderReason(
+  error: BankProviderError | null | undefined,
+  t: (key: string, params?: Record<string, unknown>) => string,
+  te: (key: string) => boolean,
+): string {
+  if (!error || typeof error.code !== 'string' || !/^[A-Z][A-Z0-9_]{1,63}$/.test(error.code)) return ''
+  const known = `bank_connection.bank_error_${error.code}`
+  const text = error.message || (te(known) ? t(known) : '')
+  const detail = [t('bank_connection.payment_bank_reason_code', { code: error.code })]
+  if (error.scope) detail.push(t('bank_connection.payment_bank_reason_scope', { scope: error.scope }))
+  return text ? `${text} (${detail.join(', ')})` : detail.join(', ')
+}
 
 export function bankReconciliationCandidates(error: unknown): BankReconciliationCandidate[] {
   if (apiErrorCode(error) !== 'statement_reconciliation_required') return []
@@ -75,9 +93,10 @@ export function bankConnectionErrorMessage(error: unknown, t: (key: string, para
     payment_order_items_not_payable: 'payable', payment_order_date_expired: 'date', payment_order_no_longer_payable: 'no_longer_payable',
     payment_submission_unavailable: 'payment_unavailable',
     payment_order_not_domestic: 'not_domestic', payment_order_invalid: 'order_invalid', payment_order_changed: 'order_changed',
+    payment_order_vat_review_required: 'vat_review_required',
     payment_order_too_many_items: 'too_many_items', payment_order_account_mismatch: 'account',
     payment_execution_date_too_early: 'date', payment_execution_date_too_far: 'date_too_far',
-    csas_payments_scope_missing: 'csas_scope', csas_mass_authorization_forbidden: 'csas_mass_authorization',
+    csas_payments_scope_missing: 'csas_scope', csas_shared_consent_unavailable: 'csas_shared_consent', csas_mass_authorization_forbidden: 'csas_mass_authorization',
     payment_signature_unavailable: 'signature_unavailable', payment_signature_failed: 'signature_failed',
     payment_signature_expired: 'signature_expired', payment_status_unavailable: 'status_unavailable', app_url_invalid: 'app_url',
     kb_plus_statements_unavailable: 'kb_plus_statements', kb_plus_statement_pending: 'kb_plus_statement_pending',

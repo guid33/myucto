@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
+import { formInput } from '@/components/ui/formStyles'
 import { priceListApi, type PriceListItem, type PriceListPayload, type ResolvedPriceListItem } from '@/api/priceList'
 import { codebooksApi, type Currency, type Unit, type VatRate } from '@/api/codebooks'
 import { clientsApi, type Client } from '@/api/clients'
@@ -12,6 +13,8 @@ import { apiErrorMessage } from '@/api/errors'
 import { useToast } from '@/composables/useToast'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import { appIsoDate } from '@/utils/date'
+import { unitPriceText } from '@/utils/unitPrice'
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 
 const { t, locale } = useI18n()
 const route = useRoute()
@@ -70,6 +73,7 @@ function blankForm(): PriceListPayload {
     code: '',
     name: '',
     description: '',
+    pos_category: '',
     unit: '',
     vat_rate_id: 0,
     prices_include_vat: false,
@@ -115,6 +119,7 @@ function fillForm(detail: PriceListItem) {
     code: detail.code,
     name: detail.name,
     description: detail.description,
+    pos_category: detail.pos_category ?? '',
     unit: detail.unit,
     vat_rate_id: detail.vat_rate_id,
     prices_include_vat: detail.prices_include_vat,
@@ -150,6 +155,7 @@ async function save() {
     if (isEdit.value) await priceListApi.update(itemId.value, form.value)
     else await priceListApi.create(form.value)
     toast.success(t('price_list.saved'))
+    unsaved.markSaved()
     await router.push({ name: 'admin-price-list' })
   } catch (e) {
     error.value = apiErrorMessage(e)
@@ -240,6 +246,8 @@ function priceSourceLabel(source: ResolvedPriceListItem['catalog_price_source'])
   return t(`price_list.price_source.${source}`)
 }
 
+const unsaved = useUnsavedGuard({ ready: () => !loading.value && !readOnly.value, state: () => form.value })
+
 onMounted(async () => {
   try {
     const [loadedCurrencies, loadedUnits, loadedVatRates] = await Promise.all([
@@ -311,6 +319,10 @@ onMounted(async () => {
               <option v-for="rate in vatRates" :key="rate.id" :value="rate.id">{{ rate.rate_percent }} % — {{ locale === 'en' ? rate.label_en : rate.label_cs }}</option>
             </select>
           </label>
+          <label class="block text-sm font-medium text-neutral-700">
+            {{ t('price_list.pos_category') }}
+            <input v-model="form.pos_category" type="text" maxlength="80" :class="[formInput, 'mt-1 h-10']" />
+          </label>
         </div>
 
         <div class="grid gap-4 lg:grid-cols-3">
@@ -358,7 +370,7 @@ onMounted(async () => {
                 <tr v-for="(price, index) in form.prices" :key="price.currency_code">
                   <td class="px-3 py-2 font-mono">{{ price.currency_code }}</td>
                   <td class="px-3 py-2">
-                    <input v-model.number="price.unit_price" type="number" min="0" step="0.01" required class="h-9 w-40 px-3 border border-neutral-300 rounded-md bg-surface text-right font-mono" />
+                    <input v-model.number="price.unit_price" type="number" min="0" step="any" required class="h-9 w-40 px-3 border border-neutral-300 rounded-md bg-surface text-right font-mono" />
                   </td>
                   <td class="px-3 py-2">
                     <span v-if="price.currency_code === form.base_currency_code" class="status-badge bg-primary-50 text-primary-700">{{ t('price_list.base_price') }}</span>
@@ -394,10 +406,10 @@ onMounted(async () => {
             </button>
           </div>
           <div v-if="preview" class="mt-3 flex flex-wrap items-center gap-3 text-sm">
-            <span class="font-mono font-semibold">{{ preview.unit_price_without_vat.toFixed(2) }} {{ preview.target_currency_code }}</span>
+            <span class="font-mono font-semibold">{{ unitPriceText(preview.unit_price_without_vat) }} {{ preview.target_currency_code }}</span>
             <span class="status-badge bg-success-50 text-success-700">{{ priceSourceLabel(preview.catalog_price_source) }}</span>
             <span v-if="preview.catalog_exchange_rate" class="text-neutral-500">
-              {{ preview.catalog_source_unit_price }} {{ preview.catalog_source_currency_code }} · {{ preview.catalog_exchange_rate.toFixed(6) }} · {{ preview.catalog_exchange_rate_date }}
+              {{ unitPriceText(preview.catalog_source_unit_price) }} {{ preview.catalog_source_currency_code }} · {{ preview.catalog_exchange_rate.toFixed(6) }} · {{ preview.catalog_exchange_rate_date }}
             </span>
           </div>
         </div>
@@ -410,7 +422,7 @@ onMounted(async () => {
             <select v-model="overrideCurrency" class="h-10 px-3 border border-neutral-300 rounded-md bg-surface">
               <option v-for="currency in currencyOptions" :key="currency.code" :value="currency.code">{{ currency.code }}</option>
             </select>
-            <input v-model.number="overridePrice" type="number" min="0" step="0.01" :placeholder="t('price_list.unit_price')" class="h-10 px-3 border border-neutral-300 rounded-md bg-surface text-right font-mono" />
+            <input v-model.number="overridePrice" type="number" min="0" step="any" :placeholder="t('price_list.unit_price')" class="h-10 px-3 border border-neutral-300 rounded-md bg-surface text-right font-mono" />
             <button type="button" :class="btnOutline('success')" :disabled="!overrideClientId || overridePrice === null" @click="saveOverride"><svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path :d="ICONS.plus" /></svg>{{ t('common.add') }}</button>
           </div>
           <div v-if="item?.customer_overrides?.length" class="mt-3 overflow-x-auto border-y border-neutral-200">
@@ -419,7 +431,7 @@ onMounted(async () => {
                 <tr v-for="override in item.customer_overrides" :key="`${override.client_id}-${override.currency_code}`">
                   <td class="px-3 py-2">{{ override.client_name }}</td>
                   <td class="px-3 py-2 font-mono">{{ override.currency_code }}</td>
-                  <td class="px-3 py-2 text-right font-mono">{{ override.unit_price.toFixed(2) }}</td>
+                  <td class="px-3 py-2 text-right font-mono">{{ unitPriceText(override.unit_price) }}</td>
                   <td class="px-3 py-2 text-xs text-neutral-500">
                     {{ override.affected_template_count ? t('price_list.affected_templates', { count: override.affected_template_count }) : '' }}
                   </td>

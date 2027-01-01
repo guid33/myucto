@@ -45,13 +45,13 @@ final class LicenseCapacityGate
     public function mutateSeats(callable $mutation): mixed
     {
         return $this->withLock(function () use ($mutation): mixed {
-            $before = $this->seats->countActiveSeats();
-            $payrollBefore = $this->payroll->countActiveUsers();
+            $before = $this->countSeats();
+            $payrollBefore = $this->countPayrollUsers();
 
             return $this->transactional(function () use ($mutation, $before, $payrollBefore): mixed {
                 $result = $mutation();
-                $after = $this->seats->countActiveSeats();
-                $payrollAfter = $this->payroll->countActiveUsers();
+                $after = $this->countSeats();
+                $payrollAfter = $this->countPayrollUsers();
                 $state = $this->license->current()->withActiveUsers($before);
                 $reason = $state->seatCountBlockReason($after);
                 if ($reason !== null) {
@@ -69,6 +69,51 @@ final class LicenseCapacityGate
     }
 
     /**
+     * Vytvoření osobního API tokenu se zápisem v profilu.
+     *
+     * Brána se uplatní jen tehdy, když parametr licence započítává tokeny se
+     * zápisem do míst. Jinak se mutace provede přímo, bez zámku, a chování
+     * zůstává stejné jako dřív.
+     *
+     * @template T
+     * @param callable():T $mutation
+     * @return T
+     */
+    public function mutateWriteTokens(callable $mutation): mixed
+    {
+        if (!$this->writeTokensCount()) {
+            return $mutation();
+        }
+        return $this->mutateSeats($mutation);
+    }
+
+    /** Obsazená místa včetně tokenů se zápisem, když je parametr licence počítá. */
+    private function countSeats(): int
+    {
+        $seats = $this->seats->countActiveSeats();
+        if ($this->writeTokensCount()) {
+            $seats += $this->seats->countWriteTokenSeats();
+        }
+        return $seats;
+    }
+
+    /** Uživatelé Mezd včetně tokenů se zápisem do Mezd, když je parametr licence počítá. */
+    private function countPayrollUsers(): int
+    {
+        $users = $this->payroll->countActiveUsers();
+        if ($this->writeTokensCount()) {
+            $users += $this->seats->countWriteTokenPayrollUsers();
+        }
+        return $users;
+    }
+
+    /** Parametr platné licence; bez licence se tokeny do míst nepočítají. */
+    private function writeTokensCount(): bool
+    {
+        return $this->license->current()->boolParam(LicenseState::PARAM_COUNT_WRITE_TOKENS_AS_SEATS);
+    }
+
+    /**
      * @template T
      * @param callable():T $mutation
      * @return T
@@ -83,7 +128,7 @@ final class LicenseCapacityGate
                 $after = $this->payroll->countActiveEmployees();
                 $state = $this->license->current()->withPayrollUsage(
                     $before,
-                    $this->payroll->countActiveUsers(),
+                    $this->countPayrollUsers(),
                 );
                 $reason = $state->payrollEmployeeBlockReason($after);
                 if ($reason !== null) {

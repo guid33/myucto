@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Accounting;
 
+use MyInvoice\Action\Accounting\AccountingSetupAssistantAction;
 use MyInvoice\Repository\AccountingSetupRepository;
 use MyInvoice\Repository\ChartOfAccountsRepository;
 use MyInvoice\Repository\ExpenseClassificationRuleRepository;
@@ -19,6 +20,47 @@ use PHPUnit\Framework\Attributes\Group;
 #[Group('integration')]
 final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
 {
+    public function testExpenseRuleDescriptionIsLimitedBeforeEditingAndApproving(): void
+    {
+        $setup = $this->container->get(AccountingSetupRepository::class);
+        $jobs = $this->container->get(ImportJobRepository::class);
+        $action = $this->container->get(AccountingSetupAssistantAction::class);
+        $jobId = $jobs->create($this->supplierId, 'accounting_setup_analysis', [], $this->userId);
+        $runId = $setup->createRun($this->supplierId, $jobId, [], 1, $this->userId);
+        $setup->completeRun($runId, str_repeat('a', 64), str_repeat('b', 64), str_repeat('c', 64), []);
+        $valid = str_repeat('příliš', 20);
+        $tooLong = $valid . 'ž';
+        $setup->addProposal($runId, $this->supplierId, 'expense_rule', hash('sha256', 'description-length'), 'Pravidlo testu', 0.9, 3, 3000, [
+            'name' => 'Pravidlo testu',
+            'description_contains' => $tooLong,
+            'expense_kind' => 'service',
+            'target_account_code' => '501.900',
+        ], []);
+        $proposalId = (int) $setup->proposals($this->supplierId, $runId)[0]['id'];
+        $runArgs = ['id' => (string) $runId];
+        $proposalArgs = $runArgs + ['proposalId' => (string) $proposalId];
+
+        $rejectedApproval = $this->callAction($action, 'approve', 'POST', 'accountant', ['proposal_ids' => [$proposalId]], $runArgs);
+        self::assertSame(422, $rejectedApproval['status'], json_encode($rejectedApproval['body'], JSON_UNESCAPED_UNICODE) ?: '');
+        self::assertSame('description_contains', $rejectedApproval['body']['error']['field']);
+        self::assertSame($proposalId, $rejectedApproval['body']['error']['proposal_id']);
+        self::assertSame('pending', $setup->findProposal($this->supplierId, $runId, $proposalId)['decision']);
+
+        $rejectedEdit = $this->callAction($action, 'updateProposal', 'PUT', 'accountant', ['description_contains' => $tooLong], $proposalArgs);
+        self::assertSame(422, $rejectedEdit['status']);
+        self::assertSame('value_too_long', $rejectedEdit['body']['error']['code']);
+        self::assertSame(120, $rejectedEdit['body']['error']['max_length']);
+        self::assertSame(121, $rejectedEdit['body']['error']['length']);
+
+        $acceptedEdit = $this->callAction($action, 'updateProposal', 'PUT', 'accountant', ['description_contains' => $valid], $proposalArgs);
+        self::assertSame(200, $acceptedEdit['status']);
+        self::assertSame($valid, $acceptedEdit['body']['proposal']['proposal_json']['description_contains']);
+
+        $acceptedApproval = $this->callAction($action, 'approve', 'POST', 'accountant', ['proposal_ids' => [$proposalId]], $runArgs);
+        self::assertSame(201, $acceptedApproval['status'], json_encode($acceptedApproval['body'], JSON_UNESCAPED_UNICODE) ?: '');
+        self::assertSame(1, $acceptedApproval['body']['bundle']['expense_rules_created']);
+    }
+
     public function testPendingProposalCanBeEditedOnlyBeforeApprovalAndWithinTenant(): void
     {
         $supplierId = $this->cloneSupplier('double_entry');
@@ -952,10 +994,12 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
     {
         $supplierId = $this->cloneSupplier('double_entry');
         $this->container->get(ChartOfAccountsSeeder::class)->seedForSupplier($supplierId);
+        $this->periods->create($supplierId, self::YEAR, self::YEAR . '-01-01', self::YEAR . '-12-31');
         $issue = self::YEAR . '-07-02';
         $vatRateId = (int) $this->db->pdo()->query('SELECT id FROM vat_rates ORDER BY id LIMIT 1')->fetchColumn();
 
-        foreach ([1, 2] as $index) {
+        foreach ([1, 2, 3, 4] as $index) {
+            $history = $index === 4;
             $this->db->pdo()->prepare(
                 'INSERT INTO clients
                     (supplier_id, company_name, street, city, zip, country_id, main_email,
@@ -979,7 +1023,7 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
             )->execute([
                 $supplierId,
                 $vendorId,
-                "SYN-SMALL-00{$index}",
+                $history ? 'SYN-SMALL-HIST' : "SYN-SMALL-00{$index}",
                 $issue,
                 $issue,
                 $issue,
@@ -992,9 +1036,23 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
                 'INSERT INTO purchase_invoice_items
                     (purchase_invoice_id, description, quantity, unit, unit_price_without_vat, vat_rate_id,
                      vat_rate_snapshot, total_without_vat, total_vat, total_with_vat, order_index,
-                     vat_classification_code, is_fixed_asset, expense_kind)
-                 VALUES (?, ?, 1, "ks", 20000, ?, 0, 20000, 0, 20000, 0, "40", 0, NULL)'
-            )->execute([$invoiceId, "Syntetický notebook {$index}", $vatRateId]);
+                     vat_classification_code, is_fixed_asset, expense_kind, expense_account_code)
+                 VALUES (?, ?, 1, "ks", 20000, ?, 0, 20000, 0, 20000, 0, "40", 0, ?, ?)'
+            )->execute([
+                $invoiceId,
+                $history ? 'Syntetická tiskárna' : "Syntetický notebook {$index}",
+                $vatRateId,
+                $history ? 'small_asset' : null,
+                $history ? '501.900' : null,
+            ]);
+            if ($history) {
+                // Katalog míří jen na analytiku, kterou firma v historii skutečně používá.
+                $this->posting->postDocument($supplierId, 'purchase_invoice', $invoiceId,
+                    $this->posting->buildFromPurchaseInvoice($supplierId, $invoiceId), [
+                        'entry_date' => $issue, 'posted' => true,
+                        'posted_at' => date('Y-m-d H:i:s'), 'posted_by' => $this->userId,
+                    ]);
+            }
         }
 
         $jobs = $this->container->get(ImportJobRepository::class);
@@ -1017,8 +1075,8 @@ final class AccountingSetupApprovalServiceTest extends BankPostingTestCase
         self::assertCount(1, $rules);
         self::assertNull($rules[0]['proposal_json']['vendor_client_id']);
         self::assertSame('notebook', $rules[0]['proposal_json']['description_contains']);
-        self::assertSame('501.200', $rules[0]['proposal_json']['target_account_code']);
-        self::assertSame(2, $rules[0]['occurrence_count']);
+        self::assertSame('501.900', $rules[0]['proposal_json']['target_account_code']);
+        self::assertSame(3, $rules[0]['occurrence_count']);
     }
 
     /** @return list<string> */

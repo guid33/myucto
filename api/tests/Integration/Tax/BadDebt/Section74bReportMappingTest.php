@@ -9,6 +9,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Service\Report\DphPriznaniBuilder;
 use MyInvoice\Service\Report\KontrolniHlaseniBuilder;
+use MyInvoice\Service\Report\VatCrossCheckService;
 use MyInvoice\Service\Tax\BadDebt\Section74bService;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -189,6 +190,30 @@ final class Section74bReportMappingTest extends TestCase
         self::assertSame(2700.0, round(-($ours[0]['vat21'] + $ours[0]['vat12']), 2));
     }
 
+    /** Položka 0 % (vratné obaly) na ř. 40/41 nebyla, snížení odpočtu ji na ř. 41 nesmí poslat. */
+    public function testZeroRateItemStaysOutOfReduction(): void
+    {
+        $id = $this->seedTwoRateInvoice();
+        $this->db->pdo()->prepare(
+            'INSERT INTO purchase_invoice_items
+                (purchase_invoice_id, description, quantity, unit, unit_price_without_vat,
+                 vat_rate_id, vat_rate_snapshot, total_without_vat, total_vat, total_with_vat,
+                 order_index, vat_classification_code)
+             VALUES (?, "Vratné obaly", 1, "ks", 300, ?, 0, 300, 0, 300, 2, "40")'
+        )->execute([$id, $this->rate21Id]);
+        $this->db->pdo()->prepare('UPDATE purchase_invoices SET total_without_vat = 15300, total_with_vat = 18000 WHERE id = ?')->execute([$id]);
+        $this->service->recordAging($this->supplierId, 2025, 7, $this->userId);
+
+        $ours = array_values(array_filter(
+            $this->service->periodCorrectionLines($this->supplierId, 2025, 7)['invoices'],
+            fn ($r) => $r['vendor_invoice_number'] === 'PF-74B-EP9'
+        ));
+        self::assertCount(1, $ours);
+        self::assertSame(-10000.0, $ours[0]['base21']);
+        self::assertSame(-5000.0, $ours[0]['base12']);
+        self::assertSame(-600.0, $ours[0]['vat12']);
+    }
+
     // ── DPHDP3: §74b snížení sníží ř. 40/41 daň a zvýší ř. 34 opr_dluz ─────────
     public function testDphdp3EmitsSection74bReduction(): void
     {
@@ -248,6 +273,63 @@ final class Section74bReportMappingTest extends TestCase
             }
         }
         self::assertTrue($found, '§74b korekce musí být v KH B.2 (i pod 10 000 Kč).');
+    }
+
+    /**
+     * KH za období od 1/2027 (XSD DPHKH1, zdph_44): korekce závazku po splatnosti podle § 74b
+     * odst. 3 a 4 má v B.2 příznak S, P od té doby znamená jen opravu navázanou na opravu
+     * věřitele. Řádek pod 10 000 Kč patří do B.2 (ne do B.3) i s novým příznakem.
+     * Plnění z července 2026 má ještě šestiměsíční lhůtu, uplyne koncem ledna 2027.
+     */
+    public function testKontrolniHlaseni2027MarksOverdueCorrectionWithS(): void
+    {
+        $id = $this->seedSingleRateInvoice('PF-74B-2027', '2026-07-10', 1000.0, 210.0);
+        $this->service->recordAging($this->supplierId, 2027, 1, $this->userId);
+
+        $result = $this->container->get(KontrolniHlaseniBuilder::class)->build($this->supplierId, 2027, 1);
+        $dom = new \DOMDocument();
+        self::assertTrue($dom->loadXML($result['xml']));
+        $flags = [];
+        foreach ($dom->getElementsByTagName('VetaB2') as $b2) {
+            if ($b2->getAttribute('c_evid_dd') === 'PF-74B-2027') {
+                $flags[] = $b2->getAttribute('zdph_44');
+            }
+        }
+        self::assertSame(['S'], $flags, 'Korekce § 74b odst. 3 v KH za 1/2027 nese zdph_44=S a je v B.2 i pod limitem.');
+        self::assertGreaterThan(0, $id);
+    }
+
+    /** Bez DIČ dodavatele oprava v B.2 není, kontrola ji proto hlásí jako blokující nález s dokladem. */
+    public function testCorrectionWithoutVendorDicIsBlockingFinding(): void
+    {
+        $this->db->pdo()->prepare('UPDATE clients SET dic = NULL WHERE id = ?')->execute([$this->vendorId]);
+        $id = $this->seedSingleRateInvoice('PF-74B-BEZ-DIC', '2026-07-10', 1000.0, 210.0);
+        $this->service->recordAging($this->supplierId, 2027, 1, $this->userId);
+
+        $findings = array_column($this->container->get(VatCrossCheckService::class)->khCheck($this->supplierId, 2027, 1, 'monthly'), null, 'check');
+        $finding = $findings['counterparty_dic_correction_missing'] ?? null;
+        self::assertNotNull($finding);
+        self::assertTrue($finding['blocking']);
+        self::assertSame([[$id, 'purchase', 'B.2', 'PF-74B-BEZ-DIC', 'missing']], array_map(
+            static fn (array $d): array => [$d['invoice_id'], $d['source'], $d['section'], $d['doc_number'], $d['issue']],
+            $finding['documents'],
+        ));
+    }
+
+    public function testKontrolniHlaseniRestorationFrom2026ReductionUses2027Flag(): void
+    {
+        $id = $this->seedSingleRateInvoice('PF-74B-RESTORE', '2026-06-10', 1000.0, 210.0);
+        $this->service->recordAging($this->supplierId, 2026, 12, $this->userId);
+        $this->db->pdo()->prepare("UPDATE purchase_invoices SET status='paid', paid_at='2027-01-10' WHERE id=?")->execute([$id]);
+        $this->service->recordAging($this->supplierId, 2027, 1, $this->userId);
+        $builder = $this->container->get(KontrolniHlaseniBuilder::class);
+        foreach ([[2026, 12, 'P', '-210.00'], [2027, 1, 'S', '210.00']] as [$year, $month, $flag, $vat]) {
+            $xml = new \SimpleXMLElement($builder->build($this->supplierId, $year, $month)['xml']);
+            $rows = $xml->DPHKH1->xpath('./VetaB2[@c_evid_dd="PF-74B-RESTORE"]');
+            self::assertCount(1, $rows);
+            self::assertSame($flag, (string) $rows[0]['zdph_44']);
+            self::assertSame($vat, (string) $rows[0]['dan1']);
+        }
     }
 
     // ── Zdroj `unpaid`: skutečné úhrady (záloha + banka + hotovost), NE amount_to_pay ──
@@ -365,7 +447,7 @@ final class Section74bReportMappingTest extends TestCase
             "INSERT INTO bank_transactions
                 (statement_id, posted_at, amount, currency, variable_symbol)
              VALUES (?, ?, ?, 'CZK', '0')"
-        )->execute([$statementId, $postedDate, $amount]);
+        )->execute([$statementId, $postedDate, -$amount]);
         $txId = (int) $pdo->lastInsertId();
 
         $pdo->prepare(

@@ -155,7 +155,7 @@ final class JmhzOrdinaryEvidenceBuilder
             || ($result['schema_version'] ?? null) !== 'payroll-run-result.v2'
             || ($result['source_snapshot_hash'] ?? null) !== ($revision['input_snapshot_hash'] ?? null)
         ) {
-            $this->invalid('jmhz_ordinary_evidence_source_mismatch', 'Zmrazený vstup neodpovídá firmě nebo období.');
+            $this->invalid('jmhz_ordinary_evidence_source_mismatch', 'Uložený vstup neodpovídá firmě nebo období.');
         }
         [$employeeId, $employmentId, $person, $employment] = $this->targetEmployment(
             $input,
@@ -293,17 +293,6 @@ final class JmhzOrdinaryEvidenceBuilder
          * zadává účetní za měsíc; jen u vztahu zařazeného do kategorie 4
          * (§ 5a odst. 1 písm. c) ZPSZ). Bez něj zůstává evidence beze změny.
          */
-        $is2027 = JmhzSpecVersion::forPeriodStart($periodStart) === JmhzSpecVersion::V2027;
-        if ($riskShiftCount === null
-            && $is2027
-            && ($term['social_employer_rate_category'] ?? null) === 'risk_employment'
-            && self::riskShiftCountExpected($employment)
-        ) {
-            $this->invalid(
-                'jmhz_ordinary_evidence_risk_shifts_required',
-                'Doplňte počet směn odpracovaných při rizikové práci v měsíci (10580); mzdy směny neevidují.',
-            );
-        }
         if ($riskShiftCount !== null) {
             if (($term['social_employer_rate_category'] ?? null) !== 'risk_employment') {
                 $this->invalid(
@@ -320,31 +309,6 @@ final class JmhzOrdinaryEvidenceBuilder
             $payload['risk_shift_count'] = $riskShiftCount;
         }
         return new JmhzOrdinaryEvidenceSnapshot($payload);
-    }
-
-    /**
-     * Čeká se v měsíci počet směn 10580? Jen při odpracovaných hodinách
-     * rizikové práce (IN42, kontrola 386: 10274 = 1 a 10273 > 0), tedy podle
-     * {@see Xml2027\Jmhz2027DocumentContract::riskShiftCountRequired()}
-     * s hodinami vztahu po odečtu náhradního volna, stejně jako resolver.
-     * Bez zmrazeného pracovního souhrnu se počet žádá (fail-closed).
-     *
-     * @param array<string,mixed> $employment
-     */
-    private static function riskShiftCountExpected(array $employment): bool
-    {
-        $timeMonth = $employment['time_month'] ?? null;
-        $summary = is_array($timeMonth) ? ($timeMonth['jmhz_work_summary'] ?? null) : null;
-        $values = is_array($summary) ? ($summary['values'] ?? null) : null;
-        if (!is_array($values)) {
-            return true;
-        }
-        $worked = JmhzReportedWorkHours::reported($values, true)['worked_millihours'];
-
-        return $worked === null || Xml2027\Jmhz2027DocumentContract::riskShiftCountRequired(
-            Xml2027\Jmhz2027DocumentContract::RISK_SHIFT_CODE,
-            $worked,
-        );
     }
 
     /**
@@ -392,7 +356,7 @@ final class JmhzOrdinaryEvidenceBuilder
             if (!is_bool($profile[$key] ?? null)) {
                 $this->invalid(
                     'jmhz_ordinary_evidence_profile_incomplete',
-                    'Zmrazené nastavení neobvyklých situací JMHZ není úplné.',
+                    'Uložené nastavení neobvyklých situací JMHZ není úplné.',
                     ['field' => $key],
                 );
             }
@@ -423,7 +387,7 @@ final class JmhzOrdinaryEvidenceBuilder
     {
         $people = $input['people'] ?? null;
         if (!is_array($people) || !array_is_list($people) || $people === []) {
-            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Zmrazený vstup neobsahuje žádnou osobu.');
+            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Uložený vstup neobsahuje žádnou osobu.');
         }
         $found = null;
         foreach ($people as $candidate) {
@@ -442,10 +406,10 @@ final class JmhzOrdinaryEvidenceBuilder
                     continue;
                 }
                 if (($employment['employee_id'] ?? null) !== $employeeId) {
-                    $this->invalid('jmhz_ordinary_evidence_scope_mismatch', 'Pracovní vztah nepatří zmrazené osobě.');
+                    $this->invalid('jmhz_ordinary_evidence_scope_mismatch', 'Pracovní vztah nepatří uložené osobě.');
                 }
                 if ($found !== null) {
-                    $this->invalid('jmhz_ordinary_evidence_scope_mismatch', 'Zmrazený vstup obsahuje pracovní vztah vícekrát.');
+                    $this->invalid('jmhz_ordinary_evidence_scope_mismatch', 'Uložený vstup obsahuje pracovní vztah vícekrát.');
                 }
                 $found = [$employeeId, $employmentId, $person, $entry];
             }
@@ -453,7 +417,7 @@ final class JmhzOrdinaryEvidenceBuilder
         if ($found === null) {
             $this->invalid(
                 'jmhz_ordinary_evidence_scope_mismatch',
-                'Zmrazená revize neobsahuje zvolený pracovní vztah.',
+                'Uložená revize neobsahuje zvolený pracovní vztah.',
             );
         }
         return $found;
@@ -471,7 +435,7 @@ final class JmhzOrdinaryEvidenceBuilder
     {
         $agreements = $person['deduction_agreements'] ?? null;
         if (!is_array($agreements) || !array_is_list($agreements)) {
-            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Zmrazená evidence dohod o srážkách není úplná.');
+            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Uložená evidence dohod o srážkách není úplná.');
         }
         $enforcement = $this->object($person['enforcement_evidence'] ?? null, 'enforcement_evidence');
         $claims = $enforcement['claims'] ?? null;
@@ -479,7 +443,7 @@ final class JmhzOrdinaryEvidenceBuilder
         if (!is_array($claims) || !array_is_list($claims)
             || !is_string($insolvency['mode'] ?? null)
         ) {
-            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Zmrazená exekuční evidence není úplná.');
+            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Uložená exekuční evidence není úplná.');
         }
         /*
          * 10116 je prostý boolean „vykazují se ze mzdy srážky". Odvozuje se ze
@@ -522,7 +486,7 @@ final class JmhzOrdinaryEvidenceBuilder
          */
         $mode = InsolvencyMode::tryFrom($insolvency['mode']);
         if ($mode === null) {
-            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Zmrazená exekuční evidence není úplná.');
+            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Uložená exekuční evidence není úplná.');
         }
         $reportableAgreements = $mode->depositsEnforcementDeductions() ? [] : array_filter(
             $agreements,
@@ -561,7 +525,7 @@ final class JmhzOrdinaryEvidenceBuilder
             }
         }
         if (!is_array($resultPerson)) {
-            $this->invalid('jmhz_ordinary_evidence_result_mismatch', 'Výsledek neobsahuje zmrazenou osobu.');
+            $this->invalid('jmhz_ordinary_evidence_result_mismatch', 'Výsledek neobsahuje uloženou osobu.');
         }
         $statutory = $this->object($resultPerson['statutory'] ?? null, 'statutory');
         if (($statutory['status'] ?? null) !== 'calculated') {
@@ -572,7 +536,7 @@ final class JmhzOrdinaryEvidenceBuilder
         if (!is_array($deductions) || !array_is_list($deductions)
             || !is_int($net['deducted_minor_units'] ?? null)
         ) {
-            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Zmrazený výsledek srážek není úplný.');
+            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Uložený výsledek srážek není úplný.');
         }
         $resultHasDeductions = $deductions !== [] || $net['deducted_minor_units'] !== 0;
         if ($resultHasDeductions && !$titled) {
@@ -832,7 +796,7 @@ final class JmhzOrdinaryEvidenceBuilder
                 || preg_match('/^agreement:([1-9][0-9]*)$/D', $reference, $match) !== 1
                 || !is_int($applied) || $applied < 0
             ) {
-                $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Zmrazený výsledek srážek není úplný.');
+                $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Uložený výsledek srážek není úplný.');
             }
             if ($applied === 0) {
                 continue;
@@ -913,11 +877,11 @@ final class JmhzOrdinaryEvidenceBuilder
         if (!is_string($json) || !is_string($hash)
             || !hash_equals($hash, hash('sha256', $json))
         ) {
-            $this->invalid('jmhz_ordinary_evidence_source_hash_mismatch', "Otisk {$field} snapshotu nesouhlasí.");
+            $this->invalid('jmhz_ordinary_evidence_source_hash_mismatch', "Otisk {$field} podkladu nesouhlasí.");
         }
         $decoded = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
         if (!is_array($decoded) || array_is_list($decoded) || CanonicalJson::encode($decoded) !== $json) {
-            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Vstupní snapshot není kanonický objekt.');
+            $this->invalid('jmhz_ordinary_evidence_source_invalid', 'Vstupní podklad není kanonický objekt.');
         }
         $this->canonicalSnapshots[$field] = ['json' => $json, 'hash' => $hash, 'decoded' => $decoded];
         return $decoded;

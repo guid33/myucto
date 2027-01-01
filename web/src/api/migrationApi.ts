@@ -7,9 +7,21 @@ import { uploadChunked, type ChunkedUploadProgress } from './chunkedUpload'
  */
 export interface MigrationNonprofitNotice {
   level: 'warning'
-  code: 'migration_nonprofit_untested'
+  code: 'migration_nonprofit_untested' | 'migration_nonprofit_504'
   message: string
   context?: { entity_profile: 'nonprofit' | 'svj' | 'unknown'; framework_504: boolean }
+}
+
+/**
+ * Mzdy ve zdroji převodu, které se do MyÚčta nepřevedou: licence bez mzdového doplňku
+ * (`unlicensed`), nebo firma bez zapnutého modulu Mzdy (`module_disabled`).
+ */
+export interface MigrationPayrollNotice {
+  level: 'warning'
+  code: 'payroll_not_transferred'
+  reason: 'unlicensed' | 'module_disabled'
+  message: string
+  context: { employees: number; months: number; first: string | null; last: string | null; buy_url: string | null; source?: 'pohoda' }
 }
 
 /**

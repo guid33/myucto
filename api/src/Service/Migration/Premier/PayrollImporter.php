@@ -123,6 +123,10 @@ final class PayrollImporter
         if ($ctx->payroll === null && !$ctx->backup->hasRows('PERSONAL') && !$ctx->backup->hasRows('MZDY')) {
             return;
         }
+        if (!$this->moduleSetup->isAvailable()) {
+            $p->info(self::STEP, 'payroll_instance_disabled', PayrollMigrationModuleSetup::DISABLED_MESSAGE);
+            return;
+        }
         $payroll = $ctx->payroll ?? PremierPayroll::fromBackup($ctx->backup);
         if (!$payroll->hasData()) {
             return;
@@ -582,31 +586,37 @@ final class PayrollImporter
 
     /**
      * Návrh mzdových předkontací z mzdových zápisů deníku roku, stejnou cestou jako
-     * u převodu z PAMICA ({@see PremierPayrollPostingMap}). Ukládá se jen návrh; do
-     * nastavení mezd sáhne teprve potvrzení účetní. Kontrola mezd proti deníku
+     * u převodu z PAMICA ({@see PremierPayrollPostingMap}). Do nastavení mezd převod
+     * promítne jen jednoznačné kontace nad výchozím účtem, zbytek čeká na potvrzení
+     * účetní ({@see PayrollPostingMapProposalService::refreshAndApplyUnambiguous()}). Kontrola mezd proti deníku
      * ({@see self::reconcile()}) je jiná otázka a běží dál vedle něj.
      */
     private function postingMap(PremierContext $ctx): void
     {
-        $stored = $this->postingMap->refresh(
+        $result = $this->postingMap->refreshAndApplyUnambiguous(
             $ctx->supplierId,
             PremierPayrollPostingMap::fromBackup($ctx->backup, $ctx->journal, $ctx->year),
+            $ctx->userOrNull(),
             $ctx->year,
             self::REFERENCE . ' ' . $ctx->backup->ico,
         );
-        if ($stored === null) {
+        if ($result === null) {
             return;
         }
+        $stored = $result['proposal'];
         $ctx->protocol->set('posting_map', $stored['proposal']);
         $conflicts = (int) ($stored['proposal']['summary']['conflict'] ?? 0);
         if ($conflicts > 0) {
             $ctx->protocol->count(self::STEP, 'posting_map_conflicts', $conflicts);
         }
+        if ($result['applied'] !== []) {
+            $ctx->protocol->count(self::STEP, 'posting_map_applied', count($result['applied']));
+        }
         $this->info($ctx->protocol, 'posting_map', sprintf(
-            'Ze mzdových zápisů deníku %d vznikl návrh kontací mezd (Kontace mezd z původního programu). '
-            . 'Nastavení se nemění, dokud návrh nepotvrdíte%s.',
+            'Ze mzdových zápisů deníku %d vznikl návrh kontací mezd (Kontace mezd z původního programu). %s%s',
             $ctx->year,
-            $conflicts > 0 ? "; u {$conflicts} kontací jsou v deníku různé účty a vybrat musíte sami" : '',
+            PayrollPostingMapProposalService::outcomeText($result),
+            $conflicts > 0 ? " U {$conflicts} kontací jsou v deníku různé účty a vybrat musíte sami." : '',
         ));
     }
 
@@ -616,6 +626,9 @@ final class PayrollImporter
      */
     public function prerequisite(int $supplierId): ?string
     {
+        if (!$this->moduleSetup->isAvailable()) {
+            return PayrollMigrationModuleSetup::DISABLED_MESSAGE;
+        }
         $pdo = $this->db->pdo();
         $stmt = $pdo->prepare('SELECT payroll_enabled FROM supplier WHERE id = ?');
         $stmt->execute([$supplierId]);
@@ -1079,7 +1092,7 @@ final class PayrollImporter
         $from = substr($ctx->calendar->periodStart($ctx->year), 0, 7);
         $to = substr($ctx->calendar->periodEnd($ctx->year), 0, 7);
         $wages = array_filter(
-            $payroll->monthTotals($ctx->year) + ($ctx->calendar->isCalendar() ? [] : $payroll->monthTotals($ctx->year + 1)),
+            $payroll->monthTotals($ctx->year) + ($ctx->calendar->isAlwaysCalendar() ? [] : $payroll->monthTotals($ctx->year + 1)),
             static fn (string $period): bool => $period >= $from && $period <= $to,
             ARRAY_FILTER_USE_KEY,
         );

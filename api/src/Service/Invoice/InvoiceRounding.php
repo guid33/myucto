@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Invoice;
 
+use MyInvoice\Support\PaymentMethods;
+
 /**
  * Zaokrouhlení částky k úhradě na celé koruny podle režimu uloženého na dokladu.
  * Výchozí režim nových dokladů je volba firmy (`supplier.default_rounding_mode`,
@@ -11,7 +13,11 @@ namespace MyInvoice\Service\Invoice;
  */
 final class InvoiceRounding
 {
-    public const MODES = ['auto', 'none', 'whole_czk'];
+    /**
+     * `auto` jen hotovost, `whole_czk` každý způsob úhrady kromě karty, `whole_czk_card`
+     * každý včetně karty, `whole_czk_advance` navíc i u zálohových faktur.
+     */
+    public const MODES = ['auto', 'none', 'whole_czk', 'whole_czk_card', 'whole_czk_advance'];
 
     /** Výchozí režim nového dokladu, když firma nic nezvolila nebo volba chybí. */
     public const DEFAULT_MODE = 'auto';
@@ -47,9 +53,11 @@ final class InvoiceRounding
     public static function adjustment(float $payable, string $mode, string $currency, string $paymentMethod, string $invoiceType): float
     {
         self::normalize($mode);
-        if ($currency !== 'CZK' || $paymentMethod === 'card'
-            || !in_array($invoiceType, ['invoice', 'credit_note'], true)
-            || $mode === 'none' || ($mode === 'auto' && $paymentMethod !== 'cash')) {
+        if ($currency !== 'CZK'
+            || (!in_array($invoiceType, ['invoice', 'credit_note'], true)
+                && !($invoiceType === 'proforma' && $mode === 'whole_czk_advance'))
+            || $mode === 'none' || ($mode === 'auto' && $paymentMethod !== 'cash')
+            || ($mode === 'whole_czk' && PaymentMethods::isCard($paymentMethod))) {
             return 0.0;
         }
         $payable = round($payable, 2, PHP_ROUND_HALF_UP);

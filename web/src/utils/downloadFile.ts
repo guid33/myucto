@@ -1,6 +1,6 @@
 import { api } from '@/api/client'
 
-function responseFilename(disposition: string | undefined, fallback: string): string {
+export function responseFilename(disposition: string | undefined, fallback: string): string {
   const utf8 = disposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
   if (utf8) {
     try {
@@ -29,16 +29,23 @@ function saveBlob(data: Blob, disposition: string | undefined, fallback: string)
  * se proto zpátky do objektu, aby se uživatel dozvěděl skutečný důvod.
  */
 async function unwrapBlobError(error: any): Promise<never> {
-  const data = error?.response?.data
-  if (data instanceof Blob) {
-    try {
-      error.response.data = JSON.parse(await data.text())
-    } catch {
-      // Neparsovatelné tělo necháváme být — původní chyba je pořád lepší
-      // než chyba z parsování.
-    }
+  if (error?.response?.data instanceof Blob) {
+    error.response.data = await errorResponseData(error)
   }
   throw error
+}
+
+/** Tělo chybové odpovědi, u stahování (`responseType: 'blob'`) rozbalené z JSON. */
+export async function errorResponseData(error: any): Promise<any> {
+  const data = error?.response?.data
+  if (!(data instanceof Blob)) return data
+  try {
+    return JSON.parse(await data.text())
+  } catch {
+    // Neparsovatelné tělo necháváme být — původní chyba je pořád lepší
+    // než chyba z parsování.
+    return data
+  }
 }
 
 /**
@@ -50,9 +57,10 @@ async function unwrapBlobError(error: any): Promise<never> {
 export async function downloadApiFile(
   url: string,
   fallbackFilename = 'export.xml',
+  headers?: Record<string, string>,
 ): Promise<Record<string, string>> {
   const requestUrl = url.startsWith('/api/') ? url.slice(4) : url
-  const response = await api.get<Blob>(requestUrl, { responseType: 'blob' })
+  const response = await api.get<Blob>(requestUrl, headers ? { responseType: 'blob', headers } : { responseType: 'blob' })
     .catch(unwrapBlobError)
   saveBlob(response.data, response.headers['content-disposition'], fallbackFilename)
 
@@ -67,9 +75,11 @@ export async function downloadApiFilePost(
   url: string,
   payload: unknown,
   fallbackFilename = 'export.xml',
+  signal?: AbortSignal,
 ): Promise<void> {
   const requestUrl = url.startsWith('/api/') ? url.slice(4) : url
-  const response = await api.post<Blob>(requestUrl, payload, { responseType: 'blob' })
+  const response = await api.post<Blob>(requestUrl, payload, signal ? { responseType: 'blob', signal } : { responseType: 'blob' })
     .catch(unwrapBlobError)
+  signal?.throwIfAborted()
   saveBlob(response.data, response.headers['content-disposition'], fallbackFilename)
 }

@@ -268,17 +268,17 @@ final class PurchaseOrderReceiptService
     /**
      * Ceny z řádků přijatých faktur napárovaných na řádky objednávky.
      *
-     * Vazba `purchase_invoice_items.purchase_order_line_id` je křehká (editace
-     * faktury je replace-all a vazbu zahodí), ale tady vadí jen tolik, že se
-     * cena degraduje zpátky na odhad z objednávky — nikdy nevzniká špatné číslo.
-     * Autoritou o PŘIJATÉM MNOŽSTVÍ zůstává příjemka, ne tohle.
+     * Vazbu `purchase_invoice_items.purchase_order_line_id` náhrada položek faktury
+     * zachová ({@see \MyInvoice\Service\PurchaseInvoice\StoredPurchaseItemColumns}).
+     * Bez ní se cena jen degraduje zpátky na odhad z objednávky — nikdy nevzniká
+     * špatné číslo. Autoritou o PŘIJATÉM MNOŽSTVÍ zůstává příjemka, ne tohle.
      *
      * @return array<int,string>
      */
     private function invoiceCostsByOrderLine(int $supplierId, int $orderId): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT pii.purchase_order_line_id, pii.quantity, pii.unit, pii.total_without_vat, pii.total_with_vat,
+            'SELECT pii.id, pii.purchase_order_line_id, pii.quantity, pii.unit, pii.total_without_vat, pii.total_with_vat,
                     COALESCE(pii.stock_item_id, pol.stock_item_id) AS stock_item_id,
                     pi.id AS purchase_invoice_id, pi.exchange_rate, pi.tax_date, pi.issue_date
                FROM purchase_invoice_items pii

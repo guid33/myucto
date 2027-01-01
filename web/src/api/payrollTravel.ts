@@ -191,7 +191,7 @@ export interface TravelMaterialization {
   created: { part: string; component_code: string; input_id: number; amount_minor: number }[]
   replayed: { part: string; component_code: string; input_id: number; amount_minor: number }[]
   settlement?: TravelSettlement
-  posting?: { status: string; journal_entry_id: number | null; reason: string | null } | null
+  posting?: { status: string; journal_entry_id: number | null; reason: string | null; message?: string | null } | null
 }
 
 export interface TravelTripsPage {
@@ -251,4 +251,14 @@ export const payrollTravelApi = {
       `/payroll/travel/trips/${id}/materialize`,
       {},
     ).then(response => response.data.materialization),
+  movePeriod: (id: number, period: string, rowVersion: number) =>
+    api.post<{ trip: TravelTrip }>(
+      `/payroll/travel/trips/${id}/move-period`,
+      { period, row_version: rowVersion },
+    ).then(response => response.data.trip),
+  cancel: (id: number, rowVersion: number) =>
+    api.post<{ trip: TravelTrip; cancelled: boolean }>(
+      `/payroll/travel/trips/${id}/cancel`,
+      { row_version: rowVersion },
+    ).then(response => response.data),
 }

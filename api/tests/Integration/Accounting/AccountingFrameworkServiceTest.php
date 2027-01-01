@@ -146,6 +146,10 @@ final class AccountingFrameworkServiceTest extends TestCase
 
         self::assertTrue($this->service->changeFromSettings($this->supplierId, '2098-01-01', AccountingFrameworkService::CZ_504));
         self::assertSame(AccountingFrameworkService::CZ_504, $this->service->forDate($this->supplierId, '2098-01-01'));
+        // Přechod na 504 v nastavení založí systémové dimenze, jinak výkaz 504 hlásí chybějící činnost.
+        $stmt = $this->db->pdo()->prepare('SELECT system_key FROM dimension_types WHERE supplier_id = ? AND system_key IS NOT NULL ORDER BY system_key');
+        $stmt->execute([$this->supplierId]);
+        self::assertSame(['activity', 'activity_kind', 'tax_regime'], $stmt->fetchAll(\PDO::FETCH_COLUMN));
     }
 
     public function testSettingsSwitchTo504RejectsJournalEntryOutsideAffectedInterval(): void
@@ -357,8 +361,7 @@ final class AccountingFrameworkServiceTest extends TestCase
             }
             $writer->close();
             $pdo->exec('SET SESSION innodb_snapshot_isolation = ' . $originalSnapshotIsolation);
-            $pdo->prepare('DELETE FROM supplier WHERE id IN (?, ?)')
-                ->execute([$this->supplierId, $this->otherSupplierId]);
+            \MyInvoice\Tests\Support\SupplierCascadeCleanup::delete($pdo, $this->supplierId, $this->otherSupplierId);
         }
     }
 
@@ -411,8 +414,7 @@ final class AccountingFrameworkServiceTest extends TestCase
             }
             $writer->close();
             $pdo->exec('SET SESSION innodb_snapshot_isolation = ' . $originalSnapshotIsolation);
-            $pdo->prepare('DELETE FROM supplier WHERE id IN (?, ?)')
-                ->execute([$this->supplierId, $this->otherSupplierId]);
+            \MyInvoice\Tests\Support\SupplierCascadeCleanup::delete($pdo, $this->supplierId, $this->otherSupplierId);
         }
     }
 
@@ -503,8 +505,7 @@ PHP;
             if (is_file($controlFile)) {
                 unlink($controlFile);
             }
-            $pdo->prepare('DELETE FROM supplier WHERE id IN (?, ?)')
-                ->execute([$this->supplierId, $this->otherSupplierId]);
+            \MyInvoice\Tests\Support\SupplierCascadeCleanup::delete($pdo, $this->supplierId, $this->otherSupplierId);
         }
     }
 
@@ -576,8 +577,7 @@ PHP;
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
-            $pdo->prepare('DELETE FROM supplier WHERE id IN (?, ?)')
-                ->execute([$this->supplierId, $this->otherSupplierId]);
+            \MyInvoice\Tests\Support\SupplierCascadeCleanup::delete($pdo, $this->supplierId, $this->otherSupplierId);
         }
     }
 

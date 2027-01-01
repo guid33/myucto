@@ -35,6 +35,7 @@ pravidelná šablona.
    otevřete detail existující faktury a klikněte na **Vytvořit šablonu z této
    faktury** (předvyplní klienta, položky, měnu, jazyk i způsob úhrady).
 2. Vyplňte **Název** (např. „Hosting Acme s.r.o.“) a vyberte **Klienta**, případně **Zakázku**.
+   Volitelný **Popis faktury** dostane každá vygenerovaná faktura (viz [§ 17.8.5](#1785-placeholdery-obdobi)).
 3. V sekci **Periodicita** zvolte **Periodicitu** (Měsíčně, Čtvrtletně, Pololetně,
    Ročně), **Den v měsíci** (nebo zaškrtněte **Poslední den měsíce**) a **Datum
    prvního vystavení**. Volitelně vyplňte **Datum ukončení**.
@@ -136,6 +137,7 @@ hláška „Termín příštího vygenerování byl změněn.“
 | Generování zastaví hláška o změně ceny v ceníku | U ceníkové položky je politika **Při změně vyžadovat kontrolu** a zdrojová cena, jednotka, DPH nebo zdroj ceny se změnily. | V editoru šablony klikněte na **Převzít aktuální údaje**. |
 | Položka má štítek **Položka je archivovaná** nebo **Ceníkovou cenu nelze určit** | Ceníková položka byla archivována. | Položku obnovte, nahraďte, nebo ji v šabloně převeďte na **Ručně zadaná položka**. |
 | Šablona ukazuje na vypršelou sazbu DPH | Stát změnil sazbu (např. 21 % na 22 %). Vznikl nový řádek sazby a starý má konec platnosti. | Ve šabloně vyberte aktuální sazbu. Doklad se starou sazbou se nikdy nevystaví tiše. |
+| Šablona má odznak **Zkontrolovat DPH** | Vznikla, když firma nebyla plátcem DPH, a položky mají nulovou sazbu. K datu plnění příští faktury už firma plátcem je, takže by se faktura vystavila bez DPH. | V detailu klikněte na **Upravit sazby v šabloně** a vyberte sazbu. U osvobozeného plnění vyplňte u položky **členění DPH**, odznak pak zmizí. |
 | Nelze uložit šablonu v režimu **Na začátku období** | Režim je jen pro měsíční periodicitu a vyžaduje automatické vystavení. | Nastavte periodicitu **Měsíčně** a zapněte **Po vygenerování rovnou vystavit**. |
 | **Automatické odeslání vyžaduje automatické vystavení.** | Odeslat nelze koncept. | Zapněte nejdřív **Po vygenerování rovnou vystavit**. |
 | **Šablona musí mít alespoň jednu položku.** | Šablona nemá žádnou položku. | Přidejte položku. |
@@ -170,9 +172,10 @@ Tato sekce nastavuje metadata, která se zkopírují na každou vygenerovanou fa
 - **Jazyk** - čeština nebo angličtina (jazyk PDF i e-mailu).
 - **Vizuální identita** - brandingový profil, který se použije na všech fakturách
   vytvořených ze šablony. Bez výběru se použije **Výchozí identita dodavatele**.
-- **Způsob úhrady** - stejné volby jako v editoru faktury (např. Bankovní převod,
-  Platební karta, Hotově, Jiný způsob). QR platba se tiskne jen u bankovního převodu.
-  U platby kartou a v hotovosti se v PDF ani v e-mailu nezobrazí ani bankovní spojení.
+- **Způsob úhrady** - Bankovní převod, Platební karta, Platební brána, Hotově
+  nebo Jiný způsob. Název platební brány se použije z nastavení firmy při vystavení
+  každého dokladu. QR platba se tiskne jen u bankovního převodu. U platby kartou,
+  přes platební bránu a v hotovosti se v PDF ani v e-mailu nenabízí úhrada bankovním převodem.
 - **Splatnost** - počet dní od vystavení, případně kalendářní měsíce. Volba **Podle
   zákazníka** převezme jednotku z karty zákazníka (a ta případně z výchozího
   nastavení firmy). Kalendářní měsíc: 31. 1. se změní na 28. 2., ne pevných 30 dnů.
@@ -224,7 +227,7 @@ stejně jako v popisu položky. Do částek ani DPH nevstupuje, viz
 [§ 15.9.3](15_Faktura_editor.md#1593-polozky). Šablona jen z textových řádků fakturu
 nevygeneruje.
 
-Vedle sazby má řádek volitelnou **klasifikaci DPH** - kód, podle kterého se plnění
+Šipka na konci řádku otevře účet položky a volitelné **členění DPH** - kód, podle kterého se plnění
 dostane na správný řádek přiznání a do kontrolního či souhrnného hlášení. Výchozí
 volba **Automaticky podle sazby** ho nechá odvodit při každém generování ze sazby a
 měrné jednotky, což stačí u drtivé většiny šablon. Vyplňte ho tam, kde odvození
@@ -269,6 +272,9 @@ jako jednorázové vystavení: výběr sazby DPH se v šabloně skryje a každá
 vygenerovaná faktura je bez DPH (0 %, Osvobozeno). Pokud šablona obsahuje nominální
 sazbu, generátor ji při vystavení sám sjednotí na 0 %.
 
+Stane-li se firma plátcem, šablony si nulovou sazbu ponechají. Aplikace je označí odznakem **Zkontrolovat DPH**
+a upozorní na ně i v přehledu úkolů, jakmile příští faktura spadá do doby plátcovství. Sazbu v nich vyberte ručně.
+
 #### Režim OSS na položce šablony
 
 Má-li firma [zapnutý režim OSS](45_OSS.md#453-krok-za-krokem-zapnuti-oss-a-prvni-nastaveni),
@@ -299,7 +305,7 @@ vlastnosti konkrétního dokladu k jeho datu plnění a dopočítá je až gener
 
 ### 17.8.5 Placeholdery období
 
-Do popisu položky (a do poznámek nad a pod položkami šablony) lze vložit tokeny,
+Do popisu položky (a do poznámek nad a pod položkami a do popisu faktury šablony) lze vložit tokeny,
 které se při **každém vygenerování** faktury nahradí podle **DUZP** (u proformy
 podle data vystavení). Šablona se nikdy nemění, do faktury jde vyhodnocený text.
 Inline přehled je přímo v editoru šablony (rozbalovací nápověda **Placeholdery
@@ -338,7 +344,20 @@ Další ukázky: `sezóna {YY}/{YY+1}` → „sezóna 26/27“, `servis {Q}Q/{YY
 
 Tokeny se píší **velkými písmeny**. Cokoli nerozpoznaného (`{foo}`, `{yyyy}`,
 obyčejné závorky v textu) zůstává beze změny, takže existující šablony fungují
-dál a nic není potřeba escapovat. Placeholdery fungují nezávisle na volbě
+dál a nic není potřeba escapovat.
+
+**Popis faktury** ([§ 15.9.2](15_Faktura_editor.md#1592-hlavicka)) ve šabloně je přísnější:
+neznámý token (překlep jako `{MMM}`) i osamocenou závorku odmítne už uložení šablony.
+V seznamu faktur se pak místo obecné zakázky ukazuje konkrétní období:
+
+| Popis ve šabloně | Popis vygenerované faktury |
+|---|---|
+| `Správa webové aplikace {YYYY}/Q{Q}` | Správa webové aplikace 2026/Q1 |
+| `Hosting {MMMM} {YYYY}` | Hosting leden 2026 |
+| `Podpora {BOM} – {EOM}` | Podpora 1. 1. 2026 – 31. 1. 2026 |
+
+Popis se na PDF netiskne. Výsledek delší než 255 znaků se zkrátí. Šablona bez popisu dává
+faktury bez popisu jako dosud. Placeholdery fungují nezávisle na volbě
 **Synchronizovat měsíc**, lze je kombinovat (obojí míří na stejné referenční datum).
 
 ### 17.8.6 Sekce Automatizace
@@ -348,8 +367,11 @@ dál a nic není potřeba escapovat. Placeholdery fungují nezávisle na volbě
   faktury, případně z data vystavení u proform, které DUZP nemají. Synchronizace je
   idempotentní: popis „Hosting 03/2026“ vygeneruje „Hosting 05/2026“, spadá-li DUZP do
   5/2026, a „Hosting 06/2026“, spadá-li do 6/2026, bez kumulativního driftu. Detektor
-  zvládá `M/YYYY`, `YYYY-MM`, `M.YYYY`, `M-YYYY` a varianty; plná data typu
-  `2026-05-15` chrání před změnou. Přednostně používejte placeholdery období
+  zvládá `M/YYYY`, `YYYY-MM`, `M.YYYY`, `M-YYYY` a varianty. Rozsah měsíců si drží délku:
+  „Licence 01/2026 - 12/2026“ dá pro DUZP v roce 2027 „Licence 01/2027 - 12/2027“. Čtvrtletí
+  `Q1/2026` nebo `1Q/2026` se nahradí čtvrtletím DUZP. Plná data typu `2026-05-15`, samotný rok
+  („Licence 2026“), název měsíce („leden 2026“) a číslo uvozené „č.“, „číslo“ nebo „#“
+  (smlouva č. 12/2024) zůstanou beze změny. Přednostně používejte placeholdery období
   (explicitnější, `{MM}/{YYYY}`, umí víc: roky, čtvrtletí, celá data); synchronizace
   se hodí pro šablony s prostým `M/YYYY` v textu.
 - **Po vygenerování rovnou vystavit (přidělit číslo faktury)** - cron rovnou přidělí
@@ -513,6 +535,22 @@ zabrání tomu, aby po výpadku cron vygeneroval naráz 30 faktur za poslední m
 V `Firma → Nastavení`, záložce **Fakturace**, je přepínač **Generovat pravidelné fakturace cronem**.
 Pokud je vypnutý, cron tohoto dodavatele úplně přeskočí a všechny šablony se
 zastaví, dokud ho zase nezapnete. Ruční tlačítko **Vygenerovat teď** funguje nezávisle.
+
+#### Interní štítky šablon
+
+Štítky se zobrazí jen se zapnutou volbou **Používat interní štítky** v `Firma → Nastavení`,
+na záložce **Fakturace** v sekci **Fakturace a e-maily** (výchozí stav je vypnuto, viz
+[§ 14.11.4](14_Faktury.md#14114-filtry)). Bez ní editor ani seznam šablon štítky nenabízí.
+
+V editoru pod názvem šablony začněte psát do pole **Štítky**. Vyberte nabízený
+štítek firmy nebo potvrďte nový název klávesou Enter a šablonu uložte.
+V seznamu klikněte na štítek pod názvem nebo ho vyberte ve filtrech. Při výběru
+více štítků zůstanou šablony se všemi vybranými štítky. Filtr **Bez štítku**
+najde dosud nezařazené šablony. Obě možnosti můžete kombinovat se stavem a hledáním.
+
+Nová faktura i nový koncept při vytvoření převezmou aktuální štítky šablony.
+Změna štítků šablony se projeví až u další nové faktury. Štítky otevřeného
+konceptu můžete upravit samostatně a při jeho vystavení se zachovají.
 
 ### 17.8.13 Vazba na vygenerované faktury
 

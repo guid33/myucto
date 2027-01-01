@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi, afterAll } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { reactive } from 'vue'
 
@@ -31,6 +31,8 @@ vi.mock('@/api/tax', () => ({ taxApi: { saveProfile: vi.fn() } }))
 vi.mock('@/api/taxEvidence', () => ({ taxEvidenceApi: { closing: vi.fn().mockResolvedValue(null) } }))
 vi.mock('@/api/errors', () => ({
   apiErrorMessage: (e: unknown) => String((e as { message?: string })?.message ?? e),
+  apiErrorCode: (e: unknown) => String((e as { code?: string })?.code ?? ''),
+  accountingPeriodRoute: (fiscalYear?: number) => ({ name: 'accounting-periods', query: { fiscal_year: String(fiscalYear) } }),
 }))
 vi.mock('@/utils/downloadFile', () => ({ downloadApiFile: m.download }))
 vi.mock('@/stores/supplier', () => ({
@@ -117,6 +119,9 @@ async function mountPage(state: ReturnType<typeof makeState>) {
   await flushPromises()
   return wrapper
 }
+
+beforeEach(() => { vi.setSystemTime(new Date('2026-10-15T12:00:00+02:00')) })
+afterAll(() => { vi.useRealTimers() })
 
 describe('IncomeTaxReport.vue: PDF sestava', () => {
   beforeEach(() => {

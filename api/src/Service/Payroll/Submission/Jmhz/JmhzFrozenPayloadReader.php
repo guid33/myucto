@@ -103,6 +103,58 @@ readonly class JmhzFrozenPayloadReader
         return [$this->singleBytes($supplierId, $environment, $submissionId)];
     }
 
+    public function formBodies(int $supplierId, string $environment, int $submissionId): array
+    {
+        $bodies = [];
+        foreach ($this->documents($supplierId, $environment, $submissionId) as $xml) {
+            $bodies += self::formBodiesByGuid($xml);
+        }
+
+        return $bodies;
+    }
+
+    /**
+     * Obsah formulářů osob včetně příznaku primárního vztahu podle GUID formuláře.
+     *
+     * @return array<string,string>
+     */
+    public static function formBodiesByGuid(string $xml): array
+    {
+        $dom = new DOMDocument();
+        if (!$dom->loadXML($xml, LIBXML_NONET)) {
+            return [];
+        }
+        $layout = JmhzMonthlyXmlLayout::fromDocument($dom);
+        if ($layout === null) {
+            return [];
+        }
+        $bodies = [];
+        foreach ($layout->xpath($dom)->query('/p:jmhz/' . $layout->formsPath) ?: [] as $form) {
+            $guid = null;
+            $body = '';
+            foreach ($form->childNodes as $child) {
+                if (!$child instanceof DOMElement) {
+                    continue;
+                }
+                if ($child->localName === 'hlavicka') {
+                    foreach ($child->getElementsByTagNameNS('*', 'idFormulare') as $id) {
+                        $guid = strtoupper(trim($id->textContent));
+                    }
+                    foreach ($child->getElementsByTagNameNS('*', 'primarniPpv') as $primary) {
+                        $body .= (string) $primary->C14N(true);
+                    }
+                    continue;
+                }
+                $body .= (string) $child->C14N(true);
+            }
+            if ($guid !== null) {
+                $bodies[$guid] = (string) preg_replace('/>\s+</', '><', $body);
+            }
+        }
+
+        return $bodies;
+    }
+
     private function singleBytes(int $supplierId, string $environment, int $submissionId): string
     {
         $artifactId = $this->repository->findOutboundXmlArtifactId(
@@ -113,8 +165,8 @@ readonly class JmhzFrozenPayloadReader
         if ($artifactId === null) {
             throw new JmhzXmlException(
                 'jmhz_submission_frozen_payload_missing',
-                'Podání nemá uloženou zmrazenou datovou větu, takže s ním nelze'
-                    . ' dál pracovat. Zmrazte hlášení znovu z přípravy.',
+                'Podání nemá uloženou datovou větu, takže s ním nelze'
+                    . ' dál pracovat. Uzamkněte hlášení znovu z přípravy.',
             );
         }
 
@@ -153,12 +205,12 @@ readonly class JmhzFrozenPayloadReader
     ): array {
         $components = [];
         foreach ($this->documents($supplierId, $environment, $submissionId) as $xml) {
-            $xpath = self::xpath($xml);
-            $forms = $xpath->query('/p:jmhz/p:formulareOsob/p:formularOsoby');
+            [$xpath, $layout] = self::xpath($xml);
+            $forms = $xpath->query('/p:jmhz/' . $layout->formsPath);
             if ($forms === false) {
                 throw new JmhzXmlException(
                     'jmhz_submission_components_unreadable',
-                    'Součásti zmrazeného podání nelze načíst.',
+                    'Součásti uloženého podání nelze načíst.',
                 );
             }
             foreach ($forms as $form) {
@@ -166,7 +218,7 @@ readonly class JmhzFrozenPayloadReader
                     continue;
                 }
                 $component = JmhzComponentCancellation::create(
-                    self::value($xpath, './p:hlavicka/p:idFormulare', $form),
+                    self::value($xpath, $layout->formHeaderPath . 'idFormulare', $form),
                     self::value($xpath, './/f:identifikace/f:ikMpsv', $form),
                     self::value($xpath, './/f:identifikace/f:idPpv', $form),
                 );
@@ -205,34 +257,34 @@ readonly class JmhzFrozenPayloadReader
         $submissionType = null;
         $forms = [];
         foreach ($this->documents($supplierId, $environment, $submissionId) as $xml) {
-            $xpath = self::xpath($xml);
+            [$xpath, $layout] = self::xpath($xml);
             $type = self::documentValue($xpath, '/p:jmhz/p:hlavicka/p:typPodani');
             if (!in_array($type, ['R', 'O', 'S'], true)
                 || ($submissionType !== null && $submissionType !== $type)
             ) {
                 throw new JmhzXmlException(
                     'jmhz_submission_type_invalid',
-                    'Zmrazené podání nemá podporovaný typ R, O nebo S.',
+                    'Uložené podání nemá podporovaný typ R, O nebo S.',
                 );
             }
             $submissionType = $type;
-            $nodes = $xpath->query('/p:jmhz/p:formulareOsob/p:formularOsoby');
+            $nodes = $xpath->query('/p:jmhz/' . $layout->formsPath);
             if ($nodes === false) {
                 throw new JmhzXmlException(
                     'jmhz_submission_components_unreadable',
-                    'Součásti zmrazeného podání nelze načíst.',
+                    'Součásti uloženého podání nelze načíst.',
                 );
             }
             foreach ($nodes as $node) {
                 if (!$node instanceof DOMElement) {
                     continue;
                 }
-                $guid = strtoupper(self::value($xpath, './p:hlavicka/p:idFormulare', $node));
-                $formType = self::value($xpath, './p:hlavicka/p:typFormulare', $node);
+                $guid = strtoupper(self::value($xpath, $layout->formHeaderPath . 'idFormulare', $node));
+                $formType = self::value($xpath, $layout->formHeaderPath . 'typFormulare', $node);
                 if (!in_array($formType, ['R', 'O', 'S'], true)) {
                     throw new JmhzXmlException(
                         'jmhz_submission_form_type_invalid',
-                        'Zmrazený formulář nemá podporovaný typ R, O nebo S.',
+                        'Uložený formulář nemá podporovaný typ R, O nebo S.',
                     );
                 }
                 $forms[] = [
@@ -263,13 +315,12 @@ readonly class JmhzFrozenPayloadReader
     ): array {
         $guids = [];
         foreach ($this->documents($supplierId, $environment, $submissionId) as $xml) {
-            $nodes = self::xpath($xml)->query(
-                '/p:jmhz/p:formulareOsob/p:formularOsoby/p:hlavicka/p:idFormulare',
-            );
+            [$xpath, $layout] = self::xpath($xml);
+            $nodes = $xpath->query('/p:jmhz/' . $layout->formsPath . '/' . $layout->formHeaderPath . 'idFormulare');
             if ($nodes === false) {
                 throw new JmhzXmlException(
                     'jmhz_submission_components_unreadable',
-                    'Součásti zmrazeného podání nelze načíst.',
+                    'Součásti uloženého podání nelze načíst.',
                 );
             }
             foreach ($nodes as $node) {
@@ -286,7 +337,8 @@ readonly class JmhzFrozenPayloadReader
         return array_values(array_unique($guids));
     }
 
-    private static function xpath(string $xml): DOMXPath
+    /** @return array{DOMXPath,JmhzMonthlyXmlLayout} */
+    private static function xpath(string $xml): array
     {
         $dom = new DOMDocument();
         $previous = libxml_use_internal_errors(true);
@@ -296,17 +348,14 @@ readonly class JmhzFrozenPayloadReader
             libxml_clear_errors();
             libxml_use_internal_errors($previous);
         }
-        if (!$loaded) {
+        $layout = $loaded && $dom->doctype === null ? JmhzMonthlyXmlLayout::fromDocument($dom) : null;
+        if ($layout === null) {
             throw new JmhzXmlException(
                 'jmhz_submission_frozen_payload_invalid',
-                'Zmrazenou datovou větu podání nelze přečíst.',
+                'Uloženou datovou větu podání nelze přečíst.',
             );
         }
-        $xpath = new DOMXPath($dom);
-        $xpath->registerNamespace('p', JmhzSchemaCatalog::NS_PODANI);
-        $xpath->registerNamespace('f', JmhzSchemaCatalog::NS_FORM);
-
-        return $xpath;
+        return [$layout->xpath($dom), $layout];
     }
 
     private static function value(
@@ -320,7 +369,7 @@ readonly class JmhzFrozenPayloadReader
         if ($value === '') {
             throw new JmhzXmlException(
                 'jmhz_submission_component_identity_missing',
-                'Ve zmrazeném podání chybí identifikace pracovního vztahu.',
+                'V uloženém podání chybí identifikace pracovního vztahu.',
             );
         }
 
@@ -335,7 +384,7 @@ readonly class JmhzFrozenPayloadReader
         if ($value === '') {
             throw new JmhzXmlException(
                 'jmhz_submission_identity_missing',
-                'Ve zmrazeném podání chybí povinná identita.',
+                'V uloženém podání chybí povinná identita.',
             );
         }
 

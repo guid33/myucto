@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Component;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\Payroll\PayrollComponentJmhzMappingRepository;
 use MyInvoice\Repository\Payroll\PayrollTimeValue;
 use PDO;
@@ -61,6 +62,9 @@ final class PayrollComponentJmhzMappingDefaults
         // Tarifní mzdy — základ mzdy bez ohledu na způsob odměňování.
         'MZDA_MESICNI' => '10329',
         'MZDA_HODINOVA' => '10329',
+        'MZDA_HODINOVA_ZAKLAD' => '10329',
+        'MZDA_DOSAZENA_PRESCAS' => '10329',
+        'DOPLATEK_MINIMALNI_MZDA' => '10329',
         'MZDA_UKOLOVA' => '10329',
         // Prémie a odměny nepravidelné.
         'ODMENA' => '10331',
@@ -72,6 +76,7 @@ final class PayrollComponentJmhzMappingDefaults
         'PRIPLATEK_NOCNI' => '10334',
         'PRIPLATEK_VIKEND' => '10335',
         'PRIPLATEK_SVATEK' => '10336',
+        'NAHRADA_MZDY_VOLNO_ZA_SVATEK' => '10339',
         // Příplatek za ztížené pracovní prostředí vlastní detailní uzel v JMHZ
         // nemá, zůstává tedy na sběrném součtu příplatků.
         'PRIPLATEK_ZTIZENE_PROSTREDI' => '10332',
@@ -177,7 +182,8 @@ final class PayrollComponentJmhzMappingDefaults
         }
         try {
             $this->mappings->adoptLegacy($supplierId);
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            $this->rethrowAbortedOuterTransaction($e);
         }
         $existing = $this->mappings->listForSupplier($supplierId);
         $applied = [];
@@ -200,12 +206,30 @@ final class PayrollComponentJmhzMappingDefaults
             }
             try {
                 $applied[] = $this->mappings->put($supplierId, $componentId, $target, null, null);
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                $this->rethrowAbortedOuterTransaction($e);
                 continue;
             }
         }
 
         return $applied;
+    }
+
+    /**
+     * Fail-soft předvyplnění nesmí spolknout odvolanou transakci volajícího.
+     *
+     * Deadlock (1213) nebo 1020 MariaDB vrátí CELOU cizí transakci, ve které se
+     * předvyplnění volá (materializace absencí, převod mezd…), a
+     * `inTransaction()` přitom dál hlásí true. Spolknutá chyba by nechala
+     * další zápisy volajícího běžet v autocommitu. Opakování patří vlastníkovi
+     * transakce, proto se mu chyba vrací; bez cizí transakce zůstává
+     * předvyplnění fail-soft jako dosud.
+     */
+    public function rethrowAbortedOuterTransaction(\Throwable $failure): void
+    {
+        if (TransactionFailure::aborted($failure) && $this->db->pdo()->inTransaction()) {
+            throw $failure;
+        }
     }
 
     /**
@@ -228,7 +252,8 @@ final class PayrollComponentJmhzMappingDefaults
      * Nejdřív se do něj převezmou zařazení ze staršího balíku
      * ({@see PayrollComponentJmhzMappingRepository::adoptLegacy()}), aby firma
      * po přechodu na nový balík nepřišla o rozhodnutí účetní. V ustáleném stavu
-     * jsou to vždy čtyři příkazy: dohledání balíku, převzetí (dva) a zápis.
+     * jsou to vždy tři příkazy: dohledání balíku, kontrola převzetí (bez zámků)
+     * a zápis.
      *
      * @return int počet nově založených zařazení
      */
@@ -280,7 +305,12 @@ final class PayrollComponentJmhzMappingDefaults
         $params = [$packageId];
         $byCode = [];
         foreach ($table['codes'] as $code => $target) {
-            $byCode[] = 'WHEN ? THEN ?';
+            if (\MyInvoice\Service\Payroll\PayrollHourlyWageComponents::isReserved($code)) {
+                $byCode[] = 'WHEN definition.code = ? AND definition.component_kind = ? THEN ?';
+                array_push($params, $code, PayrollComponentDefaults::template($code)['component_kind'], $target);
+                continue;
+            }
+            $byCode[] = 'WHEN definition.code = ? THEN ?';
             array_push($params, $code, $target);
         }
         $byKind = [];
@@ -303,7 +333,7 @@ final class PayrollComponentJmhzMappingDefaults
                   JOIN payroll_jmhz_dictionary_attributes attribute
                     ON attribute.package_id = ?
                    AND attribute.attribute_id = COALESCE(
-                         CASE definition.code ' . implode(' ', $byCode) . ' END,
+                         CASE ' . implode(' ', $byCode) . ' END,
                          CASE ' . implode(' ', $byKind) . ' END
                        )
                  WHERE definition.supplier_id = ?
@@ -329,7 +359,7 @@ final class PayrollComponentJmhzMappingDefaults
         string $taxTreatment,
     ): ?string {
         $byCode = self::DEFAULTS[$code] ?? null;
-        if ($byCode !== null) {
+        if ($byCode !== null && self::codeTargetApplies($code, $componentKind)) {
             return $byCode;
         }
         if ($componentKind === 'bonus') {
@@ -340,6 +370,19 @@ final class PayrollComponentJmhzMappingDefaults
         }
 
         return self::KIND_DEFAULTS[$componentKind] ?? null;
+    }
+
+    /**
+     * Kód, který si nově vyhradil hodinový výpočet, mohla firma dřív použít pro
+     * vlastní složku jiného druhu. Té zůstává výchozí zařazení podle druhu.
+     */
+    private static function codeTargetApplies(string $code, string $componentKind): bool
+    {
+        if (!\MyInvoice\Service\Payroll\PayrollHourlyWageComponents::isReserved($code)) {
+            return true;
+        }
+
+        return PayrollComponentDefaults::template($code)['component_kind'] === $componentKind;
     }
 
     /**

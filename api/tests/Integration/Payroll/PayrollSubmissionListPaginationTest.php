@@ -8,7 +8,6 @@ use MyInvoice\Action\Payroll\PayrollJmhzTransportAction;
 use MyInvoice\Action\Payroll\PayrollRegzelAction;
 use MyInvoice\Action\Payroll\PayrollSubmissionInboxAction;
 use MyInvoice\Action\Payroll\PayrollSubmissionOverviewAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -55,7 +54,7 @@ final class PayrollSubmissionListPaginationTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $this->db = Bootstrap::buildContainer()->get(Connection::class);
+            $this->db = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(Connection::class);
         } catch (\Throwable $e) {
             $this->markTestSkipped('DI/DB nedostupné: ' . $e->getMessage());
         }
@@ -286,6 +285,35 @@ final class PayrollSubmissionListPaginationTest extends TestCase
         self::assertSame(3, $payload['total']);
         self::assertSame(2, $payload['limit']);
         self::assertSame(0, $payload['offset']);
+    }
+
+    /**
+     * Přihláška k nástupu 1. 12. má lhůtu otevřenou už od 23. 11. Podle začátku
+     * období by v prosinci chyběla a historie tvrdila, že se nic neodeslalo.
+     */
+    public function testRegistrationBelongsToTheMonthOfItsEvent(): void
+    {
+        $this->seedTransportAttempts(1, 'REGZEC25');
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_obligations
+                SET period_start = "2025-12-24", period_end = "2026-01-01",
+                    source_event_reference = "payroll_employment_registration:991"
+              WHERE supplier_id = ?'
+        )->execute([$this->supplierId]);
+        $history = fn (string $year, string $month): array => $this->json($this->transportAction()->history(
+            $this->request('/api/payroll/submissions/jmhz/history')->withQueryParams([
+                'environment' => self::ENVIRONMENT, 'year' => $year, 'month' => $month,
+            ]),
+            new Response(),
+        ));
+
+        $january = $history('2026', '1');
+        self::assertSame(1, $january['total']);
+        self::assertSame('REGZEC25', $january['attempts'][0]['agenda_code']);
+        self::assertSame('A1', $january['attempts'][0]['registration_action']);
+        self::assertArrayHasKey('subject_label', $january['attempts'][0]);
+        self::assertSame([2026], array_map(intval(...), $january['years']));
+        self::assertSame(0, $history('2025', '12')['total']);
     }
 
     /**
@@ -553,9 +581,9 @@ final class PayrollSubmissionListPaginationTest extends TestCase
         ));
     }
 
-    private function seedTransportAttempts(int $count): void
+    private function seedTransportAttempts(int $count, string $agendaCode = 'jmhz'): void
     {
-        $this->seedInboxItems(1);
+        $this->seedInboxItems(1, $agendaCode);
         $pdo = $this->db->pdo();
         $obligationId = (int) $pdo->query(
             'SELECT MIN(id) FROM payroll_obligations WHERE supplier_id = '
@@ -617,7 +645,7 @@ final class PayrollSubmissionListPaginationTest extends TestCase
 
     private function inboxRepository(): PayrollSubmissionInboxRepository
     {
-        $repository = Bootstrap::buildContainer()
+        $repository = \MyInvoice\Tests\Support\PayrollTestContainer::build()
             ->get(PayrollSubmissionInboxRepository::class);
         self::assertInstanceOf(PayrollSubmissionInboxRepository::class, $repository);
 
@@ -626,7 +654,7 @@ final class PayrollSubmissionListPaginationTest extends TestCase
 
     private function transportRepository(): PayrollSubmissionTransportAttemptRepository
     {
-        $repository = Bootstrap::buildContainer()
+        $repository = \MyInvoice\Tests\Support\PayrollTestContainer::build()
             ->get(PayrollSubmissionTransportAttemptRepository::class);
         self::assertInstanceOf(
             PayrollSubmissionTransportAttemptRepository::class,
@@ -638,7 +666,7 @@ final class PayrollSubmissionListPaginationTest extends TestCase
 
     private function inboxAction(): PayrollSubmissionInboxAction
     {
-        $action = Bootstrap::buildContainer()
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()
             ->get(PayrollSubmissionInboxAction::class);
         self::assertInstanceOf(PayrollSubmissionInboxAction::class, $action);
 
@@ -647,7 +675,7 @@ final class PayrollSubmissionListPaginationTest extends TestCase
 
     private function transportAction(): PayrollJmhzTransportAction
     {
-        $action = Bootstrap::buildContainer()
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()
             ->get(PayrollJmhzTransportAction::class);
         self::assertInstanceOf(PayrollJmhzTransportAction::class, $action);
 
@@ -656,7 +684,7 @@ final class PayrollSubmissionListPaginationTest extends TestCase
 
     private function overviewAction(): PayrollSubmissionOverviewAction
     {
-        $action = Bootstrap::buildContainer()
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()
             ->get(PayrollSubmissionOverviewAction::class);
         self::assertInstanceOf(PayrollSubmissionOverviewAction::class, $action);
 
@@ -665,7 +693,7 @@ final class PayrollSubmissionListPaginationTest extends TestCase
 
     private function regzelAction(): PayrollRegzelAction
     {
-        $action = Bootstrap::buildContainer()->get(PayrollRegzelAction::class);
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(PayrollRegzelAction::class);
         self::assertInstanceOf(PayrollRegzelAction::class, $action);
 
         return $action;

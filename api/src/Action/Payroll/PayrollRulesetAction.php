@@ -230,7 +230,7 @@ final class PayrollRulesetAction
             return Json::error(
                 $response,
                 'forbidden',
-                'Legislativní rulesety jsou společné pro všechny firmy — měnit je smí jen superadmin.',
+                'Zákonné sazby a pravidla jsou společné pro všechny firmy; měnit je smí jen superadmin.',
                 403,
             );
         }
@@ -240,7 +240,7 @@ final class PayrollRulesetAction
 
     private function requireSession(Request $request, Response $response): ?Response
     {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
 

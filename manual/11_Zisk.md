@@ -171,7 +171,9 @@ Nezaplacené faktury se řadí do skupin: **V termínu**, **1-30 dní po splatno
 
 Zobrazí klienty, kteří **60 a více dní nemají objednávku**. U každého je poslední
 faktura, počet dní bez objednávky (nad 90 dní varování, nad 180 červeně) a kumulativní tržby.
-Kliknutím na klienta otevřete jeho detail.
+Kliknutím na klienta otevřete jeho detail. Archivovaní klienti se nesledují, ani v úkolu
+**Klienti dlouho bez objednávky**. Jednorázové zákazníky, například z e-shopu, proto stačí
+archivovat.
 
 ### 11.6.10 Tabulky po rocích a měsících
 
@@ -206,7 +208,7 @@ V menu **Grafy** jsou vedle Zisku dvě podrobnější stránky:
 
 ### 11.6.13 Další přehledy na stránce
 
-- **Cash flow prognóza** - očekávané příjmy a výdaje po týdnech dopředu s kumulovaným zůstatkem.
+- **Cash flow prognóza** - očekávané příjmy a výdaje po týdnech dopředu s kumulovaným zůstatkem. Pokud v [řízeném nákupu](127_Flow_dokladu.md) povolíte výhled plateb, výdaje zahrnou i schválené, dosud nevyfakturované položky s termínem v daném týdnu a měně. Přijatá faktura nahradí odpovídající část plánu.
 - **Riziko zpoždění platby - klienti** - podíl faktur zaplacených po splatnosti a průměrné zpoždění. Klient potřebuje aspoň dvě zaplacené faktury.
 - **Doba inkasa - distribuce** - rozložení počtu dní do zaplacení s mediánem.
 - **Efektivita upomínek** - kolik faktur se zaplatilo bez upomínky, po první, druhé a třetí upomínce a kolik zůstává nezaplaceno.

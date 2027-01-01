@@ -64,7 +64,7 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
      *
      * @var list<string>
      */
-    private const SOURCE_SCHEMA_REFERENCES = [
+    public const SOURCE_SCHEMA_REFERENCES = [
         self::SOURCE_SCHEMA_CAPPED,
         self::SOURCE_SCHEMA_CURRENT,
     ];
@@ -82,6 +82,59 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
         private readonly PayrollHistoricalPeriodService $historical,
         private readonly PayrollTakeoverReader $takeovers,
     ) {}
+
+    /**
+     * Má firma za čtvrtletí končící tímto měsícem pojistné platit, ale závazek
+     * ještě nevznikl? Přehled plateb se na to ptá, protože chybějící pojistné
+     * v seznamu závazků samo o sobě není vidět.
+     */
+    public function isPending(int $supplierId, string $period): bool
+    {
+        $month = (int) substr($period, 5, 2);
+        if ($month % 3 !== 0) {
+            return false;
+        }
+        $periodStart = $period . '-01';
+        $quarterStart = sprintf('%s-%02d-01', substr($period, 0, 4), $month - 2);
+        $statement = $this->db->pdo()->prepare(
+            'SELECT COUNT(*) AS revisions,
+                    SUM(EXISTS (
+                      SELECT 1 FROM payroll_payment_liabilities liability
+                        JOIN payroll_run_revisions liability_revision
+                          ON liability_revision.supplier_id = liability.supplier_id
+                         AND liability_revision.id = liability.revision_id
+                       WHERE liability.supplier_id = run.supplier_id
+                         AND liability_revision.run_id = run.id
+                         AND liability.liability_kind = ?
+                         AND liability.liability_reference = ?
+                    )) AS prepared
+               FROM payroll_runs run
+               JOIN payroll_run_revisions revision
+                 ON revision.supplier_id = run.supplier_id
+                AND revision.run_id = run.id
+                AND revision.revision_no = run.current_revision_no
+              WHERE run.supplier_id = ? AND run.period_start = ?
+                AND revision.status = "approved"',
+        );
+        $statement->execute([
+            self::LIABILITY_KIND,
+            sprintf('accident-insurance:quarter:%s', substr($quarterStart, 0, 7)),
+            $supplierId,
+            $periodStart,
+        ]);
+        $row = $statement->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false || (int) $row['revisions'] === 0 || (int) $row['prepared'] > 0) {
+            return false;
+        }
+        for ($offset = 0; $offset < 3; ++$offset) {
+            $monthStart = sprintf('%s-%02d-01', substr($period, 0, 4), $month - $offset);
+            if ($this->hasEmploymentRelationshipIn($supplierId, $monthStart)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /**
      * `posting` nese výsledek předpisu do deníku ({@see PayrollAccidentInsurancePosting}):
@@ -137,36 +190,12 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
             }
             $year = (int) substr($periodStart, 0, 4);
             $quarterMonths = [$month - 2, $month - 1, $month];
-            $startPeriod = $this->historical->startPeriod($supplierId);
-            $takeoverYear = null;
-            $liabilityBaseMinor = 0;
-            $hasEmployees = false;
-            $takeoverPeriods = [];
-            $missingTakeoverPeriods = [];
-            foreach ($quarterMonths as $quarterMonth) {
-                $monthStart = sprintf('%04d-%02d-01', $year, $quarterMonth);
-                $calculated = $this->monthLiabilityAssessmentBase($supplierId, $monthStart);
-                if ($calculated === null) {
-                    if (!PayrollHistoricalPeriodService::precedesStart($startPeriod, $monthStart)) {
-                        throw new \DomainException(sprintf(
-                            'Čtvrtletí není kompletní: měsíc %s nemá schválenou mzdovou revizi.',
-                            $monthStart,
-                        ));
-                    }
-                    $takeoverYear ??= $this->takeovers->forSupplier($supplierId, $year);
-                    $calculated = $this->takeoverMonthAssessmentBase(
-                        $supplierId,
-                        $takeoverYear,
-                        $monthStart,
-                    );
-                    $takeoverPeriods[] = substr($monthStart, 0, 7);
-                    if ($calculated['missing_base']) {
-                        $missingTakeoverPeriods[] = substr($monthStart, 0, 7);
-                    }
-                }
-                $liabilityBaseMinor += $calculated['base'];
-                $hasEmployees = $hasEmployees || $calculated['has_employees'];
-            }
+            $quarter = $this->quarterBases($supplierId, $year, $quarterMonths);
+            $liabilityBaseMinor = $quarter['base'];
+            $hasEmployees = $quarter['has_employees'];
+            $takeoverPeriods = $quarter['takeover_periods'];
+            $missingTakeoverPeriods = $quarter['missing_takeover_periods'];
+            $costKey = $quarter['cost_key'];
             $quarterStart = sprintf('%04d-%02d-01', $year, $quarterMonths[0]);
             $reference = sprintf(
                 'accident-insurance:quarter:%04d-%02d',
@@ -204,11 +233,12 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
                 return ['liability_ids' => [], 'created_count' => 0, 'warnings' => []];
             }
 
-            $rate = $this->rates->effectiveOn($supplierId, $quarterStart);
+            $rate = $this->rates->forQuarter($supplierId, $quarterStart);
             if ($rate === null) {
-                throw new \DomainException(
+                throw new PayrollPaymentPreparationException(
+                    'accident_rate_missing',
                     'Sazba zákonného pojištění odpovědnosti není nastavena. '
-                    . 'Doplňte ji v Nastavení mezd podle výměru pojišťovny.',
+                    . 'Určete ji podle převažující činnosti firmy v Nastavení mezd.',
                 );
             }
             $premiumMinor = $this->calculator->premiumMinor(
@@ -272,15 +302,6 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
                     'Opravná revize nemá předchozí revizi.',
                 );
             }
-            if ($prior !== null
-                && ($prior['recipient_reference'] !== $target['recipient_reference']
-                    || $prior['target_snapshot'] !== $target['target_snapshot'])
-            ) {
-                throw new \DomainException(
-                    'Ověřený cíl zákonného pojištění odpovědnosti se proti '
-                    . 'předchozímu závazku změnil.',
-                );
-            }
             $priorSigned = $prior['signed_minor'] ?? 0;
             $delta = $premiumMinor - $priorSigned;
             if ($delta === 0) {
@@ -311,28 +332,42 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
                 $reference,
             );
             if ($existing !== null) {
-                if (($existing['direction'] ?? null) !== $direction
+                if (!PayrollLiabilityTargetChange::isOnlyChange(
+                    $existing,
+                    self::LIABILITY_KIND,
+                    $direction,
+                    $dueOn,
+                    $amount,
+                    $prior['latest_id'] ?? null,
+                    $sourceJson,
+                ) && (($existing['direction'] ?? null) !== $direction
                     || ($existing['amount_minor'] ?? null) !== $amount
                     || !is_string($existing['source_snapshot_hash'] ?? null)
                     || !hash_equals($existing['source_snapshot_hash'], $sourceHash)
                     || !is_string($existing['idempotency_key_hash'] ?? null)
                     || !hash_equals($existing['idempotency_key_hash'], $idempotencyHash)
-                ) {
-                    throw new \DomainException(match (true) {
+                )) {
+                    if (!$this->wasBuiltOnCappedBase($existing)
+                        && !$this->wasBuiltWithoutTakeoverBase($existing)
+                    ) {
+                        throw new \DomainException(
+                            'Idempotentní replay zákonného pojištění odpovědnosti nesouhlasí.',
+                        );
+                    }
+                    throw new PayrollPaymentPreparationException('accident_premium_outdated', match (true) {
                         $this->wasBuiltOnCappedBase($existing) =>
                             'Toto čtvrtletí bylo předepsáno ze zastropovaného '
                                 . 'vyměřovacího základu (roční maximum podle § 15a). '
                                 . 'Zákonné pojištění odpovědnosti se počítá ze základu '
                                 . 'bez ročního maxima, takže je předepsaná částka nižší, '
-                                . 'než má být. Rozdíl doplňte opravnou revizí — přepsat '
+                                . 'než má být. Rozdíl doplňte opravnou revizí; přepsat '
                                 . 'už předepsaný závazek na místě by smazalo stopu, '
                                 . 'podle které se dohledá, co se pojišťovně poslalo.',
-                        $this->wasBuiltWithoutTakeoverBase($existing) =>
+                        default =>
                             'Toto čtvrtletí bylo předepsáno bez vyměřovacího základu '
                                 . 'za některý převzatý měsíc. Po doplnění převzatých mezd '
                                 . 'předepište rozdíl opravnou revizí posledního měsíce '
                                 . 'čtvrtletí; už předepsaný závazek se na místě nepřepisuje.',
-                        default => 'Idempotentní replay zákonného pojištění odpovědnosti nesouhlasí.',
                     });
                 }
 
@@ -350,6 +385,7 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
                         $amount,
                         $periodStart,
                         $actorUserId,
+                        $costKey,
                     ),
                 ];
             }
@@ -381,9 +417,107 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
                     $amount,
                     $periodStart,
                     $actorUserId,
+                    $costKey,
                 ),
             ];
         });
+    }
+
+    /**
+     * Klíč rozpadu nákladu čtvrtletí na střediska a dimenze z aktuálních
+     * schválených revizí jeho měsíců — tentýž, se kterým materializace
+     * předepisuje pojistné do deníku. `null`, když čtvrtletí nejde doložit
+     * (chybí revize nebo výsledek sociálního pojištění).
+     *
+     * @param string $quarterEndPeriod první den posledního měsíce čtvrtletí
+     */
+    public function quarterCostKey(int $supplierId, string $quarterEndPeriod): ?PayrollAccidentInsuranceCostKey
+    {
+        $month = (int) substr($quarterEndPeriod, 5, 2);
+        if (!in_array($month, [3, 6, 9, 12], true)) {
+            throw new \InvalidArgumentException('Čtvrtletí končí březnem, červnem, zářím nebo prosincem.');
+        }
+        try {
+            return $this->quarterBases(
+                $supplierId,
+                (int) substr($quarterEndPeriod, 0, 4),
+                [$month - 2, $month - 1, $month],
+            )['cost_key'];
+        } catch (\DomainException) {
+            return null;
+        }
+    }
+
+    /**
+     * Základ zákonného pojištění odpovědnosti za tři měsíce čtvrtletí.
+     *
+     * @param list<int> $quarterMonths
+     * @return array{
+     *   base:int,
+     *   has_employees:bool,
+     *   takeover_periods:list<string>,
+     *   missing_takeover_periods:list<string>,
+     *   cost_key:PayrollAccidentInsuranceCostKey
+     * }
+     */
+    private function quarterBases(int $supplierId, int $year, array $quarterMonths): array
+    {
+        $startPeriod = $this->historical->startPeriod($supplierId);
+        $takeoverYear = null;
+        $base = 0;
+        $hasEmployees = false;
+        $takeoverPeriods = [];
+        $missingTakeoverPeriods = [];
+        $costMonths = [];
+        foreach ($quarterMonths as $quarterMonth) {
+            $monthStart = sprintf('%04d-%02d-01', $year, $quarterMonth);
+            $calculated = $this->monthLiabilityAssessmentBase($supplierId, $monthStart);
+            if ($calculated !== null) {
+                $costMonths[] = [
+                    'revision_id' => $calculated['revision_id'],
+                    'employment_bases' => $calculated['employment_bases'],
+                    'unattributed_base' => $calculated['unattributed_base'],
+                ];
+            } else {
+                if (!PayrollHistoricalPeriodService::precedesStart($startPeriod, $monthStart)) {
+                    throw new PayrollPaymentPreparationException(
+                        'quarter_incomplete',
+                        sprintf(
+                            'Zákonné pojištění se počítá za celé čtvrtletí a měsíc %s nemá schválenou mzdu. '
+                            . 'Mzdy za tento měsíc spočítejte a schvalte, pak přípravu plateb spusťte znovu.',
+                            (new \DateTimeImmutable($monthStart))->format('n/Y'),
+                        ),
+                        remediationPath: '/payroll/runs?period=' . substr($monthStart, 0, 7),
+                    );
+                }
+                $takeoverYear ??= $this->takeovers->forSupplier($supplierId, $year);
+                $calculated = $this->takeoverMonthAssessmentBase(
+                    $supplierId,
+                    $takeoverYear,
+                    $monthStart,
+                );
+                $takeoverPeriods[] = substr($monthStart, 0, 7);
+                if ($calculated['missing_base']) {
+                    $missingTakeoverPeriods[] = substr($monthStart, 0, 7);
+                }
+                // Převzatý měsíc revizi nemá, jeho základ zůstane v nákladu bez dimenzí.
+                $costMonths[] = [
+                    'revision_id' => null,
+                    'employment_bases' => [],
+                    'unattributed_base' => $calculated['base'],
+                ];
+            }
+            $base += $calculated['base'];
+            $hasEmployees = $hasEmployees || $calculated['has_employees'];
+        }
+
+        return [
+            'base' => $base,
+            'has_employees' => $hasEmployees,
+            'takeover_periods' => $takeoverPeriods,
+            'missing_takeover_periods' => $missingTakeoverPeriods,
+            'cost_key' => new PayrollAccidentInsuranceCostKey($costMonths),
+        ];
     }
 
     /**
@@ -439,7 +573,7 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
      * rozhoduje volající podle hranice `start_period`: převzatý měsíc revizi
      * mít nemůže a jeho základ nese převzatá mzda.
      *
-     * @return array{base:int,has_employees:bool,missing_base:bool}|null
+     * @return array{base:int,has_employees:bool,missing_base:bool,employment_bases:array<int,int>,unattributed_base:int,revision_id:int}|null
      */
     private function monthLiabilityAssessmentBase(int $supplierId, string $monthStart): ?array
     {
@@ -485,16 +619,27 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
         }
         // Osoby a vztahy výpočet neukládá do hlavičky výsledku, ale jako samostatné
         // řádky výsledku ({@see PayrollStatutoryResultRepository::find()}); výsledek
-        // vztahu je jeho `result_snapshot`.
+        // vztahu je jeho `result_snapshot`, pracovní vztah nese řádek.
         $people = [];
+        $employmentIds = [];
         foreach ((array) ($result['people'] ?? []) as $person) {
+            $relationships = array_values(array_filter((array) ($person['relationships'] ?? []), 'is_array'));
             $people[] = ['relationships' => array_map(
                 static fn (array $relationship): mixed => $relationship['result_snapshot'] ?? null,
-                array_values(array_filter((array) ($person['relationships'] ?? []), 'is_array')),
+                $relationships,
             )];
+            $employmentIds[] = array_map(
+                static fn (array $relationship): ?int => is_int($relationship['employment_id'] ?? null)
+                    ? $relationship['employment_id']
+                    : null,
+                $relationships,
+            );
         }
 
-        return $this->sumLiabilityRelationships(['people' => $people], $monthStart);
+        return [
+            ...$this->sumLiabilityRelationships(['people' => $people], $monthStart, $employmentIds),
+            'revision_id' => (int) $revisionId,
+        ];
     }
 
     /**
@@ -516,10 +661,16 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
      * (pracovní poměr, DPP, DPČ), i když se sociálního pojištění neúčastnil:
      * povinnost pojištění odpovědnosti vzniká zaměstnáváním, ne výší základu.
      *
+     * `employment_bases` je týž základ po pracovních vztazích — klíč rozpadu
+     * nákladu na střediska a dimenze ({@see PayrollAccidentInsuranceCostKey}).
+     * Základ vztahu, o kterém výsledek neví, ke kterému pracovnímu vztahu patří,
+     * jde do `unattributed_base`.
+     *
      * @param array<string,mixed> $root
-     * @return array{base:int,has_employees:bool,missing_base:bool}
+     * @param list<list<?int>> $employmentIds pracovní vztahy ve stejném pořadí jako `people.*.relationships.*`
+     * @return array{base:int,has_employees:bool,missing_base:bool,employment_bases:array<int,int>,unattributed_base:int}
      */
-    private function sumLiabilityRelationships(array $root, string $monthStart): array
+    private function sumLiabilityRelationships(array $root, string $monthStart, array $employmentIds = []): array
     {
         $people = $root['people'] ?? null;
         if (!is_array($people)) {
@@ -531,12 +682,14 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
 
         $base = 0;
         $hasEmployees = false;
-        foreach ($people as $person) {
+        $employmentBases = [];
+        $unattributed = 0;
+        foreach ($people as $personIndex => $person) {
             $relationships = is_array($person) ? ($person['relationships'] ?? null) : null;
             if (!is_array($relationships)) {
                 continue;
             }
-            foreach ($relationships as $relationship) {
+            foreach ($relationships as $relationshipIndex => $relationship) {
                 if (!is_array($relationship)) {
                     continue;
                 }
@@ -558,10 +711,23 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
                     ));
                 }
                 $base += $relationshipBase;
+                $employmentId = $employmentIds[$personIndex][$relationshipIndex] ?? null;
+                if ($employmentId === null) {
+                    $unattributed += $relationshipBase;
+                } else {
+                    $employmentBases[$employmentId] = ($employmentBases[$employmentId] ?? 0) + $relationshipBase;
+                }
             }
         }
+        ksort($employmentBases, SORT_NUMERIC);
 
-        return ['base' => $base, 'has_employees' => $hasEmployees, 'missing_base' => false];
+        return [
+            'base' => $base,
+            'has_employees' => $hasEmployees,
+            'missing_base' => false,
+            'employment_bases' => $employmentBases,
+            'unattributed_base' => $unattributed,
+        ];
     }
 
     /**
@@ -769,7 +935,8 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
             || $account['verified_on'] > $dueOn
             || preg_match('/^[0-9a-f]{64}$/D', $account['bank_account_hash']) !== 1
         ) {
-            throw new \DomainException(
+            throw new PayrollPaymentPreparationException(
+                'institution_account_unverified',
                 'Účet pojistitele zákonného pojištění odpovědnosti není ověřený.',
             );
         }
@@ -843,12 +1010,9 @@ final class PayrollAccidentInsuranceLiabilityMaterializer
                     'latest_id' => $row['id'],
                     'target_snapshot' => $target,
                 ];
-            } elseif ($state['recipient_reference'] !== $row['recipient_reference']
-                || $state['target_snapshot'] !== $target
-            ) {
-                throw new \DomainException(
-                    'Řetězec zákonného pojištění odpovědnosti změnil zmrazený cíl.',
-                );
+            } else {
+                $state['recipient_reference'] = $row['recipient_reference'];
+                $state['target_snapshot'] = $target;
             }
             $signed = $row['direction'] === 'outgoing'
                 ? $row['amount_minor']

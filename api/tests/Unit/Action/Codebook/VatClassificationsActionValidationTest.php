@@ -22,6 +22,32 @@ final class VatClassificationsActionValidationTest extends TestCase
     }
 
     /**
+     * Příznaky KH od období 2027 (XSD DPHKH1, zdph_44): L, F a S. Legacy A (§ 44 do
+     * 31. 3. 2019) se na klasifikaci nenastavuje. F (§ 46fa) existuje jen v A.4, proto ho
+     * klasifikace přijatých plnění odmítne.
+     */
+    public function testKhBadDebtAcceptsCodesFrom2027AndRequiresSaleOnlyForF(): void
+    {
+        $reflection = new \ReflectionClass(VatClassificationsAction::class);
+        $action = $reflection->newInstanceWithoutConstructor();
+        $validate = $reflection->getMethod('validate');
+        $sale = ['code' => 'T92', 'label' => 'Test', 'direction' => 'sale'];
+        $purchase = ['direction' => 'purchase'] + $sale;
+
+        foreach (['N', 'P', 'L', 'F', 'S'] as $code) {
+            self::assertNull($validate->invoke($action, $sale + ['kh_bad_debt' => $code], false), "prodej $code");
+        }
+        foreach (['L', 'S'] as $code) {
+            self::assertNull($validate->invoke($action, $purchase + ['kh_bad_debt' => $code], false), "nákup $code");
+        }
+        self::assertStringContainsString('kh_bad_debt', (string) $validate->invoke($action, $sale + ['kh_bad_debt' => 'A'], false));
+        self::assertStringContainsString('§ 46fa', (string) $validate->invoke($action, $purchase + ['kh_bad_debt' => 'F'], false));
+        $legacy = ['direction' => 'both', 'kh_bad_debt' => 'F'] + $sale;
+        self::assertStringContainsString('§ 46fa', (string) $validate->invoke($action, $legacy, false));
+        self::assertNull($validate->invoke($action, ['label' => 'Upravený název'] + $legacy, true, $legacy));
+    }
+
+    /**
      * `dphdp3_line` byl volný text bez validace. Řádek, který generátor neumí, se do XML
      * nedostane — základ i daň tiše zmizí, přestože náhled v UI je zobrazí.
      *

@@ -6,12 +6,15 @@ namespace MyInvoice\Tests\Integration\Migration;
 
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Service\Migration\MoneyS3\ImportProtocol;
 use MyInvoice\Service\Migration\Premier\PremierBackup;
 use MyInvoice\Service\Migration\Premier\PremierImporter;
+use MyInvoice\Service\Stock\StockDocumentService;
 use MyInvoice\Tests\Fixtures\Premier\SyntheticPremierBackup;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use MyInvoice\Tests\Support\SyntheticCnbRates;
 
 /**
  * Uzávěrka převedeného roku z PREMIER (krok `closing`) nad skutečnou DB: rok uzavřený
@@ -22,6 +25,7 @@ use PHPUnit\Framework\TestCase;
 #[Group('integration')]
 final class PremierClosingImportTest extends TestCase
 {
+    use SyntheticCnbRates;
     private const Y1 = SyntheticPremierBackup::YEAR1;
     private const Y2 = SyntheticPremierBackup::YEAR2;
 
@@ -41,6 +45,7 @@ final class PremierClosingImportTest extends TestCase
         }
         try {
             $container = Bootstrap::buildContainer();
+            $this->useSyntheticCnbRates($container);
             $this->db = $container->get(Connection::class);
             $this->importer = $container->get(PremierImporter::class);
         } catch (\Throwable $e) {
@@ -65,6 +70,9 @@ final class PremierClosingImportTest extends TestCase
 
     protected function tearDown(): void
     {
+        if (isset($this->db) && !$this->db->pdo()->inTransaction()) {
+            $this->purgeSyntheticCnbRates($this->db);
+        }
         if (isset($this->db) && $this->inTx) {
             $pdo = $this->db->pdo();
             if ($pdo->inTransaction()) {
@@ -82,21 +90,23 @@ final class PremierClosingImportTest extends TestCase
     }
 
     /**
-     * Podané DPPO za 2025: převod 2025 rok uzavře a otevření 2026 založí období i otevírací
-     * zápis. Převod 2026 ho převezme (preflight ho nepočítá jako cizí zápis), rok 2026 zůstane
-     * otevřený. Opakované převody nic nezdvojí.
+     * Podané DPPO za 2025: převod uzavře rok 2025 a založí období i otevírací zápis
+     * 2026, i když už existuje až rok 2027. Převod 2026 zápis převezme, rok 2026
+     * zůstane otevřený a opakované převody nic nezdvojí.
      */
     public function testFiledDppoClosesYearAndNextYearKeepsSingleOpening(): void
     {
         $supplierId = $this->supplier();
         $backup = $this->backup(['dppo' => true]);
+        $periods = new AccountingPeriodRepository($this->db);
+        $future = $periods->create($supplierId, self::Y2 + 1, '2027-01-01', '2027-12-31');
+        $futureBefore = $periods->findById($supplierId, $future);
 
         $first = $this->convert($supplierId, $backup, self::Y1);
         self::assertSame(1, self::stepCounts($first, 'closing')['closed'] ?? 0, $this->explain($first));
         self::assertContains('year_closed', $this->codes($first, 'closing'));
         self::assertSame('closed', $this->periodStatus($supplierId, self::Y1));
         self::assertSame(1, $this->entries($supplierId, self::Y1, 'closing'));
-        // openNext založil rok 2026 i s otevíracím zápisem, ještě před převodem roku 2026.
         self::assertSame('open', $this->periodStatus($supplierId, self::Y2));
         self::assertSame(1, $this->entries($supplierId, self::Y2, 'opening'));
         $opening = $this->openingId($supplierId, self::Y2);
@@ -118,6 +128,7 @@ final class PremierClosingImportTest extends TestCase
         $this->convert($supplierId, $backup, self::Y2);
         self::assertSame($before, $this->snapshot($supplierId));
         self::assertSame([1, 1, 'closed'], [$this->entries($supplierId, self::Y1, 'closing'), $this->entries($supplierId, self::Y2, 'opening'), $this->periodStatus($supplierId, self::Y1)]);
+        self::assertSame($futureBefore, $periods->findById($supplierId, $future));
     }
 
     /**
@@ -149,6 +160,17 @@ final class PremierClosingImportTest extends TestCase
         $protocol = $this->convert($supplierId, $this->backup(['periody' => true]), self::Y1);
         self::assertSame(1, self::stepCounts($protocol, 'closing')['closed'] ?? 0, $this->explain($protocol));
         self::assertSame(['closed', 1], [$this->periodStatus($supplierId, self::Y1), $this->entries($supplierId, self::Y1, 'closing')]);
+    }
+
+    /** V.o.s. bez převzaté uzávěrky: převod podílu je v deníku PREMIER, uzavření ho nevyžaduje. */
+    public function testGeneralPartnershipYearClosesWithoutPartnerShareStep(): void
+    {
+        $supplierId = $this->supplier();
+        $this->db->pdo()->prepare("UPDATE supplier SET legal_form = '111' WHERE id = ?")->execute([$supplierId]);
+        $protocol = $this->convert($supplierId, $this->backup(['periody' => true]), self::Y1);
+        self::assertSame(1, self::stepCounts($protocol, 'closing')['closed'] ?? 0, $this->explain($protocol));
+        self::assertSame('closed', $this->periodStatus($supplierId, self::Y1));
+        self::assertSame(0, $this->entries($supplierId, self::Y1, 'partner_share'));
     }
 
     public function testElevenLockedMonthsLeaveTheYearOpen(): void
@@ -196,15 +218,75 @@ final class PremierClosingImportTest extends TestCase
         self::assertTrue($protocol->get('reconciliation')[0]['ok'] ?? false, $this->explain($protocol));
     }
 
+    public function testMethodAKeepsImportedJournalWithoutStockReposting(): void
+    {
+        $supplierId = $this->supplier();
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE supplier SET accounting_mode = 'double_entry', stock_enabled = 1, stock_method = 'A' WHERE id = ?")->execute([$supplierId]);
+        $pdo->prepare("INSERT INTO stock_accounting_methods (supplier_id, starts_on, method) VALUES (?, ?, 'A')")->execute([$supplierId, self::Y1 . '-01-01']);
+        $protocol = $this->convert($supplierId, $this->backup(['dppo' => true]), self::Y1);
+        self::assertSame('closed', $this->periodStatus($supplierId, self::Y1), $this->explain($protocol));
+        self::assertSame(0, $this->entries($supplierId, self::Y1, 'stock'));
+        self::assertSame(0, $this->entries($supplierId, self::Y1, 'stock_adjustment'));
+    }
+
+    public function testMethodALeavesYearOpenIfLedgerCarriesGoodsWithoutStock(): void
+    {
+        $supplierId = $this->supplier();
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE supplier SET accounting_mode = 'double_entry', stock_enabled = 1, stock_method = 'A' WHERE id = ?")->execute([$supplierId]);
+        $pdo->prepare("INSERT INTO stock_accounting_methods (supplier_id, starts_on, method) VALUES (?, ?, 'A')")->execute([$supplierId, self::Y1 . '-01-01']);
+        $protocol = $this->convert($supplierId, $this->backup(['dppo' => true, 'goods_in_ledger' => true]), self::Y1);
+        self::assertContains('closing_not_done', $this->codes($protocol, 'closing'), $this->explain($protocol));
+        self::assertStringContainsString('132 rozdíl', (string) json_encode($protocol->toArray()['steps'], JSON_UNESCAPED_UNICODE));
+        self::assertSame('open', $this->periodStatus($supplierId, self::Y1));
+        self::assertSame(0, $this->entries($supplierId, self::Y1, 'closing'));
+        self::assertSame(0, $this->scalar('SELECT COUNT(*) FROM accounting_closing_steps WHERE supplier_id = ?', $supplierId));
+    }
+
+    public function testMethodBLeavesImportedYearOpenIfStockStepWouldPostAgain(): void
+    {
+        $supplierId = $this->supplier();
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE supplier SET accounting_mode = 'double_entry', stock_enabled = 1, stock_method = 'B' WHERE id = ?")
+            ->execute([$supplierId]);
+        $pdo->prepare("INSERT INTO warehouses (supplier_id, code, name) VALUES (?, 'TEST', 'Sklad testu')")
+            ->execute([$supplierId]);
+        $warehouse = (int) $pdo->lastInsertId();
+        $pdo->prepare("INSERT INTO stock_items (supplier_id, sku, name) VALUES (?, 'PRE-B', 'Zboží v převzatém deníku')")
+            ->execute([$supplierId]);
+        $item = (int) $pdo->lastInsertId();
+        $documents = Bootstrap::buildContainer()->get(StockDocumentService::class);
+        $draft = $documents->create($supplierId, [
+            'doc_type' => 'receipt', 'warehouse_id' => $warehouse, 'doc_date' => self::Y1 . '-12-10',
+            'description' => 'Příjem zboží před převodem', 'lines' => [['stock_item_id' => $item, 'qty' => '1', 'unit_cost' => '250']],
+        ], $this->userId);
+        $documents->post($supplierId, $draft['id'], $this->userId);
+
+        $protocol = $this->convert($supplierId, $this->backup(['dppo' => true, 'goods_in_ledger' => true]), self::Y1);
+        self::assertContains('closing_not_done', $this->codes($protocol, 'closing'));
+        self::assertStringContainsString('Další zápis zásob vyžaduje ruční kontrolu',
+            json_encode($protocol->toArray()['steps'], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+        self::assertSame('open', $this->periodStatus($supplierId, self::Y1));
+        self::assertSame(0, $this->entries($supplierId, self::Y1, 'closing'));
+        self::assertNull($this->periodStatus($supplierId, self::Y2));
+        self::assertSame(0, $this->scalar('SELECT COUNT(*) FROM accounting_closing_steps WHERE supplier_id = ?', $supplierId));
+        self::assertSame(440000, $this->scalar("SELECT SUM(l.amount * 100) FROM journal_entry_lines l
+            JOIN chart_of_accounts a ON a.supplier_id = l.supplier_id AND a.id = l.account_id
+            WHERE l.supplier_id = ? AND a.account_code LIKE '132%' AND l.side = 'debit'", $supplierId));
+    }
+
     public function testDryRunClosesInsideTheTransactionButLeavesNothing(): void
     {
         $supplierId = $this->supplier();
+        (new AccountingPeriodRepository($this->db))->create($supplierId, self::Y2 + 1, '2027-01-01', '2027-12-31');
         $before = $this->snapshot($supplierId);
         $protocol = $this->importer->run($supplierId, $this->userId, $this->backup(['dppo' => true]), self::Y1, true);
         self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
         self::assertSame(1, self::stepCounts($protocol, 'closing')['closed'] ?? 0, $this->explain($protocol));
         self::assertSame($before, $this->snapshot($supplierId));
         self::assertNull($this->periodStatus($supplierId, self::Y1));
+        self::assertNull($this->periodStatus($supplierId, self::Y2));
     }
 
     /** Převod roku bez chyb a s rekonciliací na haléř. */

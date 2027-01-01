@@ -16,6 +16,7 @@ use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveField;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationFieldVocabulary;
 use MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationIdentityService;
+use MyInvoice\Service\Payroll\Termination\PayrollTerminationReason;
 
 /**
  * Z věty registrace a stavu evidence spočítá, co by import udělal.
@@ -163,11 +164,11 @@ final class RegistrationImportPlanner
                 . 'nástup se proto z exportu nebere.';
         }
 
-        $supported = match ($record->documentType) {
-            'REGZEC25' => in_array($record->actionCode, [1, 2, 3, 4, 8], true),
-            'PREZEC26' => in_array($record->actionCode, [9, 10], true),
-            RegistrationRecord::CSSZ_EXPORT => true,
-            RegistrationRecord::JMHZ_DERIVED => $record->actionCode === 1,
+        $supported = match (true) {
+            $record->isRegzec() => in_array($record->actionCode, [1, 2, 3, 4, 8], true),
+            $record->documentType === 'PREZEC26' => in_array($record->actionCode, [9, 10], true),
+            $record->isCsszExport() => true,
+            $record->isJmhzDerived() => $record->actionCode === 1,
             default => false,
         };
         if (!$supported) {
@@ -221,7 +222,7 @@ final class RegistrationImportPlanner
         // osoby, který už má JINÉ ID PPV, je jiný vztah (souběh) — k němu věta
         // nepatří, jinak by se druhý vztah téhož druhu slil s prvním. A2 a A3
         // se tím neřídí: ty ID PPV jen dokládají a hledají existující vztah.
-        if ($row !== null && ($record->isJmhzDerived() || ($record->documentType === 'REGZEC25' && $record->actionCode === 1))
+        if ($row !== null && ($record->isJmhzDerived() || ($record->isRegzec() && $record->actionCode === 1))
             && $record->employmentIdentifier !== null
             && $person['id_ppv_employment_id'] === null
             && $this->registrations->activeExternalId($supplierId, (int) $row['id'], $environment, 'id_ppv') !== null
@@ -259,7 +260,7 @@ final class RegistrationImportPlanner
         ?string $birthDate,
         ?string $ecp = null,
     ): array {
-        $creates =($record->documentType === 'REGZEC25' && $record->actionCode === 1)
+        $creates = ($record->isRegzec() && $record->actionCode === 1)
             || ($record->documentType === 'PREZEC26' && $record->actionCode === 9)
             || ($record->isJmhzDerived() && $record->actionCode === 1)
             || $record->isCsszExport();
@@ -298,8 +299,8 @@ final class RegistrationImportPlanner
                 . '“ import neumí přiřadit k druhu pracovního vztahu. Založte osobu ručně.');
         }
         if ($record->documentType === 'PREZEC26') {
-            $plan['warnings'][] = 'Částečné přihlášení druh vztahu neuvádí — osoba se založí s pracovním '
-                . 'poměrem. Jde-li o dohodu, změňte druh vztahu na kartě.';
+            $plan['warnings'][] = 'Částečné přihlášení druh vztahu neuvádí; osoba se založí s pracovním '
+                . 'poměrem. Jde-li o dohodu, opravte druh na kartě vztahu akcí Opravit druh vztahu.';
         }
         $this->derivedStartWarnings($plan, $record);
 
@@ -330,7 +331,7 @@ final class RegistrationImportPlanner
             $plan['_steps']['ecp'] = $ecp;
             $this->change($plan, 'ecp', 'Evidenční číslo pojištěnce (EČP)', null, $this->maskedBirthNumber($ecp));
         } elseif ($birthNumber === null && $this->validVcp($record) === null) {
-            $plan['warnings'][] = 'Rodné číslo se z věty nepřevezme — doplňte ho na kartě osoby.';
+            $plan['warnings'][] = 'Rodné číslo se z věty nepřevezme; doplňte ho na kartě osoby.';
         }
         $vcp = $this->validVcp($record);
         if ($vcp !== null) {
@@ -348,12 +349,12 @@ final class RegistrationImportPlanner
             $plan['_steps']['addresses'][$type] = $address;
             $this->change($plan, $type . '_address', $this->addressLabel($type), null, $this->addressText($address));
         }
-        if ($record->documentType === 'REGZEC25') {
+        if ($record->isRegzec()) {
             $this->planTaxResidence($plan, $record, []);
             $this->planA1Profile($plan, $record, null);
             $this->planPension((int) $plan['_supplier_id'], $plan, $record, null);
         }
-        if ($record->documentType === 'REGZEC25' || $record->isCsszExport() || $record->isJmhzDerived()) {
+        if ($record->isRegzec() || $record->isCsszExport() || $record->isJmhzDerived()) {
             $this->newEmploymentTerms($plan, $record, $relationType);
             if ($start <= date('Y-m-d')) {
                 if ($plan['_defer_activation'] === true) {
@@ -391,7 +392,7 @@ final class RegistrationImportPlanner
     ): array {
         $employeeId = (int) $plan['_employee_id'];
         $decisive = $record->decisiveDate() ?? date('Y-m-d');
-        $registers = ($record->documentType === 'REGZEC25' && $record->actionCode === 1)
+        $registers = ($record->isRegzec() && $record->actionCode === 1)
             || ($record->documentType === 'PREZEC26' && $record->actionCode === 9)
             || ($record->isJmhzDerived() && $record->actionCode === 1)
             || $record->isCsszExport();
@@ -412,7 +413,7 @@ final class RegistrationImportPlanner
                 if ($start === null || $relationType === null) {
                     $plan['operation'] = 'create_employment';
 
-                    return $this->finish($plan, 'Osoba v evidenci je, ale nový vztah z věty založit nejde — '
+                    return $this->finish($plan, 'Osoba v evidenci je, ale nový vztah z věty založit nejde; '
                         . 'chybí datum nástupu nebo druh vztahu. Založte vztah ručně na kartě osoby.');
                 }
                 $plan['_steps']['create_employment'] = [
@@ -423,7 +424,7 @@ final class RegistrationImportPlanner
                 $this->change($plan, 'relation_type', 'Nový pracovní vztah', null, $relationType);
                 $this->change($plan, 'start_on', 'Nástup', null, $start);
                 if ($record->documentType === 'PREZEC26') {
-                    $plan['warnings'][] = 'Částečné přihlášení druh vztahu neuvádí — vztah se založí jako '
+                    $plan['warnings'][] = 'Částečné přihlášení druh vztahu neuvádí; vztah se založí jako '
                         . 'pracovní poměr. Jde-li o dohodu, změňte ho na kartě.';
                 }
                 $this->derivedStartWarnings($plan, $record);
@@ -462,7 +463,7 @@ final class RegistrationImportPlanner
 
         // Datum nástupu v registraci je doklad stejně jako hlášení nebo export:
         // REGZEC nahraný po hlášeních posune odhadnutý nástup na skutečný.
-        if (($record->isJmhzDerived() || $record->isCsszExport() || $record->documentType === 'REGZEC25')
+        if (($record->isJmhzDerived() || $record->isCsszExport() || $record->isRegzec())
             && $row !== null
         ) {
             $current = $row['actual_start_date'] ?? $row['start_date'];
@@ -495,7 +496,7 @@ final class RegistrationImportPlanner
             }
         }
 
-        if ($record->documentType === 'REGZEC25') {
+        if ($record->isRegzec()) {
             $this->planInsurer($supplierId, $plan, $record, $employeeId, $decisive);
             $this->planAddresses($supplierId, $plan, $record, $employeeId, $decisive);
             if ($row !== null) {
@@ -586,7 +587,7 @@ final class RegistrationImportPlanner
             if ($row['end_date'] === $end) {
                 $plan['operation'] = 'none';
                 $this->planIdentifiers($supplierId, $environment, $plan, $record, (int) $plan['_employee_id'], $row);
-                $this->planTerminationDetails($supplierId, $plan, $record, (int) $row['id']);
+                $this->planTerminationDetails($supplierId, $plan, $record, (int) $row['id'], (string) $row['relation_type']);
                 if ($plan['_steps']['identifiers']['person'] !== null
                     || $plan['_steps']['identifiers']['employment'] !== null
                 ) {
@@ -615,36 +616,52 @@ final class RegistrationImportPlanner
         }
         $plan['_steps']['terminate'] = ['target' => 'ended', 'on' => $end];
         $this->change($plan, 'end_date', 'Skončení vztahu', $row['end_date'], $end);
-        $this->planTerminationDetails($supplierId, $plan, $record, (int) $row['id']);
+        $this->planTerminationDetails($supplierId, $plan, $record, (int) $row['id'], (string) $row['relation_type']);
         $this->planIdentifiers($supplierId, $environment, $plan, $record, (int) $plan['_employee_id'], $row);
 
         return $this->finish($plan, $plan['blocker']);
     }
 
-    /**
-     * Úmrtí (`job@endbydeath`) se zapíše jako způsob skončení, pokud ho vztah
-     * ještě nemá; kód důvodu ukončení pro úřad práce (`unemplcomp`) se do
-     * evidence nepřebírá (vede se jako způsob a zákonný důvod skončení), jen se
-     * na něj upozorní.
-     *
-     * @param array<string,mixed> $plan
-     */
-    private function planTerminationDetails(int $supplierId, array &$plan, RegistrationRecord $record, int $employmentId): void
-    {
+    /** @param array<string,mixed> $plan */
+    private function planTerminationDetails(
+        int $supplierId,
+        array &$plan,
+        RegistrationRecord $record,
+        int $employmentId,
+        string $relationType,
+    ): void {
+        $code = $record->terminationReasonCode;
+        $reason = null;
         if ($record->endedByDeath) {
-            if ($this->lookup->hasTerminationRecord($supplierId, $employmentId)) {
-                $plan['warnings'][] = 'Věta hlásí skončení vztahu úmrtím zaměstnance; způsob skončení je na kartě '
-                    . 'vztahu už vyplněný, import ho nemění.';
-            } else {
-                $plan['_steps']['termination_reason'] = 'death';
-                $this->change($plan, 'termination_method', 'Způsob skončení', null, 'death');
-                $plan['warnings'][] = 'Věta hlásí skončení vztahu úmrtím zaměstnance, způsob skončení se zapíše '
-                    . 'jako úmrtí. Vypořádání (mzda do dne úmrtí, daň) zkontrolujte na kartě vztahu.';
-            }
+            $reason = new PayrollTerminationReason('death', 'none');
+            $plan['warnings'][] = 'Věta hlásí skončení vztahu úmrtím zaměstnance. Zkontrolujte vypořádání na kartě vztahu.';
+        } elseif ($code !== null && $record->serviceTerminationReasonCode === null
+            && in_array($record->unemploymentEmploymentType, [null, '1'], true)
+            && in_array($relationType, ['employment', 'small_scale_employment'], true)
+            && preg_match('/^[1-9]$/D', $record->activityCode ?? '') === 1
+        ) {
+            $reason = PayrollTerminationReason::fromUnambiguousRegzecCode($code);
         }
-        if ($record->terminationReasonCode !== null) {
-            $plan['warnings'][] = "Věta nese kód důvodu ukončení {$record->terminationReasonCode} z podkladů pro úřad "
-                . 'práce. Import ho nepřebírá; způsob a důvod skončení doplňte na kartě vztahu v části Skončení vztahu.';
+        if ($record->serviceTerminationReasonCode !== null) {
+            $plan['warnings'][] = "Služební poměr má kód ukončení {$record->serviceTerminationReasonCode}. "
+                . 'Zkontrolujte skončení ručně, služební poměr má vlastní číselník.';
+        }
+        if ($code !== null && ($reason === null || $record->endedByDeath)) {
+            $plan['warnings'][] = "Věta nese kód důvodu ukončení {$code} z podkladů pro úřad práce. "
+                . 'Samotný kód zde neurčuje způsob i zákonný důvod skončení. Zkontrolujte je na kartě vztahu.';
+        }
+        if ($reason === null) {
+            return;
+        }
+        if ($this->lookup->hasTerminationRecord($supplierId, $employmentId)) {
+            $plan['warnings'][] = 'Způsob skončení je na kartě vztahu už vyplněný. Import ho nemění.';
+            return;
+        }
+        $plan['_steps']['termination_reason'] = $reason->method;
+        $plan['_steps']['termination_ground'] = $reason->ground;
+        $this->change($plan, 'termination_method', 'Způsob skončení', null, $reason->method);
+        if ($reason->ground !== 'none') {
+            $this->change($plan, 'legal_ground', 'Zákonný důvod skončení', null, $reason->ground);
         }
     }
 
@@ -847,7 +864,7 @@ final class RegistrationImportPlanner
             $current = self::text($identity[$field] ?? null);
             if (!$placeholder && $value !== null && $current !== null && $current !== $value) {
                 $plan['warnings'][] = ($field === 'first_name' ? 'Jméno' : 'Příjmení')
-                    . " ve větě ({$value}) se liší od evidence ({$current}). Import ho nemění — "
+                    . " ve větě ({$value}) se liší od evidence ({$current}). Import ho nemění; "
                     . 'jde-li o skutečnou změnu, zapište ji na kartě osoby.';
             }
         }
@@ -1378,7 +1395,7 @@ final class RegistrationImportPlanner
         }
         if ($sourceKind() === 'trusted_receipt') {
             $plan['blocker'] = "{$label} ve větě se liší od čísla, které v evidenci stojí podle protokolu ČSSZ. "
-                . 'Věta nejspíš patří jiné osobě nebo vztahu — zkontrolujte ji a zpracujte ručně.';
+                . 'Věta nejspíš patří jiné osobě nebo vztahu; zkontrolujte ji a zpracujte ručně.';
         } else {
             $plan['warnings'][] = "{$label} ve větě se liší od ručně zapsaného čísla v evidenci. Import ho "
                 . 'nepřepisuje; opravte ho na kartě vztahu, pokud je v evidenci překlep.';
@@ -1475,7 +1492,7 @@ final class RegistrationImportPlanner
                 'matched_by' => null,
                 'id_ppv_employment_id' => null,
                 'blocker' => 'Údaje ve větě (rodné číslo, VČP, OIČ, ID PPV) ukazují na různé osoby v evidenci. '
-                    . 'Nejspíš jde o duplicitní kartu nebo překlep — vyjasněte to ručně a import zopakujte.',
+                    . 'Nejspíš jde o duplicitní kartu nebo překlep; vyjasněte to ručně a import zopakujte.',
                 'candidates' => $candidates,
             ];
         }
@@ -1529,7 +1546,7 @@ final class RegistrationImportPlanner
         // bez příznaku patří pracovnímu poměru i zaměstnání malého rozsahu.
         // Víc shod pak skončí jako nejednoznačný vztah, ne jako nenalezený.
         $types = $relationType === null ? null : [$relationType];
-        if ($relationType === 'employment' && $record->documentType === 'REGZEC25'
+        if ($relationType === 'employment' && $record->isRegzec()
             && in_array($record->actionCode, [2, 3, 4, 8], true)
         ) {
             $types = ['employment', 'small_scale_employment'];
@@ -1563,7 +1580,7 @@ final class RegistrationImportPlanner
         $warnings = [];
         if ($start !== null && $open[0]['start_date'] !== $start && !$record->isCsszExport()) {
             $warnings[] = "Nástup ve vztahu {$open[0]['code']} ({$open[0]['start_date']}) se liší od věty ({$start}). "
-                . 'Datum nástupu import nemění — zkontrolujte ho na kartě vztahu.';
+                . 'Datum nástupu import nemění; zkontrolujte ho na kartě vztahu.';
         }
 
         return ['row' => $open[0], 'blocker' => null, 'candidates' => [], 'warnings' => $warnings];
@@ -1632,7 +1649,7 @@ final class RegistrationImportPlanner
             $plan['warnings'][] = "Druh vztahu {$row['code']} v evidenci ({$row['relation_type']}) neodpovídá "
                 . "exportu ČSSZ ({$relationType}"
                 . ($record->smallScale ? ', zaměstnání malého rozsahu' : '')
-                . '). Import ho nemění — zkontrolujte vztah a případně podejte opravu u ČSSZ.';
+                . '). Import ho nemění; zkontrolujte vztah a případně podejte opravu u ČSSZ.';
         }
         if ($record->activityCode === null) {
             return;
@@ -1640,7 +1657,7 @@ final class RegistrationImportPlanner
         $current = self::text($this->employments->currentTerms($supplierId, (int) $row['id'])['activity_code'] ?? null);
         if ($current !== null && $current !== $record->activityCode) {
             $plan['warnings'][] = "Druh činnosti ve vztahu {$row['code']} ({$current}) se liší od exportu ČSSZ "
-                . "({$record->activityCode}). Import ho nemění — zkontrolujte, který je správný.";
+                . "({$record->activityCode}). Import ho nemění; zkontrolujte, který je správný.";
         }
     }
 
@@ -1765,7 +1782,7 @@ final class RegistrationImportPlanner
         }
         $known = $this->lookup->variableSymbols($supplierId);
         if ($known === []) {
-            if (in_array($record->documentType, ['REGZEC25', 'PREZEC26'], true)) {
+            if ($record->isRegzec() || $record->documentType === 'PREZEC26') {
                 $warnings[] = 'Firma nemá vyplněný VS mzdové účtárny, takže nejde ověřit, že věta (VS '
                     . $record->employerVariableSymbol . ') patří jí. Doplňte VS v nastavení mzdové účtárny.';
             }

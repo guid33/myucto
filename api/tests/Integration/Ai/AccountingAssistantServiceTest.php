@@ -12,8 +12,10 @@ use MyInvoice\Repository\DocumentFolderRepository;
 use MyInvoice\Repository\DocumentRepository;
 use MyInvoice\Repository\DocumentViewerContext;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
+use MyInvoice\Service\Accounting\OtherItemKindService;
 use MyInvoice\Service\Ai\AccountingAssistantException;
 use MyInvoice\Service\Ai\AccountingAssistantService;
+use MyInvoice\Service\Ai\Assistant\ManualSearchService;
 use MyInvoice\Service\Ai\AiInternalDocumentValidator;
 use MyInvoice\Service\Document\DocumentStorage;
 use MyInvoice\Service\Document\DocumentTextExtractor;
@@ -89,8 +91,10 @@ final class AccountingAssistantServiceTest extends TestCase
             $c->get(DocumentStorage::class),
             new DocumentTextExtractor(),
             $c->get(ChartOfAccountsRepository::class),
-            $c->get(VatStatusService::class),
+            new VatStatusService($this->conn),
             $c->get(AiInternalDocumentValidator::class),
+            $c->get(OtherItemKindService::class),
+            new ManualSearchService(),
         );
     }
 
@@ -98,7 +102,7 @@ final class AccountingAssistantServiceTest extends TestCase
     private static function toolResponse(array $input): Response
     {
         return new Response(200, [], json_encode([
-            'model' => 'claude-sonnet-5',
+            'model' => 'claude-sonnet-5-5',
             'content' => [['type' => 'text', 'text' => json_encode($input)]],
             'stop_reason' => 'end_turn',
             'usage' => ['input_tokens' => 120, 'output_tokens' => 40],
@@ -136,6 +140,32 @@ final class AccountingAssistantServiceTest extends TestCase
         return (string) end($content)['text'];
     }
 
+    public function testCzechTextAttachments(): void
+    {
+        $service = $this->service([self::toolResponse(['answer' => 'OK'])]);
+        $files = [];
+        foreach (['csv', 'json', 'txt'] as $ext) {
+            $files[] = ['name' => 'test.' . $ext, 'bytes' => iconv('UTF-8', 'Windows-1250', 'Příliš žluťoučký ' . $ext)];
+        }
+        $service->ask($this->supplierId, DocumentViewerContext::admin(), 'Prosím shrnutí', [], $files, [], true);
+        foreach (['csv', 'json', 'txt'] as $ext) {
+            self::assertStringContainsString('Příliš žluťoučký ' . $ext, $this->sentUserText());
+        }
+    }
+
+    public function testInvalidTextDoesNotReachProvider(): void
+    {
+        $service = $this->service([]);
+        try {
+            $service->ask($this->supplierId, DocumentViewerContext::admin(), 'Shrnutí', [],
+                [['name' => 'test.csv', 'bytes' => "text\x81"]], [], true);
+            self::fail('Neplatný text prošel.');
+        } catch (AccountingAssistantException $e) {
+            self::assertSame(422, $e->httpStatus);
+            self::assertSame([], $this->history);
+        }
+    }
+
     public function testAskSendsFilesAndDocumentsAndNormalizesSuggestions(): void
     {
         $this->pdo->beginTransaction();
@@ -170,7 +200,7 @@ final class AccountingAssistantServiceTest extends TestCase
         );
 
         $payload = $this->sentPayload();
-        self::assertSame('claude-sonnet-5', $payload['model'], 'haiku tenant → silnější model');
+        self::assertSame('claude-sonnet-5-5', $payload['model'], 'haiku tenant → silnější model');
         $content = $payload['messages'][0]['content'];
         self::assertSame('document', $content[0]['type']);
         self::assertSame(base64_encode("%PDF-1.4\nsyntetický zápis"), $content[0]['source']['data']);
@@ -245,7 +275,7 @@ final class AccountingAssistantServiceTest extends TestCase
 
         self::assertStringContainsString('`other_items`', $this->sentPayload()['system']);
         $payload = $this->sentPayload();
-        self::assertArrayNotHasKey('tool_choice', $payload, 'dlouhá odpověď jde přes structured outputs, ne vynucený tool_use');
+        self::assertSame(['type' => 'auto'], $payload['tool_choice'] ?? null, 'dlouhá odpověď jde přes structured outputs, ne vynucený tool_use');
         self::assertSame('json_schema', $payload['output_config']['format']['type']);
         self::assertArrayHasKey('other_items', $payload['output_config']['format']['schema']['properties']);
         self::assertCount(1, $out['other_items']);
@@ -254,7 +284,62 @@ final class AccountingAssistantServiceTest extends TestCase
         self::assertTrue($out['other_items'][0]['installments_valid']);
     }
 
+    public function testAskPreservesEurAndSplitInstallmentsInTheProposal(): void
+    {
+        $service = $this->service([self::toolResponse([
+            'answer' => 'Návrh konceptu úvěru v EUR.', 'journal_entries' => [], 'document_suggestions' => [], 'warnings' => [],
+            'other_items' => [[
+                'side' => 'payable', 'kind' => 'loan', 'title' => 'Syntetický EUR úvěr', 'partner_name' => '',
+                'amount' => 1000, 'currency' => 'EUR', 'exchange_rate' => 25.2, 'issued_on' => '2026-01-01', 'due_on' => '2026-03-01',
+                'installments' => [
+                    ['due_on' => '2026-02-01', 'amount' => 525, 'principal_amount' => 500, 'interest_amount' => 20, 'fee_amount' => 5],
+                    ['due_on' => '2026-03-01', 'amount' => 512, 'principal_amount' => 500, 'interest_amount' => 12, 'fee_amount' => 0],
+                ],
+            ]],
+        ])]);
+
+        $out = $service->ask($this->supplierId, DocumentViewerContext::admin(),
+            'Připravte koncept úvěru v EUR podle doloženého kalendáře.', [], [], [], false);
+
+        self::assertCount(1, $out['other_items']);
+        $proposal = $out['other_items'][0];
+        self::assertSame(['EUR', 1000.0, 25.2, 25200.0], [
+            $proposal['currency'], $proposal['amount'], $proposal['exchange_rate'], $proposal['amount_czk'],
+        ]);
+        self::assertTrue($proposal['installments_valid']);
+        self::assertSame([20.0, 12.0], array_column($proposal['installments'], 'interest_amount'));
+        self::assertSame([5.0, 0.0], array_column($proposal['installments'], 'fee_amount'));
+    }
+
     /** Rozvrh označí účty s analytikami a návrh na takovou syntetiku dostane upozornění. */
+    /** Identifikovaná osoba: AI dostane, že samovyměřuje bez odpočtu a KH nepodává. */
+    public function testContextTellsIdentifiedPersonStatus(): void
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $today = (new \DateTimeImmutable('today'))->format('Y-m-d');
+            $this->pdo->prepare(
+                'INSERT INTO supplier_vat_status_history (supplier_id, effective_from, is_vat_payer, is_identified)
+                 VALUES (?, ?, 0, 1)
+                 ON DUPLICATE KEY UPDATE is_vat_payer = 0, is_identified = 1'
+            )->execute([$this->supplierId, $today]);
+            $this->pdo->prepare('DELETE FROM supplier_vat_status_history WHERE supplier_id = ? AND effective_from > ?')
+                ->execute([$this->supplierId, $today]);
+
+            $service = $this->service([self::toolResponse([
+                'answer' => 'Odpověď.', 'other_items' => [], 'document_suggestions' => [], 'warnings' => [],
+                'journal_entries' => [],
+            ])]);
+            $service->ask($this->supplierId, DocumentViewerContext::admin(), 'Jak zaúčtovat službu z EU?', [], [], [], true);
+
+            $user = $this->sentUserText();
+            self::assertStringContainsString('Plátce DPH k dnešnímu dni: ne', $user);
+            self::assertStringContainsString('Identifikovaná osoba k DPH', $user);
+        } finally {
+            $this->pdo->rollBack();
+        }
+    }
+
     public function testChartMarksAnalyticsAndWarnsOnSyntheticAccount(): void
     {
         $this->pdo->beginTransaction();

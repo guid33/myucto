@@ -24,6 +24,7 @@
  */
 
 import { formatMoney } from '@/composables/useFormat'
+import { postingPeriodErrorKey } from './errors'
 
 type Translate = (key: string, params?: Record<string, unknown>) => string
 
@@ -39,6 +40,8 @@ interface ApiErrorShape {
  * formátu aplikace (oddělovač tisíců, měna), ne jako `12100`.
  */
 const MONEY_PARAMS = ['remaining', 'amount', 'limit'] as const
+/** Korunové hodnoty u úhrady cizoměnového dokladu — vždy v Kč, bez ohledu na `currency_code`. */
+const CZK_PARAMS = ['expected_czk', 'tolerance_czk'] as const
 
 function readError(e: unknown): { code: string; message: string; params: Record<string, unknown> | null } {
   const err = (e as ApiErrorShape)?.response?.data?.error
@@ -51,6 +54,9 @@ function readError(e: unknown): { code: string; message: string; params: Record<
     params = { ...raw }
     for (const key of MONEY_PARAMS) {
       if (typeof raw[key] === 'number') params[key] = formatMoney(raw[key] as number, currency)
+    }
+    for (const key of CZK_PARAMS) {
+      if (typeof raw[key] === 'number') params[key] = formatMoney(raw[key] as number, 'CZK')
     }
   }
   return {
@@ -91,7 +97,7 @@ export function cashErrorMessage(e: unknown, t: Translate): string {
   const localized = t(cashKey)
   if (localized !== cashKey) return localized
 
-  const accountingKey = 'accounting.error.' + short
+  const accountingKey = postingPeriodErrorKey(short) ?? 'accounting.error.' + short
   const accounting = t(accountingKey)
   if (accounting !== accountingKey) return accounting
 
@@ -103,4 +109,15 @@ export function cashWarningMessage(warning: string, t: Translate): string {
   const key = warning.startsWith('cash.') ? warning : WARNING_PREFIX + warning
   const localized = t(key)
   return localized !== key ? localized : warning
+}
+
+/** Kam varování vede: vratka zálohy mimo zúčtování se dorovná interním dokladem. */
+export function cashWarningAction(
+  warning: string, t: Translate, router: { push: (to: { name: string }) => unknown },
+): { label: string; handler: () => void } | undefined {
+  if (!warning.endsWith('advance_refund_unsettled')) return undefined
+  return {
+    label: t('cash.warning_action.new_internal_document'),
+    handler: () => { void router.push({ name: 'accounting-internal-document-new' }) },
+  }
 }

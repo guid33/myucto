@@ -63,6 +63,19 @@ final class PayrollRegistrationXmlSerializer
     ];
 
     /**
+     * `xsi:schemaLocation` kořene REGZEC27 jako v oficiálních příkladech XML. ČSSZ podle něj
+     * rozlišuje ročník: podání REGZEC27 bez odkazu na REGZEC27.xsd se může vyhodnotit jako
+     * REGZEC25 a zamítnout na atributech, které starší věta nezná. REGZEC25 je výchozí
+     * vyhodnocení, jeho bajty se nemění (známé chyby JMHZ k 1. 1.
+     * 2027, JMHZ-6248: „Je třeba uvádět v kořenovém elementu xsi:schemaLocation").
+     *
+     * @var array<string,string>
+     */
+    private const SCHEMA_LOCATIONS = [
+        'REGZEC27' => PayrollRegistrationSchemaCatalog::NS_REGZEC_2027 . ' REGZEC27.xsd',
+    ];
+
+    /**
      * REGZEC27 (EDV 1.5.0.2, JMHZ-3393): odstupné, odchodné a odbytné
      * (10531 až 10533) nahradil jediný atribut `severencebenefit` (10588).
      * Událost A2 nese nejvýš jednu z částek (podle druhu zaměstnání), takže
@@ -89,7 +102,7 @@ final class PayrollRegistrationXmlSerializer
                 PayrollRegistrationFieldVocabulary::action(
                     $payload->interaction->documentType,
                     $payload->interaction->actionCode,
-                ) . ' se v této kombinaci nepodává — appka umí jen podání '
+                ) . ' se v této kombinaci nepodává; aplikace umí jen podání '
                     . 'z nabídky u pracovního vztahu. Vyberte druh podání znovu '
                     . 'z nabídky.',
             );
@@ -144,7 +157,7 @@ final class PayrollRegistrationXmlSerializer
             default => throw new PayrollRegistrationXmlException(
                 'registration_serializer_unavailable',
                 "Registrační formulář ČSSZ „{$payload->interaction->documentType}“ "
-                    . 'tahle verze neumí vyplnit. Podporované jsou REGZEC25 '
+                    . 'tahle verze neumí vyplnit. Podporované jsou REGZEC25, REGZEC27 '
                     . 'a PREZEC26; ostatní podejte přes portál ČSSZ.',
             ),
         };
@@ -199,7 +212,7 @@ final class PayrollRegistrationXmlSerializer
             throw new PayrollRegistrationXmlException(
                 'registration_regzec_a1_foreign_insurance_missing',
                 'Přihlášení zaměstnance s druhem činnosti „N" (smluvní '
-                    . 'zaměstnanec) musí nést cizozemského nositele pojištění — '
+                    . 'zaměstnanec) musí nést cizozemského nositele pojištění; '
                     . 'bez něj ho ČSSZ nepřijme. V profilu registrace vyplňte '
                     . 'oddíl Cizozemský nositel pojištění (specifikace a stát) '
                     . 'a uložte ho.'
@@ -551,6 +564,12 @@ final class PayrollRegistrationXmlSerializer
             if ($action === 4 && isset($delta['contract_start_on'])) {
                 $job->setAttribute('contractfro', (string) $delta['contract_start_on']);
             }
+            // EDV 1.4.0.7 i 1.5.0.3, ID 10225: A4-OST s datem skončení nese
+            // i příznak skončení smrtí (PayrollRegistrationRegisteredEnd).
+            $death = $data['ended_by_death'] ?? null;
+            if ($action === 4 && is_bool($death)) {
+                $job->setAttribute('endbydeath', $death ? 'A' : 'N');
+            }
             $this->regzecDeltaJob($document, $namespace, $job, $delta);
             if ($job->hasAttribute('fro')) {
                 $job->setAttribute('fro', PayrollRegistrationSpecialStartDate::reported(
@@ -587,6 +606,9 @@ final class PayrollRegistrationXmlSerializer
                 $employee,
                 $this->eventObject($data, 'delta'),
                 $version,
+                $action === 4 && is_array($data['unemployment'] ?? null)
+                    ? $data['unemployment']
+                    : null,
             );
         }
         if ($action === 7 && $version === JmhzSpecVersion::V2027) {
@@ -716,7 +738,7 @@ final class PayrollRegistrationXmlSerializer
                     default => throw new PayrollRegistrationXmlException(
                         'registration_identity_invalid',
                         PayrollRegistrationFieldVocabulary::label('sex')
-                            . ' musí být muž, nebo žena — ČSSZ jinou hodnotu '
+                            . ' musí být muž, nebo žena; ČSSZ jinou hodnotu '
                             . 'nepřijímá. '
                             . PayrollRegistrationFieldVocabulary::describe('sex'),
                     ),
@@ -856,10 +878,12 @@ final class PayrollRegistrationXmlSerializer
     }
 
     /**
-     * Části změny za `job` v pořadí `employeeType`: pens, insh, fact,
-     * nocitizen, forinreg.
+     * Části změny za `job` v pořadí `employeeType`: pens, insh, unemplcomp,
+     * fact, nocitizen, forinreg. Podklady pro podporu v nezaměstnanosti nese
+     * jen oprava A4 vztahu skončeného u ČSSZ.
      *
      * @param array<string,mixed> $delta
+     * @param array<string,mixed>|null $unemployment
      */
     private function regzecDeltaEmployeeData(
         DOMDocument $document,
@@ -867,6 +891,7 @@ final class PayrollRegistrationXmlSerializer
         DOMElement $employee,
         array $delta,
         JmhzSpecVersion $version = JmhzSpecVersion::V2026,
+        ?array $unemployment = null,
     ): void {
         if (is_array($delta['pension'] ?? null)) {
             $pension = $this->element($document, $namespace, 'pens');
@@ -883,7 +908,10 @@ final class PayrollRegistrationXmlSerializer
             $insurance->setAttribute('cnr', (string) $delta['health_insurance_code']);
             $employee->appendChild($insurance);
         }
-        $facts = is_array($delta['facts'] ?? null) ? $delta['facts'] : [];
+        if ($unemployment !== null) {
+            $this->appendUnemployment($document, $namespace, $employee, $unemployment, $version);
+        }
+        $facts =is_array($delta['facts'] ?? null) ? $delta['facts'] : [];
         if (isset($delta['highest_education_code'])) {
             $facts['highest_education_code'] = $delta['highest_education_code'];
         }
@@ -1189,10 +1217,17 @@ final class PayrollRegistrationXmlSerializer
         ) {
             $birth->setAttribute('dat', $birthDate);
         }
-        $birth->setAttribute(
-            'nam',
-            $this->requiredIdentityString($identity, 'birth_surname'),
-        );
+        $birthSurname = PayrollRegistrationIdentityRequirements::birthSurnameRequired(
+            $payload->interaction->documentType === 'PREZEC26'
+                ? PayrollRegistrationIdentityRequirements::AGENDA_PREZEC
+                : PayrollRegistrationIdentityRequirements::AGENDA_REGZEC,
+            $payload->preparedOn,
+        )
+            ? $this->requiredIdentityString($identity, 'birth_surname')
+            : $this->nullableIdentityString($identity, 'birth_surname');
+        if ($birthSurname !== null) {
+            $birth->setAttribute('nam', $birthSurname);
+        }
         $birthPlace = $this->requiredIdentityString($identity, 'birth_place');
         $birthCountry = $this->nullableIdentityString(
             $identity,
@@ -1224,7 +1259,7 @@ final class PayrollRegistrationXmlSerializer
                 default => throw new PayrollRegistrationXmlException(
                     'registration_identity_invalid',
                     PayrollRegistrationFieldVocabulary::label('sex')
-                        . ' musí být muž, nebo žena — ČSSZ jinou hodnotu '
+                        . ' musí být muž, nebo žena; ČSSZ jinou hodnotu '
                         . 'nepřijímá. '
                         . PayrollRegistrationFieldVocabulary::describe('sex'),
                 ),
@@ -1331,7 +1366,7 @@ final class PayrollRegistrationXmlSerializer
                 'registration_identity_invalid',
                 PayrollRegistrationFieldVocabulary::label($key)
                     . ' je v evidenci osoby uložený prázdný. Buď ho doplňte, '
-                    . 'nebo ho nechte úplně nevyplněný — prázdná hodnota '
+                    . 'nebo ho nechte úplně nevyplněný; prázdná hodnota '
                     . 'ČSSZ neprojde. '
                     . PayrollRegistrationFieldVocabulary::describe($key)
                     . PayrollRegistrationFieldVocabulary::reference($key),
@@ -1357,7 +1392,7 @@ final class PayrollRegistrationXmlSerializer
                 'registration_prezec_identifier_required',
                 'Rodné číslo ani evidenční číslo pojištěnce (EČP) nejsou '
                     . 'vyplněné. Částečné přihlášení před nástupem (PREZEC) '
-                    . 'se bez jednoho z nich podat nedá — rodné číslo má 9 '
+                    . 'se bez jednoho z nich podat nedá; rodné číslo má 9 '
                     . 'nebo 10 číslic bez lomítka. Údaj doplňte na '
                     . PayrollRegistrationFieldVocabulary::WHERE_IDENTIFIERS
                     . '; pokud zaměstnanec ani jedno nemá, podejte místo toho '
@@ -1443,6 +1478,9 @@ final class PayrollRegistrationXmlSerializer
         $root = $document->createElementNS($namespace, $name);
         foreach (self::ROOT_ATTRIBUTES[$documentType] as $attribute => $value) {
             $root->setAttribute($attribute, $value);
+        }
+        if (isset(self::SCHEMA_LOCATIONS[$documentType])) {
+            $root->setAttributeNS('http://www.w3.org/2001/XMLSchema-instance', 'xsi:schemaLocation', self::SCHEMA_LOCATIONS[$documentType]);
         }
         $document->appendChild($root);
 

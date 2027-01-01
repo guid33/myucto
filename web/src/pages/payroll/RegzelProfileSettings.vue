@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatDateTime } from '@/composables/useFormat'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { isAxiosError } from 'axios'
 import { useI18n } from 'vue-i18n'
@@ -6,6 +7,7 @@ import {
   payrollApi,
   type PayrollRegzelProfile,
 } from '@/api/payroll'
+import { settingsApi, type TaxOfficeCatalog } from '@/api/settings'
 import { btnFilled, btnOutline, ICONS } from '@/components/ui/buttonStyles'
 
 defineProps<{ canWrite: boolean }>()
@@ -19,6 +21,7 @@ const error = ref('')
 /** Chybějící a vadná pole formuláře — všechna, ne jen první nalezené. */
 const errors = ref<string[]>([])
 const success = ref('')
+const catalog = ref<TaxOfficeCatalog | null>(null)
 const taxOfficeCodes = new Set([
   '2000', '2100', '2200', '2300', '2400', '2500', '2600', '2700',
   '2800', '2900', '3000', '3100', '3200', '3300', '4000',
@@ -34,6 +37,18 @@ const form = reactive({
   evidence_confirmed: false,
 })
 const workplaceRequired = computed(() => form.tax_office_code.trim() !== '4000')
+const officeOptions = computed(() => (catalog.value?.offices ?? []).filter(office => office.regzel_code))
+const workplaceOptions = computed(() => {
+  const office = officeOptions.value.find(item => item.regzel_code === form.tax_office_code)
+  return office ? catalog.value!.workplaces.filter(item => item.office_code === office.code) : []
+})
+const unknownWorkplace = computed(() => form.tax_office_workplace_code !== ''
+  && !workplaceOptions.value.some(item => item.code === form.tax_office_workplace_code))
+
+function onOfficeSelected() {
+  if (unknownWorkplace.value) form.tax_office_workplace_code = ''
+}
+
 const compatibleWorkplaceSuggestion = computed(() => {
   const officeCode = form.tax_office_code.trim()
   const suggestion = workplaceSuggestion.value
@@ -71,7 +86,11 @@ async function load() {
   errors.value = []
   success.value = ''
   try {
-    const response = await payrollApi.regzelProfile()
+    const [response, offices] = await Promise.all([
+      payrollApi.regzelProfile(),
+      settingsApi.taxOffices().catch(() => null),
+    ])
+    catalog.value = offices?.offices.some(office => office.regzel_code) ? offices : null
     workplaceSuggestion.value = response.suggested_tax_office_workplace_code
     fill(response.profile)
   } catch (exception: unknown) {
@@ -210,7 +229,18 @@ onMounted(load)
               {{ t('payroll.regzel.profile.tax_office_code') }}
               <span class="text-danger-600" aria-hidden="true">*</span>
             </span>
+            <select
+              v-if="catalog"
+              v-model="form.tax_office_code"
+              data-test="regzel-tax-office-select"
+              class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20"
+              @change="onOfficeSelected"
+            >
+              <option value="">{{ t('payroll.regzel.profile.select_office') }}</option>
+              <option v-for="office in officeOptions" :key="office.code" :value="office.regzel_code">{{ office.regzel_code }} - {{ office.name }}</option>
+            </select>
             <input
+              v-else
               v-model="form.tax_office_code"
               data-test="regzel-tax-office-code"
               type="text"
@@ -228,7 +258,19 @@ onMounted(load)
               {{ t('payroll.regzel.profile.tax_office_workplace_code') }}
               <span v-if="workplaceRequired" class="text-danger-600" aria-hidden="true">*</span>
             </span>
+            <select
+              v-if="catalog"
+              v-model="form.tax_office_workplace_code"
+              :disabled="form.tax_office_code === '' || !workplaceRequired"
+              data-test="regzel-tax-office-workplace-select"
+              class="h-10 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm text-neutral-900 outline-none focus:border-payroll-500 focus:ring-2 focus:ring-payroll-500/20"
+            >
+              <option value="">{{ t('payroll.regzel.profile.select_workplace') }}</option>
+              <option v-if="unknownWorkplace" :value="form.tax_office_workplace_code">{{ form.tax_office_workplace_code }}</option>
+              <option v-for="place in workplaceOptions" :key="place.code" :value="place.code">{{ place.code }} - {{ place.name }}</option>
+            </select>
             <input
+              v-else
               v-model="form.tax_office_workplace_code"
               data-test="regzel-tax-office-workplace-code"
               type="text"
@@ -340,7 +382,7 @@ onMounted(load)
             {{ t('payroll.regzel.profile.confirmed_at') }}
           </dt>
           <dd class="mt-1 font-medium text-neutral-900">
-            {{ profile.evidence_confirmed_at }}
+            {{ formatDateTime(profile.evidence_confirmed_at) }}
           </dd>
         </div>
         <div class="rounded-lg bg-neutral-50 p-3">

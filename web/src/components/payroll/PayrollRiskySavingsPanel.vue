@@ -12,12 +12,13 @@ import {
   type PayrollRiskySavingsItem,
   type PayrollRiskySavingsRiskFactor,
 } from '@/api/payroll'
+import { payrollPersonOptions } from '@/components/payroll/payrollPersonOptions'
 import PayrollPersonSearchSelect from '@/components/payroll/PayrollPersonSearchSelect.vue'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 import { apiErrorMessage } from '@/api/errors'
-import { formatMoneyMinor } from '@/composables/useFormat'
+import { formatDate, formatMoneyMinor } from '@/composables/useFormat'
 import { btnFilled, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
 import DateInput from '@/components/ui/DateInput.vue'
 
@@ -68,10 +69,7 @@ const evidenceReference = ref('')
 
 const canWrite = computed(() => auth.canWrite('payroll.inputs.write'))
 const canApprove = computed(() => auth.canWrite('payroll.approve'))
-const people = computed(() => Array.from(new Map(props.employments.map(item => [
-  item.employee_id,
-  { value: item.employee_id, label: item.full_name },
-])).values()))
+const people = computed(() => payrollPersonOptions(props.employments))
 const employmentOptions = computed(() => props.employments
   .filter(item => item.employee_id === employeeId.value)
   .map(item => ({
@@ -477,7 +475,7 @@ onMounted(load)
           <tr v-for="item in items" :key="item.id">
             <td class="px-4 py-3"><p class="font-medium text-neutral-900">{{ item.full_name }}</p><p class="text-xs text-neutral-500">{{ personalNumberLabel(t, item.employment_code) }}</p></td>
             <td class="px-4 py-3">{{ item.qualifying_shift_eighths }} / 8</td>
-            <td class="px-4 py-3"><p class="font-medium">{{ item.contribution_minor === null ? '—' : formatMoneyMinor(item.contribution_minor) }}</p><p v-if="item.payment_due_on" class="text-xs text-neutral-500">{{ t('payroll.risky_savings.due_on', { date: item.payment_due_on }) }}</p><p class="text-xs text-neutral-500">{{ item.payment_target_name }} · {{ item.institution_account_masked }}</p></td>
+            <td class="px-4 py-3"><p class="font-medium">{{ item.contribution_minor === null ? '—' : formatMoneyMinor(item.contribution_minor) }}</p><p v-if="item.payment_due_on" class="text-xs text-neutral-500">{{ t('payroll.risky_savings.due_on', { date: formatDate(item.payment_due_on) }) }}</p><p class="text-xs text-neutral-500">{{ item.payment_target_name }} · {{ item.institution_account_masked }}</p></td>
             <td class="px-4 py-3">{{ t(`payroll.risky_savings.status.${item.contribution_status ?? item.status}`) }}</td>
             <td class="px-4 py-3"><div class="flex flex-wrap justify-end gap-2"><button :class="btnOutlineSm('neutral')" @click="edit(item)"><svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path :d="ICONS.edit" /></svg>{{ t('common.edit') }}</button></div></td>
           </tr>

@@ -47,6 +47,7 @@ final class KbPlusApiClient
         private readonly ClockInterface $clock = new NativeClock(),
         private readonly LoggerInterface $logger = new NullLogger(),
         ?int $maxStatementDurationSeconds = null,
+        private readonly ?BankBroker $broker = null,
     ) {
         $this->maxStatementDurationSeconds = max(1, min(
             self::MAX_STATEMENT_DURATION_SECONDS,
@@ -375,12 +376,12 @@ final class KbPlusApiClient
             }
         }
         try {
-            $payload = json_encode(
+            $payload = BankPaymentJson::encode(
                 ['batchPaymentDataCollectionRequest' => $payments],
-                JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+                JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
                 64,
             );
-        } catch (\JsonException) {
+        } catch (\JsonException|\LogicException) {
             throw $this->invalidPaymentOrder('KB+ dávku nelze bezpečně serializovat.');
         }
         if (strlen($payload) > self::MAX_RESPONSE_BYTES) {
@@ -601,15 +602,7 @@ final class KbPlusApiClient
     ): array
     {
         try {
-            $stream = $response->getBody();
-            $body = '';
-            while (!$stream->eof() && strlen($body) <= self::MAX_RESPONSE_BYTES) {
-                $chunk = $stream->read(min(8192, self::MAX_RESPONSE_BYTES + 1 - strlen($body)));
-                if ($chunk === '') {
-                    throw new \RuntimeException();
-                }
-                $body .= $chunk;
-            }
+            $body = BankResponseStream::read($response->getBody(), self::MAX_RESPONSE_BYTES);
             if ($body === '' || strlen($body) > self::MAX_RESPONSE_BYTES) {
                 throw new \RuntimeException();
             }
@@ -636,10 +629,30 @@ final class KbPlusApiClient
         return $decoded;
     }
 
+    /** Přístup připojený přes aplikaci MyÚčta: klíče aplikace v něm nejsou, drží je licenční server ({@see BankBroker}). */
+    public static function viaBroker(#[\SensitiveParameter] array $credentials): bool
+    {
+        return ($credentials['broker'] ?? false) === true;
+    }
+
+    /**
+     * Klíč aplikace u KB (OAuth, ADAA, BATCHDA): u přístupu přes aplikaci MyÚčta z licenčního
+     * serveru, jinak z přístupu, kam ho zadala firma.
+     *
+     * @param array<string,mixed> $credentials
+     */
+    private function appKey(#[\SensitiveParameter] array $credentials, string $key): string
+    {
+        if (!self::viaBroker($credentials)) return trim((string) ($credentials[$key] ?? ''));
+        if ($this->broker === null) throw $this->invalidToken('Konfigurace KB+ OAuth není úplná.');
+        return $this->broker->credentials(BankBroker::KB_PLUS)[$key] ?? '';
+    }
+
     /** @param array<string,mixed> $credentials */
     private function credential(#[\SensitiveParameter] array $credentials, string $key, int $maxLength): string
     {
-        $value = $credentials[$key] ?? null;
+        $value = in_array($key, ['oauth_api_key', 'adaa_api_key', 'batchda_api_key'], true)
+            ? $this->appKey($credentials, $key) : ($credentials[$key] ?? null);
         if (!is_string($value) || trim($value) === '' || strlen($value) > $maxLength || preg_match('/[\x00-\x1F\x7F]/', $value)) {
             throw $this->invalidToken('Konfigurace KB+ OAuth není úplná.');
         }
@@ -656,7 +669,7 @@ final class KbPlusApiClient
      */
     private function batchApiKey(#[\SensitiveParameter] array $credentials): ?string
     {
-        return trim((string) ($credentials['batchda_api_key'] ?? '')) !== ''
+        return $this->appKey($credentials, 'batchda_api_key') !== ''
             ? $this->credential($credentials, 'batchda_api_key', 16384)
             : null;
     }
@@ -866,15 +879,7 @@ final class KbPlusApiClient
     private function rawBody(ResponseInterface $response): string
     {
         try {
-            $stream = $response->getBody();
-            $body = '';
-            while (!$stream->eof() && strlen($body) <= self::MAX_STATEMENT_BYTES) {
-                $chunk = $stream->read(min(65536, self::MAX_STATEMENT_BYTES + 1 - strlen($body)));
-                if ($chunk === '') {
-                    throw new \RuntimeException();
-                }
-                $body .= $chunk;
-            }
+            $body = BankResponseStream::read($response->getBody(), self::MAX_STATEMENT_BYTES, 65536);
         } catch (\Throwable) {
             throw $this->invalidResponse($response, 'KB+ vrátila nečitelný výpis.');
         }
@@ -930,11 +935,9 @@ final class KbPlusApiClient
             && $this->isPaymentAccount($payment['debtorAccount'] ?? null)
             && $this->isPaymentAccount($payment['creditorAccount'] ?? null)
             && is_array($amount)
-            && (is_int($amount['value'] ?? null) || is_float($amount['value'] ?? null))
-            && is_finite((float) $amount['value'])
-            && $amount['value'] >= 0.01
-            && $amount['value'] <= 1000000000000000
-            && round((float) $amount['value'], 2) === (float) $amount['value']
+            && ($amount['value'] ?? null) instanceof BankPaymentAmount
+            && $amount['value']->minor >= 1
+            && $amount['value']->minor <= 100000000000000000
             && is_string($amount['currency'] ?? null)
             && preg_match('/^[A-Z]{3}$/D', $amount['currency']) === 1
             && is_string($payment['requestedExecutionDate'] ?? null)

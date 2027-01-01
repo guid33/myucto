@@ -10,7 +10,7 @@ const m = vi.hoisted(() => ({
   recordReceipt: vi.fn(),
   recordEmployeeInformed: vi.fn(),
   person: vi.fn(),
-  canWrite: vi.fn(() => true),
+  canWrite: vi.fn((_permission: string) => true),
 }))
 
 vi.mock('@/api/payrollDiscountIntents', () => ({
@@ -91,6 +91,21 @@ describe('PayrollDiscountIntentsPanel', () => {
     m.canWrite.mockReturnValue(true)
     m.person.mockResolvedValue({ employments: [] })
     m.list.mockResolvedValue([])
+  })
+
+  it('nabídne převzetí OZUSPOJ jen s oprávněním k osobám i podáním', async () => {
+    const mountPanel = () => mount(PayrollDiscountIntentsPanel, {
+      global: { stubs: { RouterLink: { props: ['to'], template: '<a><slot /></a>' } } },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.find('[data-test="discount-intents-import"]').exists()).toBe(true)
+    wrapper.unmount()
+    m.canWrite.mockImplementation((permission: string) => permission !== 'payroll.person.write')
+    const restricted = mountPanel()
+    await flushPromises()
+    expect(restricted.find('[data-test="discount-intents-import"]').exists()).toBe(false)
+    restricted.unmount()
   })
 
   it('používá dark-mode tokeny na kartách a datumových polích', async () => {
@@ -311,5 +326,30 @@ describe('PayrollDiscountIntentsPanel', () => {
     expect(wrapper.find('[data-test="discount-intent-preview-1"]').exists()).toBe(true)
     await wrapper.get('[data-test="discount-intent-preview-close-1"]').trigger('click')
     expect(wrapper.find('[data-test="discount-intent-preview-1"]').exists()).toBe(false)
+  })
+
+  /*
+   * Chyba náhledu „chybí kód OSSZ“ říkala jen „Doplňte ho v Nastavení mezd“.
+   * Pod hláškou musí být proklik přímo na registraci zaměstnavatele.
+   */
+  it('chyba záměru nese proklik na místo nápravy', async () => {
+    m.list.mockResolvedValue([intent({ status: 'draft' })])
+    m.preview.mockRejectedValue(Object.assign(new Error('fail'), {
+      isAxiosError: true,
+      response: { data: { error: { code: 'ozuspoj_ossz_code_missing', message: 'Zaměstnavatel nemá vyplněný kód OSSZ.' } } },
+    }))
+
+    const wrapper = mount(PayrollDiscountIntentsPanel, {
+      global: { stubs: { RouterLink: { props: ['to'], template: '<a :data-to="to"><slot /></a>' } } },
+    })
+    await flushPromises()
+    const preview = wrapper.findAll('button')
+      .find(button => button.text().includes('payroll.discountIntents.actions.preview'))
+    await preview?.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="discount-intents-error"]').text()).toContain('kód OSSZ')
+    expect(wrapper.get('[data-test="discount-intents-error-remediation"]').attributes('data-to'))
+      .toBe('/payroll/settings?tab=employer#payroll-employer-registration')
   })
 })

@@ -19,6 +19,7 @@ use MyInvoice\Http\RequestPath;
 use MyInvoice\Service\License\LicenseConsistency;
 use MyInvoice\Service\License\LicenseService;
 use MyInvoice\Service\License\LicenseState;
+use MyInvoice\Service\License\SeatPolicy;
 use MyInvoice\Service\License\CommercialFeatureAccess;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -31,7 +32,8 @@ use Slim\Psr7\Factory\ResponseFactory;
  * Licenční brána (E4). Běží těsně za AuthMiddleware:
  *   1. Po autentizaci spustí denní obnovu tokenu (mutex uvnitř LicenseService).
  *   2. Vypočtený stav uloží do request atributu (čtou ho Actions + /auth/me).
- *   3. V degradovaném / prošlém-trial stavu ponechá MIT základ plně funkční,
+ *   3. Při překročeném počtu uživatelů po lhůtě přepne započítávaný API token na čtení.
+ *   4. V degradovaném / prošlém-trial stavu ponechá MIT základ plně funkční,
  *      ale zablokuje komerční účetní moduly i pro čtení.
  */
 final class LicenseMiddleware implements MiddlewareInterface
@@ -48,6 +50,7 @@ final class LicenseMiddleware implements MiddlewareInterface
     public function process(Request $request, Handler $handler): Response
     {
         $method = strtoupper($request->getMethod());
+        $path = RequestPath::normalize($request->getUri()->getPath());
 
         // Denní obnova jen pro přihlášené requesty (má smysl a šetří síť u anonymních).
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
@@ -61,14 +64,22 @@ final class LicenseMiddleware implements MiddlewareInterface
         }
 
         try {
-            $state = $this->license->current();
+            $state = $this->license->trackWriteTokenOverage();
         } catch (\Throwable $e) {
             // Když stav nejde spočítat (DB výpadek při startu), nech request projít.
             $this->logger->error('license.state.failed', ['error' => $e->getMessage()]);
+            if ($method !== 'OPTIONS' && CommercialFeatureAccess::restrictsCloudInboxPath($path)) {
+                return Json::error(
+                    $this->responseFactory->createResponse(503),
+                    'license_state_unavailable',
+                    'Stav licence se nepodařilo ověřit. Zkuste to za chvíli.',
+                    503,
+                );
+            }
             return $handler->handle($request);
         }
 
-        $request = $request->withAttribute(self::ATTR_STATE, $state);
+        $request = self::restrictWriteToken($request->withAttribute(self::ATTR_STATE, $state), $state);
 
         if ($method === 'OPTIONS') {
             return $handler->handle($request);
@@ -76,7 +87,6 @@ final class LicenseMiddleware implements MiddlewareInterface
 
         // Normalizovaná cesta (jedno rawurldecode jako router) — jinak by
         // `/api/%61ccounting/...` restrictsApiPath() minulo a licenční brána se přeskočila.
-        $path = RequestPath::normalize($request->getUri()->getPath());
         if (CommercialFeatureAccess::restrictsPayrollPath($path)) {
             // Druhá, nezávislá kontrola: stav licence musí potvrdit i token
             // ověřený zabudovaným klíčem (LicenseConsistency), ne jen LicenseState.
@@ -97,7 +107,9 @@ final class LicenseMiddleware implements MiddlewareInterface
             return $handler->handle($request);
         }
 
-        if ($state->hasCommercialFeatures() && $this->consistency->allowsCommercial()) {
+        $allowed = CommercialFeatureAccess::restrictsCloudInboxPath($path)
+            ? $state->hasCloudInboxFeatures() : $state->hasCommercialFeatures();
+        if ($allowed && $this->consistency->allowsCommercial()) {
             return $handler->handle($request);
         }
 
@@ -106,6 +118,23 @@ final class LicenseMiddleware implements MiddlewareInterface
             'license_commercial_feature_unavailable',
             'Tato účetní funkce vyžaduje aktivní komerční licenci MyÚčto. Bezplatné funkce převzaté z MyInvoice zůstávají plně dostupné.',
             403,
+        );
+    }
+
+    /**
+     * Překročený počet uživatelů: započítávaný token se po lhůtě chová jako
+     * token pro čtení. Uložený rozsah se nemění, po dokoupení zase zapisuje.
+     */
+    private static function restrictWriteToken(Request $request, LicenseState $state): Request
+    {
+        $token = $request->getAttribute(AuthMiddleware::ATTR_API_TOKEN);
+        if (!is_array($token) || !$state->writeTokensReadOnly() || !SeatPolicy::isCountableToken($token)) {
+            return $request;
+        }
+
+        return $request->withAttribute(
+            AuthMiddleware::ATTR_API_TOKEN,
+            ['scope' => 'read', 'license_read_only' => true] + $token,
         );
     }
 

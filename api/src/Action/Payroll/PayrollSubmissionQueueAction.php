@@ -124,6 +124,13 @@ final class PayrollSubmissionQueueAction
             );
         }
 
+        $submissionId = null;
+        if (array_key_exists('submission_id', $query)) {
+            $submissionId = filter_var($query['submission_id'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if ($submissionId === false) {
+                return $this->invalid($response, 'Neplatné číslo podání.');
+            }
+        }
         $result = $this->queue->queue(
             $this->currentSupplierId($request),
             $environment,
@@ -131,6 +138,7 @@ final class PayrollSubmissionQueueAction
             $offset,
             $agendaCode,
             $sort,
+            $submissionId,
         );
 
         return $this->noStore(Json::ok($response, [
@@ -256,7 +264,7 @@ final class PayrollSubmissionQueueAction
             if (!is_string($key) || preg_match('/^[A-Za-z0-9._:-]{8,128}$/D', $key) !== 1) {
                 return $this->invalid(
                     $response,
-                    'Každá položka dávky musí nést vlastní idempotenční klíč.',
+                    'Každá položka dávky musí nést vlastní klíč požadavku.',
                 );
             }
             $mode = $item['mode'] ?? null;
@@ -388,9 +396,10 @@ final class PayrollSubmissionQueueAction
         } catch (JmhzXmlException $exception) {
             return $this->noStore(Json::error(
                 $response,
-                $exception->errorCode,
+                $exception->validationCode,
                 $exception->getMessage(),
                 422,
+                $exception->clientDetails(),
             ));
         } catch (\InvalidArgumentException $exception) {
             return $this->invalid($response, $exception->getMessage());
@@ -448,7 +457,7 @@ final class PayrollSubmissionQueueAction
         if (!is_int($rowVersion) && (!is_string($rowVersion) || preg_match('/^[1-9][0-9]*$/D', $rowVersion) !== 1)) {
             return $this->invalid(
                 $response,
-                'Verze podání musí být kladné celé číslo — bez ní by se dalo zahodit'
+                'Verze podání musí být kladné celé číslo; bez ní by se dalo zahodit'
                     . ' podání, které se mezitím pohnulo.',
             );
         }
@@ -457,7 +466,7 @@ final class PayrollSubmissionQueueAction
         if ($reason === '') {
             return $this->invalid(
                 $response,
-                'Uveďte důvod zahození — typicky to, co úřad odpověděl. Bez něj by'
+                'Uveďte důvod zahození, typicky to, co úřad odpověděl. Bez něj by'
                     . ' v historii zůstal pokus, u kterého nikdo nezjistí proč.',
             );
         }
@@ -508,7 +517,7 @@ final class PayrollSubmissionQueueAction
     ): ?Response {
         // Odeslání úředního podání jménem firmy se nikdy nespouští přes token:
         // token se dá odcizit a na rozdíl od relace u něj není druhý faktor.
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response, 'Fronta odchozích podání je dostupná jen z přihlášené relace.');
         }
         $error = null;

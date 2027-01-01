@@ -1,12 +1,17 @@
 <script setup lang="ts">
+import TabIcon from '@/components/ui/TabIcon.vue'
+import { btnOutline } from '@/components/ui/buttonStyles'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { apiErrorMessage } from '@/api/errors'
 import { useAuthStore } from '@/stores/auth'
 import { payrollQueryValue } from '@/pages/payroll/payrollAgendaLinks'
+import { payrollAgendaForRoute } from '@/pages/payroll/payrollNavigation'
+import { payrollQueryPeriod } from '@/pages/payroll/payrollComponentsUi'
 import RegistrationImportPanel from '@/components/payroll/imports/RegistrationImportPanel.vue'
 import AttendanceImportPanel from '@/components/payroll/imports/AttendanceImportPanel.vue'
+import AgreementImportPanel from '@/components/payroll/imports/AgreementImportPanel.vue'
 import AttendanceMappingPanel from '@/components/payroll/imports/AttendanceMappingPanel.vue'
 import PohodaOicImportPanel from '@/components/payroll/imports/PohodaOicImportPanel.vue'
 import TakeoverWagesPanel from '@/components/payroll/imports/TakeoverWagesPanel.vue'
@@ -16,7 +21,7 @@ import { createAttendanceWorkspace, provideAttendanceWorkspace } from '@/compone
 import { createMigrationWorkspace, provideMigrationWorkspace } from '@/components/payroll/imports/migrationWorkspace'
 import EmptyState from '@/components/ui/EmptyState.vue'
 
-type Tab = 'registration' | 'attendance' | 'mapping' | 'pohoda_oic' | 'takeover' | 'reconciliation' | 'posting_map'
+type Tab = 'registration' | 'agreements' | 'attendance' | 'mapping' | 'pohoda_oic' | 'takeover' | 'reconciliation' | 'posting_map'
 
 /**
  * Pořadí = dvě skupiny, oddělené v liště čárou.
@@ -28,8 +33,18 @@ type Tab = 'registration' | 'attendance' | 'mapping' | 'pohoda_oic' | 'takeover'
  * nepřevzala; agenda je jednorázová, takže se nabízí, jen když je co převzatého
  * (Kontrola a Kontace), případně když se teprve převádí (Převzaté mzdy).
  */
+const tabIcons = {
+  registration: 'clipboardCheck',
+  agreements: 'edit',
+  attendance: 'clock',
+  mapping: 'table',
+  pohoda_oic: 'user',
+  takeover: 'swap',
+  reconciliation: 'checkCircle',
+  posting_map: 'book',
+} as const
 const TABS: readonly Tab[] = [
-  'registration', 'attendance', 'mapping', 'pohoda_oic',
+  'registration', 'agreements', 'attendance', 'mapping', 'pohoda_oic',
   'takeover', 'reconciliation', 'posting_map',
 ]
 const MIGRATION_TABS: readonly Tab[] = ['takeover', 'reconciliation', 'posting_map']
@@ -43,6 +58,7 @@ const canWriteInputs = computed(() => auth.canWrite('payroll.inputs.write'))
 const canWritePersons = computed(() => auth.canWrite('payroll.person.write'))
 const canManageProfiles = computed(() => auth.canWrite('payroll.settings'))
 const canApproveTime = computed(() => auth.canWrite('payroll.approve'))
+const canWriteTime = computed(() => auth.canWrite('payroll.time.write'))
 // OIČ zapisuje stejná cesta jako karta vztahu, proto obě práva jako tam.
 const canWriteIdentity = computed(() => auth.canWrite('payroll.person.write') && auth.canWrite('payroll.employment.write'))
 // Měsíční import otevře ten, kdo smí na mzdové vstupy — tak to bylo, než sem
@@ -54,6 +70,7 @@ const canSeeSettings = computed(() => auth.canRead('payroll.settings'))
 // Mapování se nastavuje jednou, import běží měsíčně — obě záložky ale pracují
 // se stejnými soubory a profily, proto sdílený stav místo dvojího nahrávání.
 const workspace = createAttendanceWorkspace({
+  initialPeriod: payrollQueryPeriod(route.query, ''),
   onOpenMapping: () => {
     activeTab.value = 'mapping'
     window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -78,7 +95,22 @@ function isTabVisible(tab: Tab): boolean {
   }
 }
 
-const visibleTabs = computed<Tab[]>(() => TABS.filter(isTabVisible))
+const importAgenda = computed(() => payrollQueryValue(route.query, 'tab')
+  ? payrollAgendaForRoute(route.name, route.query)
+  : undefined)
+
+const visibleTabs = computed<Tab[]>(() => TABS.filter(tab =>
+  (!importAgenda.value || payrollAgendaForRoute(route.name, { tab }) === importAgenda.value)
+  && isTabVisible(tab),
+))
+const title = computed(() => {
+  if (importAgenda.value === 'time') return t('nav.payroll_import_attendance')
+  if (importAgenda.value === 'settings') return t('nav.payroll_takeover')
+  if (importAgenda.value === 'submissions') return t('nav.payroll_import_submissions')
+  return t('payroll_imports.title')
+})
+const noPostingMap = computed(() => importAgenda.value === 'settings'
+  && canSeeSettings.value && migration.state.value?.has_posting_map === false)
 /** Čára v liště odděluje měsíční import od jednorázového přechodu. */
 const firstMigrationTab = computed<Tab | null>(
   () => visibleTabs.value.find(tab => MIGRATION_TABS.includes(tab)) ?? null,
@@ -98,10 +130,10 @@ const activeTab = ref<Tab>(tabFromQuery())
  * prázdna, ale na první dostupnou — schovaná je kvůli datům nebo právům, což
  * není chyba adresy.
  */
-const renderedTab = computed<Tab>(() => {
-  if (isTabVisible(activeTab.value)) return activeTab.value
-  return visibleTabs.value[0] ?? activeTab.value
-})
+const renderedTab = computed<Tab | undefined>(() => visibleTabs.value.includes(activeTab.value)
+  ? activeTab.value
+  : visibleTabs.value[0],
+)
 
 // Záložka v adrese, ať jde na import odkázat a po obnovení stránky se neztratí.
 watch(activeTab, tab => {
@@ -112,6 +144,10 @@ watch(() => route.query.tab, () => {
   const tab = tabFromQuery()
   if (tab !== activeTab.value) activeTab.value = tab
 })
+watch(() => route.query.period, () => {
+  const period = payrollQueryPeriod(route.query, '')
+  if (period) workspace.period.value = period
+})
 
 onMounted(() => {
   void workspace.loadProfiles()
@@ -121,12 +157,23 @@ onMounted(() => {
 
 <template>
   <div class="space-y-6">
-    <header>
-      <h1 class="text-2xl font-semibold text-neutral-900">{{ t('payroll_imports.title') }}</h1>
-      <p class="mt-1 max-w-3xl text-sm text-neutral-500">{{ t('payroll_imports.subtitle') }}</p>
+    <header class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h1 class="text-2xl font-semibold text-neutral-900">{{ title }}</h1>
+        <p v-if="!importAgenda" class="mt-1 max-w-3xl text-sm text-neutral-500">{{ t('payroll_imports.subtitle') }}</p>
+      </div>
+      <RouterLink
+        v-if="importAgenda === 'settings' && canSeeImports"
+        :to="{ name: 'payroll-imports', query: { tab: 'registration' } }"
+        :class="btnOutline('neutral')"
+        class="whitespace-nowrap"
+      >
+        <TabIcon name="download" />
+        {{ t('nav.payroll_import_submissions') }}
+      </RouterLink>
     </header>
 
-    <nav class="flex flex-wrap items-center gap-1 border-b border-neutral-200" :aria-label="t('payroll_imports.tabs.label')">
+    <nav v-if="visibleTabs.length > 1" class="flex flex-wrap items-center gap-1 border-b border-neutral-200" :aria-label="t('payroll_imports.tabs.label')">
       <template v-for="tab in visibleTabs" :key="tab">
         <span
           v-if="tab === firstMigrationTab && tab !== visibleTabs[0]"
@@ -136,34 +183,37 @@ onMounted(() => {
         <button
           type="button"
           :data-testid="`payroll-imports-tab-${tab}`"
-          class="-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
+          class="-mb-px inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition-colors"
           :class="renderedTab === tab
             ? 'border-payroll-600 text-payroll-600'
             : 'border-transparent text-neutral-600 hover:border-neutral-300 hover:text-neutral-900'"
           :aria-current="renderedTab === tab ? 'page' : undefined"
           @click="activeTab = tab"
         >
+          <TabIcon :name="tabIcons[tab]" />
           {{ t(`payroll_imports.tabs.${tab}`) }}
         </button>
       </template>
     </nav>
 
     <EmptyState
-      v-if="visibleTabs.length === 0"
+      v-if="visibleTabs.length === 0 && !migration.stateLoading.value"
       variant="empty"
       accent="accent"
-      :title="t('payroll_imports.no_access_title')"
-      :message="t('payroll_imports.no_access_description')"
+      :title="t(noPostingMap ? 'payroll_imports.no_posting_map_title' : 'payroll_imports.no_access_title')"
+      :message="t(noPostingMap ? 'payroll_imports.no_posting_map_description' : 'payroll_imports.no_access_description')"
     />
 
     <!-- v-show: rozpracovaný průvodce ani neuložený profil nesmí zmizet jen kvůli přepnutí záložky. -->
     <template v-if="canSeeImports">
       <RegistrationImportPanel v-show="renderedTab === 'registration'" :can-write="canWritePersons" />
+      <AgreementImportPanel v-show="renderedTab === 'agreements'" :can-write="canWritePersons" />
       <AttendanceImportPanel
         v-show="renderedTab === 'attendance'"
         :can-write="canWriteInputs"
         :can-create-persons="canWritePersons"
         :can-approve-time="canApproveTime"
+        :can-write-time="canWriteTime"
       />
       <AttendanceMappingPanel
         v-show="renderedTab === 'mapping'"

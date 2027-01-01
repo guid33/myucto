@@ -115,6 +115,23 @@ final class StockUnitConverter
         return $out;
     }
 
+    private const PIECE_UNITS = ['ks', 'ks.', 'kus', 'kusy', 'kusů'];
+
+    public static function recognized(?string $unit, array $ratio): bool
+    {
+        $unit = mb_strtolower(trim((string) $unit));
+        $target = mb_strtolower(trim($ratio['unit']));
+        return $unit === '' || $unit === $target || ($ratio['is_base']
+            && in_array($unit, self::PIECE_UNITS, true) && in_array($target, self::PIECE_UNITS, true));
+    }
+
+    public static function sqlUnknownUnit(string $unit, string $base, string $packaging): string
+    {
+        $pieces = "'" . implode("','", self::PIECE_UNITS) . "'";
+        return "(TRIM($unit) <> '' AND TRIM($unit) <> TRIM($base) AND $packaging IS NULL
+            AND NOT (LOWER(TRIM($unit)) COLLATE utf8mb4_bin IN ($pieces) AND LOWER(TRIM($base)) COLLATE utf8mb4_bin IN ($pieces)))";
+    }
+
     /**
      * qty × numerator / denominator, zaokrouhleno half-up (od nuly) na $scale míst.
      * Znaménko se zachová — záporný řádek faktury zůstane záporný.

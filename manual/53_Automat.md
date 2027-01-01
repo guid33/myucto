@@ -39,12 +39,13 @@ Kapitolu otevřete, když:
 
 Vyhraďte si několik minut.
 
-1. Otevřete `Účetnictví → Automat` a v hlavní liště zkontrolujte firmu.
-2. Otevřete záložku **Zaúčtováno dnes**. Zkontrolujte neobvyklé částky, nové protistrany a první použití nového pravidla. Je-li výsledek špatně, postupujte podle [§ 53.6](#536-krok-za-krokem-vraceni-a-storno-zapisu).
-3. Přejděte na **Vyžaduje zásah**. Vyřešte nejprve uzavřená období, duplicity a chybějící doklady, protože mohou blokovat další práci ([§ 53.5](#535-krok-za-krokem-vyreseni-polozky-ktera-vyzaduje-zasah)).
-4. Na záložce **Ke schválení** rozbalte návrhy, ověřte MD/D a schvalte je ([§ 53.4](#534-krok-za-krokem-schvaleni-uprava-a-zamitnuti-navrhu)).
-5. Hromadně potvrďte až opakované deterministické položky, které jste už jednotlivě ověřili.
-6. Nakonec otevřete **Checklist**, pohled **Denní**, a zkontrolujte, zda nezůstala důležitá nevyřízená položka.
+1. Otevřete `Účetnictví → Automat` a v hlavní liště zkontrolujte firmu. Spravujete-li víc firem, rozbalte nahoře **Přehled firem kanceláře** a podle počtů zvolte, kde začít; tlačítko **Přepnout** změní firmu v hlavní liště.
+2. Ukazuje-li se box **Nevyhodnocené bankovní pohyby**, klikněte na **Vytvořit návrhy** ([§ 53.11.4.2](#531142-ke-schvaleni)).
+3. Otevřete záložku **Zaúčtováno dnes**. Zkontrolujte neobvyklé částky, nové protistrany a první použití nového pravidla. Je-li výsledek špatně, postupujte podle [§ 53.6](#536-krok-za-krokem-vraceni-a-storno-zapisu).
+4. Přejděte na **Vyžaduje zásah**. Vyřešte nejprve uzavřená období, duplicity a chybějící doklady, protože mohou blokovat další práci ([§ 53.5](#535-krok-za-krokem-vyreseni-polozky-ktera-vyzaduje-zasah)).
+5. Na záložce **Ke schválení** rozbalte návrhy, ověřte MD/D a schvalte je ([§ 53.4](#534-krok-za-krokem-schvaleni-uprava-a-zamitnuti-navrhu)).
+6. Hromadně potvrďte až opakované deterministické položky, které jste už jednotlivě ověřili.
+7. Nakonec otevřete **Checklist**, pohled **Denní**, a zkontrolujte, zda nezůstala důležitá nevyřízená položka.
 
 **Jak poznáte, že je hotovo:** Záložky **Ke schválení** a **Vyžaduje zásah** jsou prázdné, nebo obsahují jen položky, které vědomě odkládáte. Denní checklist nemá nesplněný řádek.
 
@@ -83,12 +84,13 @@ Před schválením ověřte:
 ## 53.5 Krok za krokem: vyřešení položky, která vyžaduje zásah
 
 1. Otevřete záložku **Vyžaduje zásah**. Nad frontou je souhrn nejčastějších důvodů za posledních 30 dní. Anomálie jsou zvýrazněné a řazené před běžné položky.
-2. U položky přečtěte důvod. Co který znamená a jak ho řešit, ukazuje tabulka v [§ 53.11.4.3](#531143-vyzaduje-zasah).
-3. Klikněte na **Zdroj**. Otevře se postranní detail transakce, výpisu nebo dokladu, aniž byste ztratili rozpracovanou frontu.
-4. Vyřešte příčinu: doplňte doklad, zaúčtujte předpis, upravte pravidlo nebo ověřte datum.
-5. Konflikt pravidel: Automat ukáže všechny odpovídající varianty včetně kontace. Vyberte správné pravidlo tlačítkem **Použít vybrané pravidlo** a potvrďte, nebo návrh zamítněte.
-6. Podezření na duplicitu: porovnejte vedle sebe navržený a existující zápis. Potom zvolte **Přesto zaúčtovat**, nebo **Už pokryto existujícím zápisem**.
-7. Nemůžete-li položku vyřešit hned, klikněte na **Odložit**. Položka zůstane ve frontě, ale přesune se za aktivní položky do následujícího dne. Tlačítkem **Vrátit do fronty** ji vrátíte.
+2. Má-li fronta víc důvodů, zvolte záložku jednoho důvodu. Fronta ukáže jen jeho položky a u důvodů se společnou příčinou (uzavřené období, vypnuté pravidlo, chybějící nebo nezaúčtovaný doklad) nabídne tlačítko, které otevře místo, kde je vyřešíte najednou.
+3. U položky přečtěte důvod. Co který znamená a jak ho řešit, ukazuje tabulka v [§ 53.11.4.3](#531143-vyzaduje-zasah).
+4. Klikněte na **Zdroj**. Otevře se postranní detail transakce, výpisu nebo dokladu, aniž byste ztratili rozpracovanou frontu.
+5. Vyřešte příčinu: doplňte doklad, zaúčtujte předpis, upravte pravidlo nebo ověřte datum.
+6. Konflikt pravidel: Automat ukáže všechny odpovídající varianty včetně kontace. Vyberte správné pravidlo tlačítkem **Použít vybrané pravidlo** a potvrďte, nebo návrh zamítněte.
+7. Podezření na duplicitu: porovnejte vedle sebe navržený a existující zápis. Potom zvolte **Přesto zaúčtovat**, nebo **Už pokryto existujícím zápisem**.
+8. Nemůžete-li položku vyřešit hned, klikněte na **Odložit**. Položka zůstane ve frontě, ale přesune se za aktivní položky do následujícího dne. Tlačítkem **Vrátit do fronty** ji vrátíte.
 
 **Jak poznáte, že je hotovo:** Položka zmizí z fronty **Vyžaduje zásah** a objeví se v Historii.
 
@@ -142,6 +144,8 @@ Všechna pravidla vytvořená průvodcem začínají v režimu **jen návrhy**, 
 4. Chcete-li pravidlo povýšit dřív, klikněte na totéž tlačítko u aktivního návrhového pravidla (nebo změňte režim v úpravě pravidla) a výslovně povýšení potvrďte. V historii pravidla je označené jako ruční.
 5. Tlačítkem **Historie** zobrazíte časovou osu pravidla, změny kontace, autora a úspěšnost.
 
+Bankovní poplatky a převody mezi vlastními účty lze přepnout rychleji. Box **Bezpečné kategorie připravené na automatiku** na záložce **Pravidla** nabízí pravidla s kontací 568/221 nebo 261/221, která se použila aspoň třikrát bez opravy a bez zamítnutí. Tlačítko **Zapnout automatiku** pravidlo rovnou povýší. Nabídka respektuje politiku automatického zaúčtování firmy: má-li kategorie úroveň **jen návrh** nebo **vypnuto**, tlačítko se nezobrazí a karta vysvětlí, že nejdřív je třeba změnit politiku v boxu **Automatika účtování** nad pravidly.
+
 **Jak poznáte, že je hotovo:** Pravidlo je v automatickém režimu a jeho shody se účtují samy až do stropu automatiky a denního limitu.
 
 > [!WARNING]
@@ -150,13 +154,14 @@ Všechna pravidla vytvořená průvodcem začínají v režimu **jen návrhy**, 
 ## 53.9 Krok za krokem: měsíční rutina před uzávěrkou
 
 1. V Automatu nastavte filtr **Od/Do** na uzavíraný měsíc.
-2. Vyřešte všechny položky **Vyžaduje zásah**.
-3. Schvalte nebo zamítněte všechny návrhy **Ke schválení**.
-4. Projděte automatické zápisy s vyššími nebo neobvyklými částkami.
-5. Otevřete [**Účetnictví → K doúčtování**](54_Rucni_fronta_doctovani.md) a dořešte bankovní pohyby bez návrhu, nezaúčtované doklady a žádosti o podklady.
-6. Projděte [**Účetnictví → Úplnost dokladů**](61_Uplnost_dokladu.md) v obou směrech.
-7. V Automatu otevřete **Checklist**, pohled **Měsíční závěrka**, a ověřte, že je fronta prázdná.
-8. Teprve potom pokračujte v kontrolách účetního období a v uzávěrce.
+2. Je-li zobrazený box **Nevyhodnocené bankovní pohyby**, klikněte na **Vytvořit návrhy**. Box vyhodnocuje otevřená a nezamčená období vybrané firmy bez ohledu na filtr **Od/Do**.
+3. Vyřešte všechny položky **Vyžaduje zásah**.
+4. Schvalte nebo zamítněte všechny návrhy **Ke schválení**.
+5. Projděte automatické zápisy s vyššími nebo neobvyklými částkami.
+6. Otevřete [**Účetnictví → K doúčtování**](54_Rucni_fronta_doctovani.md) a dořešte bankovní pohyby bez návrhu, nezaúčtované doklady a žádosti o podklady.
+7. Projděte [**Účetnictví → Úplnost dokladů**](61_Uplnost_dokladu.md) v obou směrech.
+8. V Automatu otevřete **Checklist**, pohled **Měsíční závěrka**, a ověřte, že je fronta prázdná a nezůstaly nevyhodnocené pohyby.
+9. Teprve potom pokračujte v kontrolách účetního období a v uzávěrce.
 
 **Jak poznáte, že je hotovo:** Checklist **Měsíční závěrka** nemá nesplněný řádek.
 
@@ -219,13 +224,37 @@ vycházejí z celé prověřené historie.
   načte jeho aktuální nastavení do původního formuláře přímo nad přehledem.
   Po kontrole můžete upravit kritéria nebo zvolit **Použít automaticky**.
   Nevytváří se další kopie stejného pravidla.
-- **Pravidlo účtování** vychází z opakovaných bankovních pohybů. Akce
+- **Pravidlo účtování** vychází z opakovaných bankovních pohybů. Nabízí se jen
+  vzor, který se v historii objevil aspoň třikrát, naposledy v posledních
+  12 měsících, a který zatím nepokrývá existující aktivní pravidlo. U každého
+  návrhu je vidět, kolik pohybů a jakou částku za posledních 6 měsíců by
+  pokrylo a kolik pohybů čeká na zaúčtování v otevřeném období. Jistota
+  vyjadřuje skutečnou shodu navržené kontace s dosavadním zaúčtováním. Akce
   **Vytvořit pravidlo účtování** otevře původní formulář s kritérii, kontací
   MD/D, rozsahem částky, měnou, prioritou a testem na historii. Nejde o
   šablonu účetního zápisu s pevnou částkou.
-- **Předpis vydané nebo přijaté faktury** se nabízí jen pro nezaúčtovaný
-  doklad v otevřeném období s platným náhledem. Akce otevře aktuální náhled
-  konkrétního dokladu; zaúčtování potvrdíte až v něm.
+- **Skupina pravidel** slučuje příbuzné návrhy, například výplaty mezd na účet
+  331 nebo platby několika protistranám se stejnou kontací. Zvolíte jedno
+  pravidlo podle společného textu zprávy (nabízí se jen tehdy, když ho
+  potvrdila historie), nebo samostatné pravidlo pro každou protistranu.
+- **Předpis vydané nebo přijaté faktury** se nabízí pro nezaúčtovaný doklad
+  v otevřeném období. Akce otevře aktuální náhled konkrétního dokladu;
+  zaúčtování potvrdíte až v něm. Pokud náhled kontace nejde sestavit, doklad
+  v přehledu zůstane s uvedeným důvodem, abyste věděli, co v něm doplnit.
+  Účtoval-li se partner dříve na jiný účet, než navrhuje doklad, upozorní na
+  to řádek s historií partnera.
+
+Doporučení jsou seřazená podle dopadu. Předem zaškrtnutá jsou ta s označením
+**Doporučeno**: shoda s historií aspoň 95 %, aspoň tři výskyty a pohyb za
+posledních 12 měsíců. Lištou nad seznamem je založíte najednou tlačítkem
+**Založit pravidla**; lišta ukazuje, kolik pohybů a jakou částku vybraná
+pravidla pokrývají. Výběr můžete před založením upravit. Hromadně založená
+pravidla jsou v režimu návrhu a historii nezaúčtují.
+
+Doporučení, které teď nechcete řešit, můžete **Odložit** na 30 dní, nebo
+označit **Nenabízet**. Volba platí i po dalším přepočtu. Záložky **Aktivní**,
+**Odložené** a **Nenabízet** ukazují počty; tlačítkem **Vrátit** položku
+vrátíte mezi aktivní.
 
 Uložení formuláře skutečně vytvoří nebo upraví pravidlo a vyžádá obnovu doporučení.
 Nové návrhy pravidel jsou předvyplněné v režimu návrhu. Historické doklady
@@ -237,31 +266,31 @@ ponechané v režimu návrhu se po přepočtu může znovu nabídnout k ověřen
 **Prověřit znovu** okamžitě spustí samostatnou úlohu na pozadí pro aktuální
 firmu, stejně jako analýza v Asistentovi nastavení účtování. Na cron nečeká.
 Stránka ukazuje postup po fázích: vydané faktury, přijaté faktury, nákladová
-pravidla, bankovní pravidla, souhrn a uložení výsledků. Procenta vyjadřují
+pravidla, bankovní pravidla, souhrn a uložení výsledků. Spustí-li se z boxu
+**Nevyhodnocené bankovní pohyby**, předchází jim fáze vyhodnocení bankovních pohybů. Procenta vyjadřují
 dokončené fáze, nikoli odhad zbývajícího času. Průběh se obnovuje i po návratu
 na stránku. Opakovaný klik nepustí druhý souběžný job pro stejnou firmu.
 Při chybě lze spuštění zopakovat; dosavadní výsledky zůstávají zachované.
 Po dokončení se přehled aktualizuje automaticky. Uložení pravidla rovněž
 spustí obnovu. Otevření stránky, filtrování ani stránkování analýzu nespouští.
 
-Pravidelná automatická obnova je součástí denní úlohy `cron-ai-rule-miner`
-(výchozí čas 04:00). Samostatný cron pro doporučení není potřeba. Ruční
-obnova z UI funguje i bez spuštěného cron dispatcheru.
+Doporučení se přepočítávají každý den na pozadí (výchozí čas 04:00). Ruční
+obnova tlačítkem **Prověřit znovu** funguje kdykoli.
 
 Tlačítkem **Otevřít podklad** přejdete na příslušnou fakturu nebo bankovní
 pohyb. Jde o doplňkovou kontrolu vedle konkrétní akce doporučení. Pravidlo
 lze vytvořit také v rozbalovacím menu akcí detailu. Otevření doporučení ani
 **Prověřit znovu** nic neúčtuje, nemění položky a neodesílá data externí AI.
 
-Úloha `cron-ai-rule-miner` vytváří návrhová bankovní pravidla
-z opakovaných potvrzených oprav a následně obnovuje doporučení.
-`cron-automation-digest` obnovuje starší
+Denní úloha na pozadí vytváří návrhová bankovní pravidla z opakovaných
+potvrzených oprav a následně obnovuje doporučení. Další úloha obnovuje starší
 bankovní návrhy a odesílá nastavený e-mailový souhrn. Přehled doporučení
 využívá existující analýzu bankovní historie a nákladovou klasifikaci;
 nezakládá pravidla při pouhém načtení stránky.
 
 Prázdná karta **Ke schválení** znamená, že nečekají uložené bankovní návrhy.
-Sama o sobě neznamená, že byly prověřeny všechny faktury. K tomu slouží
+Sama o sobě neznamená, že byly prověřeny všechny faktury ani všechny bankovní
+pohyby; pohyby bez návrhu ukazuje box **Nevyhodnocené bankovní pohyby**. K tomu slouží
 **Doporučení** a karta **Vyžaduje zásah**.
 
 > [!WARNING]
@@ -303,8 +332,13 @@ několik dní kontrolujte výsledky a teprve ověřeným typům operací povolte
 
 ### 53.11.4 Orientace na stránce
 
-V horní části jsou filtry zdroje rozhodnutí, typu operace, jistoty,
-částky a období. Výsledky lze řadit podle data, jistoty, částky, typu operace
+Účetní s více firmami vidí nahoře rozbalovací **Přehled firem kanceláře**:
+u každé firmy počty ke schválení, k zásahu, nevyhodnocených pohybů a
+doporučení (doporučená / všechna). Tlačítko **Přepnout** změní firmu v hlavní
+liště.
+
+Pod záložkami jsou filtry zdroje rozhodnutí, typu operace, jistoty,
+částky a období. Na mobilu jsou filtry sbalené pod tlačítkem **Zobrazit filtry**. Výsledky lze řadit podle data, jistoty, částky, typu operace
 nebo zdroje. Firma zvolená v hlavní liště platí pro frontu, pravidla, checklist,
 historii i průvodce, takže editovaná pravidla vždy patří právě zobrazené firmě. Následují
 pracovní záložky:
@@ -332,8 +366,9 @@ vytvoří účetní zápis, **Odmítnout** návrh zamítne.
 
 Pokud je návrh věcně správný, ale má chybné účty, použijte **Upravit kontaci**,
 doplňte správné účty MD/D a schvalte opravenou variantu. Automat si rozdíl mezi
-návrhem a výsledkem uloží jako učicí signál. Účty vždy zkontrolujte v kontextu
-firmy uvedené na řádku.
+návrhem a výsledkem uloží jako učicí signál. Potvrzovací hláška ukáže účty,
+které byly skutečně použity v deníku. Účty vždy zkontrolujte v kontextu firmy
+uvedené na řádku.
 
 Deterministické návrhy lze označit a schválit hromadně. Před potvrzením Automat
 zobrazí počet položek a firem i souhrn obratů MD/D po účtech a měnách. Po
@@ -342,7 +377,8 @@ atomické: pokud by jediný zápis narazil na uzavřené nebo zamčené období,
 nevrátí se z dávky této firmy nic. Do hromadného výběru se
 nezahrnou:
 
-- AI návrhy,
+- AI návrhy (návrhy s nižší jistotou jsou v oddílu „Ke kontrole“ na konci
+  záložky, viz [§ 53.11.9](#53119-ai-navrhy-uctovani)),
 - položky v uzavřeném nebo zamčeném období,
 - položky, ke kterým uživatel nemá právo zápisu,
 - jiné typy řádků než bankovní návrhy.
@@ -352,6 +388,20 @@ položky každého pravidla. Hromadná akce je rozdělena po firmách, takže se
 různých účetních jednotek nesmísí. Vybrané návrhy lze také hromadně odmítnout;
 zvolený důvod se uloží pro další zlepšování pravidel.
 
+Box **Nevyhodnocené bankovní pohyby** ukazuje počet pohybů bez návrhu v otevřených
+a nezamčených obdobích aktuální firmy a datum nejstaršího z nich. Nabízí dvě akce.
+
+- **Vytvořit návrhy** připraví návrhy ke kontrole, například u spárovaných úhrad
+  a pohybů, které odpovídají pravidlu. Účetní zápis vznikne až po schválení návrhu,
+  i když má firma zapnuté automatické účtování.
+- **Vyhodnotit a zaúčtovat…** otevře potvrzovací dialog. Po potvrzení vzniknou
+  účetní zápisy u pohybů, kterým to dovolí nastavení automatiky a kontrolní
+  podmínky, včetně spárovaných úhrad. U ostatních vhodných pohybů vznikne návrh.
+
+Po dokončení vidíte počet zaúčtovaných pohybů, nových návrhů a přeskočených
+pohybů. Rozpracované návrhy najdete v kartách **Ke schválení** a **Vyžaduje zásah**.
+Pohyby, pro které se návrh nenajde, vyřešíte přes **Zaúčtovat ručně**.
+
 #### 53.11.4.3 Vyžaduje zásah
 
 Sem patří položky, které bez lidského rozhodnutí nelze bezpečně dokončit.
@@ -359,6 +409,10 @@ Sem patří položky, které bez lidského rozhodnutí nelze bezpečně dokonči
 zastavil automatiku dříve, než by mohl vzniknout chybný zápis.
 
 Nad frontou je souhrn nejčastějších důvodů zásahu za posledních 30 dní.
+Má-li fronta položky s různými důvody, záložky důvodů s počty ji rozdělí.
+Po výběru důvodu se pro uzavřené období, vypnuté pravidlo, chybějící doklad
+a nezaúčtovaný doklad zobrazí tlačítko, které otevře účetní období, pravidla,
+žádosti o doklady nebo doporučení a umožní vyřešit celou skupinu najednou.
 Anomálie jsou zvýrazněné a řazené před běžné položky. Nejasnou položku lze
 **Odložit** do následujícího dne; zůstane ve frontě, ale přesune se za aktivní
 položky. Akce **Zdroj** otevře postranní detail bankovní transakce, výpisu nebo
@@ -368,6 +422,7 @@ dokladu bez ztráty rozepracované fronty.
 |---|---|---|
 | Doklad není zaúčtovaný | Faktura nebo přijatý doklad nemá předpis v deníku | Otevřete doklad, zkontrolujte jej a použijte **Zaúčtovat doklad** |
 | Období je uzavřené | Datum spadá mimo otevřené období nebo pod měkký zámek | Ověřte správnost data; období otevírejte jen podle interního postupu |
+| Chybí povinná dimenze | Pravidlo v režimu Automaticky by vytvořilo zápis bez dimenze povinné podle pravidla dimenzí | Doplňte dimenzi u pohybu (akce **Dimenze**) nebo v pravidle a návrh schvalte, viz [§ 114.11.5](114_Dimenze.md#114115-vychozi-dimenze) |
 | Konflikt pravidel | Stejné platbě odpovídá více stejně silných pravidel | Porovnejte pravidla, jedno zpřesněte nebo snižte jeho prioritu |
 | Podezření na duplicitu | Podobný zápis už v deníku existuje | Otevřete porovnání a ověřte doklad, částku, datum a protistranu |
 | Chybí doklad | K bankovní platbě není účetní podklad | Vyžádejte doklad od klienta a zaúčtování dokončete až po jeho kontrole |
@@ -411,6 +466,15 @@ U aktivního pravidla lze tlačítkem **Použít na historii** vytvořit návrhy
 dosud nezaúčtované bankovní transakce v otevřených obdobích. Běh nic nezaúčtuje
 sám a při opakování nevytvoří duplicitní návrhy.
 
+U každého pravidla je vidět jeho původ (průvodce, doporučení, pohyb, učení
+z oprav, asistent nastavení, ručně, převod dat), počet použití a datum
+posledního použití. Pravidlo, které zatím nikdy nic nerozpoznalo, má štítek
+**Zatím nepoužito**; ověřte jeho kritéria testem na historii.
+
+Box **Bezpečné kategorie připravené na automatiku** nad pravidly nabízí
+přepnutí ověřených pravidel pro bankovní poplatky a převody mezi vlastními
+účty na automatiku jedním klikem, viz [§ 53.8](#538-krok-za-krokem-povyseni-pravidla-na-automatiku).
+
 Převody mezi vlastními účty jsou vestavěné rozpoznání, nikoli běžné pravidlo.
 Jejich režim nastavte v horním boxu **Automatika účtování** presetem
 **Asistovaná** nebo **Plná automatika**. V podrobném nastavení (**Nastavit
@@ -424,10 +488,12 @@ Checklist nabízí tři pohledy:
 
 - **Denní** - co automat provedl, co čeká na potvrzení a co vyžaduje zásah.
 - **Měsíční závěrka** - upozorní, zda před uzavřením období nezůstala
-  nevyřízená fronta.
+  nevyřízená fronta nebo bankovní pohyby bez návrhu.
 - **DPH** - pomáhá projít položky důležité před přípravou daňového výstupu.
 
-Kliknutím na řádek checklistu přejdete přímo na odpovídající frontu. Zelená
+Řádek **Bankovní pohyby bez návrhu v otevřeném období** vede na frontu se
+zvýrazněným boxem **Nevyhodnocené bankovní pohyby**, kde je spustíte tlačítkem
+**Vytvořit návrhy**. Kliknutím na řádek checklistu přejdete přímo na odpovídající frontu. Zelená
 fajfka znamená splněnou kontrolu, nikoli automatické potvrzení účetní správnosti
 všech podkladů.
 
@@ -540,11 +606,54 @@ AI používá dva zdroje návrhů:
   nejméně 20 naučených rozhodnutích a nikdy neporovnává data jiné firmy,
 - jazykový model pro případy, kde známý vzor nestačí.
 
+AI klasifikuje jen pohyby, které firma v MyÚčtu skutečně účtuje: firma musí mít
+dokončenou nebo běžící aktivaci účetnictví (případně už zápisy v deníku) a pohyb
+nesmí být starší než začátek vedení účetnictví. Pohyby mimo tento rozsah se AI
+neposílají a nespotřebují denní limit. Bankovní stranu zápisu (analytiku účtu
+221 nebo 211) AI nevolí, bere se vždy z účtu výpisu; AI navrhuje jen protiúčet.
+
+**Zúčtovací případy.** Platba známému odběrateli nebo dodavateli (podle čísla
+účtu protistrany), platba finančnímu úřadu, správě sociálního zabezpečení nebo
+zdravotní pojišťovně a platba protistraně, jejíž předchozí platby šly na
+saldokontní účty, se AI neposílá. Kontaci takové platby určuje doklad, ne odhad.
+U nezaúčtovaného pohybu se místo AI návrhu zobrazí štítek **Spárujte s
+dokladem** s vysvětlením; pohyb spárujte s dokladem nebo předpisem, případně
+doklad vytvořte.
+Totéž platí pro platbu kartou bez účtenky: účet určí až účtenka. Výběr hotovosti a
+poplatek ke kartě se navrhují dál.
+
+**Přednost má vlastní účtování firmy.** Čekající návrh AI aplikace stáhne, jakmile
+pro stejný pohyb existuje odpovídající pravidlo, shodné dřívější zaúčtování nebo
+doklad k úhradě. Pohyb přitom zůstane nezaúčtovaný a dostane návrh z tohoto zdroje.
+
+**Jistota AI návrhu.** Návrh s jistotou modelu aspoň 95 % se zobrazí jako
+**Návrh AI**. Návrh s jistotou od 50 do 95 % se zobrazí jako **Ke kontrole**:
+v bankovní frontě návrhů je na samostatné záložce **Ke kontrole (AI)**, v
+Automatu na záložce **Ke schválení** až za ostatními návrhy v oddílu „Ke
+kontrole“. Návrh pod 50 % se neuloží vůbec. U každého AI návrhu se zobrazuje
+zdůvodnění modelu (ve frontě, v Automatu, u pohybu i v dialogu
+**Zaúčtovat**).
+
+Když AI návrh zamítnete, můžete vybrat důvod (chybný účet, není náš pohyb,
+duplicita, jiný). Výběr je volitelný, tlačítko **Odmítnout bez důvodu** návrh
+zamítne hned. Důvod pomáhá vyhodnotit kvalitu návrhů.
+
+U pohybu s nejistým AI návrhem nebo s upozorněním na neobvyklou platbu ukáže
+dialog **Zaúčtovat** vysvětlení a tlačítko **Chybí doklad, vyžádat od klienta**.
+To založí běžnou žádost o doklad (viz [§ 9.6](09_Klientsky_portal.md#96-krok-za-krokem-vyzadani-dokladu-od-klienta)), kontace
+pak plyne z doručeného dokladu.
+
+Pokud firma nemá nastaveného poskytovatele AI, úlohy klasifikace se nezahodí,
+ale počkají. Po uložení nastavení poskytovatele se čekající úlohy uvolní a
+doplní se i podklady pro podobnost s dřívějšími zápisy.
+
 V dialogu **Zaúčtovat** lze rozbalit položku **Zeptat se AI na kontaci** a
 doplnit účetní kontext, například „jde o výběr kartou do pokladny“. Dotaz se
 před odesláním rovněž očistí od osobních a identifikačních údajů. Výsledek pouze
 předvyplní účty MD/D; zápis vznikne až po jejich kontrole a potvrzení tlačítkem
-pro zaúčtování. Dotaz lze upravit a odeslat znovu.
+pro zaúčtování. Dotaz lze upravit a odeslat znovu. Odpověď na dotaz se uloží
+jako AI návrh u pohybu; když pohyb potom zaúčtujete se stejným protiúčtem,
+započítá se jako přijatý návrh, jinak jako přepsaný.
 
 Každé použití **Zeptat se AI** se uloží do auditní stopy návrhu, včetně použitého
 poskytovatele/modelu a výsledku. Pokud úsporný model vrátí prázdnou, neplatnou
@@ -555,9 +664,14 @@ položka zůstane k ručnímu zpracování; nevzniká žádná opakovací smyčk
 náhradní automatické zaúčtování.
 
 U rozpracované přijaté faktury může AI navrhnout nákladový nebo majetkový účet
-a kategorii. Návrh lze jednotlivě použít nebo odmítnout. Doklady s ručním
-rozdělením DPH, dlouhodobým majetkem nebo již uzamčené doklady zůstávají pod
-výhradně ruční kontrolou.
+a kategorii. Návrh se spočítá v okamžiku, kdy koncept otevřete, a jen tehdy,
+když účet neurčí položky, pravidlo ani historie dodavatele (štítek **Jako
+minule**, viz [§ 23.11.6](23_Prijate_faktury.md)). Návrh lze jednotlivě použít
+nebo odmítnout. Na přijatou, dosud nezaúčtovanou fakturu se lze AI zeptat v
+náhledu zaúčtování; **Použít** pak účet předvyplní do zaúčtování. Při přijetí
+faktury se nepoužitý čekající návrh uzavře. Doklady s ručním rozdělením DPH,
+dlouhodobým majetkem nebo již uzamčené doklady zůstávají pod výhradně ruční
+kontrolou.
 
 Každý AI návrh má nízký strop jistoty, nikdy se nezaúčtuje automaticky a není
 součástí hromadného schválení. Pokud účetní schválí méně než polovinu posledních

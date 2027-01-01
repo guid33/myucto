@@ -42,11 +42,53 @@ final class InvoiceRoundingTest extends TestCase
         self::assertEqualsWithDelta(-608.00, round($computed['totals']['with_vat'] + $rounding, 2), 0.001);
     }
 
+    public function testEachModeByPaymentMethod(): void
+    {
+        // Zaokrouhlení 9,70 Kč u hotovosti, karty a převodu.
+        foreach ([
+            'auto'           => [0.3, 0.0, 0.0],
+            'none'           => [0.0, 0.0, 0.0],
+            'whole_czk'      => [0.3, 0.0, 0.3],
+            'whole_czk_card' => [0.3, 0.3, 0.3],
+        ] as $mode => $expected) {
+            foreach (['cash', 'card', 'bank_transfer'] as $i => $method) {
+                self::assertSame($expected[$i], InvoiceRounding::adjustment(9.7, $mode, 'CZK', $method, 'invoice'), "$mode/$method");
+            }
+        }
+        self::assertSame(0.44, InvoiceRounding::adjustment(-916.44, 'whole_czk_card', 'CZK', 'card', 'credit_note'));
+    }
+
+    public function testOnlineCardRoundsLikeTheTerminal(): void
+    {
+        foreach (InvoiceRounding::MODES as $mode) {
+            foreach (['invoice', 'proforma', 'credit_note', 'tax_document'] as $type) {
+                self::assertSame(
+                    InvoiceRounding::adjustment(9.7, $mode, 'CZK', 'card', $type),
+                    InvoiceRounding::adjustment(9.7, $mode, 'CZK', 'card_online', $type),
+                    "$mode/$type",
+                );
+            }
+        }
+    }
+
+    public function testWholeCzkWithAdvancesRoundsOnlyPayableDocumentsInCzk(): void
+    {
+        foreach (['cash', 'card', 'bank_transfer', 'cash_on_delivery'] as $method) {
+            foreach (['invoice', 'proforma', 'credit_note'] as $type) {
+                self::assertSame(0.3, InvoiceRounding::adjustment(9.7, 'whole_czk_advance', 'CZK', $method, $type));
+                self::assertSame(0.0, InvoiceRounding::adjustment(9.7, 'whole_czk_advance', 'EUR', $method, $type));
+            }
+            self::assertSame(0.0, InvoiceRounding::adjustment(9.7, 'whole_czk_advance', 'CZK', $method, 'tax_document'));
+        }
+    }
+
     public function testOtherCurrenciesAndDocumentTypesAreNotRounded(): void
     {
-        self::assertSame(0.0, InvoiceRounding::adjustment(9.7, 'whole_czk', 'EUR', 'cash', 'invoice'));
-        foreach (['proforma', 'tax_document', 'payment_calendar', 'cancellation', 'penalty'] as $type) {
-            self::assertSame(0.0, InvoiceRounding::adjustment(9.7, 'whole_czk', 'CZK', 'cash', $type));
+        foreach (['whole_czk', 'whole_czk_card'] as $mode) {
+            self::assertSame(0.0, InvoiceRounding::adjustment(9.7, $mode, 'EUR', 'cash', 'invoice'));
+            foreach (['proforma', 'tax_document', 'payment_calendar', 'cancellation', 'penalty'] as $type) {
+                self::assertSame(0.0, InvoiceRounding::adjustment(9.7, $mode, 'CZK', 'card', $type), "$mode/$type");
+            }
         }
     }
 
@@ -54,6 +96,9 @@ final class InvoiceRoundingTest extends TestCase
     {
         foreach (['ceil', null, [], 1] as $mode) {
             self::assertArrayHasKey('rounding_mode', InvoiceValidation::invoice(['rounding_mode' => $mode]));
+        }
+        foreach (InvoiceRounding::MODES as $mode) {
+            self::assertArrayNotHasKey('rounding_mode', InvoiceValidation::invoice(['rounding_mode' => $mode]), $mode);
         }
     }
 }

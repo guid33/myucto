@@ -93,6 +93,12 @@ final class PayrollSicknessCaseAction
                     $environment,
                     SicknessSubmissionService::DISPATCHABLE_AGENDA_CODES,
                 ),
+                'dispatched_submissions' => $this->attempts->listDispatchedSubmissions(
+                    $supplierId,
+                    $environment,
+                    SicknessSubmissionService::DISPATCHABLE_AGENDA_CODES,
+                    100,
+                ),
             ];
         });
     }
@@ -307,6 +313,7 @@ final class PayrollSicknessCaseAction
                 $exception->validationCode === 'sickness_case_conflict'
                     ? 409
                     : 422,
+                $exception->extra,
             ));
         } catch (\OutOfBoundsException $exception) {
             return $this->noStore(Json::error(
@@ -339,7 +346,7 @@ final class PayrollSicknessCaseAction
         Response $response,
         AccessLevel $level,
     ): ?Response {
-        if (!RequestAuthorization::isSessionAuth($request)) {
+        if (!RequestAuthorization::actsAsSession($request)) {
             return Json::sessionRequired($response);
         }
         $error = null;

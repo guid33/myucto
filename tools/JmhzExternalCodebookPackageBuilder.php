@@ -3,15 +3,16 @@
 declare(strict_types=1);
 
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecPackageCatalog;
 
 require dirname(__DIR__) . '/api/vendor/autoload.php';
 
 final class JmhzExternalCodebookPackageBuilder
 {
     private const SPEC_PACKAGE_KEY =
-        'jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.11_manifest-v1';
+        'jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.12-rev20261217_manifest-v1';
     private const SPEC_MANIFEST_SHA256 =
-        '39bb516b4fff204c44f0b8a6b9e0ec40601ef73af79460bdf937777e046c00d8';
+        'f5ca58736eb35747b1a8b30bb79e474363bece7b2b4269d16028d2a183c0e9df';
     private const MUNICIPALITY_COUNT = 6254;
     private const COUNTRY_SHA256 =
         '940d3ebef6d42294da79c7611654a59aef5beead3a48ffbdffdac9d0f1c58886';
@@ -123,22 +124,56 @@ final class JmhzExternalCodebookPackageBuilder
 
     public function build(string $sourceDirectory, string $outputPath): void
     {
-        $this->buildProfile('historical', $sourceDirectory, $outputPath);
+        $this->buildPackage(self::PROFILES['historical'], $sourceDirectory, $outputPath);
     }
 
     public function buildAugustCoverage(string $sourceDirectory, string $outputPath): void
     {
-        $this->buildProfile('august-coverage', $sourceDirectory, $outputPath);
+        $this->buildPackage(self::PROFILES['august-coverage'], $sourceDirectory, $outputPath);
     }
 
     public function buildSeptember2026(string $sourceDirectory, string $outputPath): void
     {
-        $this->buildProfile('september-2026', $sourceDirectory, $outputPath);
+        $this->buildPackage(self::PROFILES['september-2026'], $sourceDirectory, $outputPath);
     }
 
-    private function buildProfile(string $profileName, string $sourceDirectory, string $outputPath): void
+    public function buildJanuary2027(string $sourceDirectory, string $outputPath): void
     {
-        $profile = self::PROFILES[$profileName];
+        $this->buildYear2027($sourceDirectory, $outputPath, '2027-01-01', '2027-01-31', '2026-12-16');
+    }
+
+    public function buildFebruary2027(string $sourceDirectory, string $outputPath): void
+    {
+        $this->buildYear2027($sourceDirectory, $outputPath, '2027-02-01', '2027-08-31', '2026-12-31');
+    }
+
+    private function buildYear2027(
+        string $sourceDirectory,
+        string $outputPath,
+        string $from,
+        string $through,
+        string $retrievedOn,
+    ): void {
+        $profile = self::PROFILES['september-2026'];
+        $profile['package_key'] = "jmhz-external-codebooks-cisob-145-2026_czemalfa-{$from}-v1";
+        $profile['snapshot_date'] = $from;
+        $profile['effective_from'] = $from;
+        $profile['effective_to'] = $through;
+        $profile['verified_through'] = $through;
+        $profile['retrieved_on'] = $retrievedOn;
+        $profile['country_source_metadata']['snapshot_on'] = $from;
+        $profile['country_source_metadata']['export_url'] =
+            'https://apl2.czso.cz/iSMS/do_cis_export?kodcis=1186&typdat=0&datpohl='
+            . (new DateTimeImmutable($from))->format('d.m.Y') . '&cisjaz=203&format=2';
+        $profile['base_spec'] = [
+            'package_key' => JmhzSpecPackageCatalog::PACKAGE_KEY_2027,
+            'manifest_sha256' => JmhzSpecPackageCatalog::MANIFEST_SHA256_2027,
+        ];
+        $this->buildPackage($profile, $sourceDirectory, $outputPath);
+    }
+
+    private function buildPackage(array $profile, string $sourceDirectory, string $outputPath): void
+    {
         $municipalityFilename = $profile['municipality_filename'];
         $countryFilename = $profile['country_filename'];
         $municipalityPath = $sourceDirectory . DIRECTORY_SEPARATOR . $municipalityFilename;
@@ -180,7 +215,7 @@ final class JmhzExternalCodebookPackageBuilder
         $payload = [
             'schema_version' => 'jmhz-external-codebook-overlay.v1',
             'overlay_key' => $profile['package_key'],
-            'base_spec' => [
+            'base_spec' => $profile['base_spec'] ?? [
                 'package_key' => self::SPEC_PACKAGE_KEY,
                 'manifest_sha256' => self::SPEC_MANIFEST_SHA256,
             ],
@@ -446,7 +481,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
     if (count($arguments) < 3 || count($arguments) > 4) {
         fwrite(
             STDERR,
-            "Použití: php JmhzExternalCodebookPackageBuilder.php <source-directory> <manifest.json> [historical|august-coverage|september-2026]\n",
+            "Použití: php JmhzExternalCodebookPackageBuilder.php <source-directory> <manifest.json> [historical|august-coverage|september-2026|january-2027|february-2027]\n",
         );
         exit(2);
     }
@@ -455,6 +490,8 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
         'historical' => $builder->build($arguments[1], $arguments[2]),
         'august-coverage' => $builder->buildAugustCoverage($arguments[1], $arguments[2]),
         'september-2026' => $builder->buildSeptember2026($arguments[1], $arguments[2]),
+        'january-2027' => $builder->buildJanuary2027($arguments[1], $arguments[2]),
+        'february-2027' => $builder->buildFebruary2027($arguments[1], $arguments[2]),
         default => throw new InvalidArgumentException('Neznámý profil externího číselníku JMHZ.'),
     };
 }

@@ -7,6 +7,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 import { formatMoney, formatDate } from '@/composables/useFormat'
 import { accountingApi, type ChartAccount } from '@/api/accounting'
+import { postingPeriodErrorKey } from '@/api/errors'
 import ColumnPicker from '@/components/ui/ColumnPicker.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import PaginationBar from '@/components/ui/PaginationBar.vue'
@@ -18,8 +19,10 @@ import {
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import BulkActionBar from '@/components/ui/BulkActionBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import WhyChip from '@/components/automation/WhyChip.vue'
 import ConfidenceLabel from '@/components/automation/ConfidenceLabel.vue'
+import RejectReasonDialog from '@/components/automation/RejectReasonDialog.vue'
 import {
   AI_SOURCES,
   AUTOMATION_NOTE_CODES,
@@ -35,9 +38,17 @@ const auth = useAuthStore()
 const toast = useToast()
 const pageId = useId()
 
-const TABS: SuggestionStatus[] = ['pending', 'needs_input', 'auto_posted', 'approved', 'rejected']
-const tab = ref<SuggestionStatus>('pending')
-const tabCounts = reactive<Partial<Record<SuggestionStatus, number>>>({})
+// „ai_review" = čekající KNN/LLM návrhy pod prahem návrhu (surová jistota pod 0,95). Jsou
+// oddělené od návrhů ke schválení, aby je účetní nebrala jako hotovou kontaci.
+type QueueTab = SuggestionStatus | 'ai_review'
+const TABS: QueueTab[] = ['pending', 'ai_review', 'needs_input', 'auto_posted', 'approved', 'rejected']
+const tab = ref<QueueTab>('pending')
+const tabCounts = reactive<Partial<Record<QueueTab, number>>>({})
+function tabQuery(v: QueueTab): { status: SuggestionStatus; ai_band?: 'review' | 'confident' } {
+  if (v === 'ai_review') return { status: 'pending', ai_band: 'review' }
+  if (v === 'pending') return { status: 'pending', ai_band: 'confident' }
+  return { status: v }
+}
 
 const COLUMNS: ColumnDef[] = [
   { key: 'date', labelKey: 'bank.date', required: true },
@@ -61,7 +72,7 @@ const loading = ref(false)
 const selected = reactive<Set<number>>(new Set())
 const rowErrors = reactive<Record<number, string>>({})
 
-const isPending = computed(() => tab.value === 'pending')
+const isPending = computed(() => tab.value === 'pending' || tab.value === 'ai_review')
 const isNeedsInput = computed(() => tab.value === 'needs_input')
 const isActionable = computed(() => isPending.value || isNeedsInput.value)
 const isAutoPosted = computed(() => tab.value === 'auto_posted')
@@ -71,7 +82,7 @@ async function load() {
   selected.clear()
   for (const k of Object.keys(rowErrors)) delete rowErrors[Number(k)]
   try {
-    const res = await bankPostingApi.listSuggestions({ status: tab.value, page: page.value, per_page: perPage.value })
+    const res = await bankPostingApi.listSuggestions({ ...tabQuery(tab.value), page: page.value, per_page: perPage.value })
     if (res.items.length === 0 && res.total > 0 && page.value > 1) {
       page.value = Math.max(1, Math.ceil(res.total / res.per_page))
       return
@@ -87,7 +98,7 @@ async function load() {
 async function loadCounts() {
   await Promise.all(TABS.map(async status => {
     try {
-      const result = await bankPostingApi.listSuggestions({ status, page: 1 })
+      const result = await bankPostingApi.listSuggestions({ ...tabQuery(status), page: 1 })
       tabCounts[status] = result.total
     } catch { /* počty jsou doplňkové */ }
   }))
@@ -95,7 +106,7 @@ async function loadCounts() {
 onMounted(async () => { await Promise.all([load(), loadCounts()]) })
 watch(page, load)
 
-function switchTab(v: SuggestionStatus) {
+function switchTab(v: QueueTab) {
   if (tab.value === v) return
   tab.value = v
   if (page.value !== 1) page.value = 1
@@ -159,12 +170,33 @@ async function approve(it: PostingSuggestion) {
   }
 }
 
-async function reject(it: PostingSuggestion) {
+const isAi = (it: PostingSuggestion) => (AI_SOURCES as readonly string[]).includes(it.source)
+/** KNN „looks_like:#id" je strojový odkaz, ne text pro člověka. */
+function aiReasoning(it: PostingSuggestion): string {
+  const text = (it.ai_reasoning ?? '').trim()
+  if (text === '') return ''
+  return text.startsWith('looks_like:') ? t('automation.ai.looks_like') : text
+}
+
+// Zamítnutí AI návrhu: volitelný důvod (učí kill-switch i přehled úspěšnosti AI).
+const rejectTarget = ref<PostingSuggestion | null>(null)
+function reject(it: PostingSuggestion) {
+  if (busyId.value) return
+  if (isAi(it)) { rejectTarget.value = it; return }
+  void doReject(it)
+}
+function confirmReject(reason: string) {
+  const it = rejectTarget.value
+  rejectTarget.value = null
+  if (it) void doReject(it, reason || undefined)
+}
+
+async function doReject(it: PostingSuggestion, reason?: string) {
   if (busyId.value) return
   busyId.value = it.id
   delete rowErrors[it.id]
   try {
-    const res = await bankPostingApi.rejectSuggestion(it.id)
+    const res = await bankPostingApi.rejectSuggestion(it.id, reason)
     if (res.rule_disabled) toast.warning(t('bank.posting.rule_disabled_toast'))
     emit('counts-changed')
     await load()
@@ -198,9 +230,17 @@ async function bulkApprove() {
   }
 }
 
-async function unpost(it: PostingSuggestion) {
+const unpostConfirm = ref<PostingSuggestion | null>(null)
+
+function unpost(it: PostingSuggestion) {
   if (busyId.value) return
-  if (!confirm(t('bank.posting.unpost_confirm'))) return
+  unpostConfirm.value = it
+}
+
+async function confirmUnpost() {
+  const it = unpostConfirm.value
+  unpostConfirm.value = null
+  if (!it || busyId.value) return
   busyId.value = it.id
   try {
     await bankPostingApi.unpost(it.transaction.id)
@@ -228,8 +268,9 @@ function ksSs(it: PostingSuggestion): string {
   return `${ks ?? '—'} / ${ss ?? '—'}`
 }
 
-function tabLabel(v: SuggestionStatus): string {
+function tabLabel(v: QueueTab): string {
   return v === 'pending' ? t('bank.posting.tab_suggestions')
+    : v === 'ai_review' ? t('bank.posting.tab_ai_review')
     : v === 'needs_input' ? t('bank.posting.tab_needs_input')
     : v === 'auto_posted' ? t('bank.posting.tab_auto_posted')
     : v === 'approved' ? t('bank.posting.tab_approved')
@@ -253,7 +294,9 @@ function provenance(it: PostingSuggestion): AutomationProvenance {
 function noteText(item: PostingSuggestion): string {
   const note = item.note
   if (!note) return '—'
-  const code = note.replace(/:#\d+$/, '')
+  const code = note.replace(/:(?:#\d+|manual_evaluation)$/, '')
+  const periodError = postingPeriodErrorKey(code)
+  if (periodError) return t(periodError)
   if ((AUTOMATION_NOTE_CODES as readonly string[]).includes(code)) {
     return t(`automation.reason.${code as AutomationNoteCode}`)
   }
@@ -276,7 +319,7 @@ function emptyText(): string {
 
 function resolveLink(it: PostingSuggestion) {
   const code = it.note?.replace(/:#\d+$/, '')
-  if (code === 'period_closed') return { name: 'accounting-periods' }
+  if (code && (code === 'period_closed' || postingPeriodErrorKey(code))) return { name: 'accounting-periods' }
   if (code === 'liability_prescription_missing' || code === 'document_not_posted') {
     return { path: '/accounting/journal' }
   }
@@ -362,9 +405,11 @@ useWindowRefresh(() => Promise.all([load(), loadCounts()]), () => busyId.value =
               </td>
               <td v-if="tbl.isVisible('accounts')" class="px-3 py-2 font-mono text-xs whitespace-nowrap">
                 {{ it.debit_account_code }}/{{ it.credit_account_code }}
+                <div v-if="aiReasoning(it)" class="mt-1 max-w-xs whitespace-normal font-sans text-neutral-500" data-test="ai-reasoning"
+                  :title="aiReasoning(it)">{{ t('automation.ai.reasoning_prefix') }} {{ aiReasoning(it) }}</div>
               </td>
               <td v-if="tbl.isVisible('confidence')" class="px-3 py-2">
-                <ConfidenceLabel v-if="it.confidence != null" :confidence="it.confidence" />
+                <ConfidenceLabel v-if="it.confidence != null" :confidence="it.confidence" :raw="it.ai_raw_confidence" :band="isAi(it) ? (it.ai_confidence_band ?? 'review') : null" />
                 <span v-else class="text-neutral-400">—</span>
               </td>
               <td v-if="tbl.isVisible('note')" class="px-3 py-2 text-xs text-neutral-500 max-w-[14rem]">
@@ -435,7 +480,8 @@ useWindowRefresh(() => Promise.all([load(), loadCounts()]), () => busyId.value =
             <span>{{ formatDate(it.transaction.posted_at) }}</span>
             <WhyChip :provenance="provenance(it)" />
           </div>
-          <ConfidenceLabel v-if="it.confidence != null" :confidence="it.confidence" />
+          <ConfidenceLabel v-if="it.confidence != null" :confidence="it.confidence" :raw="it.ai_raw_confidence" :band="isAi(it) ? (it.ai_confidence_band ?? 'review') : null" />
+          <div v-if="aiReasoning(it)" class="text-xs text-neutral-500">{{ t('automation.ai.reasoning_prefix') }} {{ aiReasoning(it) }}</div>
           <div class="font-medium text-neutral-900 truncate">{{ it.transaction.counterparty_name || it.transaction.counterparty_account || '—' }}</div>
           <div v-if="it.note" class="text-xs text-neutral-500" :title="it.note">{{ noteText(it) }}</div>
           <span v-if="it.period_closed" class="inline-flex items-center text-xs px-2 py-0.5 rounded bg-neutral-100 text-neutral-500">{{ t('bank.posting.period_closed_badge') }}</span>
@@ -464,5 +510,11 @@ useWindowRefresh(() => Promise.all([load(), loadCounts()]), () => busyId.value =
       </div>
     </div>
     <PaginationBar :page="page" :per-page="perPage" :total="total" @update:page="page = $event" />
+    <ConfirmDialog v-if="unpostConfirm"
+      :title="t('bank.posting.action_unpost')" :message="t('bank.posting.unpost_confirm')"
+      :confirm-label="t('bank.posting.action_reverse')" variant="danger"
+      @confirm="confirmUnpost" @cancel="unpostConfirm = null" />
+    <RejectReasonDialog v-if="rejectTarget" :count="1" optional :busy="busyId !== null"
+      @confirm="confirmReject" @close="rejectTarget = null" />
   </div>
 </template>

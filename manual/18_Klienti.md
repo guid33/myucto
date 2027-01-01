@@ -47,6 +47,44 @@ se v editoru faktury.
 
 Bez IČO (fyzická osoba) zadejte alespoň jméno a adresu ručně.
 
+### 18.3.1 Drobný zákazník bez adresy
+
+Stálého zákazníka, který u vás nakupuje drobně (např. jednou měsíčně ve skladu za
+1 000 Kč) a doklad chce poslat e-mailem, můžete vést jen se jménem a kontaktem.
+
+1. V novém klientovi zaškrtněte **Drobný zákazník (jen pro zjednodušené doklady)**.
+2. Vyplňte **Firma / jméno** a **Hlavní e-mail** nebo **Telefon**. Adresa ani IČO
+   nejsou povinné.
+3. Klikněte na **Vytvořit**.
+
+**Jak poznáte, že je hotovo:** klient má v seznamu odznak **Drobný zákazník**.
+
+Plátce DPH může takovému zákazníkovi vystavit jen zjednodušený daňový doklad
+(§ 30 ZDPH) do 10 000 Kč včetně DPH, viz [§ 15.9.2](15_Faktura_editor.md#1592-hlavicka).
+Běžný daňový doklad musí nést jméno a adresu odběratele (§ 29 ZDPH), proto ho
+aplikace na takovou kartu nevystaví. Potřebujete-li vyšší prodej, běžnou fakturu
+nebo zálohovou fakturu, doplňte na kartě adresu a volbu vypněte. Volba nejde
+kombinovat s přenesenou daňovou povinností.
+
+**Dobropis drobnému zákazníkovi.** Vrátí-li zákazník zboží, vystavte dobropis z původního
+zjednodušeného dokladu tlačítkem **Storno / dobropis** v jeho detailu (viz
+[§ 15.7](15_Faktura_editor.md#157-krok-za-krokem-opravit-chybnou-fakturu-storno-nebo-dobropis)).
+Dobropis vznikne rovnou jako **zjednodušený opravný daňový doklad**. Zákon to dovoluje,
+když byl původní doklad zjednodušený a odběratel vám není dostatečně znám: opravný doklad
+pak nemusí nést označení a DIČ odběratele ani rozdíl základu a daně (§ 45 odst. 2 ZDPH).
+Číslo původního dokladu, důvod opravy, rozdíl celkové částky a den doručení na něm zůstávají.
+
+- Dobropis musí opravovat vystavený zjednodušený doklad téhož zákazníka. Dobropis bez vazby
+  na původní doklad, nebo k běžné faktuře, aplikace nevystaví.
+- Dobropisy k jednomu dokladu nesmí dohromady přesáhnout jeho částku. Zjednodušený opravný
+  doklad jen snižuje původní plnění, které bylo samo do 10 000 Kč včetně DPH.
+- Potřebujete-li jinou opravu, doplňte na kartě adresu, volbu **Drobný zákazník** vypněte
+  a vystavte běžný dobropis.
+
+Neplátce DPH zjednodušené doklady nevystavuje. Jeho faktura není daňový doklad
+a jako označení odběratele jí stačí jméno, takže ji drobnému zákazníkovi vystaví
+bez omezení.
+
 > [!TIP]
 > Slovenského klienta zakládáte stejně, jen se po výběru státu mění popisky
 > polí (viz [§ 18.7.3](#1873-slovensky-klient-a-narodni-danova-cisla)).
@@ -118,6 +156,13 @@ ISDOC.
 Změna se projeví na nových fakturách. Vystavené faktury mají vlastní kopii
 údajů klienta, ta se nemění.
 
+Změníte-li DIČ, formulář po uložení vyjmenuje doklady, které ještě nesou staré
+DIČ (přijaté i vydané, Kniha DPH a kontrolní hlášení berou DIČ z dokladu).
+Tlačítko **Aktualizovat DIČ i na N dokladech v nepodaných obdobích** přepíše DIČ
+na dokladech jedním krokem a zapíše změnu do jejich historie. Doklady v období
+s podaným přiznáním nebo kontrolním hlášením a v uzavřeném účetním období
+zůstávají beze změny. **Ponechat** nezmění nic.
+
 Archivace:
 
 1. V detailu klienta otevřete nabídku dalších akcí a zvolte **Archivovat**.
@@ -129,6 +174,61 @@ statistiky zůstávají zachovány.
 
 Smazat lze jen klienta bez faktur a zakázek, jinak použijte archivaci.
 
+### 18.5.1 Duplicitní karty a jejich sloučení
+
+Vznikne-li pro jednoho partnera víc karet (typicky IČO jednou s úvodní nulou
+a jednou bez ní, nebo DIČ s mezerou), ukáže seznam klientů žlutý pruh
+**Nalezené duplicity dodavatelů** s odkazem **Zobrazit**. Okno **Duplicitní
+karty dodavatele** seskupí karty se shodným IČO nebo DIČ. Přepínač **Včetně
+archivovaných** zahrne i archivované karty, aby šla sloučit i duplicita, kterou
+jste dřív jen archivovali. Se zaškrtnutým **Zobrazit archivované** v seznamu
+počítá archivované karty i žlutý pruh.
+
+Při uložení nové nebo upravené karty formulář upozorní, existuje-li už karta se
+stejným IČO nebo DIČ. Upozorní i na archivovanou kartu a výslovně ji jako
+archivovanou označí. Uložení to neblokuje, místo nové karty ale můžete obnovit
+archivovanou.
+
+Sloučení skupiny:
+
+1. V okně **Duplicitní karty dodavatele** klikněte u skupiny na **Sloučit**.
+2. Ve sloupci **Zůstane** vyberte kartu, která má zůstat. Ve sloupci **Sloučit**
+   jsou zaškrtnuté ostatní karty skupiny, kartu můžete ze sloučení vynechat.
+3. Zkontrolujte náhled: pro každou slučovanou kartu vidíte, kolik dokladů
+   a dalších vazeb přejde, které prázdné údaje se na zůstávající kartu doplní
+   a případné překážky.
+4. Potvrďte tlačítkem **Sloučit (N)**.
+
+Sloučení z detailu klienta: v nabídce dalších akcí zvolte **Sloučit s jinou
+kartou…**, vyhledejte druhou kartu téhož partnera a vyberte, která z obou
+zůstane. Dál se postupuje stejně.
+
+Co sloučení udělá:
+
+- Vystavené i přijaté doklady, objednávky, nabídky, zápočty, ostatní pohledávky
+  a závazky, interní doklady, zakázky, opakované faktury, ceny pro zákazníka,
+  výchozí dimenze, připojené dokumenty a párování banky přejdou na kartu, která
+  zůstane. Saldo partnera se tím sečte na jedné kartě.
+- Doklady si ponechají údaje partnera, se kterými byly vystaveny. Kniha DPH,
+  kontrolní hlášení i tisk se nemění, mění se jen vazba na kartu. Účetní deník
+  zůstává beze změny.
+- Bankovní účty a e-mailové kontakty se sjednotí: účet nebo adresa, kterou
+  zůstávající karta už má, se nezdvojí.
+- Na zůstávající kartu se doplní údaje, které jí chybějí (IČO, DIČ, adresa,
+  e-mail, telefon, splatnost a další). Vyplněné údaje se nepřepisují.
+- Ceny, výchozí dimenze a další nastavení, které má zůstávající karta vlastní,
+  platí dál. Náhled ukáže, kolik nastavení slučované karty se nepřevezme.
+- Slučovaná karta se archivuje a v jejím detailu je odkaz **Otevřít kartu,
+  která zůstala**. Sloučení se zapíše do historie obou karet.
+
+Sloučit nelze karty s rozdílným IČO nebo DIČ, karty, na kterých je přijatý
+doklad se stejným číslem dodavatele a datem (nejdříve duplicitní doklad zrušte),
+ani kartu vedenou v evidenci SVJ nebo v neměnné evidenci spolku (předpisy
+příspěvků, kapitálové zdroje). Vlastní číslování dokladů slučované karty zůstává
+u archivované karty, vydaná čísla se nemění.
+
+Ke sloučení potřebujete právo upravovat klienty i archivovat klienta.
+
 ## 18.6 Když něco nejde
 
 <!-- cols: 34 30 36 -->
@@ -137,9 +237,15 @@ Smazat lze jen klienta bez faktur a zakázek, jinak použijte archivaci.
 | Fakturu ani upomínku nejde odeslat, chybí příjemce | Klient nemá hlavní e-mail ani kontakt s příslušným účelem | V **Upravit** doplňte hlavní e-mail nebo kontakt s účelem **Doklady** či **Upomínky** |
 | Upomínka nebo faktura jde jen na kontakty, ne na hlavní e-mail | Účel má přiřazený aktivní kontakt, hlavní e-mail se nepřidává | Přidejte hlavní e-mail jako kontakt (**Převzít hlavní e-mail**) |
 | Smazání klienta se nepodaří | Klient má faktury nebo zakázky | Použijte **Archivovat** |
+| Sloučení karet hlásí rozdílné IČO nebo DIČ | Karty patří různým subjektům, nebo je na jedné z nich překlep | Opravte údaj na chybné kartě v **Upravit** a sloučení zopakujte |
+| Sloučení zastaví duplicitní přijatý doklad | Obě karty mají doklad se stejným číslem dodavatele a datem | Duplicitní doklad zrušte nebo opravte, pak karty slučte |
+| Archivovaná duplicita v okně duplicit chybí | Okno ukazuje jen aktivní karty | Zapněte **Včetně archivovaných** |
 | ARES klienta nenašel | ARES funguje jen pro česká IČO | Zadejte údaje ručně |
 | Ověření ve VIES chvíli trvá nebo selže | VIES je pomalý a občas nedostupný | Zkuste to za chvíli |
-| Změna klienta se neprojevila na vystavené faktuře | Vystavené doklady mají vlastní kopii údajů | Je to záměr, vystavené doklady jsou neměnné |
+| Změna klienta se neprojevila na vystavené faktuře | Vystavené doklady mají vlastní kopii údajů | Je to záměr. Opravené IČO nebo DIČ převezměte na dokladu akcí **Převzít údaje z karty** (jen v nepodaném a neuzavřeném období) |
+| Uložení drobného zákazníka hlásí chybějící e-mail | Kartě bez adresy chybí kontakt, kam poslat doklad | Vyplňte hlavní e-mail nebo telefon |
+| Po vypnutí volby **Drobný zákazník** nejde karta uložit | Běžná karta vyžaduje adresu | Doplňte ulici, město a PSČ |
+| Dobropis drobnému zákazníkovi nejde vystavit | Dobropis nemá vazbu na vystavený zjednodušený doklad téhož zákazníka, není zaškrtnutý jako zjednodušený, nebo přesahuje částku, která z původního dokladu zbývá | Založte dobropis z detailu původního dokladu a částku držte v jeho mezích, nebo doplňte adresu na kartě a volbu **Drobný zákazník** vypněte |
 
 ## 18.7 Podrobnosti a pravidla
 
@@ -181,10 +287,11 @@ zakázky. Jinak by smazání skončilo chybou.
 |---|---|
 | Firma / jméno | Název na faktuře |
 | Křestní jméno + Příjmení | Jen pro fyzické osoby (volitelné) |
-| IČO | České IČO (8 číslic); slovenské funguje s ARES SK |
+| IČO | U partnera se zemí Česko (nebo bez země) IČO o 8 číslicích, slovenské funguje s ARES SK. U zahraničního partnera identifikační číslo jeho země (například polský REGON nebo NIP) až do 20 znaků: písmena, číslice, mezery, tečky, lomítka a pomlčky. Kontrolní součet se ověřuje jen u českého IČO. |
 | DIČ | Daňové ID s prefixem země: ČR „CZ12345678“, SK „SK1234567890“, EU různě. U slovenského klienta se pole jmenuje **IČ DPH** (viz [§ 18.7.3](#1873-slovensky-klient-a-narodni-danova-cisla)) |
 | Národní daňové číslo | Zobrazí se jen u zemí, kde existuje vedle VAT ID: SK **DIČ**, DE/AT **Steuernummer**, PL **NIP**, HU **Adószám**. Tiskne se na fakturu mezi IČO a DIČ/IČ DPH |
-| Ulice / Město / PSČ / Země | Adresa pro fakturu |
+| Drobný zákazník (jen pro zjednodušené doklady) | Karta bez adresy jen se jménem a e-mailem nebo telefonem. Plátce jí vystaví jen zjednodušený daňový doklad do 10 000 Kč včetně DPH a k němu zjednodušený dobropis (§ 45 odst. 2 ZDPH), viz [§ 18.3.1](#1831-drobny-zakaznik-bez-adresy) |
+| Ulice / Město / PSČ / Země | Adresa pro fakturu, u drobného zákazníka nepovinná |
 | Hlavní e-mail | Volitelný, výchozí adresa pro odesílání faktur a upomínek |
 | Telefon | Volitelný |
 | Jazyk | `cs` nebo `en`, určuje jazyk PDF, e-mailových šablon a formát měny |
@@ -196,12 +303,15 @@ zakázky. Jinak by smazání skončilo chybou.
 | Hodinová sazba | Použije se v editoru faktury, pokud není vybraná zakázka. 0 = nepoužívat |
 | Posílat automatické upomínky | Vypnutím zastavíte automatické upomínky tomuto klientovi. Ruční odeslání (jednotlivé i hromadné) funguje vždy, viz [22. Upomínky](22_Upominky.md) |
 | Výchozí kategorie tržby | Předvyplní se na nových vydaných fakturách klienta a po uložení se doplní i do jeho stávajících faktur bez kategorie. Kategorie zakázky má přednost |
+| Účty poskytnutých záloh | Jen u dodavatele v podvojném účetnictví a pro roli s právem zápisu do účetnictví. **Účet zálohy** (např. 314.610) a **Účet DPH ze zálohy** (např. 314.611), analytiky účtu 314, na které se účtují úhrady záloh a daň z DDKP tohoto dodavatele. Prázdné = předkontace firmy, viz [§ 23.11.16](23_Prijate_faktury.md#231116-propojeni-zalohy-s-vyuctovaci-fakturou-proti-dvojimu-zapocteni) |
+| Účet závazku a pohledávky | Jen v podvojném účetnictví a pro roli s právem zápisu do účetnictví. **Účet závazku** (u dodavatele, např. 321.200) je závazkový účet třídy 3, na který se zaúčtují přijaté faktury a účtenky dodavatele. **Účet pohledávky** (u odběratele, např. 311.200) je analytika pohledávky 311, na kterou se zaúčtuje celá pohledávka vydaných faktur včetně DPH. Úhrady bankou, pokladnou i zápočtem vyrovnají tentýž účet a dobropis jde na účet faktury, ke které patří. Protiúčet na řádku dokladu a ručně zvolená předkontace mají přednost. Syntetický účet s více analytikami zadat nejde, vyberte analytiku. Prázdné = předkontace dokladu, viz [§ 23.11.6](23_Prijate_faktury.md#23116-polozky-a-druh-vydaje) a [Faktura editor](15_Faktura_editor.md) |
 | Poznámka | Interní text, na faktuře se nezobrazí |
 | E-mail s fakturou | Volitelný předmět e-mailu, název přiloženého PDF a volba samostatného ISDOC pro klienta, viz [§ 18.4.1](#1841-predmet-e-mailu-a-nazev-prilozeneho-pdf) |
 
 Formulář obsahuje také blok **Vlastní číselná řada (volitelné)**: vyplníte-li
-formát, dostane klient vlastní řadu faktur, proformy a dobropisů s nezávislým
-počítadlem, jinak se použije řada z nastavení.
+formát příslušného typu dokladu, dostane klient pro tento typ vlastní počítadlo.
+V dosavadním číslování se použije před kategorií tržby a řadou firmy. Nastavení
+a pořadí výběru najdete v [návodu k číselným řadám](95_Multi_supplier.md#956-krok-za-krokem-cislovani-faktur).
 
 ### 18.7.3 Slovenský klient a národní daňová čísla
 

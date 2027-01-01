@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Payroll\Import\Jmhz;
 use MyInvoice\Service\Payroll\Import\OpeningBalance\OpeningBalanceMonthValidator;
 use MyInvoice\Service\Payroll\Import\Registration\RegistrationImportLookup;
 use MyInvoice\Service\Payroll\PayrollOpeningBalanceService;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 
 /**
  * Počáteční stavy mzdových kumulací z hlášení předchozího programu.
@@ -127,12 +128,25 @@ final class JmhzOpeningBalancePlanner
         $social = 0;
         $taxable = 0;
         $taxablePresent = false;
+        $paragraph6Income = 0;
+        $paragraph6Relationships = 0;
         foreach ($items as $item) {
+            if (($item->form->paragraph6Income ?? 0) > 0) {
+                $paragraph6Income += $item->form->paragraph6Income;
+                $paragraph6Relationships++;
+            }
             $social += $item->form->socialBase ?? 0;
             if ($item->form->taxableIncome !== null) {
                 $taxable += $item->form->taxableIncome;
                 $taxablePresent = true;
             }
+        }
+        if (JmhzSpecVersion::forPeriod($items[0]->file->year, $month) === JmhzSpecVersion::V2027
+            && (abs(($summary->withholding['base'] ?? 0) - $paragraph6Income) > $paragraph6Relationships
+                || ($paragraph6Income > 0 && ($summary->withholding['base'] ?? null) === null))
+        ) {
+            return ['row' => null, 'reason' => "Hlášení za {$period} má rozpor mezi příjmy jednotlivých vztahů podle § 6 odst. 4 "
+                . '(10555) a samostatným základem zálohy za osobu (10307). Počáteční stav nejde doložit.'];
         }
         $advanceBase = 0;
         $computed = 0;
@@ -154,7 +168,9 @@ final class JmhzOpeningBalancePlanner
             $advanceBase = $taxable;
             $withholdingBase = $summary->withholding['base'] ?? 0;
             $declared = $summary->advance['base'] ?? null;
-            if ($withholdingBase > 0 && is_int($declared) && $taxable !== $declared) {
+            if ($withholdingBase > 0 && is_int($declared) && $taxable !== $declared
+                && JmhzSpecVersion::forPeriod($items[0]->file->year, $month) === JmhzSpecVersion::V2026
+            ) {
                 if ($taxable - $withholdingBase !== $declared) {
                     return ['row' => null, 'reason' => "Hlášení za {$period} nese zálohu i srážkovou daň a součet základů "
                         . 'po vztazích (10535) neodpovídá základu zálohy (10297) ani se základem srážky (10307); '

@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Eshop\EshopException;
 use MyInvoice\Service\Stock\StockDocumentService;
 use MyInvoice\Service\Stock\StockLevelService;
+use MyInvoice\Service\Stock\StockFifoAccountingService;
 use PDO;
 
 final class ProductAssemblyService
@@ -18,6 +19,7 @@ final class ProductAssemblyService
         private readonly ProductSetGraph $graph,
         private readonly StockDocumentService $documents,
         private readonly StockLevelService $levels,
+        private readonly StockFifoAccountingService $fifoAccounting,
     ) {}
 
     public function get(int $supplierId, int $id): ?array
@@ -71,9 +73,9 @@ final class ProductAssemblyService
             $pdo->beginTransaction();
         }
         try {
-            $tenant = $pdo->prepare('SELECT id FROM supplier WHERE id = ? FOR UPDATE');
-            $tenant->execute([$supplierId]);
-            if (!$tenant->fetchColumn()) throw new EshopException('not_found', 'Firma nenalezena.', 404);
+            if (!StockFifoAccountingService::lockSupplierForStock($pdo, $supplierId, $body['doc_date'], requireExclusive: true)) {
+                throw new EshopException('not_found', 'Firma nenalezena.', 404);
+            }
             $query = $pdo->prepare('SELECT * FROM product_assemblies WHERE supplier_id = ? AND operation_key = ? FOR UPDATE');
             $query->execute([$supplierId, $operation]);
             $existing = $query->fetch(PDO::FETCH_ASSOC);
@@ -108,7 +110,7 @@ final class ProductAssemblyService
             $header = ['origin' => 'manual', 'warehouse_id' => $warehouseId, 'doc_date' => $body['doc_date'], 'description' => 'Kompletace výrobku #' . $id];
             $issue = $this->documents->create($supplierId, $header + ['doc_type' => 'issue', 'lines' => $lines], $userId);
             $this->levels->lockLevels($supplierId, $pairs);
-            $issued = $this->documents->post($supplierId, (int) $issue['id'], $userId);
+            $issued = $this->documents->post($supplierId, (int) $issue['id'], $userId, assemblyIssue: true);
             $value = '0.00';
             foreach ($issued['lines'] as $line) $value = bcadd($value, ltrim((string) $line['value_total'], '-'), 2);
             $unitCost = bcdiv($value, $quantity, 6);
@@ -121,7 +123,7 @@ final class ProductAssemblyService
                 'extra_cost' => $extraCost,
                 'tracking_allocations' => $productTracking,
             ]]], $userId);
-            $received = $this->documents->post($supplierId, (int) $receipt['id'], $userId);
+            $received = $this->documents->post($supplierId, (int) $receipt['id'], $userId, fifoAssemblyIssueId: (int) $issue['id']);
             if (bccomp((string) $received['lines'][0]['value_total'], $value, 2) !== 0) throw new EshopException('assembly_valuation_mismatch', 'Ocenění výrobku neodpovídá vydaným komponentám.', 409);
             $pdo->prepare('UPDATE product_assemblies SET issue_document_id = ?, receipt_document_id = ?, value_total = ? WHERE supplier_id = ? AND id = ?')->execute([$issue['id'], $receipt['id'], $value, $supplierId, $id]);
             $result = $this->get($supplierId, $id);
@@ -142,6 +144,11 @@ final class ProductAssemblyService
             $pdo->beginTransaction();
         }
         try {
+            $date = $pdo->prepare('SELECT d.doc_date FROM product_assemblies a JOIN stock_documents d
+                ON d.id = a.receipt_document_id AND d.supplier_id = a.supplier_id WHERE a.supplier_id = ? AND a.id = ?');
+            $date->execute([$supplierId, $id]);
+            $docDate = $date->fetchColumn();
+            if (is_string($docDate)) $this->fifoAccounting->lockForMovement($supplierId, $docDate);
             $query = $pdo->prepare('SELECT * FROM product_assemblies WHERE supplier_id = ? AND id = ? FOR UPDATE');
             $query->execute([$supplierId, $id]);
             $row = $query->fetch(PDO::FETCH_ASSOC);

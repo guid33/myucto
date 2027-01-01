@@ -277,6 +277,7 @@ final class EldpExcludedPeriodDeriver
         'vacation',
         'employer_obstacle',
         'compensatory_time_off',
+        'holiday_compensatory_time_off',
         /*
          * Neplacené volno, neomluvená absence a rodičovská dovolená.
          *
@@ -435,6 +436,7 @@ final class EldpExcludedPeriodDeriver
      */
     private const SECTION18_NEUTRAL_TYPES = [
         'vacation',
+        'holiday_compensatory_time_off',
         'employer_obstacle',
         'employee_obstacle',
         'unexcused',
@@ -520,7 +522,7 @@ final class EldpExcludedPeriodDeriver
                 $blockers[] = [
                     'code' => 'eldp_absence_kind_unsupported',
                     'message' => "Absence #{$absenceId} ({$type}) v období {$periodLabel} nemá doložený "
-                        . 'způsob zápisu do evidenčního listu — '
+                        . 'způsob zápisu do evidenčního listu; '
                         . self::UNSUPPORTED_TYPES[$type] . '.',
                     'detail' => [
                         'absence_id' => $absenceId,

@@ -6,9 +6,11 @@ namespace MyInvoice\Service\Accounting\Bank;
 
 use DateTimeImmutable;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\BankPostingSuggestionRepository;
 use MyInvoice\Repository\JournalEntryRepository;
 use MyInvoice\Repository\PostingRuleRepository;
+use MyInvoice\Service\Accounting\AccountingPeriodProvisioner;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
 use MyInvoice\Service\Accounting\OperationType;
@@ -26,7 +28,8 @@ final class TransferPairService
      * Okno pro spárování dvou nohou vlastního převodu (odchozí ↔ příchozí). Ostrá firma
      * dělá 190+ převodů ročně a mezi odepsáním z jednoho účtu a připsáním na druhý bývá
      * i víc než 3 dny (mezibankovní, víkend). Širší okno je bezpečné, protože párování
-     * navíc vyžaduje ZRCADLOVÉ účty (mirrorAccounts) + přesně opačnou částku + shodnou měnu.
+     * navíc vyžaduje ZRCADLOVÉ účty (mirrorAccounts) + přesně opačnou částku + shodnou měnu,
+     * u převodu mezi měnami jediného kandidáta s korunovou protihodnotou v toleranci kurzu ČNB.
      */
     private const PAIR_WINDOW_DAYS = 7;
 
@@ -43,8 +46,67 @@ final class TransferPairService
         private readonly ?BankAnalyticResolver $bankAnalytics = null,
     ) {}
 
+    /** Zabrání zacyklení, když se po rozhodnutí jedné nohy dorozhoduje druhá ({@see handle()}). */
+    private bool $handlingPairedLeg = false;
+
+    /**
+     * Rozhodne nohu vlastního převodu a po spárování i druhou nohu, pokud o ní ještě
+     * nikdo nerozhodl. Noha bez protiúčtu se totiž pozná až podle druhé nohy
+     * ({@see OwnTransferDetector::detect()}), takže při importu dřívějšího výpisu
+     * převodem ještě nebyla. Druhá noha dostane jen návrh, nikdy se nezaúčtuje sama.
+     *
+     * @return array{action:string,reason?:string,entry_id?:int,suggestion_id?:int}|null
+     */
+    public function handle(int $supplierId, array $tx, ?int $userId, bool $suggestOnly, bool $onlyCurrentMovement = false): ?array
+    {
+        $result = $this->handleLeg($supplierId, $tx, $userId, $suggestOnly, !$onlyCurrentMovement || !$suggestOnly);
+        if ($result === null || $this->handlingPairedLeg || $onlyCurrentMovement) {
+            return $result;
+        }
+        $pair = $this->pairRowForTx($supplierId, (int) $tx['id']);
+        if ($pair === null) {
+            return $result;
+        }
+        $otherId = $this->otherTxId($pair, (int) $tx['id']);
+        if (!$this->awaitsTransferDecision($supplierId, $otherId)) {
+            return $result;
+        }
+        $other = $this->loadTx($otherId);
+        if ($other === null || (int) ($other['statement_supplier_id'] ?? 0) !== $supplierId) {
+            return $result;
+        }
+        $this->handlingPairedLeg = true;
+        try {
+            $this->handleLeg($supplierId, $other, $userId, true);
+        } finally {
+            $this->handlingPairedLeg = false;
+        }
+        return $result;
+    }
+
+    /**
+     * Druhá noha je volná, nemá návrh převodu (ani odmítnutý) a nemá ani živý návrh
+     * podle pravidla: pravidlo je výslovné rozhodnutí účetní a převod ho nepřepisuje.
+     */
+    private function awaitsTransferDecision(int $supplierId, int $txId): bool
+    {
+        if (!$this->isFree($supplierId, $txId)) {
+            return false;
+        }
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT 1 FROM bank_posting_suggestions
+              WHERE supplier_id = ? AND bank_transaction_id = ?
+                AND ((source = 'transfer'
+                      AND status IN ('pending', 'needs_input', 'blocked', 'approved', 'auto_posted', 'rejected'))
+                  OR (rule_id IS NOT NULL AND status IN ('pending', 'needs_input', 'blocked', 'approved', 'auto_posted')))
+              LIMIT 1"
+        );
+        $stmt->execute([$supplierId, $txId]);
+        return $stmt->fetchColumn() === false;
+    }
+
     /** @return array{action:string,reason?:string,entry_id?:int,suggestion_id?:int}|null */
-    public function handle(int $supplierId, array $tx, ?int $userId, bool $suggestOnly): ?array
+    private function handleLeg(int $supplierId, array $tx, ?int $userId, bool $suggestOnly, bool $pair = true): ?array
     {
         $detected = $this->detector->detect($supplierId, $tx);
         if ($detected === null) {
@@ -56,7 +118,9 @@ final class TransferPairService
         }
 
         $txId = (int) $tx['id'];
-        $this->pair($supplierId, $txId);
+        if ($pair) {
+            $this->pair($supplierId, $txId);
+        }
         $existing = $this->journal->findBySource($supplierId, 'bank', $txId);
         if ($existing !== null && ($existing['reversed_by'] ?? null) === null) {
             return ['action' => 'skipped', 'reason' => 'already_posted'];
@@ -74,13 +138,17 @@ final class TransferPairService
                 $note = 'duplicate_suspect:#' . $duplicate;
             }
         }
-        if ($note !== null || $suggestOnly || $level !== 'auto') {
+        // Noha poznaná jen podle názvu a druhé nohy se bez kontroly nezaúčtuje.
+        if ($note !== null || $suggestOnly || $level !== 'auto' || !empty($detected['inferred'])) {
             return $this->suggest($supplierId, $tx, $detected['direction'], $note);
         }
 
         try {
             $entryId = $this->postLeg($supplierId, $txId, $userId);
         } catch (PostingException $e) {
+            if (in_array($e->errorCode, ['period_before_start', 'period_after_horizon', 'period_gap'], true)) {
+                return $this->suggest($supplierId, $tx, $detected['direction'], $e->errorCode);
+            }
             if (in_array($e->errorCode, ['period_not_open', 'no_accounting_period', 'date_locked'], true)) {
                 return $this->suggest($supplierId, $tx, $detected['direction'], 'period_closed');
             }
@@ -108,7 +176,7 @@ final class TransferPairService
         return ['action' => 'posted', 'reason' => 'own_transfer', 'entry_id' => $entryId, 'suggestion_id' => $suggestionId];
     }
 
-    public function postLeg(int $supplierId, int $txId, ?int $userId): int
+    private function postLeg(int $supplierId, int $txId, ?int $userId, bool $explicitApproval = false): int
     {
         $tx = $this->loadTx($txId);
         if ($tx === null) {
@@ -120,6 +188,18 @@ final class TransferPairService
         }
         if ($detected['cross_currency']) {
             throw new PostingException('cross_currency_manual_only', 'Převod mezi měnami se účtuje ručně.', 409);
+        }
+        $entryDate = (string) $tx['posted_at'];
+        $periods = new AccountingPeriodRepository($this->db);
+        $start = $periods->knownAccountingStart($supplierId);
+        if ($start !== null && $entryDate < $start) {
+            $period = $explicitApproval ? $periods->findForDate($supplierId, $entryDate) : null;
+            if ($period === null || $period['created_reason'] === AccountingPeriodProvisioner::REASON_POSTING) {
+                throw new PostingException(
+                    'period_before_start',
+                    'Převod je před začátkem účetnictví firmy. Pokud patří do deníku, schvalte návrh v ručně založeném nebo převedeném otevřeném období.',
+                );
+            }
         }
         $duplicate = $this->manualDuplicate($supplierId, $tx, $detected['direction']);
         if ($duplicate !== null) {
@@ -133,7 +213,7 @@ final class TransferPairService
         if ($currency !== 'CZK') {
             $fx = $this->pairedFxRate($supplierId, $txId);
             if ($fx === null) {
-                $rate = $this->cnb->getRate($currency, new DateTimeImmutable((string) $tx['posted_at']));
+                $rate = $this->cnb->getRate($currency, new DateTimeImmutable($entryDate));
                 if ($rate === null || (float) $rate['rate'] <= 0) {
                     throw new PostingException('fx_rate_unavailable', 'Kurz ČNB pro měnu ' . $currency . ' není k dispozici.');
                 }
@@ -150,8 +230,8 @@ final class TransferPairService
         // #35 — bankovní noha ('221') na dedikovanou analytiku vlastního účtu (261 clearing zůstává).
         $lines = $this->bankAnalytics?->apply($supplierId, $tx, $lines) ?? $lines;
         $entryId = $this->posting->postDocument($supplierId, 'bank', $txId, $lines, [
-            'entry_date' => (string) $tx['posted_at'],
-            'document_date' => (string) $tx['posted_at'],
+            'entry_date' => $entryDate,
+            'document_date' => $entryDate,
             'description' => $this->entryDescription($tx),
             'posted' => true,
             'user_id' => $userId,
@@ -196,7 +276,7 @@ final class TransferPairService
             throw new PostingException('cross_currency_manual_only', 'Převod mezi měnami se účtuje ručně.', 409);
         }
         $txId = (int) $suggestion['bank_transaction_id'];
-        $entryId = $this->postLeg($supplierId, $txId, $meta['user_id'] ?? null);
+        $entryId = $this->postLeg($supplierId, $txId, $meta['user_id'] ?? null, explicitApproval: true);
         if (!$this->suggestions->markApproved(
             $supplierId,
             (int) $suggestion['id'],
@@ -359,11 +439,79 @@ final class TransferPairService
     /**
      * Protipohyby převodu: opačná částka, shodná měna, okno {@see PAIR_WINDOW_DAYS},
      * zatím nespárované, protiúčet evidovaný vlastní účet a zrcadlové účty. Nejbližší datum první.
+     * Noha bez protiúčtu ({@see OwnTransferDetector::detect()}) zrcadlí jen tu nohu, podle
+     * které byla poznaná. Bez kandidáta ve stejné měně se hledá převod mezi měnami
+     * ({@see crossCurrencyCandidates()}).
      *
      * @param array<string,mixed> $tx
      * @return list<array<string,mixed>>
      */
     private function mirrorCandidates(int $supplierId, array $tx): array
+    {
+        $out = $this->sameCurrencyCandidates($supplierId, $tx);
+        return $out !== [] ? $out : $this->crossCurrencyCandidates($supplierId, $tx);
+    }
+
+    /**
+     * Převod mezi měnami (korunový účet ↔ cizoměnový účet): protipohyb opačného směru
+     * v jiné měně na výpisu téže firmy, ve stejném okně, se zrcadlovými účty a korunovou
+     * protihodnotou podle kurzu ČNB v toleranci {@see OwnTransferDetector::FX_TOLERANCE}.
+     * Pár je jen kontrolní vazba nohou; zaúčtování zůstává ruční kvůli kurzovému rozdílu.
+     *
+     * @param array<string,mixed> $tx
+     * @return list<array<string,mixed>>
+     */
+    private function crossCurrencyCandidates(int $supplierId, array $tx): array
+    {
+        $windowDays = self::PAIR_WINDOW_DAYS;
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT bt.*, bs.account_number AS recipient_account, bs.bank_code AS recipient_bank,
+                    bs.currency AS statement_currency, bs.supplier_id AS statement_supplier_id
+               FROM bank_transactions bt
+               JOIN bank_statements bs ON bs.id = bt.statement_id
+              WHERE bt.match_status = "unmatched"
+                AND bt.posted_at BETWEEN DATE_SUB(?, INTERVAL ' . $windowDays . ' DAY) AND DATE_ADD(?, INTERVAL ' . $windowDays . ' DAY)
+                AND bs.supplier_id = ? AND bt.id <> ? AND bt.source = "statement"
+                AND bt.amount ' . ((float) $tx['amount'] < 0 ? '> 0' : '< 0') . '
+                AND COALESCE(bt.currency, bs.currency, "CZK") <> ?
+                AND NOT EXISTS (SELECT 1 FROM bank_transfer_matches m WHERE m.out_transaction_id = bt.id)
+                AND NOT EXISTS (SELECT 1 FROM bank_transfer_matches m WHERE m.in_transaction_id = bt.id)
+              ORDER BY ABS(DATEDIFF(bt.posted_at, ?)), bt.id
+              LIMIT 20'
+        );
+        $stmt->execute([$tx['posted_at'], $tx['posted_at'], $supplierId, (int) $tx['id'], $this->effectiveCurrency($tx), $tx['posted_at']]);
+        $detectedTx = $this->detector->detect($supplierId, $tx);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $detectedRow = $this->detector->detect($supplierId, $row);
+            if ($detectedRow !== null && $this->legsMirror($tx, $detectedTx, $row, $detectedRow)
+                && $this->detector->amountsCompatible($tx, $row)) {
+                $out[] = $row;
+            }
+        }
+        return count($out) === 1 ? $out : [];
+    }
+
+    /**
+     * Zrcadlové účty dvou nohou, nebo noha bez protiúčtu poznaná právě podle té druhé.
+     *
+     * @param array<string,mixed> $a
+     * @param array<string,mixed>|null $detectedA
+     * @param array<string,mixed> $b
+     * @param array<string,mixed> $detectedB
+     */
+    private function legsMirror(array $a, ?array $detectedA, array $b, array $detectedB): bool
+    {
+        return $this->mirrorAccounts($a, $b)
+            || (int) ($detectedB['mirror_tx_id'] ?? 0) === (int) $a['id']
+            || (int) ($detectedA['mirror_tx_id'] ?? 0) === (int) $b['id'];
+    }
+
+    /**
+     * @param array<string,mixed> $tx
+     * @return list<array<string,mixed>>
+     */
+    private function sameCurrencyCandidates(int $supplierId, array $tx): array
     {
         $windowDays = self::PAIR_WINDOW_DAYS;
         $stmt = $this->db->pdo()->prepare(
@@ -379,9 +527,19 @@ final class TransferPairService
               LIMIT 20'
         );
         $stmt->execute([(int) $tx['id'], -(float) $tx['amount'], $tx['posted_at'], $tx['posted_at'], $this->effectiveCurrency($tx), $tx['posted_at']]);
+        $detectedTx = null;
         $out = [];
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            if ($this->detector->detect($supplierId, $row) !== null && $this->mirrorAccounts($tx, $row)) {
+            $detectedRow = $this->detector->detect($supplierId, $row);
+            if ($detectedRow === null) {
+                continue;
+            }
+            if ($this->mirrorAccounts($tx, $row)) {
+                $out[] = $row;
+                continue;
+            }
+            $detectedTx ??= $this->detector->detect($supplierId, $tx) ?? [];
+            if ($this->legsMirror($tx, $detectedTx, $row, $detectedRow)) {
                 $out[] = $row;
             }
         }
@@ -451,7 +609,7 @@ final class TransferPairService
             'amount' => round(abs((float) $tx['amount']), 2),
             'description' => $this->entryDescription($tx),
             'note' => $note,
-            'status' => $note === 'cross_currency' || $note === 'period_closed'
+            'status' => in_array($note, ['cross_currency', 'period_closed', 'period_before_start', 'period_after_horizon', 'period_gap'], true)
                 ? 'blocked' : (str_starts_with((string) $note, 'duplicate_suspect') ? 'needs_input' : 'pending'),
             'confidence' => 0.95,
             'detector' => 'own_transfer',
@@ -535,6 +693,10 @@ final class TransferPairService
     {
         $pair = $this->pairRowForTx($supplierId, $txId);
         if ($pair === null || (string) $pair['currency'] === 'CZK') return;
+        $outTx = $this->loadTx((int) $pair['out_transaction_id']);
+        $inTx = $this->loadTx((int) $pair['in_transaction_id']);
+        // Pár převodu mezi měnami nemá společný kurz, rozdíl kurzů nohou nic nevypovídá.
+        if ($outTx === null || $inTx === null || $this->effectiveCurrency($outTx) !== $this->effectiveCurrency($inTx)) return;
         $outRate = $this->fxRateForTx($supplierId, (int) $pair['out_transaction_id']);
         $inRate = $this->fxRateForTx($supplierId, (int) $pair['in_transaction_id']);
         if ($outRate === null || $inRate === null || abs($outRate - $inRate) < 0.000001) return;
@@ -647,7 +809,8 @@ final class TransferPairService
 
     /**
      * Popis bankovního zápisu — tatáž SSOT jako u {@see BankPostingService}
-     * ({@see \MyInvoice\Service\Accounting\JournalDescriptionBuilder::forBankRow()}).
+     * ({@see \MyInvoice\Service\Accounting\JournalDescriptionBuilder::forBankRow()}),
+     * doplněná o vlastní účet, odkud nebo kam převod šel.
      * Dřív tady stála okopírovaná verze téhož pravidla, takže se obě větve mohly
      * rozejít při první úpravě.
      *
@@ -655,6 +818,6 @@ final class TransferPairService
      */
     private function entryDescription(array $tx): string
     {
-        return \MyInvoice\Service\Accounting\JournalDescriptionBuilder::forBankRow($tx);
+        return \MyInvoice\Service\Accounting\JournalDescriptionBuilder::forOwnTransferRow($tx);
     }
 }

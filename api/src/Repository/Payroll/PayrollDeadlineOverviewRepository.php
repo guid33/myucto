@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Payroll\IncomeTax\SeparateTaxBaseRegime;
 use MyInvoice\Service\Payroll\PayrollPredecessorObligationScope;
 use PDO;
 
@@ -43,11 +44,20 @@ final readonly class PayrollDeadlineOverviewRepository
     /**
      * Nesplněné povinnosti podání s termínem v okně.
      *
+     * Vedle stavu posledního podání nese i to, KDY a KUDY odešlo: odeslané
+     * podání čeká na výsledek ({@see \MyInvoice\Service\Payroll\Submission\PayrollDeadlineAssessmentService})
+     * a přehled u něj potřebuje říct, jestli šlo po lhůtě a jestli odpověď
+     * leží v datové schránce. `dispatched_via_isds` se čte z odchozí fronty
+     * schránky, ne z kanálu podání: kanál podání popisuje přípravu, fronta
+     * skutečné odeslání (stejné pravidlo jako Měsíční přehled).
+     *
      * @return list<array{
      *   obligation_id:int,agenda_code:string,subject_type:string,
      *   subject_reference:string,period_start:string,period_end:string,
-     *   status:string,earliest_submission_on:string,due_on:string,
-     *   ruleset_id:string,submission_status:?string
+     *   status:string,source_event_type:string,source_event_reference:string,
+     *   earliest_submission_on:string,
+     *   due_on:string,ruleset_id:string,submission_status:?string,
+     *   submission_submitted_at:?string,dispatched_via_isds:int
      * }>
      */
     public function submissionDeadlines(
@@ -64,22 +74,44 @@ final readonly class PayrollDeadlineOverviewRepository
                     obligation.period_start,
                     obligation.period_end,
                     obligation.status,
+                    obligation.source_event_type,
+                    obligation.source_event_reference,
                     deadline.earliest_submission_on,
                     deadline.due_on,
                     deadline.ruleset_id,
-                    (SELECT submission.status
-                       FROM payroll_submissions submission
-                      WHERE submission.supplier_id = obligation.supplier_id
-                        AND submission.environment = obligation.environment
-                        AND submission.obligation_id = obligation.id
-                      ORDER BY submission.created_at DESC, submission.id DESC
-                      LIMIT 1) AS submission_status
+                    latest.status AS submission_status,
+                    latest.submitted_at AS submission_submitted_at,
+                    CASE WHEN latest.id IS NULL THEN 0 ELSE EXISTS (
+                        SELECT 1
+                          FROM payroll_submission_artifacts artifact
+                          JOIN submission_outbox outbox
+                            ON outbox.supplier_id = artifact.supplier_id
+                           AND outbox.artifact_kind = \'payroll_submission\'
+                           AND outbox.artifact_id = artifact.id
+                         WHERE artifact.supplier_id = latest.supplier_id
+                           AND artifact.environment = latest.environment
+                           AND artifact.submission_id = latest.id
+                           AND outbox.environment = latest.environment
+                           AND outbox.channel = \'isds\'
+                    ) END AS dispatched_via_isds
                FROM payroll_obligations obligation
                JOIN payroll_submission_deadlines deadline
                  ON deadline.supplier_id = obligation.supplier_id
                 AND deadline.environment = obligation.environment
                 AND deadline.obligation_id = obligation.id
                 AND deadline.deadline_kind = \'regular\'
+          LEFT JOIN payroll_submissions latest
+                 ON latest.supplier_id = obligation.supplier_id
+                AND latest.environment = obligation.environment
+                AND latest.id = (
+                    SELECT submission.id
+                      FROM payroll_submissions submission
+                     WHERE submission.supplier_id = obligation.supplier_id
+                       AND submission.environment = obligation.environment
+                       AND submission.obligation_id = obligation.id
+                     ORDER BY submission.created_at DESC, submission.id DESC
+                     LIMIT 1
+                )
               WHERE obligation.supplier_id = ?
                 AND obligation.environment = ?
                 AND obligation.status NOT IN (\'fulfilled\', \'cancelled\')
@@ -95,9 +127,8 @@ final readonly class PayrollDeadlineOverviewRepository
     /**
      * Nezaplacené odvody s termínem v okně.
      *
-     * Bere se jen AKTUÁLNÍ revize běhu: závazky přepočtené revize zůstávají
-     * v evidenci kvůli dohledatelnosti, ale platit se má ta poslední. Jinak
-     * by přehled hlásil dva termíny na tentýž odvod.
+     * Přehled počítá zůstatek řetězce revizí. Snížení předpisu může pokrýt
+     * část staršího odvodu a doplatek má vlastní splatnost.
      *
      * „Nezaplacený" znamená bez úhrady V PLATEBNÍ KNIZE i bez provizorního
      * signálu ({@see PayrollPaymentSettlementSignalRepository}). Signál sám
@@ -119,54 +150,34 @@ final readonly class PayrollDeadlineOverviewRepository
             ',',
             array_fill(0, count(self::LEVY_KINDS), '?'),
         );
+        $scope = PayrollLiabilityBalance::scope(
+            'EXISTS (
+                SELECT 1
+                  FROM payroll_run_revisions due_revision
+                  JOIN payroll_payment_liabilities due_liability
+                    ON due_liability.supplier_id = due_revision.supplier_id AND due_liability.revision_id = due_revision.id
+                 WHERE due_revision.supplier_id = run.supplier_id AND due_revision.run_id = run.id
+                   AND due_liability.direction = "outgoing"
+                   AND due_liability.liability_kind IN (' . $kinds . ')
+                   AND due_liability.due_on >= ? AND due_liability.due_on <= ?
+            )',
+        );
         $statement = $this->db->pdo()->prepare(
-            'SELECT liability.id AS liability_id,
-                    liability.liability_kind,
-                    liability.due_on,
-                    liability.amount_minor,
-                    liability.recipient_reference,
-                    institution_account.institution_name AS recipient_name,
-                    run.period_start,
-                    run.id AS run_id,
-                    COALESCE(settlement.settled_minor, 0) AS settled_minor
-               FROM payroll_payment_liabilities liability
-               JOIN payroll_run_revisions revision
-                 ON revision.supplier_id = liability.supplier_id
-                AND revision.id = liability.revision_id
-               JOIN payroll_runs run
-                 ON run.supplier_id = revision.supplier_id
-                AND run.id = revision.run_id
-                AND run.current_revision_no = revision.revision_no
+            PayrollLiabilityBalance::withBalances($scope) . '
+             SELECT liability.id AS liability_id, liability.liability_kind, liability.due_on,
+                    liability.settled_minor + liability.uncovered_minor AS amount_minor, liability.recipient_reference,
+                    institution_account.institution_name AS recipient_name, liability.period_start,
+                    liability.run_id, liability.settled_minor
+               FROM balances liability
           LEFT JOIN payroll_institution_accounts institution_account
                  ON institution_account.supplier_id = liability.supplier_id
                 AND institution_account.id = CASE
-                      WHEN liability.recipient_reference
-                           LIKE "institution:%:account:%"
-                      THEN CAST(SUBSTRING_INDEX(
-                             liability.recipient_reference, ":", -1
-                           ) AS UNSIGNED)
-                      ELSE NULL
+                      WHEN liability.recipient_reference LIKE "institution:%:account:%"
+                      THEN CAST(SUBSTRING_INDEX(liability.recipient_reference, ":", -1) AS UNSIGNED)
                     END
-          LEFT JOIN (
-                    SELECT supplier_id, liability_id,
-                           SUM(amount_minor) AS settled_minor
-                      FROM payroll_payment_matches
-                     WHERE supplier_id = ? AND liability_id IS NOT NULL
-                     GROUP BY supplier_id, liability_id
-               ) settlement
-                 ON settlement.supplier_id = liability.supplier_id
-                AND settlement.liability_id = liability.id
-              WHERE liability.supplier_id = ?
-                AND liability.direction = \'outgoing\'
+              WHERE liability.direction = "outgoing" AND liability.uncovered_minor > 0
                 AND liability.liability_kind IN (' . $kinds . ')
-                AND liability.due_on >= ?
-                AND liability.due_on <= ?
-                AND liability.amount_minor
-                    > COALESCE(settlement.settled_minor, 0)
-                -- Provizorní signál úhrady (bankovní avízo, ruční prohlášení
-                -- účetní — migrace 1750): peníze z účtu prokazatelně odešly,
-                -- jen ještě nedorazil výpis, kterým se to doúčtuje. Hlídač
-                -- termínů proto mlčí; v saldu závazek dál otevřený zůstává.
+                AND liability.due_on >= ? AND liability.due_on <= ?
                 AND NOT EXISTS (
                       SELECT 1
                         FROM payroll_payment_settlement_signals settlement_signal
@@ -178,10 +189,8 @@ final readonly class PayrollDeadlineOverviewRepository
         );
         $statement->execute([
             $supplierId,
-            $supplierId,
-            ...self::LEVY_KINDS,
-            $from,
-            $to,
+            ...self::LEVY_KINDS, $from, $to,
+            ...self::LEVY_KINDS, $from, $to,
         ]);
 
         return $this->rows($statement);
@@ -197,9 +206,13 @@ final readonly class PayrollDeadlineOverviewRepository
      * `$itemKey` zúží výběr na jeden druh položky — seskupený přehled pak
      * nemusí kvůli jedné skupině tahat celou firmu.
      *
+     * Položka, jejíž lhůta uplynula dřív, než firma mzdy v MyÚčtu aktivovala
+     * ({@see self::lapsedBeforeActivation()}), sem nepatří: patří do sekce
+     * bez termínu.
+     *
      * @return list<array{
      *   item_id:int,employment_id:int,employee_id:int,full_name:string,
-     *   employment_code:?string,phase:string,item_key:string,due_date:string,
+     *   employment_code:?string,employment_end_date:?string,phase:string,item_key:string,due_date:string,
      *   deadline_source:?string,deadline_source_status:?string
      * }>
      */
@@ -215,6 +228,7 @@ final readonly class PayrollDeadlineOverviewRepository
                     employment.employee_id,
                     employee.full_name,
                     employment.code AS employment_code,
+                    employment.end_date AS employment_end_date,
                     item.phase,
                     item.item_key,
                     item.due_date,
@@ -233,6 +247,7 @@ final readonly class PayrollDeadlineOverviewRepository
                 AND item.due_date <= ?
                 AND (? IS NULL OR item.item_key = ?)
                 AND ' . self::openChecklistItem() . '
+                AND NOT (' . self::lapsedBeforeActivation() . ')
               ORDER BY item.due_date ASC, item.id ASC'
         );
         $statement->execute([$supplierId, $from, $to, $itemKey, $itemKey]);
@@ -251,12 +266,14 @@ final readonly class PayrollDeadlineOverviewRepository
      * po importu znamenalo 225 ručních odškrtnutí.
      *
      * Výběr je TENTÝŽ jako u položek s termínem ({@see self::openChecklistItem()}),
-     * liší se jen podmínkou na `due_date`.
+     * liší se jen podmínkou na `due_date`. Patří sem i položka, jejíž lhůta
+     * uplynula před aktivací mezd ({@see self::lapsedBeforeActivation()});
+     * nese ji `lapsed_before_activation = 1` a původní `due_date`.
      *
      * @return list<array{
      *   item_id:int,employment_id:int,employee_id:int,full_name:string,
-     *   employment_code:?string,phase:string,item_key:string,due_date:null,
-     *   deadline_source:?string,deadline_source_status:?string
+     *   employment_code:?string,employment_end_date:?string,phase:string,item_key:string,due_date:?string,
+     *   deadline_source:?string,deadline_source_status:?string,lapsed_before_activation:int
      * }>
      */
     public function checklistWithoutDeadline(int $supplierId, ?string $itemKey = null): array
@@ -267,11 +284,13 @@ final readonly class PayrollDeadlineOverviewRepository
                     employment.employee_id,
                     employee.full_name,
                     employment.code AS employment_code,
+                    employment.end_date AS employment_end_date,
                     item.phase,
                     item.item_key,
                     item.due_date,
                     item.deadline_source,
-                    item.deadline_source_status
+                    item.deadline_source_status,
+                    item.due_date IS NOT NULL AS lapsed_before_activation
                FROM payroll_employment_checklist_items item
                JOIN payroll_employments employment
                  ON employment.supplier_id = item.supplier_id
@@ -280,7 +299,7 @@ final readonly class PayrollDeadlineOverviewRepository
                  ON employee.supplier_id = employment.supplier_id
                 AND employee.id = employment.employee_id
               WHERE item.supplier_id = ?
-                AND item.due_date IS NULL
+                AND (item.due_date IS NULL OR ' . self::lapsedBeforeActivation() . ')
                 AND (? IS NULL OR item.item_key = ?)
                 AND ' . self::openChecklistItem() . '
               ORDER BY item.id ASC'
@@ -305,7 +324,7 @@ final readonly class PayrollDeadlineOverviewRepository
                  ON employment.supplier_id = item.supplier_id
                 AND employment.id = item.employment_id
               WHERE item.supplier_id = ?
-                AND item.due_date IS NULL
+                AND (item.due_date IS NULL OR ' . self::lapsedBeforeActivation() . ')
                 AND ' . self::openChecklistItem() . '
               GROUP BY item.item_key'
         );
@@ -337,6 +356,36 @@ final readonly class PayrollDeadlineOverviewRepository
                 AND employment.status NOT IN ('no_show', 'archived')
                 AND NOT (" . PayrollChecklistEvidenceSql::evidencePresent() . ')
                 AND NOT (' . PayrollPredecessorObligationScope::sql('item') . ')';
+    }
+
+    /**
+     * Lhůta položky uplynula dřív, než firma mzdy v MyÚčtu aktivovala
+     * (`payroll_module_state.activated_at`).
+     *
+     * Firma, která modul zapne v říjnu a mzdy vede zpětně od ledna, si lidi
+     * doplní importem registrací nebo exportu zaměstnanců z ePortálu ČSSZ.
+     * Začátek vedení mezd ({@see PayrollPredecessorObligationScope}) je pak
+     * leden, takže nástupy z jara se za „vyřízené předchozím programem"
+     * nepovažují, a hlídač termínů hlásil stovky smluv, prohlášení
+     * a oznámení pojišťovně „po termínu o 200 dnů". Tu lhůtu ale nemohl
+     * nikdo v MyÚčtu zmeškat, protože tehdy aplikaci nepoužíval.
+     *
+     * Položka se proto neschová, jen se přesune mezi položky bez termínu: tam
+     * jde vyřízené mimo aplikaci hromadně odškrtnout a skutečný nedodělek
+     * zůstane vidět. Lhůta, která uplynula až po aktivaci, zůstává po termínu.
+     * Modul ve stavu nastavení (`activated_at IS NULL`) se neposuzuje.
+     *
+     * Předpokládá alias `item`.
+     */
+    private static function lapsedBeforeActivation(): string
+    {
+        return 'EXISTS (
+                    SELECT 1
+                      FROM payroll_module_state activation_state
+                     WHERE activation_state.supplier_id = item.supplier_id
+                       AND activation_state.activated_at IS NOT NULL
+                       AND item.due_date < DATE(activation_state.activated_at)
+                )';
     }
 
     /**
@@ -455,7 +504,7 @@ final readonly class PayrollDeadlineOverviewRepository
             return [];
         }
         $statement = $this->db->pdo()->prepare(
-            'SELECT YEAR(run.period_start) AS period_year,
+            'SELECT YEAR(run.period_start) AS period_year, YEAR(run.payment_date) AS paid_year,
                     COUNT(*) AS approved_runs,
                     COALESCE(SUM(CAST(JSON_VALUE(
                         tax.result_snapshot_json,
@@ -465,7 +514,6 @@ final readonly class PayrollDeadlineOverviewRepository
                JOIN payroll_run_revisions revision
                  ON revision.supplier_id = run.supplier_id
                 AND revision.run_id = run.id
-                AND revision.revision_no = run.current_revision_no
                 AND revision.status = \'approved\'
           LEFT JOIN payroll_statutory_results tax
                  ON tax.supplier_id = revision.supplier_id
@@ -473,12 +521,14 @@ final readonly class PayrollDeadlineOverviewRepository
                 AND tax.calculation_kind = \'income_tax\'
                 AND tax.result_status = \'calculated\'
               WHERE run.supplier_id = ?
-                AND run.period_start >= ?
-                AND run.period_start < ?
-              GROUP BY YEAR(run.period_start)'
+                AND ((run.period_start >= ? AND run.period_start < ?)
+                  OR (run.payment_date >= ? AND run.payment_date < ?))
+              GROUP BY YEAR(run.period_start), YEAR(run.payment_date)'
         );
         $statement->execute([
             $supplierId,
+            min($years) . '-01-01',
+            (max($years) + 1) . '-01-01',
             sprintf('%04d-01-01', min($years)),
             sprintf('%04d-01-01', max($years) + 1),
         ]);
@@ -486,13 +536,16 @@ final readonly class PayrollDeadlineOverviewRepository
         $basis = [];
         foreach ($this->rows($statement) as $row) {
             $year = (int) $row['period_year'];
-            if (!in_array($year, $years, true)) {
-                continue;
+            $paidYear = (int) $row['paid_year'];
+            $empty = ['approved_runs' => 0, 'withholding_minor' => 0];
+            if (in_array($year, $years, true)) {
+                $basis[$year] ??= $empty;
+                $basis[$year]['approved_runs'] += (int) $row['approved_runs'];
             }
-            $basis[$year] = [
-                'approved_runs' => (int) $row['approved_runs'],
-                'withholding_minor' => (int) $row['withholding_minor'],
-            ];
+            if ($year < SeparateTaxBaseRegime::FIRST_SEPARATE_ADVANCE_TAX_YEAR && (int) $row['withholding_minor'] > 0 && in_array($paidYear, $years, true)) {
+                $basis[$paidYear] ??= $empty;
+                $basis[$paidYear]['withholding_minor'] += (int) $row['withholding_minor'];
+            }
         }
 
         return $basis;
@@ -646,7 +699,6 @@ final readonly class PayrollDeadlineOverviewRepository
                JOIN payroll_runs run
                  ON run.supplier_id = revision.supplier_id
                 AND run.id = revision.run_id
-                AND run.current_revision_no = revision.revision_no
           LEFT JOIN payroll_annual_settlement_requests request
                  ON request.supplier_id = person.supplier_id
                 AND request.employee_id = person.employee_id

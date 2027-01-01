@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\CostCenterRepository;
 use MyInvoice\Repository\DimensionRepository;
 use MyInvoice\Repository\MoneyS3ImportRepository;
+use MyInvoice\Service\Accounting\DocumentPostingGroup;
 use MyInvoice\Service\Accounting\Dimension\DimensionService;
 use MyInvoice\Service\Accounting\Dimension\DimensionException;
 use MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard;
@@ -37,6 +38,12 @@ use MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard;
  */
 final class DimensionImporter
 {
+    /**
+     * Typy dimenzí, které převod na řádcích a dokladech z Money spravuje (středisko, vozidlo,
+     * projekt ze zakázky). Dimenze jiného typu přiřadil uživatel v MyÚčtu.
+     */
+    public const MANAGED_TYPE_CODES = ['stredisko', 'vozidlo', 'projekt'];
+
     public const STEP = 'dimensions';
 
     private const BATCH = 1000;
@@ -61,7 +68,17 @@ final class DimensionImporter
 
     public function run(ImportContext $ctx): void
     {
-        $this->periodGuard->transaction(fn () => $this->import($ctx));
+        try {
+            $this->periodGuard->transaction(fn () => $this->import($ctx));
+        } catch (\Throwable $e) {
+            // Až po návratu transakce, i odvolané (1020/1213). Dočasná tabulka rollback přežije
+            // a zůstala by ve spojení; chyba úklidu nesmí překrýt původní příčinu.
+            try {
+                $this->db->pdo()->exec('DROP TEMPORARY TABLE IF EXISTS tmp_money_s3_dimensions');
+            } catch (\Throwable) {
+            }
+            throw $e;
+        }
     }
 
     private function import(ImportContext $ctx): void
@@ -98,14 +115,14 @@ final class DimensionImporter
         $this->dimensionService->setEnabled($ctx->supplierId, true);
         $types = [];
         if ($centers !== []) {
-            $types['center'] = $this->dimensionService->ensureDefaultTypes($ctx->supplierId, ['stredisko'])['cost_center'];
+            $types['center'] = $this->dimensionService->ensureDefaultTypes($ctx->supplierId, [self::MANAGED_TYPE_CODES[0]])['cost_center'];
         }
         $vehicles = array_filter(array_keys($jobs), static fn ($c): bool => Ms3Journal::vehiclePlate((string) $c) !== null);
         if ($vehicles !== []) {
-            $types['vehicle'] = $this->dimensionService->ensureDefaultTypes($ctx->supplierId, ['vozidlo'])['vehicle'];
+            $types['vehicle'] = $this->dimensionService->ensureDefaultTypes($ctx->supplierId, [self::MANAGED_TYPE_CODES[1]])['vehicle'];
         }
         if (count($vehicles) < count($jobs)) {
-            $types['project'] = $this->dimensionService->ensureDefaultTypes($ctx->supplierId, ['projekt'])['project'];
+            $types['project'] = $this->dimensionService->ensureDefaultTypes($ctx->supplierId, [self::MANAGED_TYPE_CODES[2]])['project'];
         }
 
         // Číselný kód (středisko `633585`) z klíče pole vyjde jako int.
@@ -233,11 +250,13 @@ final class DimensionImporter
     {
         $pdo = $this->db->pdo();
         $pdo->exec('DROP TEMPORARY TABLE IF EXISTS tmp_money_s3_dimensions');
+        // Kolace střediska je kolace journal_entry_lines.cost_center. Bez ní by sloupec dostal
+        // výchozí kolaci databáze a porovnání s deníkem by na jiné než unicode_ci padalo (1267).
         $pdo->exec(
             'CREATE TEMPORARY TABLE tmp_money_s3_dimensions (
                 entry_id BIGINT UNSIGNED NOT NULL,
                 line_no INT UNSIGNED NOT NULL,
-                cost_center VARCHAR(50) NULL,
+                cost_center VARCHAR(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
                 center_type BIGINT UNSIGNED NULL,
                 center_value BIGINT UNSIGNED NULL,
                 job_type BIGINT UNSIGNED NULL,
@@ -285,6 +304,7 @@ final class DimensionImporter
         $sources = implode(',', array_fill(0, count(self::DOCUMENT_SOURCES), '?'));
         $ids = $pdo->prepare("SELECT je.id FROM journal_entries je
             WHERE je.supplier_id = ? AND (je.source_type IN ({$sources})
+                OR EXISTS (SELECT 1 FROM journal_document_postings g WHERE g.supplier_id = je.supplier_id AND g.entry_id = je.id)
                 OR EXISTS (SELECT 1 FROM tmp_money_s3_dimensions t WHERE t.entry_id = je.id)) FOR UPDATE");
         $ids->execute([$ctx->supplierId, ...array_keys(self::DOCUMENT_SOURCES)]);
         $entries = $this->periodGuard->lockEntries($ctx->supplierId, array_map('intval', $ids->fetchAll(\PDO::FETCH_COLUMN)));
@@ -390,10 +410,20 @@ final class DimensionImporter
         }
         $marks = implode(',', array_fill(0, count($managedTypes), '?'));
         $count = 0;
+        // Doklad účtovaný v Money po řádcích má zápisů víc a zdroj nese jen první z nich: hlavička se
+        // odvozuje ze všech, jinak by dostala středisko prvního řádku, i když ostatní nesou jiné.
+        $owners = $this->db->pdo()->prepare('SELECT entry_id, doc_type, doc_id FROM journal_document_postings WHERE supplier_id = ?');
+        $owners->execute([$ctx->supplierId]);
+        $owned = [];
+        foreach ($owners->fetchAll(\PDO::FETCH_ASSOC) as $owner) {
+            $owned[(int) $owner['entry_id']] = [(string) $owner['doc_type'], (int) $owner['doc_id']];
+        }
         $byDocument = [];
-        foreach ($entries as $entry) {
+        foreach ($entries as $entryId => $entry) {
             if ($entry['source_id'] !== null) {
                 $byDocument[$entry['source_type']][(int) $entry['source_id']][] = $entry;
+            } elseif (isset($owned[$entryId])) {
+                $byDocument[$owned[$entryId][0]][$owned[$entryId][1]][] = $entry;
             }
         }
         $insert = $this->db->pdo()->prepare('INSERT IGNORE INTO document_dimensions
@@ -401,13 +431,12 @@ final class DimensionImporter
         foreach (self::DOCUMENT_SOURCES as $sourceType => $docType) {
             $stmt = $this->db->pdo()->prepare(
                 "SELECT x.source_id, x.type_id, x.value_id
-                   FROM (SELECT je.source_id, jd.dimension_type_id AS type_id, MIN(jd.dimension_value_id) AS value_id
-                           FROM journal_entries je
-                           STRAIGHT_JOIN journal_entry_lines jel ON jel.entry_id = je.id AND jel.supplier_id = je.supplier_id
+                   FROM (SELECT de.doc_id AS source_id, jd.dimension_type_id AS type_id, MIN(jd.dimension_value_id) AS value_id
+                           FROM (" . DocumentPostingGroup::sourceEntriesSql($sourceType, $ctx->supplierId) . ") de
+                           STRAIGHT_JOIN journal_entry_lines jel ON jel.entry_id = de.entry_id AND jel.supplier_id = ?
                            STRAIGHT_JOIN journal_entry_line_dimensions jd ON jd.line_id = jel.id
-                          WHERE je.supplier_id = ? AND je.source_type = ? AND je.source_id IS NOT NULL
-                            AND jd.dimension_type_id IN ({$marks})
-                          GROUP BY je.source_id, jd.dimension_type_id
+                          WHERE jd.dimension_type_id IN ({$marks})
+                          GROUP BY de.doc_id, jd.dimension_type_id
                          HAVING COUNT(DISTINCT jd.dimension_value_id) = 1) x
                   WHERE NOT EXISTS (SELECT 1 FROM document_dimensions dd
                                      WHERE dd.supplier_id = ? AND dd.doc_type = ? AND dd.doc_id = x.source_id
@@ -416,7 +445,7 @@ final class DimensionImporter
                                      WHERE ds.supplier_id = ? AND ds.doc_type = ? AND ds.doc_id = x.source_id
                                        AND ds.item_no = 0 AND ds.dimension_type_id = x.type_id)"
             );
-            $stmt->execute([$ctx->supplierId, $sourceType, ...$managedTypes, $ctx->supplierId, $docType, $ctx->supplierId, $docType]);
+            $stmt->execute([$ctx->supplierId, ...$managedTypes, $ctx->supplierId, $docType, $ctx->supplierId, $docType]);
             $candidates = $stmt->fetchAll(\PDO::FETCH_ASSOC);
             foreach ($candidates as $candidate) {
                 $docId = (int) $candidate['source_id'];

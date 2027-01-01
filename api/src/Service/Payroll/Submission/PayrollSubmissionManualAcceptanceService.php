@@ -40,8 +40,6 @@ use Psr\Clock\ClockInterface;
 final readonly class PayrollSubmissionManualAcceptanceService
 {
     public const VARIANTS = ['unchanged', 'changed_by_authority'];
-    public const NOTE_MIN_LENGTH = 10;
-    public const NOTE_MAX_LENGTH = 1000;
     public const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
     public const ATTACHMENT_MIME_TYPES = ['application/pdf', 'image/png', 'image/jpeg'];
 
@@ -78,14 +76,9 @@ final readonly class PayrollSubmissionManualAcceptanceService
         if (!in_array($variant, self::VARIANTS, true)) {
             throw new \InvalidArgumentException('Zvolte, zda ČSSZ podání přijala beze změny, nebo upravené.');
         }
-        $note = trim($note);
-        $noteLength = mb_strlen($note, 'UTF-8');
-        if ($noteLength < self::NOTE_MIN_LENGTH || $noteLength > self::NOTE_MAX_LENGTH) {
-            throw new \InvalidArgumentException(sprintf(
-                'Interní poznámka musí mít %d až %d znaků — popište, co jste v aplikaci ČSSZ viděli.',
-                self::NOTE_MIN_LENGTH,
-                self::NOTE_MAX_LENGTH,
-            ));
+        $note = mb_trim($note);
+        if ($note === '') {
+            throw new \InvalidArgumentException('Uveďte v interní poznámce, co jste v aplikaci ČSSZ viděli.');
         }
         $acceptedOn = $acceptedOn === null || trim($acceptedOn) === '' ? null : trim($acceptedOn);
         if ($acceptedOn !== null) {
@@ -111,7 +104,7 @@ final readonly class PayrollSubmissionManualAcceptanceService
         }
         $idempotencyKey = trim($idempotencyKey);
         if (strlen($idempotencyKey) < 8 || strlen($idempotencyKey) > 180) {
-            throw new \InvalidArgumentException('Idempotency klíč musí mít 8 až 180 bajtů.');
+            throw new \InvalidArgumentException('Klíč požadavku musí mít 8 až 180 bajtů.');
         }
         $idempotencyHash = hash('sha256', $idempotencyKey, true);
         $fingerprint = hash('sha256', CanonicalJson::encode([
@@ -150,7 +143,7 @@ final readonly class PayrollSubmissionManualAcceptanceService
                 if ($replay['submission_id'] !== $submissionId
                     || !hash_equals((string) $replay['request_fingerprint'], $fingerprint)
                 ) {
-                    throw new \DomainException('Idempotency klíč už patří jinému ručnímu potvrzení.');
+                    throw new \DomainException('Klíč požadavku už patří jinému ručnímu potvrzení.');
                 }
 
                 return $this->result($replay, $submission, false);

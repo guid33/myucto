@@ -6,6 +6,7 @@ namespace MyInvoice\Action\Stock;
 
 use MyInvoice\Action\Accounting\AccountingActionSupport;
 use MyInvoice\Http\Json;
+use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Stock\InTransitService;
@@ -84,6 +85,15 @@ final class StockQuantityAction
         }
         $q     = $request->getQueryParams();
         $items = $this->quantities->reservations($supplierId, self::itemIds($q), self::warehouseId($q));
+        // Sklad smí vidět i role bez přístupu k fakturám: zůstane jí množství, ne doklad
+        // ani odběratel. Stejné pravidlo jako StockItemAction::withDocumentAccess().
+        if (!RequestAuthorization::allows($request, 'invoices', AccessLevel::READ)) {
+            $hidden = array_fill_keys(['invoice_item_id', 'invoice_id', 'invoice_number', 'client_name', 'issue_date', 'due_date'], null);
+            foreach ($items as &$item) {
+                $item['invoices'] = array_map(static fn (array $invoice): array => [...$invoice, ...$hidden], $item['invoices']);
+            }
+            unset($item);
+        }
 
         return Json::ok($response, ['items' => $items, 'total' => count($items)]);
     }
@@ -98,11 +108,7 @@ final class StockQuantityAction
         $limit  = max(1, min(500, (int) ($q['limit'] ?? 100)));
         $offset = max(0, (int) ($q['offset'] ?? 0));
 
-        $result = $this->replenishment->suggest($supplierId, [
-            'warehouse_id' => self::warehouseId($q),
-            'below_min'    => !empty($q['below_min']),
-            'item_ids'     => self::itemIds($q),
-            'coefficient'  => isset($q['coefficient']) ? (float) $q['coefficient'] : null,
+        $result = $this->replenishment->suggest($supplierId, self::replenishmentFilters($q) + [
             'limit'        => $limit,
             'offset'       => $offset,
         ]);
@@ -113,6 +119,16 @@ final class StockQuantityAction
             'limit'  => $limit,
             'offset' => $offset,
         ]);
+    }
+
+    public static function replenishmentFilters(array $q): array
+    {
+        return [
+            'warehouse_id' => self::warehouseId($q),
+            'below_min'    => filter_var($q['below_min'] ?? false, FILTER_VALIDATE_BOOLEAN),
+            'item_ids'     => self::itemIds($q),
+            'coefficient'  => isset($q['coefficient']) ? (float) $q['coefficient'] : null,
+        ];
     }
 
     /**

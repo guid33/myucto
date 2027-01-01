@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import type { DataBoxCredential, OutboxSubmission } from '@/api/dataBox'
 
@@ -19,9 +19,11 @@ const m = vi.hoisted(() => ({
   credentials: vi.fn(),
   recipients: vi.fn(),
   outbox: vi.fn(),
+  verifyPayrollNotSent: vi.fn(),
   inbox: vi.fn(),
   pollInbox: vi.fn(),
   pollInboxWithPassword: vi.fn(),
+  choices: vi.fn().mockResolvedValue([]),
   startMobileKeyInbox: vi.fn(),
   mobileKeyInboxStatus: vi.fn(),
   mobileKeyProfile: vi.fn(),
@@ -40,6 +42,7 @@ vi.mock('@/api/dataBox', () => ({
     credentials: m.credentials,
     recipients: m.recipients,
     outbox: m.outbox,
+    verifyPayrollNotSent: m.verifyPayrollNotSent,
     browseInbox: m.inbox,
     pollInbox: m.pollInbox,
     pollInboxWithPassword: m.pollInboxWithPassword,
@@ -54,13 +57,15 @@ vi.mock('@/api/dataBox', () => ({
   },
 }))
 
+vi.mock('@/api/isdsAccess', () => ({ isdsAccessApi: { choices: m.choices } }))
+
 vi.mock('vue-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('vue-router')>()),
   useRoute: () => ({ query: {} }),
   useRouter: () => ({ replace: vi.fn() }),
 }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'cs' }, t: (key: string) => key }) }))
-vi.mock('@/composables/useFormat', () => ({ formatUtcDateTime: (value: string) => value }))
+vi.mock('@/composables/useFormat', () => ({ formatDateTime: (value: string) => value, formatUtcDateTime: (value: string) => value }))
 vi.mock('@/api/errors', () => ({ apiErrorMessage: (e: unknown) => String(e) }))
 vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ success: m.toastSuccess, warning: m.toastWarning, error: m.toastError }),
@@ -68,6 +73,8 @@ vi.mock('@/composables/useToast', () => ({
 vi.mock('@/stores/supplier', () => ({
   useSupplierStore: () => ({ currentSupplier: { company_name: 'Testovací firma' } }),
 }))
+
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => false, submissionTestEnvironmentAllowed: false }) }))
 
 import DataBox from '../DataBox.vue'
 
@@ -173,6 +180,34 @@ async function mountWith(
 }
 
 describe('DataBox — doručeno vs. zpracováno', () => {
+  beforeEach(() => { m.choices.mockReset().mockResolvedValue([]) })
+
+  it('pro příjem uloženým přístupem vyžaduje volbu účtu i potvrzení právních účinků', async () => {
+    m.choices.mockImplementation(async (_environment: string, operation: string) => operation === 'receive'
+      ? [{ id: 83, label: 'Kancelář', box_id: 'abcdefg', scope: 'shared', method: 'password' }]
+      : [])
+    const wrapper = await mountWith([])
+    await wrapper.findAll('nav button')[2].trigger('click')
+    await flushPromises()
+    const fetch = wrapper.get('[data-test="inbox-fetch-details"]')
+    expect(fetch.element).toHaveProperty('open', false)
+    expect(m.pollInboxWithPassword).not.toHaveBeenCalled()
+    ;(fetch.element as HTMLDetailsElement).open = true
+    await wrapper.get('input[type="radio"][value="saved"]').setValue(true)
+    await wrapper.get('[data-test="isds-saved-access-select"]').setValue('83')
+    const submit = wrapper.get('[data-test="inbox-poll-submit"]')
+    expect(submit.attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-test="isds-saved-access-confirm"]').setValue(true)
+    await submit.trigger('click')
+    expect(m.pollInboxWithPassword).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="inbox-poll-acknowledge"]').setValue(true)
+    await submit.trigger('click')
+    await flushPromises()
+
+    expect(m.choices).toHaveBeenCalledWith('production', 'receive')
+    expect(m.pollInboxWithPassword).toHaveBeenCalledWith('production', { access_id: 83, authorized: true })
+  })
+
   it('u doručeného podání ukáže obě osy zvlášť a vyřízení nechá na „nevíme“', async () => {
     const wrapper = await mountWith([submission()])
     await wrapper.findAll('nav button')[1].trigger('click')
@@ -190,6 +225,48 @@ describe('DataBox — doručeno vs. zpracováno', () => {
     await wrapper.findAll('nav button')[1].trigger('click')
 
     expect(wrapper.text()).toContain('databox.outbox.deliveredNotProcessed')
+  })
+
+  it('agendu bez výsledku od úřadu po doručení ukáže jako splněnou, ne jako „nevíme“', async () => {
+    const wrapper = await mountWith([submission({ agenda_code: 'PPZ_2026', settles_on_delivery: true })])
+    await wrapper.findAll('nav button')[1].trigger('click')
+
+    const text = wrapper.text()
+    expect(text).toContain('databox.acceptance.settled_by_delivery')
+    expect(text).toContain('databox.outbox.settledByDelivery')
+    expect(text).not.toContain('databox.acceptance.unknown')
+    expect(text).not.toContain('databox.outbox.deliveredNotProcessed')
+  })
+
+  it('agendu bez výsledku před doručením neslibuje odpověď úřadu ani splnění', async () => {
+    const wrapper = await mountWith([submission({
+      agenda_code: 'PPZ_2026',
+      settles_on_delivery: true,
+      dispatch_state: 'sent',
+      delivered_at: null,
+    })])
+    await wrapper.findAll('nav button')[1].trigger('click')
+
+    const text = wrapper.text()
+    expect(text).toContain('databox.acceptance.no_authority_result')
+    expect(text).not.toContain('databox.acceptance.settled_by_delivery')
+    expect(text).not.toContain('databox.acceptance.unknown')
+  })
+
+  it('bez nepřečtených zpráv hromadné označení nenabízí', async () => {
+    const wrapper = await mountWith([submission()])
+    await wrapper.findAll('nav button')[2].trigger('click')
+
+    const button = wrapper.find('[data-test="inbox-mark-all-read"]')
+    expect(button.exists()).toBe(true)
+    expect(button.attributes('disabled')).toBeDefined()
+  })
+
+  it('čekající doručenky nabídne nahoře nad seznamem', async () => {
+    const wrapper = await mountWith([submission({ dispatch_state: 'sent', delivered_at: null })])
+    await wrapper.findAll('nav button')[1].trigger('click')
+
+    expect(wrapper.find('[data-test="outbox-receipts-batch-jump"]').text()).toContain('(1)')
   })
 
   it('teprve doložené přijetí ukáže „zpracováno“', async () => {
@@ -221,8 +298,35 @@ describe('DataBox — doručeno vs. zpracováno', () => {
     const text = wrapper.text()
     expect(text).toContain('databox.outbox.resolve')
     expect(text).toContain('databox.outbox.uncertainHint')
+    expect(wrapper.find('[data-test="outbox-verify-payroll-not-sent"]').exists()).toBe(false)
     // Opakované odeslání by u úřadu vyrobilo duplicitu.
     expect(text).not.toContain('databox.outbox.confirmSend')
+  })
+
+  it('ruční ověření neodeslané mzdy vyžaduje důvod a zachová prostředí i verzi', async () => {
+    const wrapper = await mountWith([submission({
+      artifact_kind: 'payroll_submission',
+      agenda_code: 'JMHZ',
+      payroll_can_verify_not_sent: true,
+      dispatch_state: 'send_uncertain',
+      external_message_id: null,
+      sent_at: null,
+      delivered_at: null,
+    })])
+    await wrapper.findAll('nav button')[1].trigger('click')
+    const button = wrapper.get('[data-test="outbox-verify-payroll-not-sent"]')
+    const prompt = vi.spyOn(window, 'prompt').mockReturnValueOnce(null).mockReturnValueOnce('  ')
+      .mockReturnValueOnce('  Ověřeno v odeslaných zprávách  ')
+    try {
+      await button.trigger('click')
+      await button.trigger('click')
+      expect(m.verifyPayrollNotSent).not.toHaveBeenCalled()
+      await button.trigger('click')
+      await flushPromises()
+      expect(m.verifyPayrollNotSent).toHaveBeenCalledExactlyOnceWith(10, 'production', 4, 'Ověřeno v odeslaných zprávách')
+    } finally {
+      prompt.mockRestore()
+    }
   })
 
   it('schránku vyzvedne jen po výslovné akci a potvrzení uživatele', async () => {

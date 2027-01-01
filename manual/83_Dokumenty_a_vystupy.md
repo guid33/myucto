@@ -51,7 +51,9 @@ měsíční ZIP**. Neběží-li na instalaci zpracování na pozadí, nabídne a
 **Spustit zpracování**.
 
 1. Otevřete `Mzdy → Dokumenty a výstupy`, záložku **Měsíční výstupy**,
-   a zvolte období.
+   a zkontrolujte období. Při otevření z menu má poslední zpracovaný měsíc
+   přednost před novějším rozpracovaným měsícem zapamatovaným z jiné agendy.
+   Období můžete změnit v horní části stránky.
 2. Zkontrolujte seznam: zaměstnanec, mzdová účtárna, číslo revize, čas
    vytvoření a velikost.
 3. Otevřete náhled a ověřte identifikaci zaměstnavatele, vztah, částky
@@ -72,6 +74,11 @@ zdanitelný příjem, základ daně, slevy, zvýhodnění na děti, zálohu na d
 schválené docházky měsíce a zbývající dovolená z knihy dovolené k poslednímu
 dni období; bez nich páska tyto údaje vynechá.
 
+**Souhrn podle mzdových složek.** V `Mzdy → Běhy` otevřete tuto akci na
+kartě vypočteného běhu. Uvidíte částku a počet osob i vstupů za každou složku
+aktuální revize, včetně revize před schválením. **Stáhnout XLSX** uloží tutéž
+sestavu s částkami v korunách.
+
 **Přehled mezd za měsíc.** Na záložce **Měsíční výstupy** zvolte období
 a klikněte na **Přehled mezd**. Stáhne se PDF se všemi zaměstnanci
 v jedné tabulce (hodiny, přesčasy, hrubá mzda, sociální a zdravotní
@@ -86,9 +93,14 @@ archivu dokumentů se neukládá.
 
 ## 83.4 Krok za krokem: rozeslat výplatní pásky
 
-1. Ověřte jednou nastavení: v `Mzdy → Nastavení mezd`, záložce **Politiky
-   a připravenost**, má zaměstnavatelská politika kanál **Portál
-   zaměstnance** s vyplněným datem ověření.
+Zabezpečené doručování je na instalaci ve výchozím stavu povolené. Správce ho
+může vypnout nastavením `payroll → secure_delivery → enabled` na `false`
+v `cfg.local.php`. U Dockeru je soubor v datovém svazku, obvykle
+`/data/cfg.local.php`.
+
+1. V `Mzdy → Nastavení mezd → Politiky a připravenost` v politice platné
+   pro období dokladu zvolte **Bezpečný kanál doručení → Portál zaměstnance**
+   a vyplňte **Kanál ověřen dne**.
 2. Na kartě zaměstnance musí být zvolené elektronické doručení a aktivní
    primární e-mail.
 3. V `Mzdy → Dokumenty a výstupy`, záložce **Měsíční výstupy**, klikněte
@@ -170,7 +182,7 @@ vydat do 8 dnů):
 4. Potvrzení předejte a žádost označte jako **Vyřízeno**.
 
 **Stejnopis evidenčního listu pro zaměstnance:** na obrazovce evidenčního
-listu (`Mzdy → Podání a hlášení`, **Mimořádná podání ▾ → Evidenční list DP**)
+listu (`Mzdy → Podání a hlášení`, **Další ▾ → Evidenční list DP**)
 klikněte na **Stejnopis pro zaměstnance (PDF)**. Tiskne se ze zmrazeného
 listu, takže říká přesně to, co jde na ČSSZ. Stejnopis nese identifikaci
 zaměstnance (jméno, příjmení, rodné příjmení, rodné číslo, datum a místo
@@ -218,7 +230,7 @@ stáhne.
 | Daňové potvrzení blokované kvůli úhradě | Platební evidence nedokládá úplnou výplatu všech čistých mezd do 31. ledna následujícího roku | Doložte úhrady v [Mzdových příkazech a úhradách](82_Platby_a_uhrady.md). |
 | Potvrzení odmítnuto kvůli neúplným polím | Nedoložený nárok, nerezident bez částky pojistného, produkt spoření bez mapování, nepeněžní příjem nebo doplatek za minulý rok | Údaj se nikdy nedopočítá; doplňte podklad, nebo potvrzení vystavte mimo aplikaci. |
 | Srážkové potvrzení odmítnuto kvůli rezidenci | Tiskopis 25 5460/A je jen pro českého rezidenta nebo nerezidenta EU/EHP | Vystavte potvrzení mimo aplikaci. |
-| Srážkové potvrzení za rok 2027 odmítnuto | Od roku 2027 se z příjmů podle § 6 odst. 4 ZDP sráží záloha, ne srážková daň | Příjem a záloha patří do potvrzení o zálohách. |
+| Příjem ze samostatného základu za rok 2027 | V běžných zálohách jej nenajdete | Použijte 25 5460/A vzor č. 13. |
 | „Revize zatím nemá vygenerované výplatní pásky. Nejdřív spusťte generování dokumentů.“ | Dávka dokumentů ke schválené revizi ještě nedoběhla nebo se nespustila | Na záložce **Měsíční výstupy** spusťte **Dávka dokumentů ({účtárna})**, případně **Spustit zpracování**, a rozeslání zopakujte. |
 | Rozeslání pásek nezařadí nic | Není splněná podmínka zaměstnavatele (doručování na instanci, dokončené nastavení, kanál **Portál zaměstnance** s datem ověření) | Doplňte nastavení ([§ 83.4](#834-krok-za-krokem-rozeslat-vyplatni-pasky)). |
 | Zaměstnanci se páska neposlala | Volba papírového doručení nebo chybějící e-mail | Předejte pásku jinak, nebo doplňte kartu zaměstnance. |
@@ -290,12 +302,19 @@ se označí jako neprovedené.
 
 ### 83.11.3 Potvrzení o zdanitelných příjmech
 
-Daňová potvrzení jsou dva samostatné formuláře: `25 5460, MFin 5460 – vzor
-č. 33` pro zálohovou daň a `25 5460/A, MFin 5460/A – vzor č. 12` pro příjmy
-zdaněné srážkou. Automaticky se vytvářejí pro rok 2026. Zálohové potvrzení
-zmrazí stav prohlášení poplatníka i měsíce, ve kterých bylo podepsané;
-srážkové uvádí přesné měsíce příjmů. Jméno a příjmení systém z celého jména
-neodhaduje.
+Za rok 2026 použijte **25 5460 vzor 33** pro běžné zálohy a **25 5460/A vzor 12**
+pro příjmy zdaněné srážkou. Za rok 2027 se použije **25 5460 vzor 34** a **25 5460/A vzor 13**.
+Druhý tiskopis v roce 2027 zachycuje příjmy se zálohou ze samostatného základu.
+Částky kontrolujte odděleně. Zálohové potvrzení uchovává stav prohlášení
+i měsíce podpisu. Jméno a příjmení systém z celého jména neodhaduje.
+Tiskopisy se vyplňují v celých Kč. Haléře v měsíčních příjmech vystavení nebrání,
+na nejbližší korunu se zaokrouhlí až roční úhrn příjmů.
+
+U studenta doplňte do řádku 13 vzoru 34 název školy podle potvrzení o studiu.
+Aplikace vyplní měsíce. Dokladový odkaz není názvem školy. Pokud podklady
+neumožní rozdělit odpočet mezi penzijní produkty nebo určit podíly při společném
+krácení, vyplňte tiskopis podle potvrzení jednotlivých institucí ručně.
+Čísla řádků v následujícím popisu se vztahují k roku 2026.
 
 Zálohové potvrzení podporuje i doloženého daňového nerezidenta. Nemá-li
 přidělené české rodné číslo, uvede se datum narození. Řádek 14 se naplní

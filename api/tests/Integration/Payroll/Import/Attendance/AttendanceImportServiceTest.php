@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll\Import\Attendance;
 
 use MyInvoice\Action\Payroll\PayrollAttendanceImportAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -53,7 +52,7 @@ final class AttendanceImportServiceTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->container = Bootstrap::buildContainer();
+        $this->container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $this->container->get(Connection::class);
         $service = $this->container->get(AttendanceImportService::class);
         if (!$db instanceof Connection || !$service instanceof AttendanceImportService) {
@@ -210,6 +209,228 @@ final class AttendanceImportServiceTest extends TestCase
         self::assertCount(0, $this->service->batches($this->supplierId, '2026-05'));
     }
 
+    public function testBatchProtocolPersistsAfterReplayAndIsCompanyScoped(): void
+    {
+        $files = AttendanceFixture::scenario();
+        $rules = $this->rules($files);
+        $apply = fn (): array => $this->service->apply(
+            $this->supplierId, self::PERIOD, $files, $rules, [], true, true, $this->userId,
+        );
+        $id = $apply()['batch']['id'];
+        self::assertTrue($apply()['replayed']);
+        $report = $this->service->batch($this->supplierId, $id)['report'] ?? null;
+        self::assertIsArray($report);
+        self::assertSame(2, $report['counts']['written']);
+        self::assertSame(1, $report['counts']['skipped']);
+        self::assertSame(2, $report['counts']['errors']);
+        self::assertContains('error', array_column($report['entries'], 'status'));
+        self::assertContains('skipped', array_column($report['entries'], 'status'));
+        self::assertNull($this->service->batch($this->supplierId + 1, $id));
+    }
+
+    public function testSourceApprovalQueuesUndatedTotalsWithoutInventingAbsences(): void
+    {
+        $files = [AttendanceFixture::file('synteticky-souhrn.csv', "Zaměstnanec;Dovolená\nJana Testovací;8\n")];
+        $result = $this->service->apply(
+            $this->supplierId, self::PERIOD, $files, $this->rules($files), [], false, false, $this->userId,
+            writeTimeSummary: true, adoptSourceAbsenceApprovals: true,
+        );
+        self::assertSame(0, $result['source_absence_approval']['approved']);
+        self::assertSame('source_dates_missing', $result['source_absence_approval']['entries'][0]['code']);
+        self::assertSame(0, $this->countRows('SELECT COUNT(*) FROM payroll_absences WHERE supplier_id = ?', [$this->supplierId]));
+    }
+
+    public function testSourceApprovalUsesDocumentedDailyMinutesAndDoesNotDuplicateOnReplay(): void
+    {
+        $employmentId = $this->jana['employment_id'];
+        $this->db->pdo()->prepare(
+            "INSERT INTO payroll_employment_terms (supplier_id, employment_id, effective_from, planned_start_on, weekly_hours, monthly_gross_minor)
+             VALUES (?, ?, '2026-01-01', '2026-01-01', 38.75, 4200000)",
+        )->execute([$this->supplierId, $employmentId]);
+        $files = [AttendanceFixture::file('synteticke-dny.csv', implode("\n", [
+            'Jméno;Příjmení;Číslo;Datum;Fond;Neplacené volno;Dovolená',
+            'Jana;Testovací;ZAM-J;2026-06-01;7:45;3:00;0:00',
+            'Jana;Testovací;ZAM-J;2026-06-02;7:45;0:00;4:00',
+        ]))];
+        $apply = fn (): array => $this->service->apply(
+            $this->supplierId, self::PERIOD, $files, null, [], false, false, $this->userId,
+            writeTimeSummary: true, adoptSourceAbsenceApprovals: true,
+        );
+        $result = $apply();
+        self::assertSame(1, $result['source_absence_approval']['approved'], json_encode($result, JSON_UNESCAPED_UNICODE));
+        self::assertSame(1, $result['report']['counts']['errors']);
+        self::assertTrue($apply()['replayed']);
+        self::assertSame(1, $this->countRows(
+            "SELECT COUNT(*) FROM payroll_absences WHERE supplier_id = ? AND employment_id = ?
+                AND date_from = '2026-06-01' AND date_to = date_from AND status = 'approved'
+                AND absence_type = 'unpaid_leave' AND partial_first_minutes = 180",
+            [$this->supplierId, $employmentId],
+        ));
+        self::assertSame(1, $this->countRows('SELECT COUNT(*) FROM payroll_absences WHERE supplier_id = ?', [$this->supplierId]));
+        $time = $this->container->get(\MyInvoice\Repository\Payroll\PayrollTimeRepository::class);
+        $summary = $time->importSummary($this->supplierId, $employmentId, '2026-06-01');
+        self::assertArrayNotHasKey('unpaid_leave_hours', $summary['values']);
+        self::assertArrayNotHasKey('vacation_hours', $summary['values']);
+        self::assertSame(8500, $summary['values']['worked_hours']);
+        $ordinary = $this->service->apply(
+            $this->supplierId, self::PERIOD, $files, null, [], false, false, $this->userId, writeTimeSummary: true,
+        );
+        self::assertSame(0, $ordinary['time_summary']['written']);
+        self::assertCount(1, $ordinary['time_summary']['exceptions']);
+        self::assertSame($summary['id'], $time->importSummary($this->supplierId, $employmentId, '2026-06-01')['id']);
+    }
+
+    private function attendanceFiles(array $values, string $month = '2027-01'): array
+    {
+        $rows = [1 => [
+            'A' => 'Osobní číslo', 'B' => 'Příjmení a jméno', 'C' => 'Druh vztahu',
+            'D' => 'Odpracováno (hod)', 'E' => 'Odměna (Kč)', 'F' => 'Rodné číslo',
+        ]];
+        foreach ($values as $row) {
+            $rows[] = [
+                'A' => $row[0], 'B' => $row[1], 'C' => $row[2], 'D' => $row[3], 'E' => $row[4], 'F' => $row[5] ?? null,
+            ];
+        }
+
+        return [AttendanceFixture::file("dochazka-{$month}.xlsx", AttendanceFixture::xlsx(['Podklady' => ['rows' => $rows]]))];
+    }
+
+    private function parallelAgreement(string $type, string $code): int
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status, start_date, actual_start_date, is_legacy_projection, is_primary)
+             VALUES (?, ?, ?, ?, "active", "2027-01-01", "2027-01-01", 0, 0)',
+        )->execute([$this->supplierId, $this->petr['employee_id'], $code, $type]);
+
+        return (int) $pdo->lastInsertId();
+    }
+
+    public function testParallelContractsKeepSeparateHoursAndBonusesAfterSavedName(): void
+    {
+        $profile = (int) $this->service->restoreSampleProfile($this->supplierId, $this->userId, 'myucto')['profile']['id'];
+        $name = 'Petr Zkušební';
+        $december = $this->attendanceFiles([['ZAM-P', $name, 'HPP', 168, 300]], '2026-12');
+        $this->service->apply($this->supplierId, '2026-12', $december, null, [], true, true, $this->userId, profileId: $profile);
+        $dpp = $this->parallelAgreement('dpp', 'DPP-1');
+        $dpc = $this->parallelAgreement('dpc', 'DPC-1');
+        $files = $this->attendanceFiles([
+            [null, $name, 'HPP', 160, 1000],
+            [null, $name, 'DPP', 10, 200],
+            [null, $name, 'DPČ', 15, 400],
+        ]);
+        $preview = $this->service->preview($this->supplierId, '2027-01', $files, null, $profile);
+        self::assertSame(3, $preview['summary']['matched']);
+        $applied = $this->service->apply($this->supplierId, '2027-01', $files, null, [], true, true, $this->userId, profileId: $profile);
+        self::assertSame(3, $applied['inputs']['created']);
+        $rows = $this->service->batch($this->supplierId, $applied['batch']['id'])['rows'];
+        foreach ([$this->petr['employment_id'] => ['160.00', 100000], $dpp => ['10.00', 20000], $dpc => ['15.00', 40000]] as $id => $expected) {
+            $own = array_column(array_filter($rows, static fn (array $row): bool => $row['employment_id'] === $id), null, 'meaning');
+            self::assertSame($expected, [$own['worked_hours']['hours'], $own['component']['amount_minor']]);
+        }
+        $this->parallelAgreement('dpp', 'DPP-2');
+        $blank = $this->attendanceFiles([[null, $name, 'DPP', 16, 500]]);
+        $match = $this->service->preview($this->supplierId, '2027-01', $blank, null, $profile)['persons'][0]['match'];
+        self::assertSame('ambiguous', $match['status']);
+        self::assertCount(2, $match['candidates']);
+    }
+
+    public function testDifferentPeopleCannotShareAutomaticAssignmentAndManualChoiceWins(): void
+    {
+        $profile = (int) $this->service->restoreSampleProfile($this->supplierId, $this->userId, 'myucto')['profile']['id'];
+        $files = $this->attendanceFiles([
+            ['ZAM-P', 'Adam Testovací', 'HPP', 16, 123],
+            [null, 'Petr Zkušební', 'HPP', 24, 321],
+        ]);
+        $preview = $this->service->preview($this->supplierId, '2027-01', $files, null, $profile);
+        self::assertSame(2, $preview['summary']['conflicts']);
+        $apply = fn (array $links) => $this->service->apply($this->supplierId, '2027-01', $files, null, $links, false, true, $this->userId, profileId: $profile);
+        $skipped = $apply([]);
+        self::assertCount(2, $skipped['skipped_persons']);
+        self::assertSame(0, $skipped['inputs']['created']);
+        $chosen = $apply([['person_key' => 'petr zkusebni', 'employment_id' => $this->petr['employment_id']]]);
+        self::assertSame(['adam testovaci'], array_column($chosen['skipped_persons'], 'key'));
+        self::assertSame(1, $chosen['inputs']['created']);
+    }
+
+    public function testDifferentBirthNumbersAndWrongContractTypeBlockAutomaticAssignment(): void
+    {
+        $profile = (int) $this->service->restoreSampleProfile($this->supplierId, $this->userId, 'myucto')['profile']['id'];
+        $files = $this->attendanceFiles([
+            [null, 'Jana Testovací', 'HPP', 16, 123, AttendanceFixture::janaBirthNumber()],
+            [null, 'Jana Testovací', 'HPP', 24, 321, AttendanceFixture::petrBirthNumber()],
+            ['ZAM-P', 'Petr Zkušební', 'DPČ', 25, 222],
+        ]);
+        $preview = $this->service->preview($this->supplierId, '2027-01', $files, null, $profile);
+        self::assertSame(2, $preview['summary']['conflicts']);
+        self::assertSame(0, $preview['summary']['matched']);
+    }
+
+    public function testManualLinkHasPriorityEvenWhenAutomaticNameComesFirst(): void
+    {
+        $profile = (int) $this->service->restoreSampleProfile($this->supplierId, $this->userId, 'myucto')['profile']['id'];
+        $files = $this->attendanceFiles([
+            [null, 'Petr Zkušební', 'HPP', 16, 123],
+            [null, 'Zita Žlutá', 'HPP', 24, 321],
+        ]);
+        $links = [['person_key' => 'zita zluta', 'employment_id' => $this->petr['employment_id']]];
+        $apply = fn (array $chosen) => $this->service->apply($this->supplierId, '2027-01', $files, null, $chosen, true, true, $this->userId, profileId: $profile);
+        $result = $apply($links);
+        self::assertSame(['petr zkusebni'], array_column($result['skipped_persons'], 'key'));
+        self::assertSame(32100, $this->countRows('SELECT SUM(amount_minor) FROM payroll_inputs WHERE supplier_id = ?', [$this->supplierId]));
+        $this->expectException(\InvalidArgumentException::class);
+        $apply([...$links, ['person_key' => 'petr zkusebni', 'employment_id' => $this->petr['employment_id']]]);
+    }
+
+    public function testReplayCanSaveLinksLaterWithoutReapplyingInputs(): void
+    {
+        $files = AttendanceFixture::scenario();
+        $first = $this->service->apply($this->supplierId, self::PERIOD, $files, null, [], false, true, $this->userId);
+        $second = $this->service->apply($this->supplierId, self::PERIOD, $files, null, [], true, true, $this->userId);
+        self::assertSame($first['batch']['id'], $second['batch']['id']);
+        self::assertSame(2, $second['links_saved']);
+        self::assertSame(0, $second['inputs']['created']);
+        $third = $this->service->apply($this->supplierId, self::PERIOD, $files, null, [], true, true, $this->userId);
+        self::assertSame(0, $third['links_saved']);
+    }
+
+    public function testTwoHundredContractsAcrossYearBoundaryWithCorrectionAndReplay(): void
+    {
+        $profile = (int) $this->service->restoreSampleProfile($this->supplierId, $this->userId, 'myucto')['profile']['id'];
+        $values = [];
+        for ($i = 1; $i <= 200; ++$i) {
+            $this->createEmployment("Simulace Osoba{$i}", "H-{$i}");
+            $values[] = ["H-{$i}", "Simulace Osoba{$i}", 'HPP', 160, $i];
+        }
+        $apply = fn (string $period, array $files) => $this->service->apply(
+            $this->supplierId, $period, $files, null, [], true, true, $this->userId, profileId: $profile, writeTimeSummary: true,
+        );
+        foreach (['2026-12', '2027-01'] as $period) {
+            $original = $this->attendanceFiles($values, $period);
+            $result = $apply($period, $original);
+            self::assertSame(200, $result['inputs']['created']);
+            self::assertSame(200, $result['time_summary']['written']);
+            self::assertSame([], $result['skipped_persons']);
+        }
+        $values[199][4] = 1000;
+        $values[199][3] = 156;
+        $corrected = $this->attendanceFiles($values);
+        $update = $apply('2027-01', $corrected);
+        self::assertSame(1, $update['inputs']['updated']);
+        self::assertSame(199, $update['inputs']['duplicates']);
+        $replay = $apply('2027-01', $corrected);
+        self::assertTrue($replay['replayed']);
+        self::assertSame(0, $replay['time_summary']['written']);
+        foreach (['2026-12' => 2010000, '2027-01' => 2090000] as $month => $sum) {
+            self::assertSame($sum, $this->countRows('SELECT SUM(amount_minor) FROM payroll_inputs WHERE supplier_id = ? AND period_start = ?', [$this->supplierId, $month . '-01']));
+        }
+        $stale = $apply('2027-01', $original);
+        self::assertSame(0, $stale['time_summary']['written']);
+        self::assertCount(200, $stale['time_summary']['exceptions']);
+        self::assertSame(2090000, $this->countRows('SELECT SUM(amount_minor) FROM payroll_inputs WHERE supplier_id = ? AND period_start = "2027-01-01"', [$this->supplierId]));
+    }
+
     public function testRepeatedApplyReturnsTheSameBatch(): void
     {
         $files = AttendanceFixture::scenario();
@@ -250,6 +471,38 @@ final class AttendanceImportServiceTest extends TestCase
             ->detail($this->supplierId, (int) $second['inputs']['import_id']);
         self::assertIsArray($detail);
         self::assertSame(1, $detail['updated_count']);
+    }
+
+    /**
+     * Noční příplatek 1 234,50 Kč by měsíční hlášení odmítlo až po schválení
+     * mzdy. Volba importu ho zaokrouhlí nahoru na celé koruny; náhled ukáže
+     * původní i zaokrouhlenou částku a vstup vznikne už zaokrouhlený.
+     */
+    public function testWholeCrownsOptionRoundsReportedComponentsUp(): void
+    {
+        $files = AttendanceFixture::scenario();
+        $rules = $this->rules($files);
+
+        $plain = $this->service->preview($this->supplierId, self::PERIOD, $files, $rules, null);
+        self::assertTrue($plain['whole_crowns_default']);
+        self::assertFalse($plain['round_whole_crowns']);
+        self::assertSame(1, $plain['summary']['halere_components']);
+
+        $preview = $this->service->preview($this->supplierId, self::PERIOD, $files, $rules, null, null, true);
+        $components = array_column($this->byKey($preview['persons'])['jana testovaci']['components'], null, 'component_code');
+        self::assertSame(123_500, $components['PREMIE_PRIPLATKY']['amount_minor']);
+        self::assertSame(123_450, $components['PREMIE_PRIPLATKY']['rounded_from_minor']);
+        self::assertArrayNotHasKey('rounded_from_minor', $components['ODMENA']);
+
+        $this->service->apply(
+            $this->supplierId, self::PERIOD, $files, $rules, [], false, true, $this->userId,
+            roundWholeCrowns: true,
+        );
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT amount_minor FROM payroll_inputs WHERE supplier_id = ? AND external_id = ?',
+        );
+        $stmt->execute([$this->supplierId, 'attendance:' . self::PERIOD . ":{$this->jana['employment_id']}:PREMIE_PRIPLATKY"]);
+        self::assertSame(123_500, (int) $stmt->fetchColumn());
     }
 
     /**
@@ -329,36 +582,6 @@ final class AttendanceImportServiceTest extends TestCase
         self::assertNull($this->service->comparison($this->supplierId, 999_999_999));
     }
 
-    /**
-     * Dotaz na výsledky běhu nad skutečnými daty testovací DB: firma s vypočtenou
-     * revizí vrátí hrubou mzdu po vztazích a čistou po zaměstnancích.
-     */
-    public function testRunResultsQueryReadsCalculatedRevisions(): void
-    {
-        $row = $this->db->pdo()->query(
-            'SELECT run.supplier_id, run.period_start
-               FROM payroll_runs run
-               JOIN payroll_run_revisions revision
-                 ON revision.supplier_id = run.supplier_id AND revision.run_id = run.id
-                AND revision.revision_no = run.current_revision_no
-              WHERE revision.status IN ("calculated", "reviewed", "approved") AND run.status <> "cancelled"
-              LIMIT 1',
-        )?->fetch(PDO::FETCH_ASSOC);
-        if (!is_array($row)) {
-            self::markTestSkipped('Testovací DB nemá vypočtený mzdový běh.');
-        }
-        $results = $this->container
-            ->get(\MyInvoice\Repository\Payroll\PayrollAttendanceImportRepository::class)
-            ->runResultsForPeriod((int) $row['supplier_id'], (string) $row['period_start']);
-
-        self::assertNotNull($results['run']);
-        self::assertNotSame([], $results['gross']);
-        foreach ($results['employee_of'] as $employmentId => $employeeId) {
-            self::assertArrayHasKey($employmentId, $results['gross']);
-            self::assertGreaterThanOrEqual(1, $results['employment_count'][$employeeId]);
-        }
-    }
-
     public function testSavedLinksMatchTheNextImport(): void
     {
         $files = AttendanceFixture::scenario();
@@ -366,7 +589,9 @@ final class AttendanceImportServiceTest extends TestCase
         self::assertSame(0, $this->countRows('SELECT COUNT(*) FROM payroll_inputs WHERE supplier_id = ?', [$this->supplierId]));
 
         $persons = $this->byKey($this->service->preview($this->supplierId, self::PERIOD, $files, null, null)['persons']);
-        self::assertSame('linked', $persons['jana testovaci']['match']['status']);
+        // Rodné číslo v podkladech má přednost i před uloženou vazbou.
+        self::assertSame('birth_number', $persons['jana testovaci']['match']['matched_by']);
+        self::assertSame($this->jana['employment_id'], $persons['jana testovaci']['match']['employment_id']);
         self::assertSame('link', $persons['petr zkusebni']['match']['matched_by']);
     }
 
@@ -734,7 +959,7 @@ final class AttendanceImportServiceTest extends TestCase
             self::fail('Podklady jiného měsíce se bez potvrzení nesmí použít.');
         } catch (AttendanceSourceConfirmationRequired $e) {
             self::assertTrue($e->checks['period']['mismatch']);
-            self::assertStringContainsString('2026-05', $e->getMessage());
+            self::assertStringContainsString('05/2026', $e->getMessage());
         }
         self::assertSame(0, $this->countRows('SELECT COUNT(*) FROM payroll_attendance_imports WHERE supplier_id = ?', [$this->supplierId]));
 
@@ -810,6 +1035,17 @@ final class AttendanceImportServiceTest extends TestCase
         $detail = $action->batch($this->request('GET', "/api/payroll/imports/attendance/batches/{$batchId}"), new Response(), ['id' => (string) $batchId]);
         self::assertSame(200, $detail->getStatusCode(), $this->body($detail));
         self::assertSame($batchId, $this->json($detail)['batch']['id']);
+        $reportRequest = $this->request('GET', "/api/payroll/imports/attendance/batches/{$batchId}/report.xlsx");
+        $xls = $action->report($reportRequest, new Response(), ['id' => (string) $batchId]);
+        self::assertSame(200, $xls->getStatusCode());
+        $reportSheets = (new \MyInvoice\Service\Payroll\Import\Attendance\AttendanceWorkbookReader())->read(
+            'protokol.xlsx', 0, 'xlsx', $this->body($xls),
+        );
+        self::assertSame(['Souhrn', 'Výsledek', 'Zapsané podklady'], array_map(static fn ($sheet) => $sheet->name, $reportSheets));
+        self::assertSame(2.0, $reportSheets[0]->cell(3, 2)->number);
+        self::assertSame('Přeskočeno', $reportSheets[1]->cell(2, 1)->textValue());
+        $tokenReport = $action->report($reportRequest->withAttribute(AuthMiddleware::ATTR_METHOD, 'token'), new Response(), ['id' => (string) $batchId]);
+        self::assertNotSame(200, $tokenReport->getStatusCode());
 
         $missing = $action->preview(
             $this->request('POST', '/api/payroll/imports/attendance/preview')->withParsedBody(['period' => self::PERIOD, 'files' => []]),

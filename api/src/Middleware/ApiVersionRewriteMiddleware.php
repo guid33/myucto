@@ -35,7 +35,7 @@ final class ApiVersionRewriteMiddleware implements MiddlewareInterface
         // zachovává, router ho před dispatchem dekóduje, takže `/api/v1/auth/%77ebauthn/…`
         // by jinak 404 minulo. Přepis níže naopak zůstává nad syrovou cestou, aby se
         // encoding předával dál beze změny a dekódovalo se právě jednou, až v cíli.
-        if (preg_match('#^/api/v1/auth/(webauthn|mfa|session)(/|$)#', RequestPath::normalize($path)) === 1) {
+        if (preg_match('#^/api/v1/auth/(webauthn|mfa|session|myeet)(/|$)#', RequestPath::normalize($path)) === 1) {
             return Json::error(
                 new SlimResponse(404),
                 'not_found',
@@ -46,7 +46,7 @@ final class ApiVersionRewriteMiddleware implements MiddlewareInterface
 
         if (str_starts_with($path, '/api/v1/') || $path === '/api/v1') {
             $newPath = $path === '/api/v1' ? '/api' : '/api' . substr($path, 7);
-            $request = $request->withUri($uri->withPath($newPath));
+            $request = $request->withUri($uri->withPath($newPath))->withAttribute('api.versioned', true);
         }
 
         $response = $handler->handle($request);

@@ -115,9 +115,13 @@ final class PohodaPayrollPeopleWriter
      *     ČSSZ, finanční úřad) - {@see PohodaPayrollPeople::institutions()}
      * @param list<array<string,mixed>> $cards karty osob se vztahem bez mzdy v roce
      *     ({@see PohodaPayrollPeople::cards()}); zapíší se jen údaje osoby
+     * @param array<string,array{oic?:array<string,true>,id_ppv?:array<string,true>}> $acceptedIdentifiers OIČ a ID PPV
+     *     z hlášení přijatých ČSSZ ({@see PohodaPayrollJmhzReports::acceptedIdentifiers()}); shodná čísla z karty
+     *     se převezmou i bez potvrzení
      */
-    public function write(int $supplierId, ?int $userId, array $records, int $year, bool $confirmIdentifiers, ImportProtocol $protocol, string $step, array $institutions = [], array $cards = []): void
+    public function write(int $supplierId, ?int $userId, array $records, int $year, bool $confirmIdentifiers, ImportProtocol $protocol, string $step, array $institutions = [], array $cards = [], array $acceptedIdentifiers = []): void
     {
+        $verified = 0;
         $this->messages = 0;
         $this->state = $state = new PayrollTakeoverRunState();
         $this->matched = [];
@@ -178,6 +182,11 @@ final class PohodaPayrollPeopleWriter
             $this->part($protocol, $step, $number, 'Pracoviště JMHZ', fn (): array => $this->employments->workplace($supplierId, $employmentId, $relation, $userId, $policy));
             $this->part($protocol, $step, $number, 'Kód CZ-ISCO', fn (): array => $this->employments->czIsco($supplierId, $employmentId, $relation, $userId, $policy));
             $this->partTimeDiscount($supplierId, $employmentId, (string) ($employment['relation_type'] ?? ''), $record, $number, $userId, $policy, $protocol, $step);
+            if (($record['declaration_signature_conflict'] ?? false) === true) {
+                $protocol->count($step, 'declaration_signature_conflict');
+                $this->warn($protocol, $step, 'declaration_signature_conflict', "Osobní číslo {$number} má pro jedno prohlášení "
+                    . 'různá data podpisu v JMHZ (10575). Ověřte datum podle podepsaného dokladu a doplňte ho v zákonné evidenci.', $number);
+            }
             if (($record['pensioner_discount_doubtful'] ?? false) === true) {
                 $protocol->count($step, 'pensioner_discount_doubtful');
                 $this->warn($protocol, $step, 'pensioner_discount_doubtful', "Osobní číslo {$number}: PAMICA v podaném hlášení uplatnila slevu "
@@ -186,7 +195,9 @@ final class PohodaPayrollPeopleWriter
                     . 'a stav slevy zadejte v zákonné evidenci osoby.', $number);
             }
             if ($relation->oic !== null || $relation->idPpv !== null) {
-                if ($confirmIdentifiers) {
+                $accepted = PohodaPayrollJmhzReports::identifiersAccepted($acceptedIdentifiers, (string) $record['relation_key'], $relation->oic, $relation->idPpv);
+                if ($confirmIdentifiers || $accepted) {
+                    $verified += $accepted && !$confirmIdentifiers ? 1 : 0;
                     $this->part($protocol, $step, $number, 'OIČ a ID PPV', fn (): array => $this->employments->identifiers($supplierId, $employeeId, $employmentId, $relation, $userId, $policy, $state));
                 } else {
                     $unconfirmed++;
@@ -236,9 +247,13 @@ final class PohodaPayrollPeopleWriter
             $this->part($protocol, $step, $number, 'Výplatní účty', fn (): array => $this->people->payoutAccounts($supplierId, $employeeId, $person, $start, $userId, $policy, $state));
         }
 
+        if ($verified > 0) {
+            $protocol->count($step, 'identifiers_from_accepted_reports', $verified);
+            $protocol->info($step, 'identifiers_from_accepted_reports', "OIČ a ID PPV z PAMICA u {$verified} vztahů převod převzal bez potvrzení: stejná čísla nesou hlášení JMHZ, která ČSSZ přijala.");
+        }
         if ($unconfirmed > 0) {
             $protocol->count($step, 'identifiers_unconfirmed', $unconfirmed);
-            $protocol->warn($step, 'identifiers_unconfirmed', "OIČ nebo ID PPV z PAMICA má {$unconfirmed} vztahů. Převod je bez potvrzení, že čísla pocházejí z protokolů ČSSZ, nepřevzal. Potvrďte to v průvodci a převod zopakujte.");
+            $protocol->warn($step, 'identifiers_unconfirmed', "OIČ nebo ID PPV z PAMICA má {$unconfirmed} vztahů, která přijaté hlášení JMHZ nedokládá. Převod je bez potvrzení, že čísla pocházejí z protokolů ČSSZ, nepřevzal. Potvrďte to v průvodci a převod zopakujte.");
         }
         if ($state->invalidOic !== []) {
             $protocol->warn($step, 'oic_invalid', sprintf(
@@ -249,7 +264,16 @@ final class PohodaPayrollPeopleWriter
         }
         if ($institutions !== []) {
             $this->part($protocol, $step, '-', 'Účty institucí', fn (): array => $this->institutions->institutionAccounts(
-                $supplierId, $institutions, $year, $userId, $policy, $state, self::INSTITUTION_ACCOUNT_MISSING,
+                $supplierId, $institutions, $year, $userId, $policy, $state, self::INSTITUTION_ACCOUNT_MISSING, true,
+            ));
+        }
+        if ($state->institutionsFromTaxOffice !== []) {
+            $protocol->count($step, 'institution_accounts_from_tax_office', count($state->institutionsFromTaxOffice));
+            $protocol->warn($step, 'institution_accounts_from_tax_office', sprintf(
+                'Účet finančního úřadu export PAMICA nenese, převod ho doplnil z kódu finančního úřadu firmy podle seznamu účtů '
+                . 'Finanční správy: %s. Ověřte ho v Nastavení mezd → Účty institucí (kód FÚ firmy je v Nastavení firmy) a uložte '
+                . 'jako ověřený; do té doby ho platební dávka odmítne.',
+                implode('; ', $state->institutionsFromTaxOffice),
             ));
         }
         if ($state->institutionsToConfirm > 0) {

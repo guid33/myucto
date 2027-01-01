@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi, afterAll } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { ref } from 'vue'
 import type {
@@ -23,6 +23,12 @@ const m = vi.hoisted(() => ({
   materialize: vi.fn(),
   approveBatch: vi.fn(),
   canWrite: vi.fn(),
+  canRead: vi.fn(),
+  hourlyEvidence: vi.fn(),
+  saveManualTimeSummary: vi.fn(),
+  importedHoursPreview: vi.fn(),
+  convertImportedHours: vi.fn(),
+  warning: vi.fn(),
   success: vi.fn(),
   error: vi.fn(),
 }))
@@ -33,11 +39,16 @@ vi.mock('vue-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('vue-router')>()),
   useRoute: () => ({ query: m.routeQuery }),
   useRouter: () => ({ replace: m.routerReplace }),
+  onBeforeRouteLeave: vi.fn(),
 }))
 
 vi.mock('@/api/payroll', () => ({
   payrollApi: {
     quickInputs: m.load,
+    hourlyEvidence: m.hourlyEvidence,
+    saveManualTimeSummary: m.saveManualTimeSummary,
+    importedHoursPreview: m.importedHoursPreview,
+    convertImportedHours: m.convertImportedHours,
     saveQuickInputs: m.save,
     materializeRecurringComponents: m.materialize,
     approveInputsBatch: m.approveBatch,
@@ -50,17 +61,22 @@ vi.mock('@/api/preferences', () => ({
   },
 }))
 vi.mock('@/stores/auth', () => ({
-  useAuthStore: () => ({ canWrite: m.canWrite }),
+  useAuthStore: () => ({ canWrite: m.canWrite, canRead: m.canRead }),
 }))
 vi.mock('@/composables/useToast', () => ({
-  useToast: () => ({ success: m.success, error: m.error }),
+  useToast: () => ({ success: m.success, error: m.error, warning: m.warning }),
 }))
 // `useFormat` (sdílené formátování) táhne @/i18n, které volá skutečné
 // `createI18n` — továrna proto musí původní modul rozprostřít, ne nahradit.
-vi.mock('vue-i18n', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('vue-i18n')>()),
-  useI18n: () => ({ t: (key: string) => key, locale: ref('cs-CZ') }),
-}))
+vi.mock('vue-i18n', async (importOriginal) => {
+  const original = await importOriginal<typeof import('vue-i18n')>()
+  const { default: cs } = await import('@/i18n/cs.json')
+  const { te } = original.createI18n({ legacy: false, locale: 'cs', messages: { cs } }).global
+  return {
+    ...original,
+    useI18n: () => ({ t: (key: string) => key, te, locale: ref('cs-CZ') }),
+  }
+})
 
 // Preference tabulek (přepínač příplatků, zvolené sloupce složek) drží stav,
 // aby šlo ověřit, co stránka ukládá a jak čte uloženou volbu.
@@ -78,8 +94,10 @@ vi.mock('@/composables/useUserPrefs', async () => {
   }
 })
 
+import { formatMoneyMinor } from '@/composables/useFormat'
 import PayrollQuickInputs from '@/pages/payroll/PayrollQuickInputs.vue'
 import PayrollFocusNotice from '@/components/payroll/PayrollFocusNotice.vue'
+import PayrollWorkedHoursPanel from '@/components/payroll/PayrollWorkedHoursPanel.vue'
 
 function inputRef(
   status: PayrollQuickInputRef['status'],
@@ -190,6 +208,7 @@ function mountPage() {
   return mount(PayrollQuickInputs, {
     global: {
       stubs: {
+        WorkspaceTeleport: { template: '<div><slot /></div>' },
         RouterLink: {
           props: ['to'],
           template: '<a :data-to="JSON.stringify(to)"><slot /></a>',
@@ -199,12 +218,17 @@ function mountPage() {
   })
 }
 
+beforeEach(() => { vi.setSystemTime(new Date('2026-12-15T12:00:00+01:00')) })
+afterAll(() => { vi.useRealTimers() })
+
 describe('PayrollQuickInputs', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     m.pagePrefs.value = {}
     m.routeQuery = {}
     m.canWrite.mockReturnValue(true)
+    m.canRead.mockReturnValue(true)
+    m.hourlyEvidence.mockResolvedValue({ work_source: 'manual_summary', options: { nonworked_holidays: [], holiday_time_off_entitlements: [], overtime_time_off_entitlements: [], time_off_absences: [] }, period: '2026-11', employment_id: 12, can_write: true, row_version: 0, work_source_hash: 'a'.repeat(64), segments_suggested: [], evidence: null, history: [], history_offset: 0, history_has_more: false })
     m.load.mockImplementation(async period => ({
       period,
       items: [fixture()],
@@ -213,6 +237,144 @@ describe('PayrollQuickInputs', () => {
       month: { period: payload.period, items: [], total: 0 },
       failures: [],
     }))
+  })
+
+  it('přepočítá import v dialogu a ve filtrovaném seznamu 126 dohod plynule naváže za 25. řádkem', async () => {
+    const remaining = Array.from({ length: 126 }, (_, index) => fixture({
+      employment_id: index + 100, relation_type: 'dpp', full_name: `Dohoda ${index + 1}`,
+      hourly_remuneration_in_period: false, imported_hours_conversion: true, imported_hours_status: 'approved', worked_time: null,
+    }))
+    m.routeQuery = { period: '2026-11', hours_status: 'imported' }
+    m.load.mockImplementation(async (period, { limit, offset }) => ({
+      period, total: remaining.length, items: remaining.slice(offset, offset + limit), imported_hours_count: remaining.length,
+    }))
+    m.importedHoursPreview.mockResolvedValue({ token: 'a'.repeat(64), needs_terms: true, month_approved: true,
+      effective_from: '2026-11-01', date_to: '2026-11-30', relation_type: 'dpp', worked_duration_units: 9000,
+      worked_days: 3, overtime_known: false, imported_wage_minor: 105000, hourly_rate_minor: null, suggested_rate_minor: 35000,
+      basis: 'Syntetická dohoda',
+    })
+    m.convertImportedHours.mockImplementation(async (_period, employmentId) => {
+      remaining.splice(remaining.findIndex(row => row.employment_id === employmentId), 1)
+      return { payable_total_minor: 105000, cancelled_input_id: 7 }
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quick-hours-filter"]').get('option[value="imported"]').text()).toContain('(126)')
+    await wrapper.get('[data-testid="quick-view-simple"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="quick-simple-employment"]').setValue('124')
+    await wrapper.get('[data-test="quick-convert-imported-simple"]').trigger('click')
+    await flushPromises()
+    expect(m.importedHoursPreview).toHaveBeenLastCalledWith('2026-11', 124)
+    expect(wrapper.get('[data-test="imported-hours-hours"]').element).toHaveProperty('value', '3:00')
+    expect(wrapper.get('[data-test="imported-hours-rate"]').element).toHaveProperty('value', '350,00')
+    await wrapper.get('[data-test="imported-hours-dialog"] form').trigger('submit')
+    await flushPromises()
+    expect(m.convertImportedHours).toHaveBeenCalledOnce()
+    expect(m.convertImportedHours).toHaveBeenCalledWith('2026-11', 124, {
+      token: 'a'.repeat(64), confirm_ordinary_month: true, hourly_rate_minor: 35000, basis: 'Syntetická dohoda',
+      worked_duration_units: 9000, worked_days: 3,
+    })
+    expect(m.importedHoursPreview).toHaveBeenLastCalledWith('2026-11', 125)
+    expect(wrapper.get('[data-testid="quick-hours-filter"]').get('option[value="imported"]').text()).toContain('(125)')
+    await wrapper.get('[data-test="imported-hours-skip"]').trigger('click')
+    await flushPromises()
+    expect(m.load).toHaveBeenLastCalledWith('2026-11', { limit: 25, offset: 25 }, undefined, undefined, 'imported')
+    expect(m.importedHoursPreview).toHaveBeenLastCalledWith('2026-11', 126)
+    expect(m.convertImportedHours).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('otevře import docházky pro vybraný měsíc a zohlední práva k docházce', async () => {
+    m.routeQuery = { period: '2026-11' }
+    const wrapper = mountPage()
+    await flushPromises()
+    const link = '[data-testid="quick-payroll-import-attendance"]'
+    expect(JSON.parse(wrapper.get(link).attributes('data-to') ?? '{}')).toEqual({
+      name: 'payroll-imports', query: { tab: 'attendance', period: '2026-11' },
+    })
+    wrapper.unmount()
+
+    m.canWrite.mockImplementation(permission => permission === 'payroll.inputs.write')
+    const restricted = mountPage()
+    await flushPromises()
+    expect(restricted.find(link).exists()).toBe(false)
+  })
+
+  it('uloží vybraným dohodám bez příjmu 0 Kč jednou akcí', async () => {
+    const dpp = (id: number, overrides: Partial<PayrollQuickInputRow> = {}) => fixture({
+      employment_id: id,
+      employment_code: `DPP-${id}`,
+      relation_type: 'dpp',
+      base_amount_minor: 0,
+      base_requires_entry: true,
+      overtime_amount_minor: 0,
+      bonus_amount_minor: 0,
+      gross_preview_minor: 0,
+      ...overrides,
+    })
+    m.load.mockImplementation(async period => ({
+      period,
+      total: 4,
+      items: [
+        fixture(),
+        dpp(21),
+        dpp(22),
+        dpp(23, { inputs: { base: inputRef('approved'), overtime: null, bonus: null } }),
+      ],
+    }))
+
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[data-testid="quick-zero-income-open"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="quick-zero-income-row-12"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quick-zero-income-row-23"]').exists()).toBe(false)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="quick-zero-income-row-22"]').element.checked).toBe(false)
+    expect(wrapper.get('[data-testid="quick-zero-income-save"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="quick-zero-income-row-21"]').setValue(true)
+    await wrapper.get('[data-testid="quick-zero-income-save"]').trigger('click')
+    await flushPromises()
+
+    expect(m.save).toHaveBeenCalledTimes(1)
+    const payload = m.save.mock.calls[0][0]
+    expect(payload.rows.map((row: { employment_id: number }) => row.employment_id)).toEqual([21])
+    expect(payload.rows[0].base_amount_minor).toBe(0)
+    expect(m.success).toHaveBeenCalledWith('payroll.quick_inputs.zero_income.saved')
+  })
+
+  it('řadí podle příjmení, osobního čísla nebo nástupu a volbu uloží do preferencí tabulky', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(m.load).toHaveBeenCalledTimes(1)
+    expect(m.load.mock.calls[0]).toHaveLength(4)
+    expect(wrapper.get('[data-testid="quick-sort-last_name"]').attributes('aria-pressed')).toBe('true')
+
+    await wrapper.get('[data-testid="quick-sort-code"]').trigger('click')
+    await flushPromises()
+    expect(m.patchPrefs).toHaveBeenLastCalledWith('payroll-quick-inputs', { sort: { key: 'code', dir: 'asc' } })
+    expect(m.load).toHaveBeenCalledTimes(2)
+    expect(m.load.mock.calls[1]![1]).toEqual({ limit: 25, offset: 0 })
+    expect(m.load.mock.calls[1]![5]).toEqual({ key: 'code', dir: 'asc' })
+
+    await wrapper.get('[data-testid="quick-sort-code"]').trigger('click')
+    await flushPromises()
+    expect(m.load.mock.calls[2]![5]).toEqual({ key: 'code', dir: 'desc' })
+    expect(wrapper.get('[data-testid="quick-sort-code"]').attributes('aria-pressed')).toBe('true')
+
+    await wrapper.get('[data-testid="quick-sort-last_name"]').trigger('click')
+    await flushPromises()
+    expect(m.patchPrefs).toHaveBeenLastCalledWith('payroll-quick-inputs', { sort: null })
+    expect(m.load.mock.calls[3]).toHaveLength(4)
+  })
+
+  it('uložené řazení použije při načtení stránky', async () => {
+    m.pagePrefs.value = { sort: { key: 'start_date', dir: 'desc' } }
+    mountPage()
+    await flushPromises()
+    expect(m.load).toHaveBeenCalledTimes(1)
+    expect(m.load.mock.calls[0]![5]).toEqual({ key: 'start_date', dir: 'desc' })
   })
 
   it('keeps two employments of one person separate and labels statutory income correctly', async () => {
@@ -321,6 +483,45 @@ describe('PayrollQuickInputs', () => {
     expect(manual.text()).toContain('Chybí kalendář.')
   })
 
+  it('při hledání jasně označí, že vytvoření pravidelných vstupů zasáhne celý měsíc', async () => {
+    m.routeQuery = { q: 'Syntetická' }
+    m.load.mockImplementation(async period => ({
+      period, items: [fixture()], total: 1, recurring_pending: { employments: 1, assignments: 1 },
+    }))
+
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="quick-recurring-pending"]').text()).toContain('recurring_pending.filtered_title')
+    expect(wrapper.get('[data-testid="quick-recurring-materialize"]').text()).toContain('recurring_pending.action_approve_month')
+  })
+
+  it('připraví sjednané mzdy i pravidelné složky celého měsíce z jednoho tlačítka', async () => {
+    m.load.mockImplementation(async period => ({
+      period, items: [fixture()], total: 1,
+      unsaved_suggestions: { employments: 1, amount_minor: 4200000 },
+      recurring_pending: { employments: 1, assignments: 1 },
+    }))
+    m.materialize.mockResolvedValue({ created: [{ input_id: 501 }, { input_id: 502 }], replayed: [{ input_id: 503 }], manual_review: [] })
+    m.approveBatch.mockResolvedValue({ approved: [501], skipped: [{ id: 503, code: 'already_approved', message: 'Dříve schváleno' }],
+      failed: [{ id: 502, code: 'input_state_conflict', message: 'Zamčené období' }] })
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="quick-recurring-materialize"]').exists()).toBe(false)
+    const prepare = wrapper.get('[data-testid="quick-unsaved-save"]')
+    expect(prepare.text()).toContain('unsaved.action_prepare_approve')
+    await prepare.trigger('click')
+    await flushPromises()
+
+    expect(m.save).toHaveBeenCalledOnce()
+    expect(m.materialize).toHaveBeenCalledOnce()
+    expect(m.approveBatch).toHaveBeenCalledWith({ ids: [501, 502, 503] })
+    const errors = wrapper.get('[data-testid="quick-recurring-approval-errors"]')
+    expect(errors.text()).toContain('Zamčené období')
+    expect(errors.text()).not.toContain('Dříve schváleno')
+  })
+
   it('uloží měsíční podklady celého měsíce, ne jen zobrazenou stránku', async () => {
     const all = [
       fixture({ employment_id: 12 }),
@@ -399,6 +600,311 @@ describe('PayrollQuickInputs', () => {
       .toContain('payroll.quick_inputs.continue_to_runs')
   })
 
+  it('importovaný měsíc měsíčně odměňovaného vztahu nenabízí podklady hodin ani výměnu zdroje', async () => {
+    m.routeQuery = { period: '2026-11', employment: '12', hours: '1' }
+    m.load.mockImplementation(async period => ({ period, total: 1, items: [fixture({ hourly_remuneration_in_period: false, worked_time: {
+      month: { id: 1, row_version: 2, revision_no: 1, status: 'open', work_source: 'import_summary' },
+      manual_summary: null, suggested_segments: [{ date_from: '2026-11-01', date_to: '2026-11-30' }],
+      worked_duration_units: 22500, overtime_duration_units: null, worked_days: null, jmhz_confirmed: false,
+      available_sources: ['entries', 'import_summary'],
+    } })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quick-worked-hours-12"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quick-worked-hours-mobile-12"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="worked-hours-panel"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="worked-hours-restore-panel"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="quick-base-12"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('přeloží blokaci hodinové mzdy podle kódu a serverový text použije jen jako zálohu', async () => {
+    m.load.mockImplementation(async period => ({ period, items: [fixture({
+      hourly_remuneration_in_period: true,
+      blockers: ['hourly_time_missing'],
+      hourly_wage_preview: { complete: false, blockers: [{ code: 'hourly_time_missing', message: 'Doložte skutečně odpracovanou dobu.', context: {} }], rounding: 'ceil', evidence_hash: 'a'.repeat(64), payable_total_minor: null, claims: [], entitlements: [], included_allocations: [] },
+    })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.text()).toContain('payroll.hourly_preview.blockers.hourly_time_missing')
+    expect(wrapper.text()).not.toContain('Doložte skutečně odpracovanou dobu.')
+  })
+
+  it('opens historical hourly settlement evidence while keeping current monthly base editable', async () => {
+    m.load.mockImplementation(async period => ({ period, items: [fixture({ hourly_remuneration_in_period: false,
+      hourly_wage_preview: { settlement_only: true, complete: true, blockers: [], rounding: 'ceil', evidence_hash: 'c'.repeat(64), payable_total_minor: 0, claims: [], entitlements: [], included_allocations: [] },
+      worked_time: { month: { id: 1, row_version: 2, revision_no: 1, status: 'approved', work_source: 'entries' }, manual_summary: null, suggested_segments: [], worked_duration_units: 22500, overtime_duration_units: 0, worked_days: 1, jmhz_confirmed: true },
+    })], total: 1 }))
+    const wrapper = mountPage(); await flushPromises()
+    expect(wrapper.get('[data-testid="quick-base-12"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="quick-base-mobile-12"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="quick-worked-hours-12"] [data-test="worked-hours-open"]').trigger('click'); await flushPromises()
+    expect(wrapper.find('[data-test="hourly-evidence-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="worked-hours-current"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="worked-hours-save"]').exists()).toBe(false)
+    expect(m.hourlyEvidence).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="quick-base-12"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('hodinové podklady načte dávkově a panel nepovolí zápisem peněžních vstupů', async () => {
+    m.canWrite.mockImplementation(permission => permission === 'payroll.inputs.write')
+    m.load.mockImplementation(async period => ({ period, items: [fixture({ hourly_remuneration_in_period: true, worked_time: {
+      month: { id: 1, row_version: 2, revision_no: 1, status: 'approved', work_source: 'manual_summary' },
+      manual_summary: { id: 2, time_month_revision_no: 1, content_sha256: 'a'.repeat(64), reason: 'Syntetický výkaz', segments: [] },
+      suggested_segments: [{ date_from: '2026-11-01', date_to: '2026-11-30' }],
+      worked_duration_units: 22500, overtime_duration_units: null, worked_days: null, jmhz_confirmed: false,
+    } })], total: 1 }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quick-worked-hours-12"]').text()).toContain('7:30')
+    expect(wrapper.get('[data-testid="quick-worked-hours-mobile-12"]').text()).toContain('jmhz_pending')
+    expect(m.hourlyEvidence).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="quick-worked-hours-12"] [data-test="worked-hours-open"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="worked-hours-panel"]')).toHaveLength(1)
+    expect(wrapper.find('[data-test="worked-hours-save"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="worked-hours-reopen"]').exists()).toBe(false)
+    expect(m.hourlyEvidence).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="hourly-evidence-save"]').exists()).toBe(false)
+    expect(m.load).toHaveBeenCalledTimes(1)
+  })
+
+  it('v hodinovém měsíci pouze ukáže existující základ a zablokuje jeho změnu', async () => {
+    m.load.mockImplementation(async period => ({ period, items: [fixture({
+      hourly_remuneration_in_period: true,
+      blockers: ['hourly_remuneration_calculation_unsupported'],
+    })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quick-base-12"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="quick-base-mobile-12"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="quick-base-12"]').element).toHaveProperty('value', '42000,00')
+    expect(wrapper.find('[data-testid="quick-base-suggested-12"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('payroll.quick_inputs.blockers.hourly_remuneration_calculation_unsupported')
+  })
+
+  it('po změně hodin obnoví tabulku bez znovuvytvoření otevřeného panelu', async () => {
+    const row = fixture({ hourly_remuneration_in_period: true, worked_time: {
+      month: null, manual_summary: null, suggested_segments: [{ date_from: '2026-11-01', date_to: '2026-11-30' }],
+      worked_duration_units: null, overtime_duration_units: null, worked_days: null, jmhz_confirmed: false,
+    } })
+    m.load.mockImplementation(async period => ({ period, items: [row], total: 1 }))
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('[data-testid="quick-worked-hours-12"] [data-test="worked-hours-open"]').trigger('click')
+    await flushPromises()
+    const panel = wrapper.getComponent(PayrollWorkedHoursPanel).vm
+    const panelId = panel.$.uid
+    let finish!: () => void
+    m.load.mockImplementationOnce(period => new Promise(resolve => { finish = () => resolve({ period, items: [row], total: 1 }) }))
+    panel.$emit('updated')
+    await flushPromises()
+    expect(wrapper.getComponent(PayrollWorkedHoursPanel).vm.$.uid).toBe(panelId)
+    finish()
+    await flushPromises()
+    expect(wrapper.getComponent(PayrollWorkedHoursPanel).vm.$.uid).toBe(panelId)
+  })
+
+  it('ukáže hodiny v řádku a otevře detail v dialogu mimo tabulku', async () => {
+    m.load.mockImplementation(async period => ({ period, total: 1, items: [fixture({
+      hourly_remuneration_in_period: true,
+      worked_time: {
+        month: { id: 1, row_version: 2, revision_no: 1, status: 'open', work_source: 'manual_summary' },
+        manual_summary: null, suggested_segments: [{ date_from: '2026-11-01', date_to: '2026-11-30' }],
+        worked_duration_units: 22500, overtime_duration_units: null, worked_days: null, jmhz_confirmed: false,
+      },
+      hourly_wage_preview: { complete: true, blockers: [], rounding: 'ceil', evidence_hash: 'a'.repeat(64), payable_total_minor: 450000, claims: [], entitlements: [], included_allocations: [] },
+    })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    const hourlyCell = wrapper.get('[data-testid="quick-hours-cell-12"]')
+    expect(wrapper.findAll('tbody > tr')).toHaveLength(1)
+    expect(hourlyCell.text()).toContain('7:30')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await hourlyCell.get('[data-test="worked-hours-open"]').trigger('click')
+    await flushPromises()
+    const drawer = wrapper.get('[role="dialog"]')
+    expect(drawer.find('[data-test="worked-hours-wage-preview"]').exists()).toBe(true)
+    expect(drawer.element.closest('table')).toBeNull()
+    expect(wrapper.get('[data-testid="quick-hours-cell-12"]').element).toBe(hourlyCell.element)
+    await drawer.get('button[aria-label="common.close"]').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+  })
+
+  it('uloží odměnu jen otevřenému vztahu a minulý měsíc používá jen jako náhled', async () => {
+    const row = fixture({
+      relation_type: 'dpp', hourly_remuneration_in_period: true, worked_time: {
+        month: null, manual_summary: null, suggested_segments: [{ date_from: '2026-11-01', date_to: '2026-11-30' }],
+        worked_duration_units: null, overtime_duration_units: null, worked_days: null, jmhz_confirmed: false,
+      },
+    })
+    const other = fixture({ employment_id: 13 })
+    const currentRows = [row, other]
+    m.load.mockImplementation(async (period, _page, employment) => period === '2026-10'
+      ? { period, total: 1, items: [{ ...row, bonus_amount_minor: 125_000 }] }
+      : { period, total: currentRows.length, items: employment ? currentRows.filter(row => row.employment_id === employment) : currentRows })
+    m.save.mockImplementation(async payload => ({
+      month: { period: payload.period, total: currentRows.length, items: [{ ...row, bonus_amount_minor: 25_000 }, other] },
+      failures: [],
+    }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(m.load).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-testid="quick-worked-hours-12"] [data-test="worked-hours-open"]').trigger('click')
+    const drawer = wrapper.get('[role="dialog"]')
+    const comparison = drawer.get('[data-test="worked-hours-previous-month"]')
+    comparison.element.setAttribute('open', '')
+    await comparison.trigger('toggle')
+    await flushPromises()
+    expect(m.load).toHaveBeenLastCalledWith('2026-10', { limit: 1, offset: 0 }, 12)
+    expect(comparison.text()).toMatch(/1.?250,00/)
+    const bonus = drawer.get('[data-test="worked-hours-monthly-bonus"]')
+    expect(bonus.element).toHaveProperty('value', '500,00')
+    expect(drawer.get('[data-test="worked-hours-add-absence"]').element.tagName).toBe('BUTTON')
+    await bonus.setValue('250')
+    await drawer.get('[data-test="worked-hours-monthly-save"]').trigger('click')
+    await flushPromises()
+    expect(m.save.mock.calls[0][0].rows).toEqual([expect.objectContaining({ employment_id: 12, bonus_amount_minor: 25_000 })])
+    expect(m.load).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+  })
+
+  it('filtruje celý měsíc, přechází mezi stránkami a po uložení vybírá další vztah', async () => {
+    const hourly = Array.from({ length: 26 }, (_, index) => fixture({
+      employment_id: index + 100,
+      full_name: `Syntetická osoba ${index + 1}`,
+      relation_type: 'dpp',
+      hourly_remuneration_in_period: true,
+      hours_status: 'missing',
+      worked_time: {
+        month: null, manual_summary: null, suggested_segments: [{ date_from: '2026-11-01', date_to: '2026-11-30' }],
+        hourly_rate_minor: 35000, worked_duration_units: null, overtime_duration_units: null, worked_days: null, jmhz_confirmed: false,
+      },
+    }))
+    m.canWrite.mockImplementation(permission => permission !== 'payroll.approve')
+    m.load.mockImplementation(async (period, { limit, offset }, _employment, _search, hoursFilter) => {
+      const items = hoursFilter === 'missing' ? hourly.filter(row => row.hours_status === 'missing') : hourly
+      return {
+        period, total: items.length, items: items.slice(offset, offset + limit),
+        hours_counts: { hourly: 26, missing: items.filter(row => row.hours_status === 'missing').length, review: 0, approved: 0, closed: 0 },
+      }
+    })
+    m.saveManualTimeSummary.mockImplementation(async (_period, payload) => {
+      const row = hourly.find(item => item.employment_id === payload.employment_id)!
+      const result = {
+        month: { id: 1, revision_no: 1, row_version: 1, status: 'open', work_source: 'manual_summary' } as const,
+        manual_summary: { id: 1, time_month_revision_no: 1, content_sha256: 'a'.repeat(64), reason: null, segments: payload.segments },
+      }
+      row.hours_status = 'review'
+      Object.assign(row.worked_time!, result)
+      return result
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    const filter = wrapper.get<HTMLSelectElement>('[data-testid="quick-hours-filter"]')
+    expect(filter.get('option[value="missing"]').text()).toContain('(26)')
+    await filter.setValue('missing')
+    await flushPromises()
+    expect(m.load).toHaveBeenLastCalledWith('2026-11', { limit: 25, offset: 0 }, undefined, undefined, 'missing')
+    await wrapper.get('[data-testid="quick-view-simple"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('table').exists()).toBe(false)
+    await wrapper.get('[data-testid="quick-simple-employment"]').setValue('124')
+    await wrapper.get('[data-testid="quick-simple-next"]').trigger('click')
+    await flushPromises()
+    expect(m.load).toHaveBeenLastCalledWith('2026-11', { limit: 25, offset: 25 }, undefined, undefined, 'missing')
+    expect(wrapper.get('[data-testid="quick-simple-employment"]').element).toHaveProperty('value', '125')
+    await wrapper.get('[data-testid="quick-simple-previous"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="worked-hours-duration-0"]').setValue('20')
+    expect(wrapper.find('[data-test="worked-hours-base-estimate"]').exists()).toBe(true)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    try {
+      await wrapper.get('[data-testid="quick-simple-next"]').trigger('click')
+      expect(confirm).toHaveBeenCalledOnce()
+      expect(wrapper.get('[data-test="worked-hours-duration-0"]').element).toHaveProperty('value', '20')
+    } finally {
+      confirm.mockRestore()
+    }
+    await wrapper.get('[data-test="worked-hours-save-next"]').trigger('click')
+    await flushPromises()
+    expect(m.saveManualTimeSummary).toHaveBeenCalledWith('2026-11', expect.objectContaining({ employment_id: 124 }))
+    expect(wrapper.get('[data-testid="quick-simple-employment"]').element).toHaveProperty('value', '125')
+    expect(wrapper.get('[data-test="worked-hours-duration-0"]').element).toHaveProperty('value', '')
+  })
+
+  it('tlačítko na mzdový běh zachová zvolené období', async () => {
+    m.routeQuery = { period: '2026-02' }
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(JSON.parse(wrapper.get('[data-testid="quick-payroll-runs"]').attributes('data-to')!))
+      .toEqual({ name: 'payroll-runs', query: { period: '2026-02' } })
+  })
+
+  it.each([
+    [false, '4725000'],
+    [true, '4275000'],
+  ])('náhled hrubého příjmu přičte úplný hodinový náhled, jen když hodinová mzda není ve vstupech (%s)', async (inInputs, digits) => {
+    m.load.mockImplementation(async period => ({ period, total: 1, items: [fixture({
+      hourly_remuneration_in_period: true,
+      hourly_claims_in_inputs: inInputs,
+      hourly_wage_preview: { complete: true, blockers: [], rounding: 'ceil', evidence_hash: 'a'.repeat(64), payable_total_minor: 450000, claims: [], entitlements: [], included_allocations: [] },
+    })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quick-gross-12"]').text().replace(/\D/g, '')).toBe(digits)
+    expect(wrapper.find('[data-testid="quick-gross-hourly-12"]').exists()).toBe(!inInputs)
+  })
+
+  it('neúplný hodinový náhled k hrubému příjmu nepřičte', async () => {
+    m.load.mockImplementation(async period => ({ period, total: 1, items: [fixture({
+      hourly_remuneration_in_period: true,
+      hourly_wage_preview: { complete: false, blockers: [], rounding: 'ceil', evidence_hash: 'a'.repeat(64), payable_total_minor: null, claims: [], entitlements: [], included_allocations: [] },
+    })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quick-gross-12"]').text().replace(/\D/g, '')).toBe('4275000')
+  })
+
+  it('měsíční řádek žádný hodinový řádek nemá', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quick-hours-cell-12"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quick-hourly-card-12"]').exists()).toBe(false)
+  })
+
+  it('blokaci, kterou už říká náhled hodinové mzdy, neopakuje u osoby a stejnou větu ukáže jednou', async () => {
+    m.load.mockImplementation(async period => ({ period, total: 1, items: [fixture({
+      hourly_remuneration_in_period: true,
+      blockers: ['hourly_premium_evidence_missing', 'hourly_time_missing'],
+      hourly_wage_preview: { complete: false, blockers: [
+        { code: 'hourly_premium_evidence_missing', message: 'Doložte příplatkové vrstvy ke každému úseku pracovní doby.', context: {} },
+        { code: 'hourly_premium_evidence_missing', message: 'Doložte příplatkové vrstvy ke každému úseku pracovní doby.', context: { segment: 2 } },
+        { code: 'hourly_premium_evidence_missing', message: 'Doložte příplatkové vrstvy ke každému úseku pracovní doby.', context: { segment: 3 } },
+        { code: 'hourly_time_missing', message: 'Doložte skutečně odpracovanou dobu.', context: {} },
+      ], rounding: 'ceil', evidence_hash: 'a'.repeat(64), payable_total_minor: null, claims: [], entitlements: [], included_allocations: [] },
+    })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    const hourlyCell = wrapper.get('[data-testid="quick-hours-cell-12"]')
+    const items = hourlyCell.findAll('[data-test="hourly-preview-blockers"] li').map(item => item.text())
+    expect(items).toEqual(['payroll.hourly_preview.blockers.hourly_premium_evidence_missing', 'payroll.hourly_preview.blockers.hourly_time_missing'])
+    const personCell = hourlyCell.element.previousElementSibling!
+    expect(personCell.textContent).not.toContain('hourly_premium_evidence_missing')
+    expect(personCell.textContent).not.toContain('hourly_time_missing')
+  })
+
+  it('zobrazí konkrétní serverovou příčinu hodinové blokace místo kódu překladu', async () => {
+    m.load.mockImplementation(async period => ({ period, items: [fixture({
+      hourly_remuneration_in_period: true,
+      blockers: ['hourly_specific_evidence_missing'],
+      hourly_wage_preview: { complete: false, blockers: [{ code: 'hourly_specific_evidence_missing', message: 'Doložte přesný podklad nároku.', context: {} }], rounding: 'ceil', evidence_hash: 'a'.repeat(64), payable_total_minor: null, claims: [], entitlements: [], included_allocations: [] },
+    })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Doložte přesný podklad nároku.')
+    expect(wrapper.text()).not.toContain('payroll.quick_inputs.blockers.hourly_specific_evidence_missing')
+  })
+
   it('keeps hour mode unavailable without an average and sends employment concurrency version', async () => {
     const wrapper = mountPage()
     await flushPromises()
@@ -445,7 +951,7 @@ describe('PayrollQuickInputs', () => {
     expect(wrapper.get('[data-testid="quick-base-state-12"]').text())
       .toBe('payroll.quick_inputs.field_state.locked')
     expect(wrapper.get('[data-testid="quick-overtime-state-12"]').text())
-      .toBe('payroll.quick_inputs.field_state.approved')
+      .toBe('payroll.quick_inputs.field_state.approved_editable')
     expect(wrapper.get('[data-testid="quick-bonus-state-12"]').text())
       .toBe('payroll.quick_inputs.field_state.draft')
     // Spravované pole: hodnota jen ke čtení a ikona se zdrojem; plná věta je
@@ -471,7 +977,7 @@ describe('PayrollQuickInputs', () => {
       const link = wrapper.get(`[data-test="${testId}"]`)
       expect(JSON.parse(link.attributes('data-to') ?? '{}')).toEqual({
         name: 'payroll-components',
-        query: { employment: '12' },
+        query: { employment: '12', period: '2026-11' },
       })
     }
   })
@@ -498,6 +1004,33 @@ describe('PayrollQuickInputs', () => {
       .toHaveProperty('value', '40091,00')
     expect(wrapper.get('[data-testid="quick-base-proration-12"]').text())
       .toContain('payroll.quick_inputs.base_proration')
+  })
+
+  it('nabídne zkrácenou mzdu, když uložený základ vznikl před nepřítomností', async () => {
+    m.load.mockImplementation(async period => ({
+      period,
+      items: [fixture({
+        away_in_month: true,
+        agreed_monthly_gross_minor: 4_200_000,
+        base_amount_minor: 4_200_000,
+        base_proration: {
+          fund_minutes: 10_560,
+          replaced_minutes: 480,
+          replaced_minutes_by_title: { vacation: 480 },
+          amount_minor: 4_009_100,
+        },
+        inputs: { ...fixture().inputs, base: inputRef('approved') },
+      })],
+    }))
+
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="quick-base-proration-12"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="quick-base-reduce-12"]').trigger('click')
+    expect(wrapper.get('[data-testid="quick-base-12"]').element).toHaveProperty('value', '40091,00')
+    expect(wrapper.find('[data-testid="quick-base-unreduced-12"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quick-base-proration-12"]').exists()).toBe(true)
   })
 
   it('keeps the base explanation away when the month has no absence', async () => {
@@ -825,15 +1358,22 @@ describe('PayrollQuickInputs', () => {
       .toBeDefined()
   })
 
-  /** Přepnutí měsíce rozepsané řádky zahazuje — patřily jinému období. */
-  it('drops pending edits when the payroll period changes', async () => {
+  it('preserves pending edits when a period change is declined and clears them after confirmation', async () => {
+    m.routeQuery = { period: '2026-06' }
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
     const wrapper = mountPage()
     await flushPromises()
     await wrapper.get('[data-testid="quick-bonus-12"]').setValue('900')
 
-    await wrapper.get('[data-testid="quick-payroll-period"]').setValue('2026-07')
-    await wrapper.get('[data-testid="quick-payroll-period"]').trigger('change')
+    const period = wrapper.get<HTMLInputElement>('[data-testid="quick-payroll-period"]')
+    await period.setValue('2026-07')
+    expect(period.element.value).toBe('2026-06')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="quick-bonus-12"]').element.value).toBe('900')
+    expect(m.load).toHaveBeenCalledOnce()
+
+    await period.setValue('2026-07')
     await flushPromises()
+    confirm.mockRestore()
 
     await wrapper.get('[data-testid="quick-payroll-save"]').trigger('click')
     await flushPromises()
@@ -871,6 +1411,32 @@ describe('PayrollQuickInputs', () => {
       { flags: { surcharges: true } },
     )
     expect(m.putPref).not.toHaveBeenCalled()
+  })
+
+  it('vysvětlí příplatky z hodinové docházky a nenabízí nový ruční příplatek', async () => {
+    m.pagePrefs.value = { flags: { surcharges: true } }
+    m.load.mockImplementation(async period => ({ period, total: 1, items: [fixture({ hourly_remuneration_in_period: true })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quick-surcharge-night-12"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="quick-surcharge-mobile-night-12"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('payroll.quick_inputs.surcharges.unavailable.hourly_attendance')
+  })
+
+  it('dovolí vymazat dřívější ruční příplatek hodinového zaměstnance', async () => {
+    m.load.mockImplementation(async period => ({ period, total: 1, items: [fixture({
+      hourly_remuneration_in_period: true,
+      surcharges: surchargeStates({ night: { hours_milli: 4000, amount_minor: 10_000, row_version: 2, status: 'draft' } }),
+    })] }))
+    const wrapper = mountPage()
+    await flushPromises()
+    const hours = wrapper.get('[data-testid="quick-surcharge-night-12"]')
+    expect(hours.attributes('disabled')).toBeUndefined()
+    await hours.setValue('')
+    await wrapper.get('[data-testid="quick-payroll-save"]').trigger('click')
+    await flushPromises()
+    expect(m.save.mock.calls[0][0].rows[0].surcharges.night).toEqual({ hours_milli: null, factors: null })
+    expect(m.save.mock.calls[0][0].rows[0].surcharges.weekend).toBeUndefined()
   })
 
   /** Uložená preference přepínač zapne ještě před prvním kliknutím. */
@@ -960,25 +1526,18 @@ describe('PayrollQuickInputs', () => {
     expect(m.save.mock.calls[0][0].rows[0].surcharges.night).toBeUndefined()
   })
 
-  /*
-   * Právní vysvětlení se nesmí opakovat v každé buňce.
-   *
-   * Odstavec o § 115 nebo o chybějícím průměrném výdělku byl u každého
-   * zaměstnance stejný a nafoukl řádek přes 200 px. Platí-li pro celý sloupec,
-   * vypíše se JEDNOU nad tabulkou a v buňce zůstane značka — text ale zůstává
-   * dostupný v `title` i pro odečítače, informačně se nic neztrácí.
-   */
-  it('hoists a surcharge reason shared by the whole column above the table', async () => {
+  it('groups a surcharge reason from multiple columns into one optional list of distinct relationships', async () => {
     m.pagePrefs.value = { flags: { surcharges: true } }
     const blocked = {
       holiday: {
         entry_available: false,
         unavailable_reason: 'holiday_arrangement_missing',
       },
+      night: { entry_available: false, unavailable_reason: 'holiday_arrangement_missing' },
     } as const
     m.load.mockImplementation(async period => ({
       period,
-      total: 2,
+      total: 132,
       items: [
         fixture({ surcharges: surchargeStates(blocked) }),
         fixture({
@@ -991,8 +1550,14 @@ describe('PayrollQuickInputs', () => {
     const wrapper = mountPage()
     await flushPromises()
 
-    const note = wrapper.get('[data-testid="quick-surcharge-column-note-holiday"]')
+    expect(wrapper.get('[data-testid="quick-payroll-row-notes"]').attributes('open')).toBeUndefined()
+    const note = wrapper.get('[data-testid="quick-surcharge-note-holiday_arrangement_missing"]')
     expect(note.text()).toContain('holiday_arrangement_missing')
+    const people = wrapper.get('[data-testid="quick-surcharge-people-holiday_arrangement_missing"]')
+    expect(people.text()).toContain('payroll.quick_inputs.surcharge_fix.holiday_arrangement_missing')
+    const links = people.findAll('a')
+    expect(links).toHaveLength(2)
+    expect(links[1]!.attributes('data-to')).toContain('employment=13')
     // V buňce žádná značka pod polem: neaktivní pole s placeholderem,
     // důvod v `title` pole a pro odečítače v `sr-only`.
     for (const id of [12, 13]) {
@@ -1007,11 +1572,7 @@ describe('PayrollQuickInputs', () => {
     }
   })
 
-  /*
-   * Řádek, který se od sloupce liší, si plnou větu nechává u sebe — jinak by
-   * se výjimka schovala pod společné vysvětlení, které pro ni neplatí.
-   */
-  it('keeps the full reason in a row that differs from the column', async () => {
+  it('shows distinct reasons and keeps the full reason on the affected cell', async () => {
     m.pagePrefs.value = { flags: { surcharges: true } }
     m.load.mockImplementation(async period => ({
       period,
@@ -1044,8 +1605,10 @@ describe('PayrollQuickInputs', () => {
     const wrapper = mountPage()
     await flushPromises()
 
-    expect(wrapper.get('[data-testid="quick-surcharge-column-note-holiday"]').text())
-      .toContain('basis_missing')
+    const basis = wrapper.get('[data-testid="quick-surcharge-people-basis_missing"]')
+    expect(basis.findAll('li')).toHaveLength(2)
+    expect(basis.get('a').attributes('data-to')).toContain('quarter=4')
+    expect(wrapper.get('[data-testid="quick-surcharge-people-holiday_compensatory_time_off"]').findAll('li')).toHaveLength(1)
     // Výjimka nese vlastní důvod v `title` svého pole, ne společný důvod sloupce.
     expect(wrapper.get('[data-testid="quick-surcharge-holiday-14"]').attributes('title'))
       .toContain('holiday_compensatory_time_off')
@@ -1120,6 +1683,66 @@ describe('PayrollQuickInputs', () => {
       .toContain('Zasada svatku neni sjednana.')
   })
 
+
+  it('náhled přesčasu před uložením i po něm odpovídá výpočtu podle § 114 odst. 1 ZP', async () => {
+    const overtime: Partial<PayrollQuickInputRow> = {
+      base_amount_minor: 2_800_000,
+      bonus_amount_minor: 0,
+      overtime_mode: 'hours',
+      overtime_hours_available: true,
+      overtime_hourly_rate_minor: 16_099,
+      overtime_average_snapshot_id: 5,
+      overtime_average_snapshot_version: 1,
+      overtime_preview: { fund_minutes: 11_040, premium_hourly_minor: 4_025, rounding: 'ceil' },
+    }
+    const money = (minor: number) => formatMoneyMinor(minor).replace(/\s/g, ' ')
+    const text = (wrapper: ReturnType<typeof mountPage>) => wrapper.text().replace(/\s/g, ' ')
+
+    m.load.mockImplementation(async period => ({
+      period, items: [fixture({ ...overtime, overtime_amount_minor: 0, overtime_hours_milli: null })],
+    }))
+    const draft = mountPage()
+    await flushPromises()
+    await draft.get('input[aria-label="payroll.quick_inputs.overtime_hours"]').setValue('4')
+    await flushPromises()
+    // 28 000 / 184 × 4 = 608,70 -> 609 Kč; 4 × 40,25 = 161 Kč.
+    expect(text(draft)).toContain(money(2_877_000))
+    expect(draft.find('[data-testid="quick-overtime-split-12"]').exists()).toBe(true)
+    draft.unmount()
+
+    m.load.mockImplementation(async period => ({
+      period,
+      items: [fixture({ ...overtime, overtime_amount_minor: 77_000, overtime_wage_minor: 60_900, overtime_premium_minor: 16_100, overtime_hours_milli: 4_000 })],
+    }))
+    const saved = mountPage()
+    await flushPromises()
+    expect(text(saved)).toContain(money(2_877_000))
+    saved.unmount()
+  })
+
+  it('uložený přesčas v hodinách jde změnit: posílá verzi řádku, který ho nese', async () => {
+    m.load.mockImplementation(async period => ({
+      period,
+      items: [fixture({
+        overtime_mode: 'hours', overtime_hours_available: true, overtime_hours_milli: 4_000,
+        overtime_amount_minor: 77_000, overtime_wage_minor: 60_900, overtime_premium_minor: 16_100,
+        overtime_hourly_rate_minor: 16_099, overtime_average_snapshot_id: 5, overtime_average_snapshot_version: 1,
+        overtime_row_version: 7,
+        inputs: {
+          base: inputRef('approved'), overtime: null, bonus: null,
+          overtime_wage: inputRef('approved', { row_version: 3 }), overtime_premium: inputRef('approved', { row_version: 7 }),
+        },
+      })],
+    }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quick-overtime-state-12"]').text()).toContain('approved')
+    await wrapper.get('input[aria-label="payroll.quick_inputs.overtime_hours"]').setValue('0')
+    await wrapper.get('[data-testid="quick-payroll-save"]').trigger('click')
+    await flushPromises()
+    expect(m.save.mock.calls.at(-1)![0].rows[0]).toMatchObject({ overtime_hours_milli: 0, versions: { overtime: 7 } })
+    wrapper.unmount()
+  })
 
   it('dokládá rozpad přesčasu na dosaženou mzdu a příplatek (§ 142 odst. 5 ZP)', async () => {
     m.load.mockImplementation(async period => ({
@@ -1210,9 +1833,9 @@ describe('PayrollQuickInputs', () => {
     expect(wrapper.find('[data-test="quick-identifier-missing-link-15"]').exists()).toBe(true)
     expect(occurrences(/quick_inputs\.identifier_missing(?!_)/g)).toBe(0)
 
-    // Hodiny bez průměru: jedna věta v hlavičce (a jedna pro mobil), ne u řádku.
+    // Hodiny bez průměru mají společnou větu nad tabulkou i kartami.
     expect(wrapper.findAll('[data-testid="quick-hours-unavailable-note"]')).toHaveLength(1)
-    expect(occurrences(/quick_inputs\.hours_unavailable(?!_)/g)).toBe(1)
+    expect(occurrences(/quick_inputs\.hours_unavailable_note/g)).toBe(1)
   })
 
   /*
@@ -1352,12 +1975,7 @@ describe('PayrollQuickInputs', () => {
       }))
     }
 
-    /*
-     * „Zadat i příplatky" ukáže výchozí sloupce (zákonné příplatky, jako
-     * dřív) a zároveň nabídne další složky zaškrtávátky. Volba se ukládá do
-     * preferencí tabulky pod klíčem `component:<KÓD>`.
-     */
-    it('offers payroll components from the toggle and remembers the choice', async () => {
+    it('opens the component options only on request and remembers the choice', async () => {
       monthWith({})
       const wrapper = mountPage()
       await flushPromises()
@@ -1365,6 +1983,8 @@ describe('PayrollQuickInputs', () => {
       await wrapper.get('[data-testid="quick-surcharges-toggle"]').trigger('click')
       await flushPromises()
 
+      expect(wrapper.find('[data-testid="quick-columns-menu"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="quick-columns-menu-toggle"]').trigger('click')
       const menu = wrapper.get('[data-testid="quick-columns-menu"]')
       const surcharge = menu.get('[data-testid="quick-columns-option-surcharge:night"] input')
       const component = menu.get('[data-testid="quick-columns-option-component:PRIPLATEK_BOZP"] input')
@@ -1563,6 +2183,10 @@ describe('PayrollQuickInputs', () => {
       expect(wrapper.get('[data-testid="quick-payroll-save"]').attributes('disabled')).toBeDefined()
       expect(wrapper.get('[data-testid="quick-payroll-save-blocked"]').text())
         .toBe('payroll.quick_inputs.closed_run.save_blocked')
+      expect(wrapper.find('[data-testid="quick-payroll-import-attendance"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="quick-closed-12"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="overtime-mode-hours-12"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="quick-payroll-save"]').element.parentElement?.style.display).toBe('none')
     })
 
     it('bez uzavřeného běhu upozornění neukazuje', async () => {

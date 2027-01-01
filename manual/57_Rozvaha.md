@@ -6,6 +6,8 @@
 
 Výkaz respektuje účetní rámec platný ve zvoleném období. Pro vyhlášku 504/2002 Sb. zobrazuje počáteční a konečný stav, oprávky jako záporné položky a výsledek hospodaření pouze v konečném sloupci. Rozvaha obsahuje výsledek ve schvalovacím řízení pouze na počátku období. Pokud není do rozvahového dne vypořádán, použijte průběžný přehled zůstatků a doplňte rozhodnutí o výsledku před sestavením závěrkového formuláře. Při volbě budoucího období 504 a prázdného data výkazu se použije první den tohoto období. Editor mapování 500 se pro tento rámec nepoužívá. Následující popis brutto, korekcí a minulého období se týká vyhlášky 500.
 
+Výsledek hospodaření v rámci 504 se dělí na hlavní a hospodářskou činnost, proto výkaz potřebuje systémovou dimenzi Činnost na každém zaúčtovaném řádku tříd 5 a 6. Hlásí-li výkaz chybějící nebo neplatné zařazení činnosti, založte systémové dimenze ve `Firma → Dimenze`, u středisek nastavte **Činnost (Rámec 504)** a zaúčtované řádky doplňte hromadně ([§ 114](114_Dimenze.md#zalozeni-systemovych-dimenzi-a-cinnost-odvozena-ze-strediska)).
+
 Kapitolu otevřete, když:
 
 - potřebujete rozvahu k určitému dni pro klienta, banku nebo finanční úřad,
@@ -21,6 +23,7 @@ Rozvaha je dostupná jen pro podvojné účetnictví.
 
 1. **Zaúčtované doklady a doúčtované koncepty.** Rozvaha čte zaúčtované řádky deníku. Před sestavením projděte [Obratovou předvahu](56_Obratova_predvaha.md) a odstraňte červené kontroly.
 2. **Účtový rozvrh a mapa výkazů.** Každý rozvahový účet musí být zařazen do některého řádku. Nezařazený nenulový účet je v kontrole označen jako nenamapovaný.
+   Pokud rozdíl mezi aktivy a pasivy přesně odpovídá výsledku dosud otevřeného minulého období, rozvaha na to upozorní. Zkontrolujte uzávěrku a převod počátečních stavů. Upozornění částky výkazu nijak neupravuje.
 3. **Nastavení uzávěrky.** Volby, které ovlivňují rozvahu (souhrnné vykázání daní, převzetí minulého období z uzavřeného výkazu), jsou v **Nastavení uzávěrky a výkazů** na stránce `Uzávěrka`. Viz [§ 57.7.2](#5772-zustatky-znamenka-a-mapovani).
 4. **Oprávnění.** Úpravy mapování vyžadují oprávnění k účetnictví.
 
@@ -28,10 +31,11 @@ Rozvaha je dostupná jen pro podvojné účetnictví.
 
 1. Otevřete `Účetnictví → Rozvaha`.
 2. V poli **Období** zvolte fiskální rok.
-3. V poli **Rozvahový den** zvolte datum uvnitř období. Prázdná hodnota znamená dřívější z posledního dne období a dneška.
+3. V poli **Rozvahový den** zvolte datum uvnitř období. Prázdná hodnota znamená u uzavřeného období jeho poslední den, u otevřeného dřívější z posledního dne období a dneška. Pole po načtení ukáže den, ke kterému je výkaz sestavený.
 4. V poli **Rozsah** ponechte **Automaticky (dle kategorie ÚJ)**, nebo zvolte **Plný rozsah**, **Zkrácený - malá ÚJ** či **Zkrácený - mikro ÚJ**.
+   Pokud se při automatické volbě liší zahrnutí účtů do čistého obratu, aplikace zobrazí plný náhled s upozorněním. Uvidíte období kontroly a dostupné podrobnosti o účtech. Rozdíl se vztahuje k celému uvedenému období, i když sestavujete průběžnou rozvahu. Pro export zvolte rozsah ručně nebo [opravte výběr výnosů](58_Vysledovka_druhova.md#585-krok-za-krokem-vyber-radku-pro-cisty-obrat). Náhled neurčuje kategorii firmy a neruší kontroly závěrky.
 5. Podle potřeby přepněte **Kč / tis. Kč**. Mění jen zobrazení, výpočet i export zůstávají v korunách.
-6. Pro průběžnou rozvahu ke klientské výsledovce zaškrtněte **Průběžné časové rozlišení**. Přesah dokladů s obdobím od–do za rozvahovým dnem se ukáže na 381 a 384 a výsledek běžného období se upraví stejně jako ve výsledovce ([§ 58.7.7](58_Vysledovka_druhova.md#5877-prubezne-casove-rozliseni)).
+6. Pro průběžnou rozvahu ke klientské výsledovce zaškrtněte **Průběžné časové rozlišení a odpisy**. Přesah dokladů s obdobím od–do za rozvahovým dnem se ukáže na 381 a 384, oprávky majetku zahrnou odpisy za uplynulé měsíce a výsledek běžného období se upraví stejně jako ve výsledovce ([§ 58.7.7](58_Vysledovka_druhova.md#5877-prubezne-casove-rozliseni-a-odpisy)). Firma se skladem účtovaným způsobem B může zaškrtnout i **Průběžné ocenění zásob**: zásoby pak odpovídají skladové evidenci k rozvahovému dni ([§ 58.7.8](58_Vysledovka_druhova.md#5878-prubezne-oceneni-zasob)).
 7. Zkontrolujte kontrolu **Aktiva = Pasiva** (porovnává **Aktiva netto** a **Pasiva celkem** na haléře).
 8. Podezřelý řádek rozbalte kliknutím. Uvidíte **Účty řádku**, částku a u aktiv cíl Brutto nebo korekce. Kód účtu otevře opis od začátku období do rozvahového dne.
 9. Klikněte na **Export PDF** nebo **Export XLSX**.
@@ -68,14 +72,20 @@ Podrobnosti jsou v [§ 57.7.7](#5777-mapovani-uctu-pro-konkretni-firmu).
 
 ## 57.5 Krok za krokem: rozvaha po účtech
 
-1. Otevřete `Účetnictví → Rozvaha` a zvolte záložku **Účet 702 (po účtech)**.
-2. Nastavte **Rozvahový den**. Rozsah výkazu se tu nepoužívá.
-3. Projděte účty tříd 0 až 4. Přepínač **Zobrazit analytiky** analytiky skryje.
-4. Klikněte na účet. Otevře se opis od začátku období do rozvahového dne.
-5. Zkontrolujte zvýrazněný řádek **Výsledek hospodaření** pod součtem rozvahových účtů.
-6. Klikněte na **Export PDF** nebo **Export XLSX**.
+Následující členění a název **Účet 702 (po účtech)** platí pro rámec 500.
+V rámci 504 se odpovídající záložka jmenuje **Průběžný účetní přehled**
+a používá členění tohoto rámce.
 
-**Jak poznáte, že je hotovo:** Výsledek hospodaření z rozvahových účtů se neliší od výsledku z výsledkových účtů. Rozdíl stránka ohlásí nad tabulkou.
+1. Otevřete `Účetnictví → Rozvaha` a zvolte záložku **Účet 702 (po účtech)**. Používáte-li ji častěji než výkaz, nastavte v **Předvolbách zobrazení** volbu **Výchozí záložka výkazů** na **Po účtech**. Platí i pro výsledovku.
+2. Nastavte **Rozvahový den**. Rozsah výkazu se tu nepoužívá. Pro stav jako po uzávěrce k rozvahovému dni zaškrtněte **Průběžné časové rozlišení a odpisy** ([§ 58.7.7](58_Vysledovka_druhova.md#5877-prubezne-casove-rozliseni-a-odpisy)).
+3. V otevřeném roce si nahoře přečtěte souhrn: výsledek k rozvahovému dni, zvýrazněný zaúčtovaný výsledek do konce období a odhad před a po zdanění.
+4. Projděte strany **Aktiva** a **Pasiva**. Přepínačem **Rozložení** zvolte **Vedle sebe** nebo **Pod sebou**. Přepínač **Zobrazit analytiky** analytiky skryje, **Skrýt nulové účty** schová účty bez zůstatku a pohybu. Kliknutím na šipku u třídy nebo syntetického účtu jeho řádky sbalíte.
+5. Klikněte na účet. Otevře se inventura účtu, odtud vede opis i otevřené položky.
+6. Pod součtem pasiv zkontrolujte zvýrazněný řádek **Výsledek hospodaření k** rozvahovému dni a pod oběma stranami řádek **Bilance sedí**.
+7. V otevřeném roce si pod tabulkou přečtěte **Odhad do konce roku (nezaúčtováno)**: odhad výsledku před zdaněním a po zdanění a **Odhad daně k doplacení (341)**. **Zobrazit rozpad odhadu** ukáže cestu od výsledku k rozvahovému dni a odhadované změny rozvahových účtů.
+8. Klikněte na **Export PDF** nebo **Export XLSX**. PDF se vytiskne ve zvoleném rozložení: vedle sebe na šířku, pod sebou na výšku.
+
+**Jak poznáte, že je hotovo:** Pod stranami je řádek **Bilance sedí**, tedy výsledek hospodaření z rozvahových účtů se neliší od výsledku z výsledkových účtů. Rozdíl ukáže řádek **Bilance nesedí** a stránka ho ohlásí i nad tabulkou.
 
 ## 57.6 Když něco nejde
 
@@ -85,7 +95,9 @@ Podrobnosti jsou v [§ 57.7.7](#5777-mapovani-uctu-pro-konkretni-firmu).
 | **Aktiva = Pasiva** je červená | Nesoulad v zápisech nebo v mapě; nejde o zaokrouhlení | Prověřte [Obratovou předvahu](56_Obratova_predvaha.md), mapu účtů a závěrkové zápisy. |
 | **Řádky aktiv se záporným netto** | Korekce je vyšší než brutto, nejčastěji je opravná položka zařazená jinam než pohledávka | Založte výjimku mapování s vazbou **k pohledávce** ([§ 57.4](#574-krok-za-krokem-zarazeni-uctu-do-jineho-radku)). |
 | **Výkaz nemá pro zvolené parametry žádná data.** | Ve zvoleném období a dni nejsou zaúčtované řádky | Zkontrolujte **Období** a **Rozvahový den**. |
-| Nenamapovaný nenulový účet | Účet nepokrývá žádná mapa | Zařaďte ho výjimkou mapování, jinak může výkaz zůstat neúplný. |
+| **Účty mimo výkaz** se seznamem účtů | Účet se zůstatkem nezařadila mapa do žádného řádku výkazu | Klikněte na **Zařazení účtů do výkazů** a účet přiřaďte řádku výjimkou mapování ([§ 57.4](#574-krok-za-krokem-zarazeni-uctu-do-jineho-radku)). |
+| **Výsledek hospodaření nesouhlasí** | Součet řádků výkazu se liší od zůstatků výsledkových účtů | Klikněte na **Zařazení účtů do výkazů** a zkontrolujte výjimky mapování. |
+| **Výkaz nezahrnuje pozdější zápisy.** | Rozvahový den je před koncem období a deník obsahuje zaúčtované zápisy s pozdějším datem; hláška uvádí jejich počet, poslední datum a vliv na výsledek | Klikněte na **Zobrazit k** a konci období, nebo ponechte průběžný výkaz. |
 | Sloupec minulého období nesedí s uzavřeným výkazem | Výjimky firmy se ve sloupci minulého období řídí pravidly běžného roku | V **Nastavení uzávěrky a výkazů** zapněte **Minulé období výkazů převzít z uzavřeného výkazu minulého roku**. |
 | Kladný běžný účet a kontokorent se nevzájemně nezkompenzovaly | Saldové účty se počítají po analytikách | Nejde o chybu, viz [§ 57.7.2](#5772-zustatky-znamenka-a-mapovani). |
 | Rozvahový den je odmítnut | Leží mimo období | Zvolte datum uvnitř období. |
@@ -95,16 +107,22 @@ Podrobnosti jsou v [§ 57.7.7](#5777-mapovani-uctu-pro-konkretni-firmu).
 ### 57.7.1 Období, den a verze
 
 - **Období** určuje fiskální rok.
-- **Rozvahový den** musí ležet uvnitř období. Prázdná hodnota znamená dřívější
-  z posledního dne období a dneška.
+- **Rozvahový den** musí ležet uvnitř období. Prázdná hodnota znamená u uzavřeného
+  období jeho poslední den, u otevřeného dřívější z posledního dne období a dneška.
+  Zaúčtované zápisy s datem po rozvahovém dni výkaz nezahrnuje a ohlásí je nad tabulkou.
 - **Rozsah** volí automatický, plný, zkrácený pro malou nebo zkrácený pro
   mikro účetní jednotku.
 - **Kč / tis. Kč** mění pouze obrazovkové zobrazení. Výpočet i export zůstávají
   v korunách.
-- **Průběžné časové rozlišení** přičte k zůstatkům deníku odklad dokladů s obdobím
-  od–do na 381 a 384 k rozvahovému dni mimo deník; pravidla popisuje
-  [§ 58.7.7](58_Vysledovka_druhova.md#5877-prubezne-casove-rozliseni). Výchozí je
-  vypnuté a volba platí společně s výsledovkou.
+- **Průběžné časové rozlišení a odpisy** přičte k zůstatkům deníku odklad dokladů s obdobím
+  od–do na 381 a 384 a dosud nezaúčtované účetní odpisy majetku za uplynulé měsíce k rozvahovému dni mimo deník; pravidla popisuje
+  [§ 58.7.7](58_Vysledovka_druhova.md#5877-prubezne-casove-rozliseni-a-odpisy), včetně rozpuštění
+  a odpisů zaúčtovaných s datem po rozvahovém dni. Výchozí je vypnuté (lze změnit
+  v Předvolbách zobrazení) a volba platí společně s výsledovkou i se záložkou **Účet 702 (po účtech)**.
+- **Průběžné ocenění zásob** (jen firma se skladem účtovaným způsobem B) ukáže na účtech zásob
+  112, 132 a 123 stav ze skladové evidence k rozvahovému dni, jako by proběhl krok uzávěrky
+  Zásoby, a výsledek běžného období upraví o totéž; pravidla popisuje
+  [§ 58.7.8](58_Vysledovka_druhova.md#5878-prubezne-oceneni-zasob). Je nezávislé na předchozí volbě a ve výchozím stavu zapnuté.
 
 Systém vybere verzi definice výkazu platnou k rozvahovému dni. Její kód se
 zobrazuje v záhlaví. Minulé období se sestaví z předchozího fiskálního období
@@ -208,7 +226,12 @@ nepřekračuje alespoň dvě ze tří mezí:
 | Velká | nad limity střední kategorie | nad limity střední kategorie | nad limity střední kategorie |
 
 Aktiva netto používají stejnou mapu jako rozvaha. Čistý obrat pro kategorizaci
-je obrat účtů 601, 602 a 604; zaměstnance přebírá nastavení účetnictví.
+se od roku 2024 počítá z tržeb a z dalších výnosů obchodního modelu vybraných firmou.
+Odkaz z upozornění otevře kontrolu pro dotčené období. Výběr je společný pro celou firmu.
+Při změně ze staršího výkazu aplikace prověří i aktuální referenční období.
+Průměrný přepočtený počet zaměstnanců je údaj
+období z **Nastavení uzávěrky a výkazů** (viz [§ 72](72_Uzaverka.md)), bez něj nepotvrzený návrh
+ze mzdové evidence, na který výkaz upozorní.
 Limity jsou načteny podle roku konce období.
 
 Po uzavření se kritéria a hrubá kategorie období zmrazí. Změna kategorie se
@@ -269,6 +292,14 @@ Pro jeden účet a stranu zůstatku se roky platnosti výjimek nesmí překrýva
 Když účet už výjimku jiných let má, nová výjimka vybraná v tabulce platí od
 roku vybraného období.
 
+Výjimka jen pro debetní nebo jen pro kreditní zůstatek potřebuje, aby v každém
+roce její platnosti měla druhá strana kam jít: do řádku podle mapy výkazu, nebo
+do vlastní výjimky platné ve stejných letech. Jinak uložení aplikace odmítne
+a uvede účet a roky, ve kterých druhá strana chybí. Má-li firma takovou sadu
+uloženou z dřívějška, výkaz těchto let se nesestaví a stránka to ukáže nahoře
+i s tlačítkem **Otevřít rok**. Doplňte výjimku pro druhou stranu, zvolte
+**Jakýkoli zůstatek**, nebo výjimku smažte a sadu uložte.
+
 Změny se nejdřív jen připravují a ukládají se najednou tlačítkem **Uložit**
 v liště dole; **Zahodit změny** vrátí uložený stav. **Náhled dopadu** ukáže
 řádky výkazu, jejichž hodnota se po uložení změní, a upozorní, kdyby rozvaha
@@ -289,6 +320,13 @@ zaokrouhlení), navrhne tento účet přeřadit do řádku, kde ho má podané
 přiznání. Přiznání, které v evidenci není, lze nahrát jako XML přes
 **Navrhnout z XML přiznání** v nabídce dalších akcí.
 
+Přiznání patří k účetnímu období se stejným začátkem a koncem, u hospodářského
+roku tedy k roku, kterým je období označené, ne k roku, ve kterém končí.
+Přiznání za jiné období nebo nahrané přiznání jiné firmy aplikace odmítne
+a uvede proč. Liší-li se jen den
+začátku v témže roce (třeba den vzniku firmy proti 1. lednu), návrh připraví
+a na rozdíl upozorní.
+
 U aktiv se brutto a korekce porovnávají zvlášť. Návrh tak najde přesun
 pohledávky i její opravné položky, i když jsou v aplikaci každá v jiném řádku,
 a korekci přesunutou do stejného řádku jako pohledávku k ní rovnou naváže.
@@ -297,7 +335,8 @@ Podané přiznání nese i sloupec minulého období, jak byl v uzavřeném výk
 minulého roku. Blok **Minulé období** navrhne výjimky platné do minulého roku,
 se kterými bude sloupec minulého období shodný s podaným (při zapnutém převzetí
 z uzavřeného výkazu). Má-li účet výjimku bez omezení, převzetí ji omezí na
-pozdější roky a návrh přidá pro minulý rok.
+pozdější roky a návrh přidá pro minulý rok. Když minulé období porovnat nejde,
+návrhy pro vybrané období zůstanou a důvod je v upozornění nad nimi.
 
 Každý návrh uvádí účet, výchozí a cílový řádek a odůvodnění. Návrh, který by
 stejně dobře vysvětlil víc účtů, je označený jako nejistý a není předvybraný.
@@ -312,22 +351,47 @@ rozdílných řádků přílohy.
 
 ### 57.7.8 Rozvaha po účtech
 
-Záložka **Účet 702 (po účtech)** nad rozvahou ukáže místo zákonné struktury seznam
-rozvahových účtů tříd 0 až 4 se zůstatkem k rozvahovému dni. Účty jsou
-seřazené po třídách, pod syntetikou jsou její analytiky (přepínač
-**Zobrazit analytiky** je skryje). Syntetika má ve sloupcích **Zůstatek MD**
-a **Zůstatek D** součet debetních a kreditních zůstatků svých analytik, bez
-vzájemného započtení, takže kladný běžný účet a kontokorent zůstanou každý na
-své straně. Každá třída má svůj součet.
+Záložka **Účet 702 (po účtech)** nad rozvahou ukáže místo zákonné struktury
+rozvahové účty tříd 0 až 4 na dvou stranách, **Aktiva** a **Pasiva**. Hlavička strany
+ukazuje počet účtů a konečný stav celkem. Stranu účtu
+určuje typ účtu, ne zůstatek: pohledávka v kreditu zůstává v aktivech se záporným
+znaménkem. Účty jsou seřazené po účtových třídách s názvem a součtem třídy, pod
+syntetikou jsou její analytiky (přepínač **Zobrazit analytiky** je skryje). Třídu
+i syntetický účet sbalíte šipkou na začátku řádku, součty se tím nemění.
 
-Pod součtem rozvahových účtů je zvýrazněný řádek **Výsledek hospodaření**
-(zisk zeleně, ztráta červeně) jako rozdíl `Σ MD - Σ D`. Je k dispozici
-kdykoli během roku bez uzávěrky. Zůstatky jsou vždy před uzavřením účetních
+Přepínač **Rozložení** má volby **Vedle sebe** a **Pod sebou**. Volba se pamatuje
+a platí společně pro rozvahu i [výsledovku po účtech](58_Vysledovka_druhova.md#5876-vysledovka-po-uctech).
+Když je na dvě strany vedle sebe málo místa, složí se pod sebe samy. Na mobilu je na
+řádku účet a konečný stav, ostatní částky jsou pod ním.
+
+Každá strana má sloupce **Počáteční stav**, **Obrat** měsíce rozvahového dne, **Obrat
+od** začátku období a **Konečný stav**. Sloupce mají znaménko podle typu účtu: aktiva
+`MD − Dal`, pasiva a vlastní kapitál `Dal − MD`, takže u každého účtu platí
+`počáteční stav + obrat od začátku období = konečný stav`. Oprávky jsou v aktivech
+záporně, účet 429 v pasivech také. Zůstatek na neobvyklé straně podle účtové osnovy je
+červeně. Oprávky ani účty bez určené strany (261, 343, 395, 431) neobvyklé nejsou.
+
+Přepínač **Skrýt nulové účty** schová účty, které mají ve všech čtyřech sloupcích
+nulu, takže žádný součet nezmění. Účet s počátečním stavem a konečným stavem 0 se
+ukáže, protože v něm je pohyb. Účty bez jediného zápisu sestava neobsahuje.
+
+Pod součtem pasiv je zvýrazněný řádek **Výsledek hospodaření k** rozvahovému dni (zisk
+zeleně, ztráta červeně) jako `aktiva celkem − pasiva celkem` a pod ním **Pasiva s výsledkem
+hospodaření**, která se rovnají aktivům. Řádek **Bilance sedí** pod oběma stranami potvrzuje,
+že výsledek z rozvahových účtů odpovídá výsledku z výsledkových účtů. Když neodpovídá, je tam
+červeně **Bilance nesedí** a rozdíl. V otevřeném roce je nad tabulkou stejný souhrn
+a v bloku **Výsledek hospodaření** pod pasivy stejné řádky **Zaúčtováno s datem po** a **Výsledek hospodaření do**
+konce období jako u výsledovky po účtech
+([§ 58.7.6](58_Vysledovka_druhova.md#5876-vysledovka-po-uctech)). S volbou **Průběžné časové
+rozlišení a odpisy** jsou úpravy přímo v obratech a konečných stavech 381, 384,
+oprávek i dotčených výsledkových účtů, upravené účty jsou označené a výsledek
+hospodaření je stejný jako v rozvaze a výsledovce s volbou. Bez uzávěrky je výsledek k dispozici
+kdykoli během roku. Zůstatky jsou vždy před uzavřením účetních
 knih: uzávěrkový zápis se nezapočítává, takže po uzavření roku pohled k poslednímu
 dni období ukazuje přesně to, co uzávěrka převedla na konečný účet rozvažný 702.
 
-Kliknutím na účet se otevře jeho opis od začátku období do rozvahového dne.
-Rozvahový den a filtr dimenze platí stejně jako u výkazu, rozsah výkazu se
+Kliknutím na účet se otevře jeho inventura ([Opis účtu](55_Hlavni_kniha.md#5585-opis-uctu)) s rozsahem
+od začátku období do rozvahového dne. Rozvahový den a filtr dimenze platí stejně jako u výkazu, rozsah výkazu se
 tu nepoužívá. Když se výsledek z rozvahových účtů neliší od výsledku
 z výsledkových účtů ([Výsledovka po účtech](58_Vysledovka_druhova.md#5876-vysledovka-po-uctech)), je vše v pořádku;
 rozdíl stránka ohlásí nad tabulkou a obvykle ukazuje na chybu v počátečních
@@ -336,8 +400,46 @@ stavech nebo v uzávěrce minulého roku. Při filtru dimenze obsahují rozvahov
 lišit může; stránka to pak ukáže jen jako upozornění a za výsledek dimenze
 platí výsledovka.
 
-Export PDF a XLSX z této záložky vytvoří rozvahu po účtech v jednotce zvolené
-přepínačem **Kč / tis. Kč**.
+Export XLSX i PDF z této záložky má stejný tvar jako obrazovka včetně přepínačů, jednotky
+**Kč / tis. Kč** a červeně označené neobvyklé strany. PDF se řídí volbou **Rozložení**:
+**Vedle sebe** se tiskne na šířku stránky, **Pod sebou** na výšku. Názvy účtů jsou v PDF
+celé, dlouhý název se zalomí, a hlavička tabulky se opakuje na každé stránce. Sbalené
+třídy a účty se tisknou rozbalené.
+
+#### 57.7.8.1 Odhad do konce roku (nezaúčtováno)
+
+V otevřeném roce rámce 500 je pod tabulkou tentýž blok **Odhad do konce roku
+(nezaúčtováno)** se štítkem **Odhad, nezaúčtováno** jako pod výsledovkou po účtech
+([§ 58.7.6.1](58_Vysledovka_druhova.md#58761-odhad-do-konce-roku-nezauctovano)),
+se stejnými čísly, podmínkami zobrazení i rozpadem. Datem výkazu pro rozpad je
+rozvahový den: rozpad začíná výsledkem hospodaření k rozvahovému dni, tedy řádkem
+**Výsledek hospodaření** v tabulce. Rámec 504 (**Průběžný účetní přehled**) blok nemá.
+
+Nahoře je navíc **Odhad daně k doplacení (341)**: odhad daně z příjmů minus zaplacené
+zálohy, tedy zůstatek, který po zaúčtování daně přibude v pasivech. Přeplatek je záporný.
+
+V rozpadu je tabulka **Odhadované změny rozvahy z návrhů uzávěrky a daně z příjmů**.
+Každý nezaúčtovaný krok uzávěrky, který mění výsledek, má jeden rozvahový protiúčet,
+takže změna výsledku je zároveň změnou rozvahy:
+
+| Položka | Účet | Strana |
+|---|---|---|
+| Časové rozlišení drobného majetku a nákladů příštích období | 381 | aktiva |
+| Časové rozlišení výnosů příštích období | 384 | pasiva |
+| Rozpuštění časového rozlišení z minulého období, rozpuštění položek agendy Časové rozlišení | 381/384 | netto aktiva − pasiva |
+| Kurzové rozdíly k rozvahovému dni | pohledávky, závazky a účty v cizí měně | netto aktiva − pasiva |
+| Konečný stav zásob (způsob B) | 112/123/132 | aktiva |
+| Odpisy roku podle odpisového plánu | oprávky 07x/08x | aktiva (snížení) |
+| Daň z příjmů | 341 | pasiva |
+| Opravné položky k pohledávkám, dohadné položky pasivní | 39x, 389 | šedě jako návrh k potvrzení, nesčítají se |
+
+Řádek **Celkem** kontroluje, že změny aktiv minus změny pasiv dají rozdíl mezi
+odhadem výsledku po zdanění a zaúčtovaným výsledkem do konce období. Rozvaha po odhadu
+tak zůstane vyrovnaná. Částky i strany přebírá blok z projekce uzávěrky v náhledu
+DPPO, sám nic nepočítá; netto položky projekce po jednotlivých účtech nerozkládá.
+
+**Export PDF** z této záložky přidá v otevřeném roce blok pod tabulku s označením
+**Odhad, nezaúčtováno**, včetně změn rozvahy a odhadu daně k doplacení. XLSX blok nemá.
 
 ## 57.8 Související kapitoly
 

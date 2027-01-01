@@ -58,10 +58,16 @@ final class KhSubmittedXmlReader
                 $out[$section][] = self::row($section, '', '', null, null, [
                     'base21' => $b21, 'vat21' => $v21, 'base12' => $b12, 'vat12' => $v12,
                     'base_total' => $b21 + $b12, 'vat_total' => $v21 + $v12,
-                ], false, true);
+                ], null, true);
             }
         }
         return $out;
+    }
+
+    /** Rychlá odpověď na výzvu potvrzující poslední KH: nese jen hlavičku, ne oddíly. */
+    public static function isConfirmation(string $xml): bool
+    {
+        return preg_match('/<VetaD\b[^>]*\bvyzva_odp="P"/', $xml) === 1;
     }
 
     private static function itemRow(string $section, \SimpleXMLElement $v, ?string $dicAttr, string $dateAttr): array
@@ -86,13 +92,13 @@ final class KhSubmittedXmlReader
             self::isoDate((string) $v[$dateAttr]),
             $kod !== '' ? $kod : null,
             $cents,
-            (string) $v['zdph_44'] === 'P',
+            in_array($section, ['A.4', 'B.2'], true) ? (string) $v['zdph_44'] ?: 'N' : null,
             false,
         );
     }
 
     /** @param array<string,?int> $cents */
-    private static function row(string $section, string $doc, string $dic, ?string $date, ?string $kod, array $cents, bool $correction, bool $aggregate): array
+    private static function row(string $section, string $doc, string $dic, ?string $date, ?string $kod, array $cents, ?string $correctionCode, bool $aggregate): array
     {
         return [
             'section'           => $section,
@@ -104,7 +110,8 @@ final class KhSubmittedXmlReader
             'counterparty_dic'  => $dic,
             'tax_date'          => $date,
             'kod_pred_pl'       => $kod,
-            'is_correction'     => $correction,
+            'kh_bad_debt'       => $correctionCode,
+            'is_correction'     => KontrolniHlaseniBuilder::isSelectedCorrection($correctionCode),
             'is_aggregate'      => $aggregate,
         ] + array_map(static fn (?int $c): ?float => $c === null ? null : $c / 100, $cents);
     }

@@ -4,17 +4,21 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\PurchaseInvoice;
 
+use MyInvoice\Service\Invoice\InvoiceItemKind;
+use MyInvoice\Service\Integration\WebhookEvents;
 use MyInvoice\Action\Invoice\HandlesVarsymbolDuplicate;
 use MyInvoice\Http\GuardsDocumentLock;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SessionOnlyAccountingAct;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Accounting\Cash\CashException;
 use MyInvoice\Service\Accounting\Cash\CashSettlementService;
+use MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard;
 use MyInvoice\Service\Accounting\DocumentJournalSync;
 use MyInvoice\Service\Accounting\DocumentLockService;
 use MyInvoice\Service\Accounting\PostingException;
@@ -22,6 +26,9 @@ use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\PurchaseInvoice\Approval\PurchaseApprovalException;
 use MyInvoice\Service\PurchaseInvoice\Approval\PurchaseInvoiceApprovalService;
+use MyInvoice\Service\PurchaseInvoice\LinkedAdvanceAmount;
+use MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceDeduction;
+use MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceLinkException;
 use MyInvoice\Service\PurchaseInvoice\PurchaseInvoiceReceiver;
 use MyInvoice\Support\Sql\PayablePredicate;
 use Psr\Http\Message\ResponseInterface as Response;
@@ -74,6 +81,7 @@ final class TransitionPurchaseInvoiceStatusAction
         private readonly PurchaseInvoiceReceiver $receiver,
         private readonly PurchaseInvoiceApprovalService $approvals,
         private readonly \MyInvoice\Service\Invoice\CreditNoteOffsetService $creditNoteOffsets,
+        private readonly \MyInvoice\Service\Accounting\DocumentAutoPoster $autoPoster,
     ) {}
 
     public function __invoke(Request $request, Response $response, array $args): Response
@@ -122,8 +130,18 @@ final class TransitionPurchaseInvoiceStatusAction
                 return $deny;
             }
         }
+        // Storno zaúčtovaného dokladu stornuje i jeho zápis v deníku, a to je ruční účetní
+        // úkon jen z relace. Nezaúčtovaný doklad (koncept, přijatý bez zápisu) token stornovat smí.
+        if ($target === 'cancelled' && $lock->posted
+            && ($deny = SessionOnlyAccountingAct::deny($request, $response, 'Storno zaúčtované přijaté faktury'))) {
+            return $deny;
+        }
 
         $currentStatus = (string) $existing['status'];
+        if ($currentStatus === 'cancelled' && $target === 'received' && $this->repo->hasCashReceipt($supplierId, $id)) {
+            return Json::error($response, 'cash_receipt_converted',
+                'Účtenka už byla převedena na výdajový pokladní doklad. Zkontrolujte jej v pokladně.', 409);
+        }
         $allowed = self::TRANSITIONS[$currentStatus] ?? [];
 
         if (!in_array($target, $allowed, true)) {
@@ -134,6 +152,11 @@ final class TransitionPurchaseInvoiceStatusAction
                 409,
                 ['allowed' => $allowed],
             );
+        }
+
+        $items = (array) ($existing['items'] ?? []);
+        if (in_array($target, ['received', 'booked'], true) && $items !== [] && !InvoiceItemKind::hasAmountLine($items)) {
+            return Json::error($response, 'no_items', 'Doklad musí obsahovat alespoň jednu běžnou položku.', 422);
         }
 
         // FR1 (vendor audit 2026-08): DUZP je legislativně nosný údaj daňového
@@ -175,6 +198,61 @@ final class TransitionPurchaseInvoiceStatusAction
             }
         }
 
+        $revertsOffset = $target === 'cancelled'
+            || ($currentStatus === 'paid' && $target === 'received'
+                && (string) ($existing['document_kind'] ?? '') === 'credit_note');
+        if ($revertsOffset && $this->creditNoteOffsets->revertBlockedByPeriod($supplierId, 'purchase_invoice', $id)) {
+            return Json::error(
+                $response,
+                'credit_note_offset_period_closed',
+                'Zápočet leží v uzavřeném nebo zamčeném účetním období, jeho zrušení by změnilo saldokonto uzavřeného období.',
+                409,
+            );
+        }
+
+        // Vrácení ze storna znovu oživí odpočty záloh s DDKP na faktuře. Uvolněnou část zálohy
+        // mezitím mohla odečíst jiná konečná faktura, odpočty dohromady nesmí převýšit DDKP.
+        if ($currentStatus === 'cancelled' && $target !== 'cancelled') {
+            try {
+                (new PurchaseAdvanceDeduction($this->db))->assertDrawsWithinTaxDocuments($supplierId, $id);
+            } catch (PurchaseAdvanceLinkException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->status);
+            }
+        }
+
+        if ($currentStatus === 'cancelled' && $target === 'received' && !empty($existing['flow_cancelled_draft'])
+            && $this->approvals->managedFor($supplierId)) {
+            if (RequestAuthorization::isClientType($request)) {
+                return Json::error($response, 'forbidden_transition', 'Obnovu konceptu provádí účetní.', 403);
+            }
+            $pdo = $this->db->pdo();
+            try {
+                $restored = TransactionFailure::retrying($pdo, fn (): bool =>
+                    (new DimensionPeriodGuard($this->db))->transaction(function () use ($pdo, $supplierId, $id): bool {
+                        $restore = $pdo->prepare("UPDATE purchase_invoices SET status = 'draft',
+                            approval_status = 'none', cancelled_at = NULL, flow_cancelled_draft = 0
+                            WHERE supplier_id = ? AND id = ? AND status = 'cancelled' AND flow_cancelled_draft = 1");
+                        $restore->execute([$supplierId, $id]);
+                        if ($restore->rowCount() !== 1) {
+                            return false;
+                        }
+                        (new LinkedAdvanceAmount($this->db))->onRestored($supplierId, $id);
+                        return true;
+                    }),
+                );
+            } catch (PurchaseAdvanceLinkException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->status);
+            }
+            if (!$restored) {
+                return Json::error($response, 'document_locked', 'Stav dokladu se mezitím změnil.', 409);
+            }
+            $this->logger->log('purchase_invoice.transitioned', $user['id'] ?? null, 'purchase_invoice', $id,
+                ['from' => 'cancelled', 'to' => 'draft'], $this->ipMatcher->clientIpFromRequest($request->getServerParams()),
+                $request->getHeaderLine('User-Agent'), $supplierId);
+            return Json::ok($response, $this->repo->find($id, $supplierId));
+        }
+
+        $workflowReceived = false;
         // Schvalování manažerem střediska (F6): doklad, který schválení vyžaduje a ještě
         // ho nemá, se nepřijme — místo toho vznikne kolo schvalování a doklad zůstane
         // konceptem. Bez typu dimenze se schvalováním brána nic nedělá.
@@ -186,17 +264,43 @@ final class TransitionPurchaseInvoiceStatusAction
                     isset($user['id']) ? (int) $user['id'] : null,
                     $this->ipMatcher->clientIpFromRequest($request->getServerParams()),
                     $request->getHeaderLine('User-Agent'),
+                    function () use ($request, $supplierId, $id): void {
+                        $current = $this->repo->find($id, $supplierId);
+                        if ($current === null || $current['status'] !== 'draft') {
+                            throw new PurchaseApprovalException('document_locked', 'Stav dokladu se mezitím změnil.', 409);
+                        }
+                        if (!RequestAuthorization::actsAsSession($request) || RequestAuthorization::isClientType($request)) {
+                            $review = $this->db->pdo()->prepare('SELECT accountant_review FROM purchase_approval_workflow_runs
+                                WHERE supplier_id = ? AND purchase_invoice_id = ? ORDER BY round DESC LIMIT 1');
+                            $review->execute([$supplierId, $id]);
+                            if ($review->fetchColumn()) {
+                                throw new PurchaseApprovalException('accountant_required', 'Přijetí po schválení musí potvrdit účetní.', 403);
+                            }
+                        }
+                        if (empty($current['varsymbol'])) {
+                            $this->repo->ensureVarsymbol($id, $supplierId);
+                        }
+                        if (!$this->repo->setStatus($id, 'received', $supplierId, requireUnbooked: RequestAuthorization::isClientType($request))) {
+                            throw new PurchaseApprovalException('document_locked', 'Doklad byl mezitím zaúčtován.', 409);
+                        }
+                    },
                 );
             } catch (PurchaseApprovalException $e) {
                 return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->details);
+            } catch (\PDOException $e) {
+                if ($dupMsg = self::varsymbolDuplicateMessage($e, null)) {
+                    return Json::error($response, 'varsymbol_duplicate', $dupMsg, 409);
+                }
+                throw $e;
             }
-            if ($gate !== null) {
+            $workflowReceived = ($gate['approval_received'] ?? false) === true;
+            if ($gate !== null && !$workflowReceived) {
                 return Json::ok($response, (array) $this->repo->find($id, $supplierId) + $gate);
             }
         }
 
         // Při přechodu draft→received vygenerujeme varsymbol pokud chybí
-        if ($currentStatus === 'draft' && $target === 'received' && empty($existing['varsymbol'])) {
+        if (!$workflowReceived && $currentStatus === 'draft' && $target === 'received' && empty($existing['varsymbol'])) {
             try {
                 $this->repo->ensureVarsymbol($id, $supplierId);
             } catch (\PDOException $e) {
@@ -258,6 +362,7 @@ final class TransitionPurchaseInvoiceStatusAction
                         409,
                     );
                 }
+                WebhookEvents::enqueue($pdo, $supplierId, WebhookEvents::PURCHASE_CANCELLED, ['purchase_invoice_id' => $id]);
                 if ($ownTx) {
                     $pdo->commit();
                 }
@@ -289,13 +394,19 @@ final class TransitionPurchaseInvoiceStatusAction
                 }
                 throw $e;
             }
-        } elseif (!$offsetReverted && !$this->repo->setStatus($id, $target, $supplierId, $paidDate, $bookedBy, $requireUnbooked)) {
-            return Json::error(
-                $response,
-                'document_locked',
-                'Doklad byl mezitím zaúčtován — změny vyřídí vaše účetní.',
-                409,
-            );
+        } elseif (!$workflowReceived && !$offsetReverted) {
+            try {
+                if (!$this->repo->setStatus($id, $target, $supplierId, $paidDate, $bookedBy, $requireUnbooked)) {
+                    return Json::error(
+                        $response,
+                        'document_locked',
+                        'Doklad byl mezitím zaúčtován — změny vyřídí vaše účetní.',
+                        409,
+                    );
+                }
+            } catch (PurchaseAdvanceLinkException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->status);
+            }
         }
 
         // Při přechodu z draftu (typicky po manuální kontrole AI-importované faktury)
@@ -321,8 +432,19 @@ final class TransitionPurchaseInvoiceStatusAction
         // idempotentní.
         $userId = isset($user['id']) ? (int) $user['id'] : null;
         $settlement = null;
+        $posting = null;
         if ($target === 'received' && !$offsetReverted) {
-            $settlement = $this->receiver->afterReceived($supplierId, $id, $userId, $ip, $request->getHeaderLine('User-Agent'));
+            $afterReceived = fn (): ?array => $this->receiver->afterReceived($supplierId, $id, $userId, $ip, $request->getHeaderLine('User-Agent'));
+            if (RequestAuthorization::isRestrictedBearer($request)) {
+                // Deník je pro token jen ke čtení: automatické zaúčtování podle politiky firmy
+                // se odloží a doklad zaúčtuje uživatel v aplikaci. Stejně jako párování banky.
+                [$settlement, $deferred] = $this->autoPoster->withDeferredPosting($afterReceived);
+                if ($deferred !== []) {
+                    $posting = ['action' => 'deferred', 'reason' => 'api_token'];
+                }
+            } else {
+                $settlement = $afterReceived();
+            }
         } else {
             // Platba kartou: zaúčtovaný / uhrazený doklad se spáruje s pohybem karty
             // (idempotentní, bez režimu karet no-op).
@@ -350,6 +472,9 @@ final class TransitionPurchaseInvoiceStatusAction
         $invoice = $this->repo->find($id, $supplierId);
         if ($invoice !== null && $settlement !== null && $settlement['status'] !== CashSettlementService::NOOP) {
             $invoice['_cash_settlement'] = $settlement;
+        }
+        if ($invoice !== null && $posting !== null) {
+            $invoice['posting'] = $posting;
         }
 
         return Json::ok($response, $invoice);

@@ -22,6 +22,13 @@ use Slim\Psr7\Factory\ResponseFactory;
  * zarovnané `window_start`).
  *
  *   login_per_min_per_ip      → 60s window, key = "rl:login:ip:{ip/24}"
+ *                               (i POST /api/auth/password-token)
+ *   password_token_failures_per_min → 60s window, key = "rl:password-token:fail:all"
+ *                               (neúspěchy endpointu ze všech IP dohromady)
+ *   password_token_failures_per_hour_per_account → 3600s window,
+ *                               key = "rl:password-token:fail:email:{sha1}" (neúspěchy
+ *                               jednoho účtu ze všech IP; obojí počítá PasswordTokenAction
+ *                               přes blockedFor() a consume())
  *   forgot_per_hour_per_ip    → 3600s window, key = "rl:forgot:ip:{ip/24}"
  *   forgot_per_hour_per_email → 3600s window, key = "rl:forgot:email:{sha1}"
  *                               (konzumuje ForgotPasswordAction přes consume() —
@@ -171,6 +178,24 @@ final class RateLimitMiddleware implements MiddlewareInterface
     }
 
     /**
+     * Je bucket vyčerpaný? Jen čte, slot neodebere. Pro limity, které počítají
+     * jen neúspěchy: akce se nejdřív zeptá tady a slot odebere přes consume()
+     * až po neúspěchu.
+     *
+     * @return int|null  null = průchod povolen, jinak Retry-After v sekundách
+     */
+    public function blockedFor(string $key, int $limit, int $window): ?int
+    {
+        if ($this->config->get('rate_limits.enabled', true) === false) {
+            return null;
+        }
+
+        $state = $this->peek($key, $window);
+
+        return $state['count'] >= $limit ? max(1, $state['ttl']) : null;
+    }
+
+    /**
      * Přečte stav bucketu bez zápisu. Redis primary, jinak DB fallback.
      *
      * @return array{count:int,ttl:int}
@@ -253,9 +278,21 @@ final class RateLimitMiddleware implements MiddlewareInterface
             return ['rl:mcp-consent:user:' . $userId, 10, 60];
         }
 
-        // Login — všichni
-        if ($path === '/api/auth/login' && $method === 'POST') {
+        // Login — všichni. Výměna hesla za API token sdílí s webovým přihlášením
+        // kbelík na IP: jde o stejné hádání hesla jinými dveřmi. Výdej tokenu
+        // nativního přihlášení v mobilní aplikaci ověřuje heslo nebo TOTP stejně.
+        if (in_array($path, ['/api/auth/login', '/api/auth/password-token', '/api/public/mobile-auth/native/token'], true) && $method === 'POST') {
             return ['rl:login:ip:' . $this->ipBucket($ip), (int) ($rl['login_per_min_per_ip'] ?? 10), 60];
+        }
+        // Nonce a ověření id_tokenu nativního přihlášení: veřejné, bez session, zápis
+        // do DB a klíče poskytovatele. Každá cesta má vlastní kbelík na IP s rezervou
+        // na více zařízení za jednou adresou operátora. Stejně výměna kódu identity
+        // a opakované ověření účtu (na jeden údaj má ještě vlastní strop v akci).
+        if ($method === 'POST' && in_array($path, [
+            '/api/public/mobile-auth/nonce', '/api/public/mobile-auth/native',
+            '/api/public/mobile-auth/identity', '/api/public/mobile-auth/native/retry',
+        ], true)) {
+            return ['rl:mobile-auth:' . sha1($path) . ':ip:' . $this->ipBucket($ip), (int) ($rl['login_per_min_per_ip'] ?? 10) * 2, 60];
         }
         if ($path === '/api/auth/webauthn/login/verify' && $method === 'POST') {
             return ['rl:passkey-login:ip:' . $this->ipBucket($ip), (int) ($rl['login_per_min_per_ip'] ?? 10), 60];
@@ -267,6 +304,20 @@ final class RateLimitMiddleware implements MiddlewareInterface
             && $method === 'POST'
         ) {
             return ['rl:domain-login:' . sha1($path) . ':ip:' . $this->ipBucket($ip), 10, 60];
+        }
+        // Přihlášení u poskytovatele identity: zahájení i návrat jsou GET bez
+        // session, každý stojí zápis do DB a návrat i dotaz na poskytovatele.
+        if (str_starts_with($path, '/api/auth/oidc/') && $method === 'GET'
+            && (str_ends_with($path, '/login') || str_ends_with($path, '/callback'))
+        ) {
+            return ['rl:oidc:' . sha1($path) . ':ip:' . $this->ipBucket($ip),
+                (int) ($rl['login_per_min_per_ip'] ?? 10) * 2, 60];
+        }
+        if ($path === '/api/auth/oidc/apple/callback' && $method === 'POST') {
+            return ['rl:oidc-form:ip:' . $this->ipBucket($ip), (int) ($rl['login_per_min_per_ip'] ?? 10) * 2, 60];
+        }
+        if (str_starts_with($path, '/api/auth/oidc/') && $method !== 'GET' && $userId > 0) {
+            return ['rl:oidc-self:' . sha1($path) . ':user:' . $userId, 20, 60];
         }
         if ($path === '/api/auth/domain-login/authorize' && $method === 'POST' && $userId > 0) {
             return ['rl:domain-login-authorize:user:' . $userId, 20, 60];
@@ -309,7 +360,7 @@ final class RateLimitMiddleware implements MiddlewareInterface
         // Tvorba API tokenu (PAT) — /api/auth/* je z generic limitu vyňaté, takže
         // bez tohohle pravidla neměl endpoint limit žádný. Brzdí i hádání hesla
         // a TOTP kódu ve step-up kroku (doplněk k BruteForceGuard v akci).
-        if ($path === '/api/auth/tokens' && $method === 'POST') {
+        if (in_array($path, ['/api/auth/tokens', '/api/auth/mobile/authorize'], true) && $method === 'POST') {
             $bucket = $userId > 0 ? 'user:' . $userId : 'ip:' . $this->ipBucket($ip);
             return ['rl:pat:' . $bucket, (int) ($rl['token_create_per_hour'] ?? 10), 3600];
         }
@@ -355,6 +406,13 @@ final class RateLimitMiddleware implements MiddlewareInterface
         // než approval: legit návštěva = 1 GET + PDF + N příloh.
         if (str_starts_with($path, '/api/public/invoice/')) {
             return ['rl:pubinv:ip:' . $this->ipBucket($ip), (int) ($rl['invoice_public_per_min_per_ip'] ?? 60), 60];
+        }
+
+        if ($path === '/api/public/pos-order/submit' && $method === 'POST') {
+            return ['rl:posguest-submit:ip:' . $this->ipBucket($ip), 20, 60];
+        }
+        if ($path === '/api/public/pos-order/menu' && $method === 'GET') {
+            return ['rl:posguest-menu:ip:' . $this->ipBucket($ip), 60, 60];
         }
 
         // Veřejná účtenka zákazníka (bez auth, jen token z QR) — stejný model jako web
@@ -412,7 +470,7 @@ final class RateLimitMiddleware implements MiddlewareInterface
         }
 
         // Odhalení citlivého osobního údaje (rodné číslo, číslo účtu, kontakty).
-        // Generický `rl:mut` bucket na tohle nestačí: 60 mutací/min sdílených se
+        // Generický `rl:mut` bucket na tohle nestačí: 120 mutací/min sdílených se
         // vším ostatním dovolí z jedné kompromitované session vytáhnout celou
         // mzdovou evidenci za pár minut a v auditu to vypadá jako běžný provoz.
         // Legitimní použití je jednotky případů denně (účetní si otevře kartu),
@@ -454,10 +512,10 @@ final class RateLimitMiddleware implements MiddlewareInterface
         // Generic per-user mutation/read limit (jen pro přihlášené, mimo public)
         if ($userId > 0 && !str_starts_with($path, '/api/auth/')) {
             if (in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'], true)) {
-                return ['rl:mut:user:' . $userId, (int) ($rl['mutation_per_min_per_user'] ?? 60), 60];
+                return ['rl:mut:user:' . $userId, $this->interactiveLimit((int) ($rl['mutation_per_min_per_user'] ?? 120), 60, 120), 60];
             }
             if ($method === 'GET') {
-                return ['rl:read:user:' . $userId, (int) ($rl['read_per_min_per_user'] ?? 300), 60];
+                return ['rl:read:user:' . $userId, $this->interactiveLimit((int) ($rl['read_per_min_per_user'] ?? 1200), 300, 1200), 60];
             }
         }
 
@@ -621,5 +679,16 @@ final class RateLimitMiddleware implements MiddlewareInterface
         if ($packed === false) return sha1($ip);
         if (strlen($packed) === 4) return bin2hex(substr($packed, 0, 3)); // /24
         return bin2hex(substr($packed, 0, 8)); // /64
+    }
+
+    /**
+     * Starší instalace mají v cfg.php opsané tehdejší výchozí limity. Karta
+     * zaměstnance si načte přes 40 zdrojů, takže 300 čtení za minutu vyčerpala
+     * účetní, která otevřela sedm karet po sobě. Hodnota shodná se starým
+     * výchozím limitem se proto bere jako dnešní výchozí; jiná platí beze změny.
+     */
+    private function interactiveLimit(int $configured, int $formerDefault, int $default): int
+    {
+        return $configured === $formerDefault ? $default : $configured;
     }
 }

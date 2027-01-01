@@ -59,8 +59,8 @@ export class ApiError extends Error {
 export class ReadOnlyError extends Error {
   constructor(tool) {
     super(
-      `Nástroj "${tool}" zapisuje data, ale server běží v režimu jen pro čtení `
-      + '(MYUCTO_READ_ONLY=1). Zápis povolíte odebráním té proměnné — token musí mít scope "čtení a zápis".',
+      `Nástroj "${tool}" vyžaduje přístup pro čtení a zápis, ale server běží v režimu jen pro čtení. `
+      + 'Pro lokální připojení vypněte MYUCTO_READ_ONLY a použijte token pro čtení a zápis.',
     );
     this.name = 'ReadOnlyError';
   }
@@ -492,6 +492,8 @@ export function sanitizeFilename(raw) {
   const base = String(raw ?? '').normalize('NFC').split(/[\\/]/).pop() ?? '';
   let name = base
     .replace(/[\u0000-\u001f\u007f"<>|*?:]/g, '_')
+    // Řídicí znaky směru textu (RLO apod.) by v UI přepsaly pořadí, „x‮fdp.txt" vypadá jako PDF.
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim()
     .replace(/^[. _]+|[. _]+$/g, '');
   if (name === '') {

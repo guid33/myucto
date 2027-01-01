@@ -129,6 +129,51 @@ final class MigrationPeriodsAndChartTest extends SharedMigrationDbTestCase
         self::assertNull($accounts->findById($supplier, $analyticId)['normal_side']);
     }
 
+    public function testAnalyticInheritsNonDeductibilityFromSynthetic(): void
+    {
+        $supplier = $this->supplier();
+        $accounts = new ChartOfAccountsRepository($this->db);
+        $representation = $accounts->insert($supplier, ['account_code' => '513', 'name' => 'Náklady na reprezentaci',
+            'account_type' => 'expense', 'normal_side' => 'debit', 'is_synthetic' => true, 'tax_deductibility' => 'non_deductible']);
+        $services = $accounts->insert($supplier, ['account_code' => '518', 'name' => 'Ostatní služby',
+            'account_type' => 'expense', 'normal_side' => 'debit', 'is_synthetic' => true]);
+        $creator = new ChartAccountCreator($accounts);
+
+        $imported = $creator->createAnalytic($supplier, '513.000', 'Náklady na reprezentaci', $accounts->findById($supplier, $representation));
+        self::assertSame('non_deductible', $accounts->findById($supplier, $imported)['tax_deductibility'], 'převod: analytika pod nedaňovou 513 je nedaňová');
+
+        $manual = $accounts->insert($supplier, ['account_code' => '513.100', 'name' => 'Pohoštění',
+            'account_type' => 'expense', 'normal_side' => 'debit', 'is_synthetic' => false, 'parent_id' => $representation]);
+        self::assertSame('non_deductible', $accounts->findById($supplier, $manual)['tax_deductibility'], 'ruční založení dědí stejně');
+
+        $deductible = $creator->createAnalytic($supplier, '518.000', 'Ostatní služby', $accounts->findById($supplier, $services));
+        self::assertSame('deductible', $accounts->findById($supplier, $deductible)['tax_deductibility']);
+
+        $explicit = $creator->createAnalytic($supplier, '518.990', 'Nedaňové služby', $accounts->findById($supplier, $services), null, false, 'non_deductible');
+        self::assertSame('non_deductible', $accounts->findById($supplier, $explicit)['tax_deductibility'], 'příznak ze zdroje má přednost');
+    }
+
+    public function testTemplateAnalyticTakesSourceNameButKeepsAccountantName(): void
+    {
+        $supplier = $this->supplier();
+        $accounts = new ChartOfAccountsRepository($this->db);
+        $material = $accounts->insert($supplier, ['account_code' => '501', 'name' => 'Spotřeba materiálu',
+            'account_type' => 'expense', 'normal_side' => 'debit', 'is_synthetic' => true]);
+        $fuel = $accounts->insert($supplier, ['account_code' => '501.100', 'name' => 'PHM — pohonné hmoty',
+            'account_type' => 'expense', 'normal_side' => 'debit', 'is_synthetic' => false, 'parent_id' => $material]);
+        $other = $accounts->insert($supplier, ['account_code' => '501.900', 'name' => 'Materiál kancelář',
+            'account_type' => 'expense', 'normal_side' => 'debit', 'is_synthetic' => false, 'parent_id' => $material]);
+        $creator = new ChartAccountCreator($accounts);
+
+        self::assertTrue($creator->adoptSourceName($supplier, $accounts->findById($supplier, $fuel), 'Drobný hmotný majetek'));
+        self::assertSame('Drobný hmotný majetek', $accounts->findById($supplier, $fuel)['name'], 'název ze šablony nahradí název ze zdroje');
+        self::assertFalse($creator->adoptSourceName($supplier, $accounts->findById($supplier, $fuel), 'Pohonné hmoty'), 'převzatý název už další převod nemění');
+
+        self::assertFalse($creator->adoptSourceName($supplier, $accounts->findById($supplier, $other), 'Ostatní materiál Money'));
+        self::assertSame('Materiál kancelář', $accounts->findById($supplier, $other)['name'], 'název od účetní zůstává');
+        self::assertFalse($creator->adoptSourceName($supplier, $accounts->findById($supplier, $material), 'Materiál'), 'syntetika drží směrnou osnovu');
+    }
+
     /** @return array<string,mixed> */
     private static function step(ImportProtocol $p, string $key): array
     {

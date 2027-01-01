@@ -116,6 +116,40 @@ final class RbacSourceGuardsTest extends TestCase
         self::assertStringContainsString('RequestAuthorization::canChangeFiledVatPeriod($request)', $kinds);
     }
 
+    /** Změnu formy účetního zápisu rozhoduje helper RequestAuthorization, ne vlastní kontrola na správce. */
+    public function testEntryFormChangeUsesPermissionHelper(): void
+    {
+        $action = SourceCorpus::read(dirname(__DIR__, 2) . '/src/Action/Accounting/EntryFormAction.php');
+        self::assertStringContainsString('RequestAuthorization::canChangeEntryForm($request)', $action);
+        self::assertStringNotContainsString('isCompanyAdmin(', $action);
+    }
+
+    /** Posun zámku k datu a jeho pojistky (podané DPH, uzavřené období) rozhodují helpery RequestAuthorization. */
+    public function testPeriodLockUsesPermissionHelpers(): void
+    {
+        $action = SourceCorpus::read(dirname(__DIR__, 2) . '/src/Action/Accounting/PeriodLockAction.php');
+        self::assertStringContainsString('RequestAuthorization::canChangePeriodLock($request)', $action);
+        self::assertStringContainsString('RequestAuthorization::canUnlockProtectedPeriods($request)', $action);
+        self::assertStringNotContainsString('isCompanyAdmin(', $action);
+        self::assertStringNotContainsString('requireAdmin(', $action);
+    }
+
+    /**
+     * Zúčtování DPH z agendy DPH, z kontroly uzávěrky i při zápisu podání mimo MyÚčto
+     * rozhoduje jeden helper (právo účtovat). Zápis podání sám (`reports.submit`) účtovat
+     * nesmí: bez helperu by delegovaná role s právem podávat zaúčtovala vyrovnání pod zámek.
+     */
+    public function testVatClearingUsesSinglePermissionHelper(): void
+    {
+        $src = dirname(__DIR__, 2) . '/src/Action';
+        $clearing = SourceCorpus::read($src . '/Accounting/VatClearingAction.php');
+        self::assertSame(2, substr_count($clearing, 'if (!RequestAuthorization::canPostVatClearing($request))'), 'run i applyAssessment');
+        self::assertStringNotContainsString("'accounting.journal.post'", $clearing);
+        $external = SourceCorpus::read($src . '/Report/TaxSubmissionExternalAction.php');
+        self::assertStringContainsString("'can_post'     => RequestAuthorization::canPostVatClearing(\$request)", $external);
+        self::assertStringNotContainsString('isCompanyAdmin(', $external);
+    }
+
     /** Vrácení importu historie skladu, retry/cancel jeho úlohy i zastavení převzetí rozhoduje helper, ne vlastní kontrola. */
     public function testStockHistoryRollbackUsesPermissionHelper(): void
     {

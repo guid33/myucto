@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Accounting;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Repository\AccountingFrameworkRepository;
+use MyInvoice\Service\Stock\StockAccountingMethodSettings;
 
 /**
  * Účetní rámec firmy k datu. Rámec je nezávislý na způsobu evidence
@@ -91,6 +92,11 @@ final class AccountingFrameworkService
      */
     public function initializeCz500Baseline(int $supplierId, ?int $userId = null): bool
     {
+        return $this->initializeBaseline($supplierId, self::CZ_500, $userId);
+    }
+
+    public function initializeBaseline(int $supplierId, string $framework, ?int $userId = null): bool
+    {
         if (!$this->db->pdo()->inTransaction()) {
             throw new \LogicException('Inicializace účetního rámce vyžaduje transakci založení firmy.');
         }
@@ -98,7 +104,7 @@ final class AccountingFrameworkService
             return false;
         }
 
-        $this->recordFramework($supplierId, '1900-01-01', self::CZ_500, $userId);
+        $this->recordFramework($supplierId, '1900-01-01', $framework, $userId);
         return true;
     }
 
@@ -119,6 +125,11 @@ final class AccountingFrameworkService
             $pdo->exec('SAVEPOINT accounting_framework_change');
         }
         try {
+            $this->lockSupplier($supplierId);
+            if (StockAccountingMethodSettings::methodAOverlaps($pdo, $supplierId, '1900-01-01', null)) {
+                $this->finishTransaction($ownsTransaction);
+                return false;
+            }
             $history = $this->frameworks->listForTenantForUpdate($supplierId);
             $baselineOnly = $history === []
                 || (count($history) === 1
@@ -230,11 +241,19 @@ final class AccountingFrameworkService
             }
 
             (new \MyInvoice\Service\Accounting\Conversion\FrameworkConversionUseGuard($this->db))->assertFrameworkMutable($supplierId,$effectiveFrom);
+            $this->lockSupplier($supplierId);
             $current = $this->frameworks->forDateForUpdate($supplierId, $effectiveFrom) ?? self::CZ_500;
             $nextChange = $this->frameworks->nextChangeForUpdate($supplierId, $effectiveFrom);
             if ($current === $framework) {
                 $this->finishTransaction($ownsTransaction);
                 return false;
+            }
+            if ($framework !== self::CZ_500 && StockAccountingMethodSettings::methodAOverlaps($pdo, $supplierId, $effectiveFrom, $nextChange)) {
+                throw new AccountingFrameworkException(
+                    'stock_method_framework_locked',
+                    'Změna účetního rámce by zasáhla období se způsobem A. Pro nové období nejprve nastavte způsob B.',
+                    409,
+                );
             }
             // Nedotčenou šablonu 500 nové firmy smí Nastavení vyměnit za šablonu 504;
             // cokoli dalšího je účetní historie a patří do řízeného převodu.
@@ -285,6 +304,10 @@ final class AccountingFrameworkService
             if ($replaceSeededChart) {
                 (new PristineChart500($this->db))->replaceWithFrameworkTemplate($supplierId, $effectiveFrom);
             }
+            // Řízený převod zakládá systémové dimenze sám, s vlastními kontrolami převodu.
+            if ($fromSettings && $framework === self::CZ_504) {
+                $this->ensureSystemDimensions($supplierId, $effectiveFrom, $userId);
+            }
             $this->finishTransaction($ownsTransaction);
             return true;
         } catch (\Throwable $e) {
@@ -299,6 +322,35 @@ final class AccountingFrameworkService
             }
             throw $e;
         }
+    }
+
+    /**
+     * Rámec 504 vede výkazy po činnostech: firma, která na něj přejde v nastavení, dostane
+     * systémové dimenze (Činnost, Druh činnosti, Předběžné daňové zařazení) od prvního dne
+     * rámce, jinak výkaz zisku a ztráty hlásí chybějící zařazení činnosti. Řízený převod
+     * rámce je zakládá sám ({@see Conversion\FrameworkConversionWorkflow}). Kolize kódu
+     * s vlastním typem změnu rámce zastaví s vysvětlením.
+     *
+     * Výchozí rámec nové firmy ({@see adoptCz504BaselineForNewSupplier()}) je nezakládá:
+     * převody z jiných systémů (Money S3) zapisují historii deníku bez činnosti a činnost
+     * doplní až v závěru převodu; s existující Činností by zápis nákladů a výnosů odmítl
+     * deník. Nová firma je založí tlačítkem ve Firma → Dimenze nebo je založí uzávěrka.
+     */
+    private function ensureSystemDimensions(int $supplierId, string $date, ?int $userId): void
+    {
+        try {
+            (new Dimension\SystemDimensionCatalog($this->db))->ensureForFramework($supplierId, $date, $userId);
+        } catch (Dimension\DimensionException $e) {
+            throw new AccountingFrameworkException($e->errorCode, $e->getMessage()
+                . ' Přejmenujte kód vlastního typu dimenze ve Firma → Dimenze a změnu rámce opakujte.', $e->httpStatus, $e);
+        }
+    }
+
+    private function lockSupplier(int $supplierId): void
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT id FROM supplier WHERE id = ? FOR UPDATE');
+        $stmt->execute([$supplierId]);
+        $stmt->fetchColumn();
     }
 
     private function recordFramework(int $supplierId, string $effectiveFrom, string $framework, ?int $userId): void

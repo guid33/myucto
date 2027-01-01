@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollPersonProfileAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -50,7 +49,7 @@ final class PayrollPersonProfileApiTest extends TestCase
         }
 
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->action = $container->get(PayrollPersonProfileAction::class);
             $this->validator = $container->get(PayrollPersonProfileValidator::class);
@@ -366,6 +365,38 @@ final class PayrollPersonProfileApiTest extends TestCase
         self::assertSame('Jana Testovací', $legacy['full_name']);
     }
 
+    public function testAccountSymbolSettingsRoundTripAndLegacyUpdatePreservesThem(): void
+    {
+        $payload = $this->completePayload();
+        $payload['accounts'][0]['variable_symbol_template'] = '{YY}{MM}';
+        $payload['accounts'][0]['specific_symbol_template'] = '00123';
+        $response = $this->put($this->supplierId, $this->employeeId, $payload);
+        self::assertSame(200, $response->getStatusCode());
+        $created = $this->json($response)['profile'];
+        self::assertSame('{YY}{MM}', $created['accounts'][0]['variable_symbol_template']);
+        self::assertSame('00123', $created['accounts'][0]['specific_symbol_template']);
+        unset($created['accounts'][0]['variable_symbol_template'], $created['accounts'][0]['specific_symbol_template']);
+        $response = $this->put($this->supplierId, $this->employeeId, $created);
+        self::assertSame(200, $response->getStatusCode());
+        $saved = $this->json($response)['profile'];
+        self::assertSame('{YY}{MM}', $saved['accounts'][0]['variable_symbol_template']);
+        self::assertSame('00123', $saved['accounts'][0]['specific_symbol_template']);
+
+        $saved['accounts'][0]['specific_symbol_template'] = '';
+        $response = $this->put($this->supplierId, $this->employeeId, $saved);
+        self::assertSame(200, $response->getStatusCode());
+        self::assertNull($this->json($response)['profile']['accounts'][0]['specific_symbol_template']);
+    }
+
+    public function testSymbolRequiringMissingPersonalNumberRejectsWholeUpdate(): void
+    {
+        $payload = $this->completePayload();
+        $payload['accounts'][0]['specific_symbol_template'] = '{0,6:OSC}';
+        $response = $this->put($this->supplierId, $this->employeeId, $payload);
+        self::assertSame(422, $response->getStatusCode());
+        self::assertSame(0, $this->profileRowCount($this->employeeId));
+    }
+
     public function testChangingAccountThroughProfileClearsPreviousVerification(): void
     {
         $created = $this->json($this->put(
@@ -450,6 +481,26 @@ final class PayrollPersonProfileApiTest extends TestCase
         self::assertSame($before, $this->secretStorage());
     }
 
+    public function testForeignAddressMayOmitPostalCodeButCzechMayNot(): void
+    {
+        $czech = $this->completePayload();
+        $czech['addresses'][0]['postal_code'] = '';
+        self::assertSame(422, $this->put($this->supplierId, $this->employeeId, $czech)->getStatusCode());
+
+        $foreign = $this->completePayload();
+        $foreign['addresses'][0] = array_replace($foreign['addresses'][0], [
+            'street_line' => 'Shevchenka 12',
+            'city' => 'Lviv',
+            'postal_code' => '',
+            'country_code' => 'UA',
+        ]);
+        $response = $this->put($this->supplierId, $this->employeeId, $foreign);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $stored = $this->db->pdo()->prepare('SELECT postal_code, country_code FROM payroll_person_addresses WHERE supplier_id = ? ORDER BY id DESC LIMIT 1');
+        $stored->execute([$this->supplierId]);
+        self::assertSame(['postal_code' => '', 'country_code' => 'UA'], $stored->fetch(\PDO::FETCH_ASSOC));
+    }
+
     public function testStoredOverlapAndStaleVersionAreRejectedWithoutMutation(): void
     {
         $this->put($this->supplierId, $this->employeeId, $this->completePayload());
@@ -527,7 +578,25 @@ final class PayrollPersonProfileApiTest extends TestCase
             'RČ, EČP nebo VČP',
             (string) $this->json($response)['error']['message'],
         );
+        self::assertSame(['identifiers'], $this->json($response)['error']['profile_missing_sections']);
         self::assertSame(0, $this->profileRowCount($this->employeeId));
+    }
+
+    public function testIncompleteReadyProfileCanBeSavedAsSetupWithoutDiscardingTheAddress(): void
+    {
+        $payload = $this->completePayload();
+        $payload['profile_status'] = 'ready';
+        $payload['contacts'] = [];
+        $response = $this->put($this->supplierId, $this->employeeId, $payload);
+        self::assertSame(422, $response->getStatusCode());
+        self::assertSame(['contacts'], $this->json($response)['error']['profile_missing_sections']);
+        self::assertSame(0, $this->profileRowCount($this->employeeId));
+
+        $payload['profile_status'] = 'setup';
+        $saved = $this->put($this->supplierId, $this->employeeId, $payload);
+        self::assertSame(200, $saved->getStatusCode());
+        self::assertSame('setup', $this->json($saved)['profile']['profile_status']);
+        self::assertCount(1, $this->json($saved)['profile']['addresses']);
     }
 
     #[DataProvider('supportedCzechPersonalIdentifiers')]
@@ -708,7 +777,7 @@ final class PayrollPersonProfileApiTest extends TestCase
         self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
         $warnings = $this->json($response)['profile']['payout_warnings'];
         self::assertCount(1, $warnings);
-        self::assertStringContainsString('2026-07-01', (string) $warnings[0]);
+        self::assertStringContainsString('1. 7. 2026', (string) $warnings[0]);
         self::assertSame(1, $this->profileRowCount($this->employeeId));
     }
 
@@ -738,7 +807,7 @@ final class PayrollPersonProfileApiTest extends TestCase
 
         self::assertSame(422, $response->getStatusCode());
         self::assertStringContainsString(
-            '2026-07-01',
+            '1. 7. 2026',
             (string) $this->json($response)['error']['message'],
         );
         self::assertSame(0, $this->profileRowCount($this->employeeId));
@@ -903,6 +972,10 @@ final class PayrollPersonProfileApiTest extends TestCase
             $this->employeeId,
             'HIST-' . bin2hex(random_bytes(4)),
         ]);
+
+        $profileBeforeSave = $this->json($this->get($this->supplierId, $this->employeeId))['profile'];
+        self::assertNull($profileBeforeSave['payout_effective_on']);
+        self::assertSame('2024-03-01', $profileBeforeSave['payout_default_effective_on']);
 
         // Karta se vyplňuje až dnes; formulář pošle dnešní datum.
         $payload = $this->completePayload();

@@ -1,11 +1,17 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { RouteLocationRaw } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import Modal from '../ui/Modal.vue'
 import { btnOutline } from '../ui/buttonStyles'
 import { closingApi } from '../../api/closing'
+import { useAccountBalance } from '../../composables/useAccountBalance'
 import FindingRemedyModal from './FindingRemedyModal.vue'
+import { assessmentCheckRefused } from './nonprofitTax/nonprofitTaxSteps'
+import { useNonprofitTaxFindingText } from './nonprofitTaxFindingText'
+import VatClearingReviewModal from './VatClearingReviewModal.vue'
+import type { VatClearingRange } from '../../api/vatClearing'
+import { fiscalPeriodLabel } from '@/utils/accountingPeriod'
 
 /**
  * Nálezy JEDNÉ kontroly (uzávěrka i měsíční kontrola).
@@ -65,6 +71,7 @@ const props = defineProps<{
 }>()
 
 const { t } = useI18n()
+const { formatBalance } = useAccountBalance()
 const open = ref(false)
 
 /**
@@ -76,6 +83,9 @@ const open = ref(false)
 const liveValue = ref<CheckValue | null>(null)
 const loading = ref(false)
 const loadFailed = ref(false)
+
+// Nový výsledek kontroly: dřívější detail už neplatí a nesmí přebít počet v řádku.
+watch(() => props.value, () => { liveValue.value = null })
 
 async function openDetail() {
   open.value = true
@@ -188,6 +198,12 @@ function normalizeLegacy(row: unknown): Finding {
  * Bez toho druhého je hláška k ničemu — „částka nesedí" bez rozdílu nedá účetní nic,
  * co by mohla ověřit, a nutí ji doklad dohledávat ručně.
  */
+/** Kódy, jejichž text si údaje z `detail` dosadí sám (pojmenované parametry překladu). */
+const PARAM_ISSUES = new Set([
+  'clearing_unmatched', 'clearing_difference', 'clearing_before_period', 'depreciation_partial_year',
+  'vendor_usual_account', 'duplicate_purchase_invoice', 'recurring_candidate',
+])
+
 function issueText(f: Finding): string {
   // Snímek kroku `precheck` je auditní záznam a zůstává v DB navždy. Období uzavřená
   // dřív nesou kódy nálezů už SLEPENÉ do `note` („amount_mismatch, currency_mismatch"),
@@ -202,9 +218,23 @@ function issueText(f: Finding): string {
       ? 'marked_paid_unposted_payable'
       : code
     const key = `checks.issue.${labelCode}`
+    const d = f.detail?.[code]
+    if (code === 'posting_period_after_horizon' && d) {
+      return t('checks.issue.posting_period_after_horizon', {
+        from: d.starts_on,
+        to: d.ends_on,
+        count: d.entry_count,
+      })
+    }
+    if (d && PARAM_ISSUES.has(code)) {
+      const params: Record<string, unknown> = { ...d }
+      for (const k of ['first_amount', 'second_amount']) {
+        if (typeof d[k] === 'number') params[k] = money.format(d[k] as number)
+      }
+      return t(key, params)
+    }
     const label = t(key)
     const base = label === key ? code : label
-    const d = f.detail?.[code]
     if (!d) return base
     if (code === 'amount_mismatch' && typeof d.diff === 'number') {
       // Rozdíl i očekávaná částka jsou v měně DOKLADU, kdežto sloupec Částka nese dopad
@@ -242,6 +272,30 @@ const svjPrecheck = computed<SvjPrecheck | null>(() => {
   const p = (v as { svj_precheck?: SvjPrecheck }).svj_precheck
   return p && typeof p.status === 'string' ? p : null
 })
+const findingText = useNonprofitTaxFindingText()
+/** Důvody nedokončeného daňového posouzení J6 (NonprofitTaxAssessmentGuard); neznámý kód se ukáže tak, jak je. */
+const nonprofitTaxFindings = computed<string[]>(() => {
+  const v = props.value
+  if (props.checkKey !== 'nonprofit_tax_assessment' || v === null || typeof v !== 'object' || Array.isArray(v)) return []
+  const findings = (v as { findings?: unknown }).findings
+  if (!Array.isArray(findings)) return []
+  const texts = findings.map(f => findingText(f)).filter((c): c is string => c !== null)
+  return [...new Set(texts)]
+})
+/** Nedokončené posouzení vede rovnou na svou stránku; období, kterého se netýká, odkaz nemá. */
+const assessmentLink = computed<RouteLocationRaw | null>(() => {
+  const v = props.value as { applicable?: boolean; complete?: boolean } | null
+  if (props.checkKey !== 'nonprofit_tax_assessment' || !props.periodId || !v || v.applicable === false || v.complete) return null
+  return { name: 'accounting-nonprofit-tax', params: { id: String(props.periodId) }, ...(assessmentCheckRefused(v) ? { query: { verify: '1' } } : {}) }
+})
+
+/** Upozornění kontroly posouzení J6 bez blokace (uzamčené období potvrzené podle pravidel bez fondu). */
+const assessmentWarnings = computed<string[]>(() => {
+  const v = props.value
+  if (props.checkKey !== 'nonprofit_tax_assessment' || v === null || typeof v !== 'object' || Array.isArray(v)) return []
+  const list = (v as { warnings?: { code?: unknown }[] }).warnings
+  return Array.isArray(list) ? list.map(item => item?.code).filter((code): code is string => typeof code === 'string') : []
+})
 
 // Počet bere přednostně z dat; u starého tvaru bez `count` spadne na délku seznamu,
 // aby nevzniklo „0 nálezů" nad neprázdnou tabulkou.
@@ -250,6 +304,8 @@ const truncated = computed(() => parsed.value?.truncated === true)
 const isAccount = computed(() =>
   parsed.value?.kind === 'account'
   || (parsed.value?.kind === undefined && Array.isArray(parsed.value?.accounts)))
+const hasAccountIssues = computed(() => findings.value.some(f => f.issues?.length))
+const showAccountAmount = computed(() => !hasAccountIssues.value || findings.value.some(f => f.amount != null))
 
 /** Skalární hodnoty (zůstatky, rozdíly) — kontrola bez seznamu nálezů. */
 const scalars = computed<[string, unknown][]>(() => {
@@ -325,7 +381,9 @@ function fmtScalar(key: string, value: unknown): string {
     const v = t(k)
     return v === k ? String(value) : v
   }
-  return COUNT_LIKE.test(key) ? String(value) : money.format(value)
+  // Zůstatek účtu (klíč je kód účtu): MD − Dal se znaménkem, zobrazí se se stranou.
+  if (/^\d{3}$/.test(key)) return formatBalance(value)
+  return COUNT_LIKE.test(key) ? (/year$/.test(key) ? fiscalPeriodLabel(value) : String(value)) : money.format(value)
 }
 
 /**
@@ -369,6 +427,27 @@ async function onRemedyPosted() {
   await openDetail()
 }
 
+/**
+ * Nález zúčtování DPH otevře tentýž náhled vyrovnání jako dialog zápisu podání mimo
+ * MyÚčto (VatClearingReviewModal). Období nese `detail.review` nálezu.
+ */
+const canReviewClearing = computed(() => props.checkKey === 'vat_clearing_stale')
+
+function clearingRange(f: Finding): VatClearingRange | null {
+  if (!canReviewClearing.value) return null
+  const review = f.detail?.review as { period_type?: unknown; from?: unknown; to?: unknown } | undefined
+  if (!review || (review.period_type !== 'monthly' && review.period_type !== 'quarterly')
+    || typeof review.from !== 'string' || typeof review.to !== 'string') return null
+  return { periodicity: review.period_type, from: review.from, to: review.to }
+}
+
+const clearingTarget = ref<VatClearingRange | null>(null)
+
+async function onClearingApplied() {
+  liveValue.value = null
+  if (props.periodId) await openDetail()
+}
+
 /** Cíl odkazu podle typu dokladu. `null` = na tenhle typ route neexistuje. */
 function docLink(f: Finding): RouteLocationRaw | null {
   if (isAccount.value) {
@@ -383,8 +462,15 @@ function docLink(f: Finding): RouteLocationRaw | null {
     // Deník nemá detail route jednoho zápisu — vzor v projektu je seznam s query.
     case 'journal_entry':
       return { name: 'accounting-journal', query: { entry_id: f.doc_id } }
+    case 'other_item':
+      return { name: 'other-item-detail', params: { id: f.doc_id } }
     case 'asset':
       return { name: 'accounting-asset-detail', params: { id: f.doc_id } }
+    // Zůstatek účtu před rozpisem (kontrola průběžných účtů): karta účtu.
+    case 'account':
+      return { name: 'accounting-account-statement', params: { accountId: f.doc_id } }
+    case 'accounting_period':
+      return { name: 'accounting-periods', query: { fiscal_year: f.doc_no ?? undefined } }
     default:
       return null
   }
@@ -399,12 +485,17 @@ function docLink(f: Finding): RouteLocationRaw | null {
   </span>
   <span v-else-if="checkKey === 'nonprofit_tax_assessment'" class="text-sm text-neutral-600">
     {{ t((value as { complete?: boolean })?.complete ? 'checks.value.completed' : 'checks.value.pending') }}
+    <span v-if="nonprofitTaxFindings.length" data-test="nonprofit-tax-findings" class="text-warning-700"><span class="text-neutral-300"> · </span>{{ nonprofitTaxFindings.join(', ') }}</span>
     <span v-if="svjPrecheck" data-test="svj-precheck"
       :class="svjPrecheck.status === 'filing_required' ? 'text-warning-700' : svjPrecheck.status === 'unassessed' ? 'text-danger-600' : ''">
       <span class="text-neutral-300"> · </span>{{ t('checks.svj_precheck.label') }}:
       {{ t(`checks.svj_precheck.status.${svjPrecheck.status}`) }}
       ({{ t(`checks.svj_precheck.reason.${svjPrecheck.reason}`, { count: svjPrecheck.taxable_source_count }) }})
     </span>
+    <span v-for="code in assessmentWarnings" :key="code" data-test="j6-warning" class="text-warning-700">
+      <span class="text-neutral-300"> · </span>{{ t(`checks.nonprofit_tax_warning.${code}`) }}
+    </span>
+    <RouterLink v-if="assessmentLink" :to="assessmentLink" data-test="nonprofit-tax-link" class="ml-1 whitespace-nowrap font-medium text-primary-600 hover:underline">{{ t('checks.open_nonprofit_tax') }} →</RouterLink>
   </span>
   <template v-else-if="findings.length > 0 || total > 0">
     <button type="button" class="text-primary-600 hover:underline text-sm" @click="openDetail">
@@ -450,7 +541,8 @@ function docLink(f: Finding): RouteLocationRaw | null {
             <tr v-if="isAccount">
               <th class="px-3 py-2 text-left font-medium">{{ t('checks.account') }}</th>
               <th class="px-3 py-2 text-left font-medium">{{ t('checks.name') }}</th>
-              <th class="px-3 py-2 text-right font-medium">{{ t('checks.amount') }}</th>
+              <th v-if="showAccountAmount" class="px-3 py-2 text-right font-medium">{{ t('checks.amount') }}</th>
+              <th v-if="hasAccountIssues" class="px-3 py-2 text-left font-medium">{{ t('checks.note') }}</th>
             </tr>
             <tr v-else>
               <th class="px-3 py-2 text-left font-medium">{{ t('checks.document') }}</th>
@@ -458,7 +550,7 @@ function docLink(f: Finding): RouteLocationRaw | null {
               <th class="px-3 py-2 text-left font-medium">{{ t('checks.partner') }}</th>
               <th class="px-3 py-2 text-right font-medium">{{ t('checks.amount') }}</th>
               <th class="px-3 py-2 text-left font-medium">{{ t('checks.note') }}</th>
-              <th v-if="canRemedy" class="px-3 py-2"></th>
+              <th v-if="canRemedy || canReviewClearing" class="px-3 py-2"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-neutral-100">
@@ -471,7 +563,8 @@ function docLink(f: Finding): RouteLocationRaw | null {
                   <span v-else>{{ f.account_code }}</span>
                 </td>
                 <td class="px-3 py-2">{{ f.name }}</td>
-                <td class="px-3 py-2 text-right font-mono">{{ fmtAmount(f.amount) }}</td>
+                <td v-if="showAccountAmount" class="px-3 py-2 text-right font-mono">{{ fmtAmount(f.amount) }}</td>
+                <td v-if="hasAccountIssues" class="px-3 py-2 text-xs text-neutral-500">{{ issueText(f) }}</td>
               </template>
               <template v-else>
                 <td class="px-3 py-2 font-mono">
@@ -497,6 +590,13 @@ function docLink(f: Finding): RouteLocationRaw | null {
                     {{ t('accounting.finding_remedy.button') }}
                   </button>
                 </td>
+                <td v-else-if="canReviewClearing" class="px-3 py-2 text-right whitespace-nowrap">
+                  <button v-if="clearingRange(f)" type="button" data-testid="vat-clearing-review-open"
+                    class="text-xs text-primary-600 hover:underline"
+                    @click="clearingTarget = clearingRange(f)">
+                    {{ t('accounting.vat_clearing_review.open') }}
+                  </button>
+                </td>
               </template>
             </tr>
           </tbody>
@@ -511,4 +611,6 @@ function docLink(f: Finding): RouteLocationRaw | null {
 
   <FindingRemedyModal v-if="remedyTarget" v-bind="remedyTarget"
     @close="remedyTarget = null" @posted="onRemedyPosted" />
+  <VatClearingReviewModal v-if="clearingTarget" :range="clearingTarget"
+    @close="clearingTarget = null" @applied="onClearingApplied" />
 </template>

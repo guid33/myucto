@@ -15,9 +15,13 @@ use MyInvoice\Repository\ImportJobRepository;
 use MyInvoice\Security\EffectiveRole;
 use MyInvoice\Repository\JournalEntryRepository;
 use MyInvoice\Repository\MoneyS3ImportRepository;
+use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Service\Accounting\AutoPostingPolicyService;
+use MyInvoice\Service\Accounting\Cash\CashRegisterService;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Accounting\Reports\TrialBalanceService;
+use MyInvoice\Service\Currency\CnbRateHistory;
+use MyInvoice\Service\Currency\CnbYearRateSource;
 use MyInvoice\Service\Migration\MoneyS3\AgendaInfo;
 use MyInvoice\Service\Migration\MoneyS3\ImportOptions;
 use MyInvoice\Service\Migration\MoneyS3\ImportProtocol;
@@ -25,10 +29,15 @@ use MyInvoice\Service\Migration\MoneyS3\MoneyS3Exception;
 use MyInvoice\Service\Migration\MoneyS3\MoneyS3Importer;
 use MyInvoice\Service\Migration\MoneyS3\MoneyS3ImportJobService;
 use MyInvoice\Service\Migration\MoneyS3\Ms3Backup;
+use MyInvoice\Service\Migration\Shared\MigrationExchangeRates;
+use MyInvoice\Service\PurchaseInvoice\TakenOverAdvanceRepair;
 use MyInvoice\Service\Report\DphPriznaniBuilder;
 use MyInvoice\Service\Report\VatLedgerService;
+use MyInvoice\Service\PurchaseInvoice\LinkedAdvanceAmount;
 use MyInvoice\Tests\Fixtures\MoneyS3\SyntheticAgenda;
+use MyInvoice\Tests\Support\FakeCnbYearRateSource;
 use PDO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 use Slim\Psr7\Factory\ResponseFactory;
@@ -37,6 +46,8 @@ use Slim\Psr7\Factory\ServerRequestFactory;
 #[Group('integration')]
 final class MoneyS3ImportTest extends MoneyS3ImportTestCase
 {
+    use \MyInvoice\Tests\Support\PaysTakenOverAdvance;
+
     public function testRoundTripReconcilesToTheCent(): void
     {
         $supplierId = $this->supplier();
@@ -230,6 +241,271 @@ final class MoneyS3ImportTest extends MoneyS3ImportTestCase
         );
         self::assertSame(1, $this->rowCount('supplier_bank_accounts', $supplierId,
             "account_number = '5000000003' AND analytic_suffix = '003' AND currency = 'EUR' AND label = 'Devizový účet'"));
+    }
+
+    /**
+     * Výsledek převodu nesmí záviset na obsahu cache kurzů: s prázdnou tabulkou kurzů
+     * a dostupnou ČNB dá převod totéž co nad tabulkou s úplnými kurzy.
+     */
+    public function testEmptyRateTableGivesSameResultAsPreparedRates(): void
+    {
+        SyntheticAgenda::writeLzFiles($this->tmp . '/foreign.lz', SyntheticAgenda::filesWithForeignAccount());
+        $backup = Ms3Backup::extract($this->tmp . '/foreign.lz', $this->tmp . '/foreign');
+        $this->clearRates();
+        (new CnbRateHistory($this->db, new FakeCnbYearRateSource()))->ensure(['EUR'], '2023-01-01', date('Y-m-d'));
+        $prepared = $this->supplier();
+        $protocol = $this->importerWith(new FakeCnbYearRateSource(fail: true))->run($prepared, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $expected = $this->foreignState($prepared);
+
+        $this->clearRates();
+        $empty = $this->supplier();
+        $source = new FakeCnbYearRateSource();
+        $protocol = $this->importerWith($source)->run($empty, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertSame($expected, $this->foreignState($empty));
+        self::assertNotSame([], $source->calls, 'prázdná tabulka kurzů: převod kurzy stáhl');
+        self::assertContains(MigrationExchangeRates::CODE_COVERAGE, array_column($protocol->toArray()['steps'][0]['messages'], 'code'));
+    }
+
+    /** Bez kurzů (ČNB nedostupná) převod s cizí měnou nezačne, zkouška nanečisto ani ostrý převod. */
+    public function testMissingRatesStopForeignImportBeforeAnyWrite(): void
+    {
+        SyntheticAgenda::writeLzFiles($this->tmp . '/foreign.lz', SyntheticAgenda::filesWithForeignAccount());
+        $backup = Ms3Backup::extract($this->tmp . '/foreign.lz', $this->tmp . '/foreign');
+        $this->clearRates();
+        $supplierId = $this->supplier();
+        $importer = $this->importerWith(new FakeCnbYearRateSource(fail: true));
+        foreach ([ImportOptions::MODE_DRY_RUN, ImportOptions::MODE_IMPORT] as $mode) {
+            $result = $importer->run($supplierId, $this->userId, $backup, new ImportOptions($mode, true))->toArray();
+            self::assertSame('preflight', $result['failure']);
+            self::assertContains(MigrationExchangeRates::CODE_MISSING, array_column($result['steps'][0]['messages'], 'code'));
+        }
+        self::assertSame(0, $this->rowCount('bank_statements', $supplierId));
+        self::assertSame(0, $this->rowCount('journal_entries', $supplierId));
+    }
+
+    /**
+     * Kurzy se připravují jen pro cizí měny zálohy: koruna zapsaná jako „Kč" (pokladna, účet,
+     * peněžní deník) cizí měnou není, převod by kvůli ní jinak stahoval kurzy zbytečně.
+     */
+    public function testKcWrittenCurrencyIsNotForeignForRatePreparation(): void
+    {
+        SyntheticAgenda::writeLzFiles($this->tmp . '/kc.lz', SyntheticAgenda::filesWithCurrencyWrittenAsKc());
+        $backup = Ms3Backup::extract($this->tmp . '/kc.lz', $this->tmp . '/kc');
+        self::assertSame(['EUR'], MoneyS3Importer::backupCurrencies($backup), 'jen faktura v EUR, „Kč" je koruna');
+    }
+
+    private function importerWith(FakeCnbYearRateSource $source): MoneyS3Importer
+    {
+        $container = Bootstrap::buildContainer();
+        $container->set(Connection::class, $this->db);
+        $container->set(CnbYearRateSource::class, $source);
+        return $container->get(MoneyS3Importer::class);
+    }
+
+    private function clearRates(): void
+    {
+        $this->db->pdo()->exec("DELETE FROM exchange_rates WHERE currency_code IN ('EUR', 'USD', 'JPY') AND rate_date >= '2023-01-01'");
+    }
+
+    /** @return array<string,mixed> výpisy a řádky deníku účtu v EUR, bez id */
+    private function foreignState(int $supplierId): array
+    {
+        $statements = $this->db->pdo()->prepare("SELECT statement_number, statement_date, currency, prev_balance, credit_total, debit_total, curr_balance
+            FROM bank_statements WHERE supplier_id = ? AND statement_number LIKE 'BE/%' ORDER BY statement_date, id");
+        $statements->execute([$supplierId]);
+        $journal = $this->db->pdo()->prepare('SELECT a.account_code, l.side, l.amount, l.currency_code, l.fx_rate, l.amount_foreign
+            FROM journal_entry_lines l JOIN chart_of_accounts a ON a.id = l.account_id AND a.supplier_id = l.supplier_id
+            WHERE l.supplier_id = ? AND l.currency_code IS NOT NULL ORDER BY a.account_code, l.side, l.amount');
+        $journal->execute([$supplierId]);
+        return ['statements' => $statements->fetchAll(PDO::FETCH_ASSOC), 'journal' => $journal->fetchAll(PDO::FETCH_ASSOC)];
+    }
+
+    /**
+     * Money může u korunové pokladny a účtu vést měnu jako „Kč". `strtoupper` z „Kč" neudělá
+     * „KČ", takže by se pokladna i účet vzaly jako valutové v měně „Kč". Zůstanou korunové.
+     */
+    public function testCurrencyWrittenAsKcStaysCzk(): void
+    {
+        $supplierId = $this->supplier();
+        SyntheticAgenda::writeLzFiles($this->tmp . '/kc.lz', SyntheticAgenda::filesWithCurrencyWrittenAsKc());
+        $backup = Ms3Backup::extract($this->tmp . '/kc.lz', $this->tmp . '/kc');
+        $protocol = $this->importer->run($supplierId, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+
+        self::assertGreaterThan(0, $this->rowCount('cash_registers', $supplierId));
+        self::assertSame(0, $this->rowCount('cash_registers', $supplierId, "currency_code <> 'CZK'"));
+        self::assertGreaterThan(0, $this->rowCount('bank_statements', $supplierId));
+        self::assertSame(0, $this->rowCount('bank_statements', $supplierId, "currency <> 'CZK'"));
+        self::assertSame(0, $this->rowCount('supplier_bank_accounts', $supplierId, "currency <> 'CZK'"));
+        self::assertSame(0, $this->rowCount('journal_entry_lines', $supplierId, 'currency_code IS NOT NULL'));
+    }
+
+    /**
+     * Valutové pokladny z Money vzniknou ve své měně, doklady nesou kurz a částku ve valutě
+     * (korunová částka z Money) a řádky deníku na účtu pokladny měnu - jinak uzávěrka
+     * pokladnu kurzově nepřecení. Počáteční stav nese měnu jen v prvním roce účtu.
+     */
+    public function testForeignCashRegistersCarryCurrency(): void
+    {
+        $supplierId = $this->supplier();
+        $backup = $this->foreignCashBackup();
+        $protocol = $this->importer->run($supplierId, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+
+        $this->assertForeignCash($supplierId);
+        // Měnu nese otevírací zápis 2024 (z PocStav) i uzávěrkový zápis 2024 (uzávěrka MyÚčta
+        // přenáší cizí zůstatek, kurz na řádku nemá). Převzatý otevírací zápis 2025 měnu nenese.
+        self::assertSame([['2024-01-01', 'EUR', 25.0, 100.0], ['2024-12-31', 'EUR', 0.0, 100.0], ['2025-04-10', 'EUR', 24.35, 289.2]], $this->foreignLines($supplierId, '211.002'));
+        // Bez měny: otevírací zápis 2025.
+        self::assertSame(1, $this->rowCount('journal_entry_lines', $supplierId,
+            "currency_code IS NULL AND account_id = (SELECT id FROM chart_of_accounts WHERE supplier_id = journal_entry_lines.supplier_id AND account_code = '211.002')"));
+        self::assertSame([['2024-01-01', 'HUF', 0.062, 50000.0], ['2024-12-31', 'HUF', 0.0, 50000.0], ['2025-04-12', 'HUF', 0.06121, 10120.0]], $this->foreignLines($supplierId, '211.003'));
+        self::assertSame(0, $this->rowCount('journal_entry_lines', $supplierId,
+            "currency_code IS NOT NULL AND account_id NOT IN (SELECT id FROM chart_of_accounts WHERE supplier_id = journal_entry_lines.supplier_id AND account_code IN ('211.002', '211.003'))"));
+        $this->assertRevaluationProposals($supplierId);
+
+        // Pokladny číslují vlastními řadami z Money a navazují na jeho čítač.
+        $series = $this->db->pdo()->prepare(
+            "SELECT CONCAT(r.account_code, ' ', s.series_code, ' ', s.fiscal_year, ' ', s.prefix, ' ', s.number_format, ' ', s.next_number)
+               FROM accounting_document_series s JOIN cash_registers r ON r.id = s.register_id AND r.supplier_id = s.supplier_id
+              WHERE s.supplier_id = ? AND r.own_series = 1 ORDER BY r.account_code, s.series_code"
+        );
+        $series->execute([$supplierId]);
+        self::assertSame([
+            '211.000 cash_in 2025 PP {PREFIX}{YY}{CCC} 3',
+            '211.000 cash_out 2025 PV {PREFIX}{YY}{CCC} 3',
+            '211.002 cash_in 2025 CPE {PREFIX}{YY}{CCCC} 4',
+            '211.002 cash_out 2025 CVE {PREFIX}{YY}{CCCC} 1',
+            '211.003 cash_in 2025 CPH {PREFIX}{YY}{CCCC} 1',
+            '211.003 cash_out 2025 CVH {PREFIX}{YY}{CCCC} 2',
+        ], $series->fetchAll(PDO::FETCH_COLUMN));
+        self::assertSame(0, $this->rowCount('accounting_document_series', $supplierId, "register_id = 0 AND series_code IN ('cash_in', 'cash_out')"));
+
+        // Opakovaný převod nic nezdvojí ani nepřepíše.
+        $again = $this->importer->run($supplierId, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
+        self::assertFalse($again->hasErrors(), $this->explain($again));
+        $series->execute([$supplierId]);
+        self::assertCount(6, $series->fetchAll(PDO::FETCH_COLUMN));
+        $this->assertForeignCash($supplierId);
+        self::assertSame([['2024-01-01', 'EUR', 25.0, 100.0], ['2024-12-31', 'EUR', 0.0, 100.0], ['2025-04-10', 'EUR', 24.35, 289.2]], $this->foreignLines($supplierId, '211.002'));
+    }
+
+    /**
+     * Firma převedená dřív bez valut (pokladny, doklady i deník v Kč) se opraví opravným
+     * převodem vazeb: pokladny se přepnou na měnu z Money, doklady a řádky deníku otevřeného
+     * roku dostanou valutu. Uzavřený rok 2024 zůstává, jak je - proto měnu nese počáteční
+     * stav roku 2025.
+     */
+    public function testRelinkRepairsForeignCashOfEarlierConversion(): void
+    {
+        $supplierId = $this->supplier();
+        $backup = $this->foreignCashBackup();
+        $protocol = $this->importer->run($supplierId, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $this->forgetForeignCurrency($supplierId);
+        $before = $this->snapshotCounts($supplierId);
+
+        $repair = $this->relink($supplierId, $backup);
+        self::assertFalse($repair->hasErrors(), $this->explain($repair));
+        self::assertSame($before, $this->snapshotCounts($supplierId));
+        $this->assertForeignCash($supplierId);
+        self::assertSame([['2025-01-01', 'EUR', 25.0, 100.0], ['2025-04-10', 'EUR', 24.35, 289.2]], $this->foreignLines($supplierId, '211.002'));
+        self::assertSame([['2025-01-01', 'HUF', 0.062, 50000.0], ['2025-04-12', 'HUF', 0.06121, 10120.0]], $this->foreignLines($supplierId, '211.003'));
+        $this->assertRevaluationProposals($supplierId);
+    }
+
+    /** Pokladna s doklady zadanými v MyÚčtu mimo převod měnu nemění, protokol to ohlásí. */
+    public function testRelinkKeepsCzkRegisterWithOwnDocuments(): void
+    {
+        $supplierId = $this->supplier();
+        $backup = $this->foreignCashBackup();
+        $protocol = $this->importer->run($supplierId, $this->userId, $backup, new ImportOptions(ImportOptions::MODE_IMPORT, true));
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $this->forgetForeignCurrency($supplierId);
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "INSERT INTO cash_documents (supplier_id, register_id, doc_type, purpose, doc_number, issue_date, tax_date, description, vat_mode, total_amount, currency_code, status)
+             SELECT supplier_id, register_id, 'in', 'sale', 'VLASTNI1', '2025-05-01', '2025-05-01', 'Doklad zadaný v MyÚčtu', 'none', 100, 'CZK', 'posted'
+               FROM cash_documents WHERE supplier_id = ? AND doc_number = 'CPE250001'"
+        )->execute([$supplierId]);
+
+        $repair = $this->relink($supplierId, $backup);
+        self::assertFalse($repair->hasErrors(), $this->explain($repair));
+        self::assertSame(1, $this->rowCount('cash_registers', $supplierId, "account_code = '211.002' AND currency_code = 'CZK'"));
+        self::assertSame(1, $this->rowCount('cash_registers', $supplierId, "account_code = '211.003' AND currency_code = 'HUF'"));
+        self::assertSame(1, $this->rowCount('cash_documents', $supplierId, "doc_number = 'CPE250001' AND currency_code = 'CZK' AND amount_foreign IS NULL"));
+        self::assertStringContainsString('register_currency_kept', $this->explain($repair));
+    }
+
+    private function foreignCashBackup(): Ms3Backup
+    {
+        SyntheticAgenda::writeLzFiles($this->tmp . '/cash-fx.lz', SyntheticAgenda::filesWithForeignCash());
+        return Ms3Backup::extract($this->tmp . '/cash-fx.lz', $this->tmp . '/cash-fx');
+    }
+
+    private function relink(int $supplierId, Ms3Backup $backup): ImportProtocol
+    {
+        return $this->importer->run($supplierId, $this->userId, $backup,
+            new ImportOptions(ImportOptions::MODE_IMPORT, true, null, [], [], false, null, ImportOptions::DISPOSAL_YEAR_TAX_HALF, false, true));
+    }
+
+    /** Stav firmy převedené před převzetím valut: vše v Kč. */
+    private function forgetForeignCurrency(int $supplierId): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE cash_registers SET currency_code = 'CZK' WHERE supplier_id = ?")->execute([$supplierId]);
+        $pdo->prepare("UPDATE cash_documents SET currency_code = 'CZK', fx_rate = 1, amount_foreign = NULL WHERE supplier_id = ?")->execute([$supplierId]);
+        $pdo->prepare('UPDATE journal_entry_lines SET currency_code = NULL, fx_rate = NULL, amount_foreign = NULL WHERE supplier_id = ?')->execute([$supplierId]);
+    }
+
+    private function assertForeignCash(int $supplierId): void
+    {
+        self::assertSame(1, $this->rowCount('cash_registers', $supplierId, "account_code = '211.002' AND currency_code = 'EUR'"));
+        self::assertSame(1, $this->rowCount('cash_registers', $supplierId, "account_code = '211.003' AND currency_code = 'HUF'"));
+        self::assertSame(1, $this->rowCount('cash_registers', $supplierId, "account_code = '211.000' AND currency_code = 'CZK'"));
+        self::assertSame(1, $this->rowCount('cash_documents', $supplierId,
+            "doc_number = 'CPE250001' AND doc_type = 'in' AND currency_code = 'EUR' AND fx_rate = 24.35 AND amount_foreign = 289.20 AND total_amount = 7042"));
+        self::assertSame(1, $this->rowCount('cash_documents', $supplierId,
+            "doc_number = 'CVH250001' AND doc_type = 'out' AND currency_code = 'HUF' AND fx_rate = 0.06121 AND amount_foreign = 10120 AND total_amount = 619"));
+        self::assertSame(0, $this->rowCount('cash_documents', $supplierId, "doc_number NOT IN ('CPE250001', 'CVH250001') AND currency_code <> 'CZK'"));
+        // Počáteční stav ve valutě z `PocStav` prvního převáděného roku: bez něj by valutový
+        // zůstatek znal jen doklady (EUR 289,20, HUF -10 120).
+        self::assertSame(1, $this->rowCount('cash_registers', $supplierId, "account_code = '211.002' AND opening_foreign_amount = 100 AND opening_foreign_date IS NOT NULL"));
+        self::assertSame(1, $this->rowCount('cash_registers', $supplierId, "account_code = '211.003' AND opening_foreign_amount = 50000 AND opening_foreign_date IS NOT NULL"));
+        $cash = $this->container->get(CashRegisterService::class);
+        $ids = $this->db->pdo()->prepare('SELECT account_code, id FROM cash_registers WHERE supplier_id = ?');
+        $ids->execute([$supplierId]);
+        $byAccount = $ids->fetchAll(PDO::FETCH_KEY_PAIR);
+        self::assertSame(389.2, $cash->documentsSignedForeignTotal($supplierId, (int) $byAccount['211.002'], '2025-12-31'));
+        self::assertSame(39880.0, $cash->documentsSignedForeignTotal($supplierId, (int) $byAccount['211.003'], '2025-12-31'));
+    }
+
+    /** @return list<array{0:string,1:string,2:float,3:float}> datum, měna, kurz, částka ve valutě */
+    private function foreignLines(int $supplierId, string $account): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT e.entry_date, l.currency_code, l.fx_rate, l.amount_foreign FROM journal_entry_lines l
+               JOIN journal_entries e ON e.id = l.entry_id
+               JOIN chart_of_accounts a ON a.id = l.account_id AND a.supplier_id = l.supplier_id
+              WHERE l.supplier_id = ? AND a.account_code = ? AND l.currency_code IS NOT NULL ORDER BY e.entry_date, l.id'
+        );
+        $stmt->execute([$supplierId, $account]);
+        return array_map(static fn (array $r): array => [(string) $r['entry_date'], (string) $r['currency_code'], (float) $r['fx_rate'], (float) $r['amount_foreign']],
+            $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** Uzávěrka 2025 nabídne kurzové přecenění obou valutových pokladen. */
+    private function assertRevaluationProposals(int $supplierId): void
+    {
+        $proposals = array_column($this->container(\MyInvoice\Repository\ClosingRepository::class)->bankProposals($supplierId, '2025-12-31'), null, 'account_code');
+        self::assertSame('EUR', $proposals['211.002']['currency_code'] ?? null, json_encode($proposals) ?: '');
+        self::assertEqualsWithDelta(389.2, $proposals['211.002']['foreign_balance'], 0.001);
+        self::assertEqualsWithDelta(9542.0, $proposals['211.002']['czk_balance'], 0.001);
+        self::assertSame('HUF', $proposals['211.003']['currency_code'] ?? null);
+        self::assertEqualsWithDelta(39880.0, $proposals['211.003']['foreign_balance'], 0.001);
+        self::assertEqualsWithDelta(2481.0, $proposals['211.003']['czk_balance'], 0.001);
     }
 
     /**
@@ -493,6 +769,116 @@ final class MoneyS3ImportTest extends MoneyS3ImportTestCase
         $again = $this->import($supplierId);
         self::assertFalse($again->hasErrors(), $this->explain($again));
         self::assertSame($before, $counts());
+    }
+
+    /** @return iterable<string,array{0:bool}> */
+    public static function deductedAdvanceSources(): iterable
+    {
+        yield 'samotný doplatek' => [false];
+        yield 'plná cena' => [true];
+    }
+
+    /** Úhrada zálohy spárovaná po převodu ji neodečte podruhé a další převod vazbu, částku ani úhradu nezmění. */
+    #[DataProvider('deductedAdvanceSources')]
+    public function testRerunAfterAdvancePaymentKeepsAmountToPay(bool $fullPrice): void
+    {
+        SyntheticAgenda::writeLzFiles($this->tmp . '/agenda.lz', SyntheticAgenda::filesWithUnpaidDeductedAdvance($fullPrice));
+        $supplierId = $this->supplier();
+        $first = $this->import($supplierId);
+        self::assertFalse($first->hasErrors(), $this->explain($first));
+        $ids = $this->db->pdo()->query("SELECT varsymbol, id FROM purchase_invoices WHERE supplier_id = {$supplierId} AND varsymbol IN ('ZF25090', 'FP25090')")->fetchAll(PDO::FETCH_KEY_PAIR);
+        [$advance, $final] = [(int) $ids['ZF25090'], (int) $ids['FP25090']];
+        $state = fn (): array => $this->takenOverAdvanceState($this->container, $supplierId, $advance, $final);
+        self::assertSame($advance, $state()['link'], $this->explain($first));
+
+        $package = fn (): array => $this->takenOverPackage($this->container, $supplierId, $final, 2025);
+        self::assertSame(['Záloha neuhrazena; na faktuře uhrazeno 0,00 z ' . ($fullPrice ? '1 710,00' : '500,00') . ' CZK', 'Chybí podklad', []],
+            array_values(array_slice($package(), 0, 3)));
+
+        $this->payTakenOverAdvance($this->container, $supplierId, $this->userId, $advance, 1210.0, '2025-11-05');
+        $paid = $state();
+        self::assertSame([500.0, 1210.0, 0.0], [$paid['to_pay'], $paid['drawn'], $paid['remaining']]);
+        $exported = $package();
+        self::assertSame([$fullPrice ? 'Uhrazeno částečně (1 210,00 z 1 710,00 CZK)' : 'Záloha uhrazena; na faktuře uhrazeno 0,00 z 500,00 CZK', 'Chybí podklad',
+            [[null, 1210.0, 'CZK']], $paid['to_pay']], array_values(array_slice($exported, 0, 4)));
+
+        $again = $this->import($supplierId);
+        self::assertFalse($again->hasErrors(), $this->explain($again));
+        self::assertSame($paid, $state());
+        self::assertSame($exported, $package(), 'Další převod balíček nezmění a úhradu nezdvojí.');
+
+        // Doplatek uhrazený v MyÚčtu: ani ten další převod nezmění.
+        $this->payTakenOverAdvance($this->container, $supplierId, $this->userId, $final, 500.0, '2025-11-28');
+        [$settled, $exported] = [$state(), $package()];
+        self::assertSame('Uhrazeno', $exported['payment']);
+        self::assertFalse($this->import($supplierId)->hasErrors());
+        self::assertSame([$settled, $exported], [$state(), $package()]);
+    }
+
+    /**
+     * Ze zálohy 1 210 EUR odečetla faktura 1 195. Částky v eurech převod u závazku a zálohy nemá, zbytek proto
+     * zůstane ke kontrole. Po ověření zbývá 15 EUR a ani další převod to nezmění.
+     */
+    #[DataProvider('deductedAdvanceSources')]
+    public function testRerunKeepsRestOfForeignAdvance(bool $fullPrice): void
+    {
+        SyntheticAgenda::writeLzFiles($this->tmp . '/agenda.lz', SyntheticAgenda::filesWithUnpaidDeductedAdvance($fullPrice, eur: true));
+        $supplierId = $this->supplier();
+        $this->db->pdo()->prepare("INSERT INTO currencies (supplier_id, code, label, symbol, name_cs, name_en, decimals, is_active, is_default) VALUES (?, 'EUR', 'EUR', '€', 'Euro', 'Euro', 2, 1, 0)")->execute([$supplierId]);
+        $first = $this->import($supplierId);
+        self::assertFalse($first->hasErrors(), $this->explain($first));
+        $ids = $this->db->pdo()->query("SELECT varsymbol, id FROM purchase_invoices WHERE supplier_id = {$supplierId} AND varsymbol IN ('ZF25090', 'FP25090')")->fetchAll(PDO::FETCH_KEY_PAIR);
+        [$advance, $final] = [(int) $ids['ZF25090'], (int) $ids['FP25090']];
+        $state = fn (): array => $this->takenOverAdvanceState($this->container, $supplierId, $advance, $final);
+        $package = fn (): array => $this->takenOverPackage($this->container, $supplierId, $final, 2025);
+        $unverified = fn (): bool => $this->container->get(PurchaseInvoiceRepository::class)->find($advance, $supplierId)['advance_balance']['source_draw_unverified'];
+        $this->payTakenOverAdvance($this->container, $supplierId, $this->userId, $advance, 1210.0, '2025-11-05', 'EUR');
+        $paid = $state();
+        $exported = $package();
+        self::assertSame([$advance, $fullPrice ? 1695.0 : 500.0, true], [$paid['link'], $paid['to_pay'], $unverified()]);
+        self::assertSame([$fullPrice ? 'Odpočet zálohy zápis nedokládá; na faktuře uhrazeno 0,00 z 1 695,00 EUR' : 'Záloha uhrazena; na faktuře uhrazeno 0,00 z 500,00 EUR', 'Chybí podklad',
+            [[null, 1210.0, 'EUR']], 12500.0], array_values(array_slice($exported, 0, 4)));
+        self::assertFalse($this->import($supplierId)->hasErrors());
+        self::assertSame([$paid, $exported, true], [$state(), $package(), $unverified()]);
+        self::assertSame([0.0, 1210.0], [$paid['drawn'], $paid['remaining']], 'Neověřený odpočet se nečerpá, zbytek zůstává ke kontrole.');
+        if (!$fullPrice) {
+            return;
+        }
+
+        $this->container->get(TakenOverAdvanceRepair::class)->run($supplierId, true, $final, 1195.0);
+        $verified = $state();
+        $exported = $package();
+        self::assertSame([500.0, 1195.0, 15.0, false], [$verified['to_pay'], $verified['drawn'], $verified['remaining'], $unverified()]);
+        self::assertSame(['Uhrazeno částečně (1 195,00 z 1 695,00 EUR)', 12500.0], [$exported['payment'], $exported['saldo']]);
+        self::assertFalse($this->import($supplierId)->hasErrors());
+        self::assertSame([$verified, $exported], [$state(), $package()]);
+    }
+
+    /** Zálohu uhrazenou už v Money odečte faktuře převod sám, další úhrada zálohy v MyÚčtu nepřijde (#675). */
+    #[DataProvider('deductedAdvanceSources')]
+    public function testAdvancePaidInSourceIsDeductedByImport(bool $fullPrice): void
+    {
+        SyntheticAgenda::writeLzFiles($this->tmp . '/agenda.lz', SyntheticAgenda::filesWithUnpaidDeductedAdvance($fullPrice, true));
+        $supplierId = $this->supplier();
+        $first = $this->import($supplierId);
+        self::assertFalse($first->hasErrors(), $this->explain($first));
+        $ids = $this->db->pdo()->query("SELECT varsymbol, id FROM purchase_invoices WHERE supplier_id = {$supplierId} AND varsymbol IN ('ZF25090', 'FP25090')")->fetchAll(PDO::FETCH_KEY_PAIR);
+        [$advance, $final] = [(int) $ids['ZF25090'], (int) $ids['FP25090']];
+        self::assertSame(1, $this->rowCount('purchase_invoices', $supplierId, "id = {$advance} AND status = 'paid'"), $this->explain($first));
+        $state = $this->takenOverAdvanceState($this->container, $supplierId, $advance, $final);
+        self::assertSame([500.0, $advance, 1210.0, 0.0], [$state['to_pay'], $state['link'], $state['drawn'], $state['remaining']]);
+        self::assertNotSame('paid', $state['status']);
+
+        // Data převedená dřív doplní oprava, opakovaný převod už nic nemění.
+        if ($fullPrice) {
+            $this->db->pdo()->exec("UPDATE purchase_invoices SET advance_paid_amount = 0, advance_paid_amount_source = NULL WHERE id = {$final}");
+            $repair = new LinkedAdvanceAmount($this->db);
+            self::assertSame([[$final, 1210.0]], array_map(static fn (array $r): array => [$r['final_id'], $r['amount']], $repair->backfill($supplierId, true)));
+            self::assertSame([], $repair->backfill($supplierId, false));
+        }
+        self::assertSame($state, $this->takenOverAdvanceState($this->container, $supplierId, $advance, $final));
+        self::assertFalse($this->import($supplierId)->hasErrors());
+        self::assertSame($state, $this->takenOverAdvanceState($this->container, $supplierId, $advance, $final));
     }
 
     /**

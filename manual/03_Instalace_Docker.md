@@ -104,11 +104,11 @@ Volby skriptu (platí jen při prvním vygenerování `cfg.docker.php`): `--url=
 
 ## 3.5 Krok za krokem: instalace bez klonu repozitáře
 
-Hodí se pro produkční Linux server, kde je jen Docker. GHCR image obsahuje veškerý kód i migrace, z repozitáře potřebujete jen tři malé soubory.
+Hodí se pro produkční Linux server, kde je jen Docker. GHCR image obsahuje veškerý kód i migrace; pro skriptovou instalaci si stáhnete compose soubor, vzor konfigurace, instalační skript a parser `.env`.
 
 ### 3.5.1 Varianta C1: jedním skriptem (doporučeno)
 
-Skript se chová stejně jako [§ 3.3](#33-krok-za-krokem-instalace-z-hotoveho-image-ghcr): náhodná hesla, vygenerovaný `cfg.docker.php`, stažení image, migrace.
+Skript se chová stejně jako [§ 3.3](#33-krok-za-krokem-instalace-z-hotoveho-image-ghcr): náhodná hesla, vygenerovaný `cfg.docker.php`, stažení image, migrace. Na konci navíc stáhne vedle sebe skripty pro aktualizaci (`docker-update.sh`, `docker-update-watcher.sh`, `docker-install-watcher.sh`, `image-tag.sh`) a zaregistruje watcher aktualizací jako službu systemd (viz [§ 3.10](#310-krok-za-krokem-tlacitko-aktualizovat-v-aplikaci-update-watcher)).
 
 1. Vytvořte adresář a stáhněte soubory.
 
@@ -124,6 +124,8 @@ Skript se chová stejně jako [§ 3.3](#33-krok-za-krokem-instalace-z-hotoveho-i
 2. Spusťte `./docker-ghcr.sh`. Skript najde `docker-compose.production.yml` v aktuálním adresáři, nic nepřejmenovávejte.
 
 **Jak poznáte, že je hotovo:** skript skončí bez chyby a na `http://localhost:8080` se zobrazí průvodce prvním spuštěním.
+
+Registrace watcheru potřebuje práva roota. Spustíte-li skript jako root nebo s `sudo` bez hesla, služba `myucto-update-watcher` vznikne sama. Jinak skript vypíše přesný příkaz (`sudo ./docker-install-watcher.sh`) a instalace přesto skončí úspěšně. Volbou `--no-watcher` registraci vynecháte; aktualizujete pak ručně příkazem `bash docker-update.sh` ve stejné složce.
 
 Volby skriptu (platí jen při prvním vygenerování `cfg.docker.php`): `--url=https://ucto.firma.cz` (PowerShell `-AppUrl`) nastaví veřejnou adresu a s HTTPS zapne Secure cookie, `--dev` (`-Dev`) zapne vývojový režim `app.env = development` jen pro čistě lokální instalaci. Pokud instalaci později zveřejníte přes HTTPS, nastavte `session.cookie_secure = true`; jinak na to upozorní stránka Aktualizace.
 
@@ -172,7 +174,7 @@ Zvolte ji, když chcete plnou kontrolu nad `cfg.docker.php` a `.env`. Hesla a kl
 1. V prohlížeči otevřete **`http://localhost:8080`**. Použijte `http://` a explicitní port `:8080`.
 2. Projděte průvodce prvním spuštěním (viz [7. První spuštění](07_Setup_wizard.md)).
 
-**Jak poznáte, že je hotovo:** zobrazí se průvodce prvním spuštěním a po jeho dokončení přihlašovací stránka.
+**Jak poznáte, že je hotovo:** zobrazí se průvodce prvním spuštěním. Po jeho dokončení a vstupu do aplikace pokračujete s přihlášeným účtem na Přehled, případně nejprve na nastavení MFA.
 
 Přístup z jiného stroje (LAN IP, hostname) funguje také, například `http://10.0.0.8:8080`. Adresa `app.url` se uloží podle URL, kterou v průvodci použijete. Potřebujete-li ji znát předem (produkční doména a reverse proxy), spusťte kontejner s `-e MYINVOICE_APP_URL=https://invoice.example.com`.
 
@@ -358,7 +360,14 @@ Bez Redisu aplikace běží na databázovém fallbacku (sessions v tabulce `sess
 
 ## 3.10 Krok za krokem: tlačítko Aktualizovat v aplikaci (update watcher)
 
-Administrátor vidí v `Systém → Aktualizace` stav verze a tlačítko **Aktualizovat na {verze}**, které zařadí upgrade do fronty. Aby ho někdo provedl, musí na hostu běžet **watcher**. Je to proces, který přes `docker compose exec` sleduje příznakový soubor uvnitř kontejneru a spouští `cmd/docker-update.(sh/ps1)`. Bez watcheru tlačítko nikam nedojede (aplikace zůstane ve stavu „Upgrade probíhá…") a upgrade musíte provést ručně přes shell (viz [§ 3.7](#37-krok-za-krokem-aktualizace)).
+Administrátor vidí v `Systém → Aktualizace` stav verze a tlačítko **Aktualizovat na {verze}**, které zařadí upgrade do fronty. Aby ho někdo provedl, musí na hostu běžet **watcher**. Je to proces, který přes `docker compose exec` sleduje příznakový soubor uvnitř kontejneru a spouští `cmd/docker-update.(sh/ps1)`. Bez watcheru se upgrade neprovede a musíte ho spustit ručně přes shell (viz [§ 3.7](#37-krok-za-krokem-aktualizace)).
+
+Watcher v každém kole (po 30 sekundách) zapíše do kontejneru `storage/upgrade-watcher.json` s časem posledního hlášení. Podle něj stránka `Systém → Aktualizace` pozná, že watcher běží:
+
+- Neohlásil-li se watcher déle než 2 minuty (nebo trojnásobek svého intervalu), stránka nad tlačítkem **Aktualizovat** upozorní, že watcher na hostu neběží, a ukáže příkazy pro registraci služby a pro ruční aktualizaci. Stejné upozornění uvidíte u watcheru starší verze, který hlášení stavu nepíše; tlačítko s ním funguje dál.
+- Čeká-li zařazený upgrade déle než 2 minuty a watcher se nehlásí, stránka místo nekonečného „Upgrade probíhá…" vyzve k ruční aktualizaci. Po ní příznak zrušte tlačítkem **Zrušit / odblokovat**.
+
+Watcher funguje z klonu repozitáře (`cmd/docker-update-watcher.sh`) i z instalace bez klonu, kde leží ve stejné složce jako `docker-compose.production.yml`. `docker-update.sh` spouští vždy ze své složky.
 
 ### 3.10.1 Test v popředí
 
@@ -379,43 +388,41 @@ Než z watcheru uděláte službu, vyzkoušejte ho v běžícím okně.
    # nemáte-li PowerShell 7, použijte místo `pwsh` příkaz `powershell` (Windows PS 5.1)
    ```
 
-2. Ověřte, že vidíte `[watcher] start, polling storage/upgrade-requested.json inside container every 30s`.
+2. Ověřte, že vidíte `[watcher] start, polling upgrade-requested.json inside container every 30s`.
 3. V aplikaci klikněte na **Aktualizovat na {verze}**. Do 30 sekund watcher příznak zachytí, spustí `cmd/docker-update.(sh/ps1)` a výsledek zapíše zpět.
+
+   Pokud je verze služby `app` připnutá přímo v jednom souboru Compose (například `:6.70.1`), skript ji po kontrole portu a připravenosti databáze přepíše na vyšší verzi z tlačítka. Úspěch potvrdí podle verze běžící aplikace. Když je verze nastavená proměnnou nebo ve vrstvené konfiguraci Compose, upravte ji ručně podle hlášení watcheru. Ručně skript s cílovou verzí spustíte příkazem `MYINVOICE_TARGET_VERSION=X.Y.Z bash cmd/docker-update.sh`.
 4. Watcher zastavíte klávesou `Ctrl+C`.
 
 Watcher spouští aktualizaci stejným PowerShell hostem, pod kterým sám běží (`pwsh` i `powershell`), a cesty řeší z umístění skriptu. Funguje proto i z jiného adresáře a na strojích jen s PowerShell 7.
 
 ### 3.10.2 Linux: služba systemd (produkce)
 
-1. Vytvořte jednotku.
+Instalátor z [§ 3.5.1](#351-varianta-c1-jednim-skriptem-doporuceno) službu zakládá sám. V ostatních případech (klon repozitáře, instalace bez práv roota, instalace s `--no-watcher`) ji zaregistrujete jedním příkazem ve složce instalace:
 
-   ```bash
-   sudo tee /etc/systemd/system/myucto-update-watcher.service <<'EOF'
-   [Unit]
-   Description=MyUcto update watcher
-   After=docker.service
+```bash
+# klon repozitáře
+sudo bash cmd/docker-install-watcher.sh
 
-   [Service]
-   Type=simple
-   WorkingDirectory=/opt/myucto
-   ExecStart=/opt/myucto/cmd/docker-update-watcher.sh
-   Restart=always
+# instalace bez klonu (složka s docker-compose.production.yml)
+sudo ./docker-install-watcher.sh
+```
 
-   [Install]
-   WantedBy=multi-user.target
-   EOF
-   ```
+Skript vytvoří jednotku `/etc/systemd/system/myucto-update-watcher.service` s `WorkingDirectory` ve složce instalace, `ExecStart` na absolutní cestu k watcheru, `Restart=always` a závislostí na `docker.service`, pak ji zapne (`systemctl enable --now`). Spouštět ho můžete opakovaně: jednotku přepíše jen při změně a službu restartuje jen tehdy, když se jednotka změnila nebo služba neběží. Běžící upgrade tedy nepřeruší. Bez práv roota nebo bez systemd skript nic nezmění, vypíše přesné příkazy pro ruční registraci a skončí bez chyby.
 
-2. Zapněte ji.
+| Příkaz | Co udělá |
+| --- | --- |
+| `sudo bash cmd/docker-install-watcher.sh` | založí nebo aktualizuje službu |
+| `sudo bash cmd/docker-install-watcher.sh --uninstall` | službu zastaví a odebere |
+| `bash cmd/docker-install-watcher.sh --print-unit` | jen vypíše obsah jednotky |
 
-   ```bash
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now myucto-update-watcher
-   ```
+Po aktualizaci skriptu watcheru načtete novou verzi příkazem `sudo systemctl restart myucto-update-watcher`.
 
 Logy: `journalctl -u myucto-update-watcher -f`.
 
 ### 3.10.3 Windows: naplánovaná úloha (produkce)
+
+Na Windows se watcher nezakládá automaticky. Instalátor `docker-ghcr.ps1` na konci vypíše přesný příkaz s cestou k vaší instalaci, pokud úloha ještě neexistuje. Spusťte ho v PowerShellu otevřeném jako správce:
 
 ```powershell
 # Upravte cestu k SVÉ instalaci. Máte-li jen Windows PowerShell 5.1, nahraďte
@@ -447,7 +454,7 @@ Watcher reaguje jen na kliknutí. Aby administrátor viděl, že je dostupná ak
 | Po přepnutí na `__Host-` cookie nejde přihlášení | Aplikace je otevřená přes `http://` | Otevřete ji přes `https://` |
 | Odkazy v e-mailech vedou na `localhost:8080` | `app.url` neodpovídá veřejné URL | Nastavte `app.url` na přesnou veřejnou adresu |
 | Passkey po změně hostname nefunguje | WebAuthn je svázaný s hostname z `app.url` | Přihlaste se přes TOTP nebo jinou cestou obnovy a passkey zaregistrujte znovu |
-| `/manual` vrací 503 „Manuál není zatím vygenerovaný" | HTML manuál nebyl vygenerován | Spusťte `docker compose -f docker-compose.production.yml exec app php tools/generateManualHtml.php` a potom stejně `php tools/exportManualToPdf.php` |
+| `/manual` vrací 503 „Manuál není zatím vygenerovaný" | HTML manuál nebyl vygenerován | Spusťte `docker compose -f docker-compose.production.yml exec --user www-data app php tools/generateManualHtml.php`. PDF generovat nemusíte |
 | Kontrola prostředí hlásí „Bez práva zápisu: cache" | Cache vytvořil root | Postup v [§ 3.12.6](#3126-opravneni-cache-pri-rucnim-spusteni-php) |
 | Tlačítko **Aktualizovat na {verze}** nic neudělá, stav „Upgrade probíhá…" trvá | Na hostu neběží watcher | Spusťte watcher ([§ 3.10](#310-krok-za-krokem-tlacitko-aktualizovat-v-aplikaci-update-watcher)), nebo klikněte na **Zrušit / odblokovat** a aktualizujte ručně ([§ 3.7](#37-krok-za-krokem-aktualizace)) |
 | Aplikace po přepnutí layoutu úložiště ukazuje prázdná data | Aplikace se dívá do prázdného `/data` | Nikdy nepřepínejte layout bez migrace, viz [§ 3.12.4](#3124-single-volume-uloziste) |
@@ -658,7 +665,32 @@ cmd/docker-prune-images.sh             # smaže zastaralé (běžící a compose
 
 ### 3.12.11 Manuál na /manual
 
-GHCR image má vygenerovaný HTML manuál i PDF (`tools/generateManualHtml.php` a `tools/exportManualToPdf.php` se volají při buildu v `Dockerfile`). Adresa `http://localhost:8080/manual` proto funguje bez dalších kroků a v postranním panelu je tlačítko **Stáhnout PDF**. Nový obsah získáte aktualizací (`cmd/docker-update.{sh,ps1}` stáhne novější image i s novými kapitolami). Při chybě 503 viz [§ 3.11](#311-kdyz-neco-nejde).
+GHCR image má vygenerovaný HTML manuál (`tools/generateManualHtml.php` se volá při buildu image). Adresa `http://localhost:8080/manual` proto funguje bez dalších kroků. Tlačítko **Stáhnout PDF** v postranním panelu odkazuje na zveřejněné PDF na myucto.cz; PDF není součástí image. Nový HTML obsah získáte aktualizací (`cmd/docker-update.{sh,ps1}` stáhne novější image i s novými kapitolami). Při chybě 503 viz [§ 3.11](#311-kdyz-neco-nejde).
+
+### 3.12.12 Sdílená cache kurzů ČNB a ARES
+
+Hosting s mnoha instancemi může před ČNB a ARES postavit jednu cachující reverzní proxy, aby se každá instance neptala zdrojů sama. Instance ji zapne proměnnou prostředí nebo klíčem v `cfg.php`:
+
+```bash
+MYINVOICE_PUBLIC_DATA_PROXY=http://127.0.0.1:8090   # public_data.proxy; prázdné = vypnuto (výchozí)
+MYINVOICE_PUBLIC_DATA_PROXY_TIMEOUT=2               # public_data.proxy_timeout; timeout spojení na proxy v sekundách (celý požadavek nejvýš 15 s)
+```
+
+Požadavek na zdroj se přepíše na `{proxy}/{host}{cesta}?{dotaz}`, například `https://api.cnb.cz/cnbapi/exrates/daily?date=2026-12-16&lang=EN` na `http://127.0.0.1:8090/api.cnb.cz/cnbapi/exrates/daily?date=2026-12-16&lang=EN`. Přes proxy jdou jen tyto dotazy GET:
+
+| Server | Cesta | Použití |
+|---|---|---|
+| `api.cnb.cz` | `/cnbapi/exrates/daily?date=…&lang=EN` | denní kurzy |
+| `api.cnb.cz` | `/cnbapi/exrates/daily-year?year=…&lang=EN` | kurzy za celý rok |
+| `www.cnb.cz` | `/cs/financni-trhy/devizovy-trh/kurzy-devizoveho-trhu/kurzy-devizoveho-trhu/denni_kurz.txt?date=…` | záložní denní kurzy |
+| `www.cnb.cz` | `/cs/financni-trhy/devizovy-trh/kurzy-devizoveho-trhu/kurzy-devizoveho-trhu/rok.txt?rok=…` | záložní roční kurzy |
+| `ares.gov.cz` | `/ekonomicke-subjekty-v-be/rest/ekonomicke-subjekty/{IČO}` | údaje firmy podle IČO |
+
+Registr plátců DPH (CRPDPH), VIES, podání EPO a číselník kódů bank jdou vždy přímo na zdroj.
+
+Když proxy selže, aplikace se ve stejném volání zeptá zdroje přímo a proxy pak na 10 minut vynechá pro všechny procesy instance (web, cron, CLI). Za selhání se považuje chyba spojení, překročení timeoutu, HTTP 5xx, HTTP 403 a další kódy 4xx kromě 400 a 404, přesměrování a prázdná nebo nečitelná odpověď. HTTP 404 je platná odpověď zdroje, například neexistující IČO v ARES. Výpadek ČNB se eviduje zvlášť: během něj se aplikace dál ptá proxy, která může vrátit uloženou kopii, jen přímý dotaz na ČNB se na 10 minut vynechá.
+
+Ukázková konfigurace nginx je v repozitáři v souboru `docker/public-data-proxy.nginx.conf.example`. Aplikace ji nepoužívá, je to vzor pro provozovatele. Pouští jen vyjmenované cesty (ostatní dostanou 403), denní kurzy drží 15 minut, roční kurzy 1 hodinu, údaje z ARES 24 hodin a neexistující IČO 1 hodinu. Při nedostupném zdroji vrací starší kopii (`proxy_cache_use_stale`) a souběžné dotazy na stejnou adresu posílá na zdroj jen jednou (`proxy_cache_lock`).
 
 ## 3.13 Související kapitoly
 

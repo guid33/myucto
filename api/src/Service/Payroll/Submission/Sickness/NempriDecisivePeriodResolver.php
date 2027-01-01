@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Submission\Sickness;
 
+use MyInvoice\Service\Payroll\Employment\PayrollOpenAgreements;
 use MyInvoice\Service\Payroll\Migration\PayrollTakeoverMonth;
 use MyInvoice\Service\Payroll\PayrollHistoricalPeriodService;
 use MyInvoice\Service\Tax\TaxConstants;
@@ -17,8 +18,13 @@ use MyInvoice\Service\Tax\TaxConstants;
  * s akcí vznik jako „povinné vždy" a logické kontroly ČSSZ (č. 7, 8, 16) chtějí
  * buď úplný seznam měsíců se součty, nebo pravděpodobnou výši příjmu — nikdy
  * obojí a nikdy část. Výjimku pro měsíce, které už pokrylo jednotné měsíční
- * hlášení, norma nezná. Dřív se takové měsíce vynechávaly a od 1/2027 by
+ * hlášení, datová věta nezná. Dřív se takové měsíce vynechávaly a od 1/2027 by
  * rozhodné období z věty zmizelo úplně.
+ *
+ * Zákon rozhodné období na tiskopisu po přechodném období nevyžaduje, pokrývá-li
+ * ho celé JMHZ ({@see NempriRequirementPolicy}). NEMPRI25 ho přesto nese: datová
+ * věta ho vede jako povinné a NEMPRI27 s omezeným rozsahem údajů ČSSZ zatím
+ * nezveřejnila. Případ i náhled podání říkají, kdy jde o údaje navíc.
  *
  * Měsíc se bere v tomto pořadí:
  *
@@ -178,7 +184,7 @@ final class NempriDecisivePeriodResolver
                 'nempri_probable_income_missing',
                 "Rozhodné období nemá vyměřovací základ nebo aspoň 30 nevyloučených dnů, takže ÚSSZ "
                 . "vychází z pravděpodobné výše příjmu ({$paragraph} zákona č. 187/2006 Sb.). Zadejte ji "
-                . 'u případu — návrh je měsíční hrubá mzda ze smlouvy, u dohody a malého rozsahu '
+                . 'u případu; návrh je měsíční hrubá mzda ze smlouvy, u dohody a malého rozsahu '
                 . 'příjem v měsíci události.',
             );
         }
@@ -279,9 +285,12 @@ final class NempriDecisivePeriodResolver
             }
             throw new SicknessException(
                 'nempri_decisive_month_missing',
-                'Rozhodné období ' . $from . ' – ' . $to . ' musí ve větě nést všechny měsíce. '
+                'Rozhodné období ' . PayrollOpenAgreements::czechDate($from) . ' – ' . PayrollOpenAgreements::czechDate($to) . ' musí ve větě nést všechny měsíce. '
                 . implode(' ', $parts)
                 . ' Měsíce lze také zadat u případu ručně (započitatelný příjem a vyloučené dny).',
+                // Měsíc, který počítá MyÚčto, se opravuje mzdovým během, převzatý
+                // v Kontrole převodu mezd — obrazovka podle toho nabídne proklik.
+                ['payroll_periods' => $missingPayroll, 'takeover_periods' => $missingTakeover],
             );
         }
         if ($unknownExcluded !== []) {

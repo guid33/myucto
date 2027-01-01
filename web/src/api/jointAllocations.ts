@@ -70,8 +70,10 @@ export interface JointPreview {
   target_date: string
   key: Omit<JointVersion, 'cell_ids'>
   exact_cells: Record<number, ExactSourceCells> | []
-  semantic_values: Record<number, { name: string; code: string }>
+  semantic_values: Record<number, { name: string; code: string; system_key?: string | null; semantic_key?: string | null }>
   plan: { sources: { source_line_id: number; compensation: JointTarget; targets: JointTarget[] }[] }
+  /** Zdroje na účtu zúčtování fondů (648): alokaci půjde zrušit jen ke dni v období alokace. */
+  cancel_period_restricted_line_ids?: number[]
 }
 export interface JointBatch {
   id: number
@@ -83,8 +85,12 @@ export interface JointBatch {
 }
 export interface JointDetail extends JointBatch {
   snapshot: JointPreview
+  /** Konec účetního období alokace: zrušit ji jde jen ke dni od data alokace do tohoto dne. */
+  period_ends_on?: string | null
   cancellation: { target_date: string; reason: string; reversal_entry_id: number } | null
   audit: { action: string; actor_source: string; created_at: string }[]
+  /** Zdroje na účtu zúčtování fondů (648): zrušit lze jen ke dni v období alokace. */
+  cancel_period_restricted_line_ids?: number[]
 }
 export interface JointMutationResult {
   id: number

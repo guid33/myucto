@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use DomainException;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollDeadlineOverviewRepository;
 use MyInvoice\Repository\Payroll\PayrollPaymentSettlementSignalRepository;
@@ -55,7 +54,7 @@ final class PayrollPaymentSettlementRecognizerTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         self::assertInstanceOf(Connection::class, $connection);
         $recognizer = $container->get(PayrollPaymentSettlementRecognizer::class);
@@ -158,6 +157,51 @@ final class PayrollPaymentSettlementRecognizerTest extends TestCase
         self::assertSame(1, $this->signalCount());
     }
 
+    public function testAutomaticMatchClearsBothHealthInsuranceAccounts(): void
+    {
+        $this->pdo->prepare(
+            'INSERT INTO supplier_accounting_modes (supplier_id, effective_from, accounting_mode)
+             VALUES (?, "2000-01-01", "double_entry") ON DUPLICATE KEY UPDATE accounting_mode = "double_entry"',
+        )->execute([$this->supplierId]);
+        $this->pdo->prepare(
+            'INSERT INTO accounting_periods (supplier_id, fiscal_year, starts_on, ends_on, status)
+             VALUES (?, 2026, "2026-01-01", "2026-12-31", "open")',
+        )->execute([$this->supplierId]);
+        foreach (['221' => 'asset', '336.211' => 'liability', '336.212' => 'liability'] as $account => $type) {
+            $this->pdo->prepare(
+                'INSERT IGNORE INTO chart_of_accounts (supplier_id, account_code, name, account_type, is_active)
+                 VALUES (?, ?, ?, ?, 1)',
+            )->execute([$this->supplierId, $account, $account, $type]);
+        }
+        $this->pdo->prepare(
+            'INSERT INTO payroll_posting_batches
+                (supplier_id, run_id, revision_id, entry_date, status, target_hash, delta_hash)
+             SELECT supplier_id, run_id, id, "2026-01-31", "prepared", REPEAT("a", 64), REPEAT("b", 64)
+               FROM payroll_run_revisions WHERE supplier_id = ?',
+        )->execute([$this->supplierId]);
+        $batch = (int) $this->pdo->lastInsertId();
+        $this->pdo->prepare(
+            'INSERT INTO payroll_posting_allocations (supplier_id, batch_id, allocation_key, account_code, signed_minor, description)
+             VALUES (?, ?, "employee:1:health-insurance:liability", "336.211", -100800, "Zdravotní pojištění"),
+                    (?, ?, "employer-insurance:health:credit", "336.212", -201600, "Zdravotní pojištění")',
+        )->execute([$this->supplierId, $batch, $this->supplierId, $batch]);
+        $this->pdo->prepare(
+            'UPDATE payroll_posting_batches SET status = "no_change", posted_at = NOW() WHERE supplier_id = ? AND id = ?',
+        )->execute([$this->supplierId, $batch]);
+
+        $this->insertBankTransaction('2026-02-10', '-3024.00', 'split', 'statement');
+        self::assertSame(1, $this->recognizer->recognizeForSupplier($this->supplierId)['matched']);
+        $statement = $this->pdo->prepare(
+            'SELECT journal_entry_id FROM payroll_payment_match_postings WHERE supplier_id = ? AND posting_status = "posted"',
+        );
+        $statement->execute([$this->supplierId]);
+        $entry = (int) $statement->fetchColumn();
+        self::assertGreaterThan(0, $entry);
+        $repository = new \MyInvoice\Repository\Payroll\PayrollPaymentPostingRepository($this->connection);
+        self::assertSame([221 => -302_400, '336.211' => 100_800, '336.212' => 201_600], $repository->postedEntryBalances($this->supplierId, $entry));
+        self::assertSame(0, $this->recognizer->recognizeForSupplier($this->supplierId)['matched']);
+    }
+
     /** Z výpisu vzniká skutečná úhrada a provizorní signál se uzavře. */
     public function testStatementCreatesRealPaymentAndResolvesTheSignal(): void
     {
@@ -212,6 +256,47 @@ final class PayrollPaymentSettlementRecognizerTest extends TestCase
             $this->recognizer->recognizeForSupplier($this->supplierId),
         );
         self::assertSame(0, $this->signalCount());
+    }
+
+    /**
+     * Sociální pojištění odchází s variabilním symbolem mzdové účtárny, ne s tím
+     * u účtu ČSSZ. Na účtu smí chybět nebo být jiný a platba se přesto pozná.
+     */
+    #[\PHPUnit\Framework\Attributes\TestWith([null])]
+    #[\PHPUnit\Framework\Attributes\TestWith(['1234567890'])]
+    public function testSocialInsuranceIsMatchedByThePayrollOfficeSymbol(?string $accountSymbol): void
+    {
+        $this->pdo->prepare(
+            'UPDATE payroll_institution_accounts SET variable_symbol = ? WHERE supplier_id = ?',
+        )->execute([$accountSymbol, $this->supplierId]);
+        $snapshot = json_encode([
+            'schema_reference' => 'payroll-payment-social-insurance-source.v1',
+            'variable_symbol' => self::VARIABLE_SYMBOL,
+        ], JSON_THROW_ON_ERROR);
+        $this->pdo->prepare(
+            'INSERT INTO payroll_payment_liabilities
+                (supplier_id, revision_id, liability_reference,
+                 liability_kind, direction, recipient_reference, due_on,
+                 currency_code, amount_minor, source_snapshot_json,
+                 source_snapshot_hash, idempotency_key_hash)
+             SELECT supplier_id, revision_id, "social-insurance.synthetic",
+                    "social_insurance", "outgoing",
+                    CONCAT("institution:social_security:110:account:", ?),
+                    due_on, "CZK", 1425000, ?, ?, ?
+               FROM payroll_payment_liabilities WHERE id = ?',
+        )->execute([
+            $this->institutionAccountId(),
+            $snapshot,
+            hash('sha256', $snapshot),
+            hash('sha256', "settlement-social-{$this->supplierId}", true),
+            $this->liabilityId,
+        ]);
+        $this->insertBankTransaction('2026-02-10', '-14250.00', 'social', 'email_notice');
+
+        self::assertSame(
+            ['matched' => 0, 'signalled' => 1, 'ambiguous' => 0],
+            $this->recognizer->recognizeForSupplier($this->supplierId),
+        );
     }
 
     /** Ruční párování na avízo musí platební kniha odmítnout. */

@@ -22,7 +22,10 @@ export interface CashJournalRow {
   invoice_id: number | null
   purchase_invoice_id: number | null
   date: string
+  /** Naše číslo dokladu (u přijaté faktury interní číslo, ne číslo dodavatele). */
   doc_no: string
+  /** Číslo dokladu dodavatele (přijatá faktura), jinak prázdné. */
+  vendor_doc_no?: string
   partner: string
   description: string
   direction: string
@@ -70,7 +73,19 @@ export interface CashJournalBalance {
   instrument: CashJournalInstrument
   opening: number
   movement: number
+  balance_adjustment?: number
   closing: number
+}
+
+export interface CashJournalBalanceChange {
+  effective_on: string
+  label: string
+  currency: string
+  instrument: 'bank' | 'cash'
+  account_key: string
+  previous_czk: number
+  amount_czk: number
+  difference_czk: number
 }
 
 export interface CashJournalTotals {
@@ -125,6 +140,8 @@ export interface CashJournalReport {
   opening_balance: number
   closing_balance: number
   balances: CashJournalBalance[]
+  balance_changes?: CashJournalBalanceChange[]
+  balance_adjustment?: number
   rows: CashJournalRow[]
   totals: CashJournalTotals
   checks: CashJournalChecks
@@ -143,6 +160,7 @@ export interface TaxEvidenceAdjustment {
   amount: number; description: string; evidence_ref?: string | null
 }
 export interface TaxEvidenceClosing {
+  journal_suggestions?: { field: 'opening_balances' | 'closing_balances'; instrument: 'bank' | 'cash'; value: number }[]
   id: number; year: number; status: 'draft' | 'final'; row_version: number
   checklist: Record<string, boolean>; opening_balances: Record<string, number>; closing_balances: Record<string, number>
   unsupported_cases: string[]; adjustments: TaxEvidenceAdjustment[]; source_hash?: string | null; finalized_at?: string | null
@@ -310,6 +328,8 @@ export type TransitionDirection = 'tax_to_accounting' | 'accounting_to_tax'
 export interface TransitionDocRow {
   id: number
   doc_no: string
+  /** Číslo dodavatele u přijatého dokladu; `doc_no` je naše interní číslo. */
+  vendor_doc_no?: string
   partner: string
   currency: string
   amount: number

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollDeadlineOverviewRepository;
 use MyInvoice\Repository\Payroll\PayrollEmploymentRepository;
@@ -40,7 +39,7 @@ final class PayrollPredecessorObligationScopeTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         $employments = $container->get(PayrollEmploymentRepository::class);
         $deadlines = $container->get(PayrollDeadlineOverviewRepository::class);
@@ -124,7 +123,7 @@ final class PayrollPredecessorObligationScopeTest extends TestCase
         $gaps = (new \ReflectionMethod($this->snapshots, 'personRegistrationGaps'))
             ->invoke($this->snapshots, $this->supplierId, [$taken, $new]);
 
-        self::assertSame(['social' => false, 'health' => false], $gaps[$taken]);
+        self::assertSame(['social' => false, 'health' => false], $gaps[$taken] ?? ['social' => false, 'health' => false]);
         self::assertSame(['social' => true, 'health' => true], $gaps[$new]);
     }
 

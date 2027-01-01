@@ -150,6 +150,45 @@ final class DocumentSeriesTest extends TestCase
         self::assertSame('26HP-2098-0013', $this->series->next($this->supplierId, 'cash_in', self::YEAR));
     }
 
+    public function testNewYearKeepsCustomPrefixAndFormat(): void
+    {
+        $this->series->updateSeries($this->supplierId, 'offset', self::YEAR,
+            ['prefix' => 'VL', 'number_format' => '{PREFIX}/{YY}/{CCC}', 'next_number' => 58]);
+        self::assertSame('VL/98/058', $this->series->next($this->supplierId, 'offset', self::YEAR));
+
+        $settings = $this->series->settingsForYear($this->supplierId, 'offset', self::YEAR + 1);
+        self::assertSame(['VL', '{PREFIX}/{YY}/{CCC}', 1],
+            [$settings['prefix'], $settings['number_format'], $settings['next_number']]);
+        self::assertSame('VL/99/001', $this->series->next($this->supplierId, 'offset', self::YEAR + 1));
+        self::assertSame('VL/98/059', $this->series->next($this->supplierId, 'offset', self::YEAR));
+        // Rok před prvním nastavením řady vlastní prefix nezná.
+        self::assertSame('ZAP-2097-0001', $this->series->next($this->supplierId, 'offset', self::YEAR - 1));
+    }
+
+    public function testNextNumberSetForNewYearKeepsCustomPrefixAndFormat(): void
+    {
+        $this->series->updateSeries($this->supplierId, 'cash_in', self::YEAR,
+            ['prefix' => 'VL', 'number_format' => '{PREFIX}{YY}{CCC}']);
+        $this->series->updateSeries($this->supplierId, 'cash_in', self::YEAR + 1, ['next_number' => 7]);
+        self::assertSame('VL99007', $this->series->next($this->supplierId, 'cash_in', self::YEAR + 1));
+    }
+
+    public function testFormatWithoutYearContinuesAcrossYears(): void
+    {
+        $this->series->updateSeries($this->supplierId, 'cash_out', self::YEAR,
+            ['prefix' => 'VL', 'number_format' => '{PREFIX}{CCCC}', 'next_number' => 58]);
+        self::assertSame('VL0058', $this->series->next($this->supplierId, 'cash_out', self::YEAR));
+        self::assertSame(59, $this->series->settingsForYear($this->supplierId, 'cash_out', self::YEAR + 1)['next_number']);
+        self::assertSame('VL0059', $this->series->next($this->supplierId, 'cash_out', self::YEAR + 1));
+        // Doklad doplněný zpětně do starého roku nesmí dostat číslo už vydané v novém.
+        self::assertSame('VL0060', $this->series->next($this->supplierId, 'cash_out', self::YEAR));
+        self::assertSame('VL0061', $this->series->next($this->supplierId, 'cash_out', self::YEAR + 1));
+
+        // Nový prefix začíná vlastní řadu od jedné.
+        $this->series->updateSeries($this->supplierId, 'cash_out', self::YEAR + 2, ['prefix' => 'VN']);
+        self::assertSame('VN0001', $this->series->next($this->supplierId, 'cash_out', self::YEAR + 2));
+    }
+
     public function testSeriesCounterAndFormatAreValidated(): void
     {
         try {
@@ -172,6 +211,58 @@ final class DocumentSeriesTest extends TestCase
         } catch (ClosingException $e) {
             self::assertSame('unknown_series', $e->errorCode);
         }
+    }
+
+    /**
+     * Pohledávky (OP) i závazky (OZ) číslují do jedné tabulky s jednou unikátností čísla
+     * (`uq_other_item_doc_no`). Stejný prefix obou řad by druhý potvrzený doklad shodil
+     * na chybě databáze, proto ho ruční úprava řady odmítne stejně jako u pokladny.
+     */
+    public function testOtherItemSeriesMayNotShareAPrefix(): void
+    {
+        $this->series->ensureSeriesRow($this->supplierId, 'other_receivable', self::YEAR, 'OP');
+        $this->series->ensureSeriesRow($this->supplierId, 'other_payable', self::YEAR, 'OZ');
+
+        foreach ([['other_payable', 'OP'], ['other_receivable', 'OZ']] as [$code, $prefix]) {
+            try {
+                $this->series->updateSeries($this->supplierId, $code, self::YEAR, ['prefix' => $prefix]);
+                self::fail('Prefix ' . $prefix . ' už drží druhá řada ostatních položek.');
+            } catch (ClosingException $e) {
+                self::assertSame('series_prefix_taken', $e->errorCode);
+            }
+        }
+
+        // Jiný prefix projde a pokladní skupina je na ostatních položkách nezávislá.
+        $this->series->updateSeries($this->supplierId, 'other_payable', self::YEAR, ['prefix' => 'OZA']);
+        $this->series->updateSeries($this->supplierId, 'cash_in', self::YEAR, ['prefix' => 'OP']);
+        self::assertSame('OZA-2098-0001', $this->series->next($this->supplierId, 'other_payable', self::YEAR));
+    }
+
+    /**
+     * Řádek firemní řady vzniká až s prvním číslem roku (nebo úpravou v Nástrojích) a dostane
+     * výchozí prefix. Dokud ho druhá řada skupiny pro ten rok nemá, její výchozí prefix (OZ,
+     * VPD) si vzít nejde, jinak by kolize přišla až s jejím prvním dokladem. Řádek z jiného
+     * roku nestačí; vlastní řada pokladny se na řádky firemních řad neptá.
+     */
+    public function testCompanySeriesMayNotTakeDefaultPrefixOfSeriesWithoutRowYet(): void
+    {
+        $this->series->ensureSeriesRow($this->supplierId, 'other_payable', self::YEAR + 1, 'ZAV');
+        foreach ([['other_receivable', 'OZ'], ['cash_in', 'VPD']] as [$code, $prefix]) {
+            try {
+                $this->series->updateSeries($this->supplierId, $code, self::YEAR, ['prefix' => $prefix]);
+                self::fail('Prefix ' . $prefix . ' dostane druhá řada skupiny při prvním dokladu roku.');
+            } catch (ClosingException $e) {
+                self::assertSame('series_prefix_taken', $e->errorCode);
+            }
+        }
+        $register = $this->createCashRegister();
+        $this->series->ensureSeriesRow($this->supplierId, 'cash_in', self::YEAR, 'PPD2', null, $register);
+
+        // Jakmile má druhá řada pro rok řádek s jiným prefixem (a OZ nedrží žádná řada), výchozí prefix je volný.
+        $this->series->ensureSeriesRow($this->supplierId, 'other_payable', self::YEAR, 'ZAV');
+        $this->series->updateSeries($this->supplierId, 'other_receivable', self::YEAR, ['prefix' => 'OZ']);
+        self::assertSame('OZ-2098-0001', $this->series->next($this->supplierId, 'other_receivable', self::YEAR));
+        self::assertSame('ZAV-2098-0001', $this->series->next($this->supplierId, 'other_payable', self::YEAR));
     }
 
     public function testI16SeriesAreTenantScoped(): void
@@ -240,6 +331,13 @@ final class DocumentSeriesTest extends TestCase
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────
+
+    private function createCashRegister(): int
+    {
+        $this->db->pdo()->prepare("INSERT INTO cash_registers (supplier_id, name, account_code) VALUES (?, 'Syntetická pokladna', '211')")
+            ->execute([$this->supplierId]);
+        return (int) $this->db->pdo()->lastInsertId();
+    }
 
     /**
      * @param array<string,mixed> $body

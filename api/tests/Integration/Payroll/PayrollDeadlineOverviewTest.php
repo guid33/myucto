@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollDeadlineOverviewRepository;
+use MyInvoice\Repository\Payroll\PayrollHealthNotificationRepository;
 use MyInvoice\Repository\Payroll\PayrollSicknessCaseRepository;
 use MyInvoice\Repository\Payroll\PayrollPensionRequestRepository;
 use MyInvoice\Repository\Payroll\PayrollTaxableIncomeConfirmationRequestRepository;
@@ -52,7 +52,7 @@ final class PayrollDeadlineOverviewTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         if (!$db instanceof Connection) {
             throw new \RuntimeException('Databázové spojení není dostupné.');
@@ -95,6 +95,10 @@ final class PayrollDeadlineOverviewTest extends TestCase
             new PayrollSicknessCaseRepository($this->db),
             new SicknessDeadlinePolicy($container->get(PayrollRulesetProvider::class)),
             $clock,
+            healthFacts: new PayrollHealthNotificationRepository(
+                $this->db,
+                $container->get(PayrollRulesetProvider::class),
+            ),
         );
 
         $pdo = $this->db->pdo();
@@ -136,7 +140,7 @@ final class PayrollDeadlineOverviewTest extends TestCase
     /** Endpoint musí jít sestavit kontejnerem, ne jen ručně v testu. */
     public function testContainerBuildsTheAction(): void
     {
-        $action = Bootstrap::buildContainer()->get(
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(
             \MyInvoice\Action\Payroll\PayrollDeadlineOverviewAction::class,
         );
 
@@ -316,6 +320,112 @@ final class PayrollDeadlineOverviewTest extends TestCase
     }
 
     /**
+     * Firma vede mzdy od ledna, modul ale aktivovala až v srpnu a lidi doplnila
+     * importem registrací. Lhůty smluv a oznámení u jarních nástupů uplynuly
+     * dřív, než aplikaci používala: dřív je hlídač hlásil stovkami jako
+     * zmeškané. Neschovají se, jen přejdou mezi položky bez termínu
+     * s hromadným odškrtnutím. Lhůta uplynulá po aktivaci zůstává po termínu.
+     */
+    public function testChecklistDeadlineLapsedBeforeActivationIsNotOverdue(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "INSERT INTO payroll_module_state (supplier_id, status, start_period, activated_at)
+             VALUES (?, 'active', '2026-01-01', '2026-08-10 14:00:00')
+             ON DUPLICATE KEY UPDATE status = 'active', start_period = '2026-01-01',
+                                     activated_at = '2026-08-10 14:00:00'",
+        )->execute([$this->supplierId]);
+        $pdo->prepare(
+            'INSERT INTO payroll_employments
+                (supplier_id, employee_id, code, relation_type, status, is_primary, start_date)
+             VALUES (?, ?, "TRM-2", "employment", "active", 0, "2026-03-02")',
+        )->execute([$this->supplierId, $this->employeeId]);
+        $spring = (int) $pdo->lastInsertId();
+        $insert = $pdo->prepare(
+            'INSERT INTO payroll_employment_checklist_items
+                (supplier_id, employment_id, phase, item_key, status, due_date)
+             VALUES (?, ?, "onboarding", ?, "pending", ?)',
+        );
+        $insert->execute([$this->supplierId, $spring, 'employment_contract', '2026-03-02']);
+        $insert->execute([$this->supplierId, $spring, 'health_insurance_registration', '2026-03-10']);
+        // Lhůta v den aktivace už běží v aplikaci, stejně jako ta po ní.
+        $insert->execute([$this->supplierId, $this->employmentId, 'health_insurance_registration', '2026-08-10']);
+        $insert->execute([$this->supplierId, $this->employmentId, 'employment_contract', '2026-08-11']);
+
+        $overview = $this->service->overview($this->supplierId, 'production');
+        $dated = $this->itemsOfSource($overview, 'checklist');
+        self::assertSame(
+            [[$this->employmentId, '2026-08-10'], [$this->employmentId, '2026-08-11']],
+            array_map(static fn (array $item): array => [$item['employment_id'], $item['due_on']], $dated),
+        );
+        self::assertSame(2, $overview['summary']['overdue']);
+
+        $grouped = $this->service->groupedOverview($this->supplierId, 'production');
+        self::assertSame(2, $grouped['summary']['undated']);
+        $undatedGroups = array_values(array_filter(
+            $grouped['groups'],
+            static fn (array $group): bool => $group['phase'] === PayrollDeadlineOverviewService::UNDATED_PHASE,
+        ));
+        self::assertEqualsCanonicalizing(
+            ['employment_contract', 'health_insurance_registration'],
+            array_column($undatedGroups, 'title'),
+        );
+
+        $page = $this->service->groupItems(
+            $this->supplierId,
+            'production',
+            45,
+            PayrollDeadlineOverviewService::UNDATED_PHASE,
+            'checklist',
+            'employment_contract',
+        );
+        self::assertSame(1, $page['total']);
+        self::assertSame($spring, $page['items'][0]['employment_id']);
+        self::assertNull($page['items'][0]['due_on']);
+        self::assertFalse($page['items'][0]['is_overdue']);
+        self::assertSame('2026-03-02', $page['items'][0]['lapsed_due_on']);
+
+        // Hromadné odškrtnutí skupiny bez termínu vybírá tytéž položky.
+        $candidates = $this->service->checklistGroupCandidates(
+            $this->supplierId,
+            45,
+            PayrollDeadlineOverviewService::UNDATED_PHASE,
+            'health_insurance_registration',
+        );
+        self::assertSame([$spring], array_column($candidates, 'employment_id'));
+    }
+
+    public function testChecklistKeepsEmploymentEndDateWithAndWithoutDeadline(): void
+    {
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments
+                SET start_date = "2025-01-01", end_date = "2025-12-31", status = "ended"
+              WHERE supplier_id = ? AND id = ?',
+        )->execute([$this->supplierId, $this->employmentId]);
+        $this->checklistItem('eldp_submission', '2026-08-03');
+        $this->checklistItem('termination_document', null);
+
+        $overview = $this->service->overview($this->supplierId, 'production');
+        $dated = $this->itemsOfSource($overview, 'checklist');
+        $undated = $this->service->groupItems(
+            $this->supplierId,
+            'production',
+            90,
+            PayrollDeadlineOverviewService::UNDATED_PHASE,
+            'checklist',
+            'termination_document',
+        );
+
+        self::assertCount(1, $dated);
+        self::assertSame(1, $undated['total']);
+        foreach ([...$dated, ...$undated['items']] as $item) {
+            self::assertSame('2025-12-31', $item['employment_end_date']);
+            self::assertSame($this->employmentId, $item['employment_id']);
+            self::assertSame($this->employeeId, $item['employee_id']);
+        }
+    }
+
+    /**
      * Katalog termínů dosud jen PŘIPOMÍNAL a neměl vazbu na službu, která
      * povinnost splní: změnu údaje nikdo nesledoval, takže osmidenní lhůta
      * (§ 19 odst. 5 zákona č. 323/2025 Sb.) neměla kde vzniknout. Návrh
@@ -412,6 +522,40 @@ final class PayrollDeadlineOverviewTest extends TestCase
 
         self::assertCount(1, $items);
         self::assertSame('overdue', $items[0]['phase']);
+    }
+
+    /**
+     * Dohoda pod rozhodnou částkou není zaměstnáním pro zdravotní pojištění,
+     * oznámení pojišťovně u ní povinností není. Registrace u ČSSZ ano.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('healthDutyRelations')]
+    public function testHealthNotificationIsADeadlineOnlyWithParticipation(
+        string $relationType,
+        ?int $monthlyGrossMinor,
+        bool $expected,
+    ): void {
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments SET relation_type = ?, monthly_gross_minor = ? WHERE id = ?',
+        )->execute([$relationType, $monthlyGrossMinor, $this->employmentId]);
+        $this->checklistItem('health_insurance_registration', '2026-08-25');
+        $this->checklistItem('social_jmhz_registration', '2026-08-25');
+
+        $titles = array_column(
+            $this->itemsOfSource($this->service->overview($this->supplierId, 'production'), 'checklist'),
+            'title',
+        );
+
+        self::assertContains('social_jmhz_registration', $titles);
+        self::assertSame($expected, in_array('health_insurance_registration', $titles, true));
+    }
+
+    /** @return iterable<string,array{string,?int,bool}> */
+    public static function healthDutyRelations(): iterable
+    {
+        yield 'pracovní poměr' => ['employment', 3_000_00, true];
+        yield 'DPP' => ['dpp', 9_000_00, false];
+        yield 'DPČ pod rozhodnou částkou' => ['dpc', 3_000_00, false];
+        yield 'DPČ nad rozhodnou částkou' => ['dpc', 8_000_00, true];
     }
 
     public function testDeadlineBeyondTheHorizonIsNotReported(): void
@@ -542,7 +686,7 @@ final class PayrollDeadlineOverviewTest extends TestCase
     public function testTaxableIncomeRequestEndpointRoundTrip(): void
     {
         $this->db->pdo()->prepare('UPDATE supplier SET payroll_enabled = 1 WHERE id = ?')->execute([$this->supplierId]);
-        $action = Bootstrap::buildContainer()->get(
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(
             \MyInvoice\Action\Payroll\PayrollTaxableIncomeConfirmationRequestAction::class,
         );
         self::assertInstanceOf(\MyInvoice\Action\Payroll\PayrollTaxableIncomeConfirmationRequestAction::class, $action);

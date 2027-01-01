@@ -91,11 +91,39 @@ export interface SupplierGroup {
   members: SupplierGroupMember[]
 }
 
+/** Činnost (Rámec 504) odvozená z hodnoty vlastní dimenze, typicky Střediska. */
+export interface DimensionImplication {
+  id: number
+  source_value_id: number
+  target_type_id: number
+  target_value_id: number
+  updated_at: string
+}
+
+export type SystemDimensionKey = 'activity' | 'activity_kind' | 'tax_regime'
+
+export interface DimensionSystemStatus {
+  /** Firma k dnešnímu dni účtuje podle vyhlášky 504. */
+  framework_504: boolean
+  /** Systémové dimenze, které firmě chybí. */
+  missing: SystemDimensionKey[]
+}
+
 export interface DimensionOverview {
   enabled: boolean
   group: SupplierGroup | null
   types: DimensionType[]
   values: DimensionValue[]
+  implications?: DimensionImplication[]
+  system?: DimensionSystemStatus
+}
+
+export interface DimensionImplicationResult {
+  source_value_id: number
+  before: number | null
+  after: number | null
+  target_type_id: number
+  implications: DimensionImplication[]
 }
 
 export interface DimensionGroupInfo {
@@ -121,6 +149,15 @@ export interface DocumentDimensions {
   items: Record<number, DimensionMap>
   /** pořadí položky (0 = hlavička) → rozpad */
   splits?: Record<number, DimensionSplits>
+}
+
+/** Výsledek hromadné změny dimenzí hlavičky dokladů ze seznamu. */
+export interface BulkDocumentDimensionsResult {
+  updated: number[]
+  unchanged: number[]
+  /** Uložené doklady, jejichž zaúčtované řádky potřebují přeúčtovat (rozdělení, jiný účet). */
+  needs_repost: number[]
+  skipped: { id: number; varsymbol: string | null; code: string; message: string }[]
 }
 
 export type DimensionRuleEnforcement = 'error' | 'warning' | 'none'
@@ -253,7 +290,7 @@ export function documentDimensionsBody(payload: DocumentDimensionsPayload) {
 export type DimensionDocType = 'purchase-invoices' | 'invoices' | 'cash-documents' | 'bank-transactions' | 'journal-templates' | 'recurring-templates' | 'other-items' | 'assets'
 
 /** Karta s výchozími dimenzemi (klient slouží jako odběratel i dodavatel). */
-export type DimensionDefaultsEntity = 'clients' | 'projects' | 'stock/items' | 'eshop/categories'
+export type DimensionDefaultsEntity = 'clients' | 'projects' | 'stock/items' | 'eshop/categories' | 'accounting/bank-accounts'
 
 /** history = návrh z posledního přijatého dokladu téhož dodavatele (nejnižší přednost). */
 export type DimensionPrefillSource = 'project' | 'client' | 'document' | 'history'
@@ -319,13 +356,35 @@ export interface DimensionProfitRow {
   has_children: boolean
   own: DimensionProfitAmounts
   total: DimensionProfitAmounts
+  semantic_key?: string | null
   responsible_user_id?: number | null
   responsible_user_name?: string | null
+  /** Odhad do konce roku (jen s `estimate=1` a použitelným odhadem). */
+  estimate?: { own: DimensionProfitEstimateAmounts; total: DimensionProfitEstimateAmounts }
+}
+
+/** Odhad do konce roku pro hodnotu nebo součet; `result` = VH + ostatní sloupce. */
+export interface DimensionProfitEstimateAmounts {
+  posted_later: number
+  accruals: number
+  depreciation: number
+  other: number
+  result: number
+}
+
+export interface DimensionProfitEstimate {
+  applicable: boolean
+  reason: string | null
+  period?: { id: number; fiscal_year: number; starts_on: string; ends_on: string }
+  /** Od kterého dne jsou zaúčtované zápisy ve sloupci posted_later (null = sestava do konce období). */
+  posted_later_from?: string | null
+  has_other?: boolean
+  check?: { vh_before_tax: number; income_tax_posted: number; total: number; matches: boolean }
 }
 
 /** Rozpad po syntetických účtech: řádky = účty, sloupce = kořeny sestavy (+ bez hodnoty). */
 export interface DimensionProfitMatrix {
-  columns: { key: string; value_id: number | null; code: string; name: string | null }[]
+  columns: { key: string; value_id: number | null; code: string; name: string | null; semantic_key?: string | null }[]
   rows: { code: string; name: string; account_type: 'revenue' | 'expense'; cells: number[]; total: number }[]
   results: number[]
   total_result: number
@@ -348,6 +407,9 @@ export interface DimensionProfitReport {
   totals: DimensionProfitAmounts
   companies?: (DimensionProfitAmounts & { id: number; name: string })[]
   matrix?: DimensionProfitMatrix
+  estimate?: DimensionProfitEstimate
+  unassigned_estimate?: DimensionProfitEstimateAmounts
+  totals_estimate?: DimensionProfitEstimateAmounts
 }
 
 export interface DimensionProfitParams {
@@ -359,6 +421,7 @@ export interface DimensionProfitParams {
   responsible_user_id?: number
   accounts?: 1
   companies?: 1
+  estimate?: 1
 }
 
 export interface DimensionAnalyticsAmounts extends DimensionProfitAmounts {
@@ -441,6 +504,12 @@ export const dimensionsApi = {
   setEnabled: (enabled: boolean, createDefaults = false) =>
     api.put<DimensionOverview>('/accounting/dimensions/settings', { enabled, create_defaults: createDefaults }).then(r => r.data),
   createDefaults: () => api.post<DimensionOverview>('/accounting/dimensions/defaults').then(r => r.data),
+  /** Založí chybějící systémové dimenze rámce 504 (Činnost, Druh činnosti, Daňový režim). */
+  createSystemDimensions: () => api.post<DimensionOverview>('/accounting/dimensions/system').then(r => r.data),
+  /** Nastaví Činnost odvozenou z hodnoty vlastní dimenze; `null` implikaci zruší. */
+  saveImplication: (valueId: number, targetValueId: number | null) =>
+    api.put<DimensionImplicationResult>(`/accounting/dimensions/values/${valueId}/implication`, { target_value_id: targetValueId })
+      .then(r => r.data),
 
   createType: (payload: DimensionTypePayload) =>
     api.post<DimensionType>('/accounting/dimensions/types', payload).then(r => r.data),
@@ -468,6 +537,13 @@ export const dimensionsApi = {
     api.get<DocumentDimensions>(`/accounting/dimensions/documents/${doc}/${id}`).then(r => r.data),
   saveDocument: (doc: DimensionDocType, id: number, payload: DocumentDimensionsPayload) =>
     api.put<DocumentDimensionsSaveResult>(`/accounting/dimensions/documents/${doc}/${id}`, documentDimensionsBody(payload))
+      .then(r => r.data),
+  /**
+   * Hromadná změna dimenzí hlavičky vydaných faktur: hodnota typ nastaví, `null` ho
+   * odebere, typ mimo mapu zůstane beze změny.
+   */
+  bulkInvoiceDimensions: (ids: number[], dimensions: Record<number, number | null>) =>
+    api.post<BulkDocumentDimensionsResult>('/accounting/dimensions/documents/invoices/bulk', { ids, dimensions })
       .then(r => r.data),
   /** Co by po uložení nesl každý zaúčtovaný řádek dokladu — nic se neuloží. */
   previewDocument: (doc: DimensionDocType, id: number, payload: DocumentDimensionsPayload) =>

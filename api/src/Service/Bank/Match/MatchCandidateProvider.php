@@ -7,7 +7,12 @@ namespace MyInvoice\Service\Bank\Match;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Accounting\Bank\BankMessageNormalizer;
 use MyInvoice\Service\Bank\FxPaymentSettlement;
+use MyInvoice\Service\Bank\PurchasePaymentKinds;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Service\Invoice\InvoiceRetention;
+use MyInvoice\Service\Invoice\InvoiceOtherItemPayments;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
+use MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceLinks;
 use MyInvoice\Support\Sql\PurchaseSettledExpr;
 use PDO;
 
@@ -19,6 +24,8 @@ final class MatchCandidateProvider
     private const FALLBACK_DAY_WINDOW = 90;
     private const SPLIT_POOL_PER_CLIENT = 14;
     private const SPLIT_MAX_INVOICES = 6;
+    private const FEW_OPEN_DOCUMENTS = 10;
+    private const POOL_LIMIT = 300;
 
     public function __construct(
         private readonly Connection $db,
@@ -34,6 +41,9 @@ final class MatchCandidateProvider
         if (\MyInvoice\Service\Bank\BankNoticeLifecycle::isSuperseded($this->db->pdo(), (int) $tx['id'])) return [];
         $amount = abs((float) ($tx['amount'] ?? 0.0));
         if ($amount <= 0.0) return [];
+        if (\MyInvoice\Service\Bank\Card\CardNumberMask::isFioCardSymbol($tx)) {
+            $tx['variable_symbol'] = null;
+        }
         $incoming = (float) $tx['amount'] > 0.0;
         $side = $incoming ? 'incoming' : 'outgoing';
         $currency = strtoupper((string) ($tx['currency'] ?? $tx['statement_currency'] ?? self::LOCAL_CURRENCY));
@@ -47,13 +57,28 @@ final class MatchCandidateProvider
         $rows = $incoming
             ? $this->issuedPool($supplierId, $posted)
             : $this->purchasePool($supplierId, $posted);
+        // Firma se stovkami otevřených dokladů: starší doklad se do nejbližších 300 nevejde,
+        // i když jeho částka sedí přesně.
+        if (count($rows) >= self::POOL_LIMIT) {
+            $known = array_fill_keys(array_map('intval', array_column($rows, 'id')), true);
+            foreach ($incoming ? $this->issuedPoolScan($supplierId, $posted, $amount) : $this->purchasePool($supplierId, $posted, $amount) as $row) {
+                if (!isset($known[(int) $row['id']])) $rows[] = $row;
+            }
+        }
         $txCard = isset($tx['card_last4']) && \MyInvoice\Service\Bank\Card\CardNumberMask::isValidLast4((string) $tx['card_last4'])
             ? (string) $tx['card_last4']
             : null;
+        // Faktury čerpající zálohy jen odpočtovým řádkem (víc záloh, bez vazby dokladu): jeden dotaz.
+        $drawingByLines = $incoming
+            ? \MyInvoice\Service\Invoice\AdvanceDrawLinks::drawingByLines($this->db->pdo(), array_map(
+                static fn (array $row): int => (string) ($row['invoice_type'] ?? '') === 'invoice' && empty($row['parent_invoice_id']) ? (int) $row['id'] : 0,
+                $rows,
+            ))
+            : [];
         $base = [];
         foreach ($rows as $row) {
-            // Doklad placený JINOU kartou není kandidát ani pro návrh (viz StatementMatcher).
-            if (!$incoming && \MyInvoice\Service\Bank\Card\CardPaymentCandidates::isOtherCard($txCard, $row['card_last4'] ?? null)) {
+            // Doklad placený jinou známou kartou firmy není kandidát ani pro návrh (viz StatementMatcher).
+            if (!$incoming && $this->cards()->isOtherCard($supplierId, $txCard, $row['card_last4'] ?? null)) {
                 continue;
             }
             // Platba neuhrazené zálohy se nenavrhuje na konečnou fakturu, která ji vyúčtovává.
@@ -63,7 +88,8 @@ final class MatchCandidateProvider
                 continue;
             }
             // Zrcadlo vydané strany: platba neuhrazené proformy se nenavrhuje na vyúčtovací fakturu.
-            if ($incoming && (string) ($row['invoice_type'] ?? '') === 'invoice' && !empty($row['parent_invoice_id'])
+            if ($incoming && (string) ($row['invoice_type'] ?? '') === 'invoice'
+                && (!empty($row['parent_invoice_id']) || isset($drawingByLines[(int) $row['id']]))
                 && (new \MyInvoice\Service\Bank\AdvanceFinalMatchGuard($this->db))
                     ->issuedViolation($supplierId, (int) $row['id'], $amount) !== null) {
                 continue;
@@ -73,22 +99,51 @@ final class MatchCandidateProvider
         }
 
         $this->addUniqueVsTypoSignals($base, (string) ($tx['variable_symbol'] ?? ''));
+        $this->addUniqueAmountSignal($base, $rows, $amount, $currency);
         $ranked = [];
         foreach ($base as $candidate) {
             $ranked[] = $this->finalize($candidate);
         }
         if ($incoming) {
             $ranked = array_merge($ranked, $this->splitCandidates($base, $tx, $amount, $currency, $accountMap));
+            $known = $this->candidateKeys($ranked);
+            foreach ($this->payouts()->candidatesFor($supplierId, $tx, $rows, $amount, $currency, $posted) as $candidate) {
+                $candidate = $this->finalize($candidate);
+                $key = $this->candidateKeys([$candidate]);
+                $same = array_intersect(array_keys($known), array_keys($key));
+                if ($same === []) {
+                    $ranked[] = $candidate;
+                    continue;
+                }
+                $index = $known[reset($same)];
+                if ((float) $candidate['score'] > (float) $ranked[$index]['score']) {
+                    $ranked[$index] = $candidate;
+                }
+            }
         }
-        usort($ranked, static function (array $a, array $b): int {
-            return ((float) $b['score'] <=> (float) $a['score'])
-                ?: ((int) ($a['_date_distance'] ?? 9999) <=> (int) ($b['_date_distance'] ?? 9999))
-                ?: ((int) ($a['invoice_id'] ?? $a['purchase_invoice_id'] ?? 0) <=> (int) ($b['invoice_id'] ?? $b['purchase_invoice_id'] ?? 0));
-        });
+        usort($ranked, self::compareRanked(...));
         $ranked = array_slice($ranked, 0, 8);
-        foreach ($ranked as &$candidate) unset($candidate['_client_id'], $candidate['_remaining'], $candidate['_converted'], $candidate['_ref_digits'], $candidate['_date_distance'], $candidate['_promoted']);
+        foreach ($ranked as &$candidate) unset($candidate['_client_id'], $candidate['_remaining'], $candidate['_converted'], $candidate['_ref_digits'], $candidate['_date_distance'], $candidate['_promoted'], $candidate['_sort_date']);
         unset($candidate);
         return $ranked;
+    }
+
+    /**
+     * Pořadí návrhů: skóre, při stejném skóre nejstarší neuhrazený doklad podle splatnosti
+     * (opakované platby stejné částky se hradí v pořadí dokladů), pak blízkost data a ID.
+     *
+     * @param array<string,mixed> $a
+     * @param array<string,mixed> $b
+     */
+    private static function compareRanked(array $a, array $b): int
+    {
+        $score = (float) $b['score'] <=> (float) $a['score'];
+        if ($score !== 0) return $score;
+        $dateA = (string) ($a['_sort_date'] ?? '');
+        $dateB = (string) ($b['_sort_date'] ?? '');
+        if ($dateA !== '' && $dateB !== '' && $dateA !== $dateB) return strcmp($dateA, $dateB);
+        return ((int) ($a['_date_distance'] ?? 9999) <=> (int) ($b['_date_distance'] ?? 9999))
+            ?: ((int) ($a['invoice_id'] ?? $a['purchase_invoice_id'] ?? 0) <=> (int) ($b['invoice_id'] ?? $b['purchase_invoice_id'] ?? 0));
     }
 
     /** Otevřené stavy vydaného dokladu, ze kterých se berou kandidáti. */
@@ -126,12 +181,13 @@ final class MatchCandidateProvider
         $to = $day->modify('+' . self::FALLBACK_DAY_WINDOW . ' days')->format('Y-m-d');
         $base = "SELECT 'invoice' AS candidate_type, i.id, i.client_id, i.varsymbol AS ref, i.payment_variable_symbol AS payment_vs,
                         i.amount_to_pay, i.paid_total, i.invoice_type, i.status,
-                        i.exchange_rate, i.issue_date, i.due_date, cur.code AS currency,
-                        c.company_name AS party, i.parent_invoice_id
+                        i.exchange_rate, i.import_amount_to_pay_czk, i.issue_date, i.due_date, cur.code AS currency,
+                        c.company_name AS party, i.parent_invoice_id, i.retention_amount, i.retention_due_date, i.payment_method
                    FROM invoices i
                    JOIN currencies cur ON cur.id = i.currency_id
                    JOIN clients c ON c.id = i.client_id AND c.supplier_id = i.supplier_id
-                  WHERE i.supplier_id = ? AND i.invoice_type IN ('invoice','proforma')";
+                  WHERE i.supplier_id = ? AND i.invoice_type IN ('invoice','proforma')
+                    AND " . InvoiceOtherItemPayments::notLinkedSql('i');
         $branches = [];
         $params = [];
         foreach (self::ISSUED_OPEN_STATUSES as $status) {
@@ -177,24 +233,33 @@ final class MatchCandidateProvider
         return $this->largeIssuedPool[$supplierId];
     }
 
-    /** @return list<array<string,mixed>> Týž výsledek jako {@see issuedPool()} jedním dotazem. */
-    private function issuedPoolScan(int $supplierId, string $posted): array
+    /**
+     * Týž výsledek jako {@see issuedPool()} jedním dotazem, s částkou jen doklady na ni.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function issuedPoolScan(int $supplierId, string $posted, ?float $exactAmount = null): array
     {
         $stmt = $this->db->pdo()->prepare(
             "SELECT 'invoice' AS candidate_type, i.id, i.client_id, i.varsymbol AS ref, i.payment_variable_symbol AS payment_vs,
                     i.amount_to_pay, i.paid_total, i.invoice_type, i.status,
-                    i.exchange_rate, i.issue_date, i.due_date, cur.code AS currency,
-                    c.company_name AS party, i.parent_invoice_id
+                    i.exchange_rate, i.import_amount_to_pay_czk, i.issue_date, i.due_date, cur.code AS currency,
+                    c.company_name AS party, i.parent_invoice_id, i.retention_amount, i.retention_due_date, i.payment_method
                FROM invoices i
                JOIN currencies cur ON cur.id = i.currency_id
                JOIN clients c ON c.id = i.client_id AND c.supplier_id = i.supplier_id
               WHERE i.supplier_id = ?
                 AND i.status IN ('issued','sent','reminded')
                 AND i.invoice_type IN ('invoice','proforma')
+                AND " . InvoiceOtherItemPayments::notLinkedSql('i') . "
                 AND (ABS(DATEDIFF(i.due_date, ?)) <= ? OR ABS(DATEDIFF(i.issue_date, ?)) <= ?)
+                " . ($exactAmount === null ? '' : 'AND ABS(i.amount_to_pay - i.paid_total - ?) < 0.005') . "
               ORDER BY ABS(DATEDIFF(i.due_date, ?)), i.id DESC LIMIT 300"
         );
-        $stmt->execute([$supplierId, $posted, self::FALLBACK_DAY_WINDOW, $posted, self::FALLBACK_DAY_WINDOW, $posted]);
+        $stmt->execute([
+            $supplierId, $posted, self::FALLBACK_DAY_WINDOW, $posted, self::FALLBACK_DAY_WINDOW,
+            ...($exactAmount === null ? [] : [$exactAmount]), $posted,
+        ]);
         return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
     }
 
@@ -204,9 +269,11 @@ final class MatchCandidateProvider
      * přes UNION ALL: v jednom WHERE spojeném přes OR s odvozenou tabulkou `fin` MariaDB
      * nepoužila index stavu a procházela všechny přijaté doklady firmy na každý pohyb.
      *
+     * S částkou vrátí jen doklady na ni.
+     *
      * @return list<array<string,mixed>>
      */
-    private function purchasePool(int $supplierId, string $posted): array
+    private function purchasePool(int $supplierId, string $posted, ?float $exactAmount = null): array
     {
         $branch = static fn (string $statusCondition): string =>
             "SELECT 'purchase_invoice' AS candidate_type, p.id, p.vendor_id AS client_id,
@@ -215,23 +282,28 @@ final class MatchCandidateProvider
                     (" . PurchaseSettledExpr::settled('p') . ") AS paid_total,
                     p.document_kind AS invoice_type, p.status, p.exchange_rate,
                     p.issue_date, p.due_date, cur.code AS currency, c.company_name AS party, p.card_last4,
-                    p.advance_purchase_invoice_id,
+                    COALESCE(p.advance_purchase_invoice_id,
+                             (SELECT MIN(lnk.advance_invoice_id) FROM purchase_advance_deductions lnk
+                               WHERE lnk.supplier_id = p.supplier_id AND lnk.final_invoice_id = p.id
+                                 AND lnk.source = '" . PurchaseAdvanceLinks::SOURCE . "')) AS advance_purchase_invoice_id,
                     fin.final_ref
                FROM purchase_invoices p
                JOIN currencies cur ON cur.id = p.currency_id
                JOIN clients c ON c.id = p.vendor_id AND c.supplier_id = p.supplier_id
-               -- Konečná faktura, která zálohu vyúčtovává: platba pod JEJÍM VS je u neuhrazené
-               -- zálohy platbou zálohy (AdvanceFinalMatchGuard ji na fakturu nepustí).
-               LEFT JOIN (SELECT f.advance_purchase_invoice_id AS advance_id,
+               -- Konečná faktura, která zálohu vyúčtovává (hlavičkou i jako jedna z víc záloh):
+               -- platba pod JEJÍM VS je u neuhrazené zálohy platbou zálohy
+               -- (AdvanceFinalMatchGuard ji na fakturu nepustí).
+               LEFT JOIN (SELECT l.advance_id,
                                  MIN(COALESCE(NULLIF(f.vendor_invoice_number, ''), f.varsymbol)) AS final_ref
-                            FROM purchase_invoices f
-                           WHERE f.supplier_id = ? AND f.advance_purchase_invoice_id IS NOT NULL
-                             AND f.status <> 'cancelled'
-                           GROUP BY f.advance_purchase_invoice_id) fin ON fin.advance_id = p.id
+                            FROM (" . PurchaseAdvanceLinks::linksSql((string) $supplierId) . ") l
+                            JOIN purchase_invoices f ON f.id = l.final_id
+                           WHERE f.supplier_id = ? AND f.status <> 'cancelled'
+                           GROUP BY l.advance_id) fin ON fin.advance_id = p.id
               WHERE p.supplier_id = ?
                 AND {$statusCondition}
-                AND p.document_kind IN ('invoice','advance')
-                AND (ABS(DATEDIFF(p.due_date, ?)) <= ? OR ABS(DATEDIFF(p.issue_date, ?)) <= ?)";
+                AND " . PurchasePaymentKinds::bankPayableSql('p') . "
+                AND (ABS(DATEDIFF(p.due_date, ?)) <= ? OR ABS(DATEDIFF(p.issue_date, ?)) <= ?)"
+                . ($exactAmount === null ? '' : ' AND ABS(p.amount_to_pay - ?) < 0.005');
         $stmt = $this->db->pdo()->prepare(
             'SELECT * FROM (' . $branch("p.status IN ('received','booked')") . ' UNION ALL '
             // Záloha uhrazená jen evidenčně (stav paid bez jakékoli úhrady), kterou
@@ -240,7 +312,7 @@ final class MatchCandidateProvider
                        AND ABS(" . PurchaseSettledExpr::settled('p') . ') < 0.005')
             . ') pool ORDER BY ABS(DATEDIFF(due_date, ?)), id DESC LIMIT 300'
         );
-        $window = [$posted, self::FALLBACK_DAY_WINDOW, $posted, self::FALLBACK_DAY_WINDOW];
+        $window = [$posted, self::FALLBACK_DAY_WINDOW, $posted, self::FALLBACK_DAY_WINDOW, ...($exactAmount === null ? [] : [$exactAmount])];
         $stmt->execute([$supplierId, $supplierId, ...$window, $supplierId, $supplierId, ...$window, $posted]);
         return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
     }
@@ -251,7 +323,7 @@ final class MatchCandidateProvider
         $remaining = round((float) $row['amount_to_pay'] - (float) ($row['paid_total'] ?? 0.0), 2);
         if ($remaining <= 0.0) return null;
         $invoiceCurrency = strtoupper((string) $row['currency']);
-        $converted = $this->toTransactionCurrency($remaining, $invoiceCurrency, (float) ($row['exchange_rate'] ?? 0.0), $txCurrency);
+        $converted = $this->toTransactionCurrency($remaining, $invoiceCurrency, IssuedCzkAmounts::settlementRate($row), $txCurrency);
         if ($converted === null) return null;
         $converted = round($converted, 2);
         $fx = $invoiceCurrency !== $txCurrency;
@@ -275,6 +347,20 @@ final class MatchCandidateProvider
         }
         if ($vsExact) $signals['vs_exact'] = MatchScorer::W_VS_EXACT;
         $amountExact = abs($amount - $converted) <= $tol;
+        // Faktura s pozastávkou (migrace 2409): očekávaná platba je částka k úhradě nyní
+        // ({@see InvoiceRetention::payableNow()}), ne celý zůstatek včetně pozastávky.
+        $amountNow = null;
+        if (!$amountExact && (string) $row['candidate_type'] === 'invoice' && InvoiceRetention::has($row)) {
+            $payable = InvoiceRetention::payableNow($row, substr($posted, 0, 10));
+            if ($payable > 0.0 && $payable < $remaining - 0.005) {
+                $convertedNow = $this->toTransactionCurrency($payable, $invoiceCurrency, IssuedCzkAmounts::settlementRate($row), $txCurrency);
+                if ($convertedNow !== null && abs($amount - round($convertedNow, 2)) <= $tol) {
+                    $amountExact = true;
+                    $amountNow = $payable;
+                    $flags[] = 'retention_now';
+                }
+            }
+        }
         if ($amountExact) $signals['amount_remaining'] = MatchScorer::W_AMOUNT_REMAINING;
         $message = $this->transactionMessage((string) ($tx['description'] ?? '') . ' ' . (string) ($tx['bank_ref'] ?? ''));
         $rawRefDigits = VariableSymbolNormalizer::digits((string) ($row['ref'] ?? ''));
@@ -287,8 +373,12 @@ final class MatchCandidateProvider
             $signals['name_fuzzy'] = MatchScorer::W_NAME_FUZZY;
         }
         $dateDistance = $this->dayDistance($posted, (string) ($row['due_date'] ?? $row['issue_date'] ?? $posted));
+        // Kartou se platí při nákupu, ne ke splatnosti.
+        if (!$incoming && ($tx['card_last4'] ?? null) !== null && !empty($row['issue_date'])) {
+            $dateDistance = min($dateDistance, $this->dayDistance($posted, (string) $row['issue_date']));
+        }
         if ($dateDistance <= 5) $signals['due_proximity'] = MatchScorer::W_DUE_PROXIMITY;
-        $overpayment = $amount - $converted;
+        $overpayment = $amountNow !== null ? 0.0 : $amount - $converted;
         if ($overpayment > $tol && ($vsExact || $promoted)) $flags[] = 'overpayment';
         $proforma = $incoming
             ? (string) $row['invoice_type'] === 'proforma'
@@ -296,6 +386,19 @@ final class MatchCandidateProvider
         if ($proforma) $flags[] = 'proforma';
         if ($signals === [] || (!isset($signals['amount_remaining']) && !$vsExact && !$promoted)) return null;
         $isIssued = (string) $row['candidate_type'] === 'invoice';
+        // Platební brána nebo banka pošle fakturu (s VS nebo číslem ve zprávě) nižší
+        // o stržený poplatek: nabídne se rozdíl zaúčtovat na 568 jako u více faktur.
+        // Nedoplatek od samotného odběratele poplatek není, proto jen u brány/banky.
+        $fee = null;
+        if ($isIssued && $incoming && !$fx && !$amountExact && $txCurrency === self::LOCAL_CURRENCY
+            && ($vsExact || isset($signals['invoice_no_in_message']))
+            && PaymentGatewayCounterparty::matches((string) ($tx['counterparty_name'] ?? ''), $message)) {
+            $gap = round($converted - $amount, 2);
+            if ($gap > self::AMOUNT_TOLERANCE && $gap <= round($converted * 0.03, 2)) {
+                $fee = $gap;
+                $flags[] = 'fee_gap';
+            }
+        }
         return [
             'type' => $isIssued ? 'invoice' : 'purchase_invoice',
             'invoice_id' => $isIssued ? (int) $row['id'] : null,
@@ -303,12 +406,13 @@ final class MatchCandidateProvider
             'purchase_invoice_id' => $isIssued ? null : (int) $row['id'],
             'signals' => $signals,
             'flags' => array_values(array_unique($flags)),
-            'fee_amount' => null,
+            'fee_amount' => $fee,
             'overpayment_amount' => $overpayment > $tol ? round($overpayment, 2) : null,
             'display' => [
                 'ref' => ($row['ref'] ?? '') !== '' ? (string) $row['ref'] : null,
                 'party' => ($row['party'] ?? '') !== '' ? (string) $row['party'] : null,
                 'amount' => $remaining,
+                'amount_now' => $amountNow,
                 'currency' => $invoiceCurrency,
                 'due_date' => $row['due_date'] !== null ? (string) $row['due_date'] : null,
                 'paid' => false,
@@ -319,6 +423,7 @@ final class MatchCandidateProvider
             '_ref_digits' => $refDigits,
             '_date_distance' => $dateDistance,
             '_promoted' => $promoted,
+            '_sort_date' => substr((string) ($row['due_date'] ?? $row['issue_date'] ?? ''), 0, 10),
         ];
     }
 
@@ -339,6 +444,62 @@ final class MatchCandidateProvider
         $index = $matches[0];
         $candidates[$index]['signals']['vs_typo'] = MatchScorer::W_VS_LEVENSHTEIN;
         $candidates[$index]['flags'][] = 'vs_typo';
+    }
+
+    /**
+     * Platba bez použitelného symbolu a jména: přesná částka, kterou má v celém
+     * okně jediný otevřený doklad. Zvedá jen kandidáta, který by jinak zůstal pod hranicí
+     * návrhu; o automatickém spárování nerozhoduje.
+     *
+     * @param list<array<string,mixed>> $candidates
+     * @param list<array<string,mixed>> $rows
+     */
+    private function addUniqueAmountSignal(array &$candidates, array $rows, float $amount, string $currency): void
+    {
+        // Kulatá částka se opakuje; něco říká, jen když je otevřených dokladů pár.
+        if (fmod(round($amount * 100), 10000.0) === 0.0 && count($rows) > self::FEW_OPEN_DOCUMENTS) return;
+        $matches = [];
+        foreach ($candidates as $index => $candidate) {
+            if (isset($candidate['signals']['amount_remaining'])) $matches[] = $index;
+        }
+        if (count($matches) !== 1) return;
+        $index = $matches[0];
+        if (($candidates[$index]['display']['currency'] ?? null) !== $currency
+            || $this->scorer->score($candidates[$index]['signals']) >= MatchScorer::SUGGEST_SCORE) {
+            return;
+        }
+        $candidates[$index]['signals']['amount_unique'] = MatchScorer::W_AMOUNT_UNIQUE;
+    }
+
+    /**
+     * @param list<array<string,mixed>> $candidates
+     * @return array<string,int>
+     */
+    private function candidateKeys(array $candidates): array
+    {
+        $keys = [];
+        foreach ($candidates as $index => $candidate) {
+            $ids = array_map('intval', ($candidate['type'] ?? '') === 'split'
+                ? (array) ($candidate['invoice_ids'] ?? [])
+                : [(int) ($candidate['invoice_id'] ?? 0)]);
+            sort($ids);
+            $keys[implode(',', $ids)] = $index;
+        }
+        return $keys;
+    }
+
+    private ?\MyInvoice\Service\Bank\Card\CardPaymentCandidates $cardCandidates = null;
+
+    private function cards(): \MyInvoice\Service\Bank\Card\CardPaymentCandidates
+    {
+        return $this->cardCandidates ??= new \MyInvoice\Service\Bank\Card\CardPaymentCandidates($this->db);
+    }
+
+    private ?PayoutCandidates $payoutCandidates = null;
+
+    private function payouts(): PayoutCandidates
+    {
+        return $this->payoutCandidates ??= new PayoutCandidates($this->db, $this->solver);
     }
 
     /** @param list<array<string,mixed>> $base @param array<string,mixed> $tx @param array<string,mixed>|null $map @return list<array<string,mixed>> */

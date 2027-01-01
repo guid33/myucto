@@ -16,6 +16,8 @@ const m = vi.hoisted(() => ({
   accountMap: vi.fn(),
   accountCandidates: vi.fn(),
   saveAccountMap: vi.fn(),
+  createSystemDimensions: vi.fn(),
+  saveImplication: vi.fn(),
   patchSupplier: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
@@ -39,6 +41,8 @@ vi.mock('@/api/dimensions', async (importOriginal) => ({
     accountMap: m.accountMap,
     accountCandidates: m.accountCandidates,
     saveAccountMap: m.saveAccountMap,
+    createSystemDimensions: m.createSystemDimensions,
+    saveImplication: m.saveImplication,
   },
 }))
 vi.mock('@/api/logbook', () => ({ logbookApi: { listCars: vi.fn().mockResolvedValue([]) } }))
@@ -49,7 +53,8 @@ vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({ canRead: () => true, canWrite: () => true, isCompanyAdminRole: true, get hasCommercialFeatures() { return m.commercial } }),
 }))
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ success: m.toastSuccess, error: m.toastError }) }))
-vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key, locale: { value: 'cs' } }) }))
+const builtinKey = 'dimensions.system_values.activity.main'
+vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => (key === builtinKey ? 'Hlavní činnost' : key), te: (key: string) => key === builtinKey, locale: { value: 'cs' } }) }))
 vi.mock('vue-router', () => ({
   RouterLink: { name: 'RouterLink', props: ['to'], template: '<a><slot /></a>' },
 }))
@@ -81,7 +86,7 @@ describe('Dimensions.vue', () => {
     m.overview.mockResolvedValue(overview())
     m.group.mockResolvedValue({ group: null, candidates: [] })
     m.responsibleCandidates.mockResolvedValue([{ id: 3, name: 'Jana Syntetická' }])
-    for (const fn of [m.accountMap, m.accountCandidates, m.saveAccountMap]) fn.mockReset()
+    for (const fn of [m.accountMap, m.accountCandidates, m.saveAccountMap, m.createSystemDimensions, m.saveImplication]) fn.mockReset()
     m.accountMap.mockResolvedValue([])
     m.accountCandidates.mockResolvedValue([])
   })
@@ -89,7 +94,7 @@ describe('Dimensions.vue', () => {
   it('protects builtin meaning but keeps responsibility editable', async () => {
     const data = overview()
     data.types[0] = { ...data.types[0], system_key: 'activity' }
-    data.values = [{ ...data.values[0], semantic_key: 'main' }]
+    data.values = [{ ...data.values[0], code: 'main', name: 'Hlavni cinnost z DB', semantic_key: 'main' }]
     m.overview.mockResolvedValue(data)
     const wrapper = mount(Dimensions, { global: { stubs: { teleport: true } } })
     await flushPromises()
@@ -97,14 +102,18 @@ describe('Dimensions.vue', () => {
     expect(wrapper.get('[data-test="dimension-type-active"] button').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-test="dimension-type-delete"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-test="dimension-value-new"]').exists()).toBe(false)
-    const row = wrapper.get('[data-test="dimension-value-VYROBA"]')
+    const row = wrapper.get('[data-test="dimension-value-main"]')
     expect(row.text()).toContain('dimensions.builtin_badge')
+    expect(row.text()).toContain('Hlavní činnost')
     expect(row.text()).not.toContain('main')
+    expect(row.text()).not.toContain('z DB')
     expect(row.get('[data-test="dimension-value-active"] button').attributes('disabled')).toBeDefined()
     expect(row.get('[data-test="dimension-value-delete"]').attributes('disabled')).toBeDefined()
     await row.get('button[title="common.edit"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-test="dimension-value-name"]').attributes('disabled')).toBeDefined()
+    expect((wrapper.get('[data-test="dimension-value-name"]').element as HTMLInputElement).value).toBe('Hlavní činnost')
+    expect(wrapper.find('[data-test="dimension-value-code"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="dimension-value-parent"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-test="dimension-value-responsible"]').attributes('disabled')).toBeUndefined()
     await wrapper.get('[data-test="dimension-value-responsible"]').setValue('3')
@@ -243,6 +252,55 @@ describe('Dimensions.vue', () => {
       { synthetic_account_id: 100, analytic_account_id: 101, valid_from: null, valid_to: null },
       { synthetic_account_id: 100, analytic_account_id: 102, valid_from: null, valid_to: null },
     ])
+  })
+
+  it('firmě 504 bez systémových dimenzí nabídne jejich založení', async () => {
+    const data = overview()
+    data.system = { framework_504: true, missing: ['activity', 'activity_kind', 'tax_regime'] }
+    m.overview.mockResolvedValue(data)
+    m.createSystemDimensions.mockResolvedValue({ ...overview(), system: { framework_504: true, missing: [] } })
+    const wrapper = mount(Dimensions)
+    await flushPromises()
+    expect(wrapper.get('[data-test="dimensions-system-missing"]').text()).toContain('dimensions.system_missing_title')
+    await wrapper.get('[data-test="dimensions-system-create"]').trigger('click')
+    await flushPromises()
+    expect(m.createSystemDimensions).toHaveBeenCalledTimes(1)
+    expect(m.toastSuccess).toHaveBeenCalledWith('dimensions.system_created')
+  })
+
+  it('mimo rámec 504 založení systémových dimenzí nenabízí', async () => {
+    const data = overview()
+    data.system = { framework_504: false, missing: ['activity', 'activity_kind', 'tax_regime'] }
+    m.overview.mockResolvedValue(data)
+    const wrapper = mount(Dimensions)
+    await flushPromises()
+    expect(wrapper.find('[data-test="dimensions-system-missing"]').exists()).toBe(false)
+  })
+
+  it('u hodnoty střediska nastaví odvozenou Činnost a ukáže ji v řádku', async () => {
+    const data = overview()
+    const base = data.values[0]
+    data.types.push({ id: 7, supplier_id: 1, supplier_group_id: null, level: 'company', code: 'activity', name: 'Činnost', kind: 'custom',
+      system_key: 'activity', is_active: true, show_on_documents: true, sort_order: 0 })
+    data.values.push({ ...base, id: 21, type_id: 7, parent_id: null, code: 'main', name: 'Hlavní', semantic_key: 'main' },
+      { ...base, id: 22, type_id: 7, parent_id: null, code: 'economic', name: 'Hospodářská', semantic_key: 'economic' })
+    data.implications = [{ id: 1, source_value_id: 12, target_type_id: 7, target_value_id: 21, updated_at: '2026-01-01 00:00:00' }]
+    m.overview.mockResolvedValue(data)
+    m.updateValue.mockResolvedValue({ id: 11 })
+    m.saveImplication.mockResolvedValue({ source_value_id: 11, before: null, after: 22, target_type_id: 7, implications: [] })
+    const wrapper = mount(Dimensions, { global: { stubs: { teleport: true } } })
+    await flushPromises()
+    await wrapper.get('[data-test="dimension-value-VYROBA"]').findAll('button').find(b => b.attributes('aria-expanded') !== undefined)!.trigger('click')
+    expect(wrapper.get('[data-test="dimension-implication-DILNA"]').text()).toContain('dimensions.implication_badge')
+    expect(wrapper.find('[data-test="dimension-implication-VYROBA"]').exists()).toBe(false)
+    await wrapper.get('[data-test="dimension-value-VYROBA"]').get('button[title="common.edit"]').trigger('click')
+    await flushPromises()
+    const select = wrapper.get('[data-test="dimension-value-implication"] select')
+    expect(select.findAll('option').map(o => o.text())).toEqual(['dimensions.implication_none', 'Hlavní činnost', 'Hospodářská'])
+    await select.setValue('22')
+    await wrapper.get('[data-test="dimension-value-save"]').trigger('click')
+    await flushPromises()
+    expect(m.saveImplication).toHaveBeenCalledWith(11, 22)
   })
 
   it('bez účetní licence nenabídne zapnutí dimenzí', async () => {

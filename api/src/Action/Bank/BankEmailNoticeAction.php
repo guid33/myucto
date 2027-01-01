@@ -16,6 +16,9 @@ use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Bank\EmailNotice\BankEmailNoticeMessage;
 use MyInvoice\Service\Bank\EmailNotice\BankEmailNoticeScanner;
 use MyInvoice\Service\Bank\EmailNotice\ImapMailboxClientInterface;
+use MyInvoice\Service\Bank\EmailNotice\WebklexImapMailboxClient;
+use MyInvoice\Service\Mail\Imap\ImapAuthSettings;
+use MyInvoice\Service\Mail\Imap\ImapPasswordRequiredException;
 use MyInvoice\Service\Bank\EmailNotice\Parser\BankEmailNoticeProvider;
 use MyInvoice\Service\Bank\EmailNotice\Parser\BankEmailNoticeParserRepository;
 use MyInvoice\Service\IpMatcher;
@@ -54,6 +57,8 @@ final class BankEmailNoticeAction
                 'messages' => $this->withVisibleTargets($request, $this->repo->processedMessages($sid, 50, 0)),
                 'messages_total' => $this->repo->countProcessedMessages($sid),
                 'attachments' => $this->withVisibleTargets($request, $this->attachments->recent($sid, 50)),
+                'oversized_messages' => $this->repo->oversizedMessages($sid),
+                'oversized_limit_mb' => intdiv(WebklexImapMailboxClient::MAX_MESSAGE_BYTES, 1024 * 1024),
             ]);
         } catch (\PDOException $e) {
             if (str_starts_with((string) $e->getCode(), '42S02')) {
@@ -82,6 +87,8 @@ final class BankEmailNoticeAction
                 isset($current['id']) ? (int) $current['id'] : null,
                 $this->userId($request),
             );
+        } catch (ImapPasswordRequiredException $e) {
+            return Json::error($response, ImapPasswordRequiredException::CODE, $e->getMessage(), 422);
         } catch (\Throwable $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 400);
         }
@@ -117,6 +124,8 @@ final class BankEmailNoticeAction
         if ($denied = $this->distributionDenied($request, $response, $body, $current)) return $denied;
         try {
             $settings = $this->repo->saveImapAccount($sid, $body, $id, $this->userId($request));
+        } catch (ImapPasswordRequiredException $e) {
+            return Json::error($response, ImapPasswordRequiredException::CODE, $e->getMessage(), 422);
         } catch (\Throwable $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 400);
         }
@@ -271,7 +280,15 @@ final class BankEmailNoticeAction
             }
         }
 
-        $settings = $this->imapProbeSettings($saved, $body);
+        try {
+            $settings = $this->imapProbeSettings($saved, $body);
+        } catch (ImapPasswordRequiredException $e) {
+            return Json::error($response, ImapPasswordRequiredException::CODE, $e->getMessage(), 422);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 400);
+        }
+        $settings['supplier_id'] = $sid;
+        $settings['id'] = $id > 0 ? $id : null;
         $result = $this->imap->test($settings);
         return Json::ok($response, $result, !empty($result['ok']) ? 200 : 400);
     }
@@ -414,6 +431,17 @@ final class BankEmailNoticeAction
         return Json::ok($response, ['deleted' => true]);
     }
 
+    public function messagePreview(Request $request, Response $response, array $args): Response
+    {
+        if (!RequestAuthorization::isSessionAuth($request)) return Json::sessionRequired($response);
+        if (!$this->admin($request, $response, $err)) return $err;
+        $preview = $this->repo->processedMessagePreview($this->supplierId($request), (int) $args['id']);
+        $result = $preview === null
+            ? Json::error($response, 'not_found', 'Záznam zpracování nebyl nalezen.', 404)
+            : Json::ok($response, $preview);
+        return $result->withHeader('Cache-Control', 'private, no-store')->withHeader('X-Content-Type-Options', 'nosniff');
+    }
+
     private function supplierId(Request $request): int
     {
         return (int) $request->getAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, 0);
@@ -438,14 +466,20 @@ final class BankEmailNoticeAction
     {
         $settings = array_merge($saved, $body);
         $formPassword = trim((string) ($body['password'] ?? ''));
+        $usesSavedPassword = false;
         if ($formPassword !== '') {
             $settings['password'] = (string) $body['password'];
         } elseif (isset($saved['password'])) {
             $settings['password'] = (string) $saved['password'];
+            $usesSavedPassword = true;
         } else {
             $settings['password'] = '';
         }
 
+        $settings = array_replace($settings, ImapAuthSettings::normalize($settings, $saved));
+        if ($usesSavedPassword && $settings['auth_mode'] === ImapAuthSettings::PASSWORD) {
+            ImapAuthSettings::assertPasswordTargetUnchanged($saved, $settings);
+        }
         return $settings;
     }
 

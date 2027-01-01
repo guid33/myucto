@@ -5,13 +5,19 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Deadline;
 
 use MyInvoice\Repository\Payroll\PayrollDeadlineOverviewRepository;
+use MyInvoice\Repository\Payroll\PayrollHealthNotificationRepository;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementStatute;
 use MyInvoice\Repository\Payroll\PayrollRegistrationChangeProposalRepository;
 use MyInvoice\Repository\Payroll\PayrollSicknessCaseRepository;
+use MyInvoice\Service\Payroll\PayrollHistoricalPeriodService;
+use MyInvoice\Service\Payroll\PayrollPredecessorObligationScope;
+use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthBulkNotificationChecklistCoverage;
+use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceSubmissionService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPredecessorGapService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService;
 use MyInvoice\Service\Payroll\Submission\PayrollAwaitingRunDutyService;
 use MyInvoice\Service\Payroll\Submission\PayrollDeadlineAssessmentService;
+use MyInvoice\Service\Payroll\Submission\PayrollMonthlyAgendaDutyService;
 use MyInvoice\Service\Payroll\Submission\PayrollObligationSubjectFormatter;
 use MyInvoice\Service\Payroll\Submission\Registration\Change\PayrollRegistrationChangeDetectionService;
 use MyInvoice\Service\Payroll\Submission\Sickness\SicknessBenefitKind;
@@ -42,7 +48,9 @@ use Psr\Clock\ClockInterface;
  * 1. **podání** — `payroll_obligations` + `payroll_submission_deadlines`,
  *    tedy tatáž evidence, ze které žije obrazovka podání; stav se posuzuje
  *    {@see PayrollDeadlineAssessmentService}, aby přehled a detail povinnosti
- *    neříkaly o jednom termínu dvě různé věci,
+ *    neříkaly o jednom termínu dvě různé věci; měsíční hlášení, které ještě
+ *    v evidenci není, doplní tytéž prameny jako Měsíční přehled (schválený
+ *    běh, převzatý měsíc, měsíc čekající na běh),
  * 2. **odvody** — nezaplacené závazky ze splatnosti podle
  *    {@see PayrollLevyDeadlinePolicy} (pojistné, zálohová a srážková daň),
  * 3. **lhůty u lidí** — nevyřízené položky nástupního a výstupního checklistu
@@ -89,6 +97,12 @@ use Psr\Clock\ClockInterface;
  * mzdový běh dál hlásí jako chybějící; kdyby šla odškrtnout jen na kartě
  * vztahu, znamenalo by 225 lidí po importu 225 ručních kroků. Fáze souhrnu
  * se tím nemění, počet nese zvlášť `summary.undated`.
+ *
+ * Do téže fáze patří položka, jejíž lhůta uplynula dřív, než firma mzdy
+ * v MyÚčtu aktivovala (firma zapne modul v říjnu, mzdy vede od ledna a lidi
+ * doplní importem z ePortálu ČSSZ). Takovou lhůtu nikdo v aplikaci zmeškat
+ * nemohl; po termínu by jen přehlušila to, co se zmeškalo opravdu. Výběr
+ * drží {@see PayrollDeadlineOverviewRepository}, položka nese `lapsed_due_on`.
  *
  * Cron ani e-mail tady NENÍ. Přehled je čtecí; rozeslat ho je samostatné
  * rozhodnutí s vlastními následky (komu, jak často, co s firmou bez účetní).
@@ -201,6 +215,11 @@ final readonly class PayrollDeadlineOverviewService
         private ClockInterface $clock,
         private ?JmhzPredecessorGapService $predecessorGaps = null,
         private ?PayrollAwaitingRunDutyService $awaitingRuns = null,
+        private ?PayrollMonthlyAgendaDutyService $agendaDuties = null,
+        private ?PayrollHistoricalPeriodService $historicalPeriods = null,
+        private ?HealthInsuranceSubmissionService $healthNotifications = null,
+        private ?HealthBulkNotificationChecklistCoverage $checklistCoverage = null,
+        private ?PayrollHealthNotificationRepository $healthFacts = null,
     ) {}
 
     /**
@@ -469,6 +488,7 @@ final readonly class PayrollDeadlineOverviewService
             ...$this->submissionItems($supplierId, $environment, $from, $to),
             ...$this->predecessorJmhzItems($supplierId, $environment, $from, $to),
             ...$this->awaitingRunItems($supplierId, $from, $to),
+            ...$this->agendaDutyItems($supplierId, $environment, $from, $to),
             ...$this->levyItems($supplierId, $from, $to),
             ...$this->checklistItems($supplierId, $from, $to),
             ...$this->registrationChangeItems($supplierId, $environment, $from, $to),
@@ -669,27 +689,67 @@ final readonly class PayrollDeadlineOverviewService
         ]);
     }
 
-    /** @return list<array<string,mixed>> */
+    /**
+     * Podání z evidence povinností.
+     *
+     * Dvě povinnosti z evidence hlídač vědomě nepřipomíná, i když nejsou
+     * splněné:
+     *
+     * - **událost vyřízenou předchozím programem** (přihláška či odhláška
+     *   ČSSZ, oznámení pojišťovně za událost před prvním mzdovým obdobím
+     *   v MyÚčtu, {@see PayrollPredecessorObligationScope::storedObligationHandledByPredecessor()}),
+     *   dokud k ní z MyÚčta nic neodešlo. Odeslané podání má vlastní průběh
+     *   (čeká na výsledek, odmítnutí) a ten se hlídá dál.
+     * - **oznámení pojišťovně pokryté hromadným oznámením**, které už odešlo
+     *   ({@see HealthInsuranceSubmissionService::bulkNotifiedDutyReferences()}).
+     *   Hromadné oznámení samo zůstává v přehledu, dokud ho pojišťovna
+     *   nevyřídí; hlásit vedle něj i každou zahrnutou událost zvlášť by
+     *   tvrdilo, že je nesplněná.
+     *
+     * Odeslané podání čekající na výsledek nese `submitted_late` (odešlo po
+     * lhůtě) a `dispatched_via_isds` (odpověď úřadu přijde do datové
+     * schránky a je třeba ji tam vyzvednout).
+     *
+     * @return list<array<string,mixed>>
+     */
     private function submissionItems(
         int $supplierId,
         string $environment,
         string $from,
         string $to,
     ): array {
-        $items = [];
-        foreach ($this->repository->submissionDeadlines(
+        $startPeriod = $this->historicalPeriods?->startPeriod($supplierId);
+        $rows = $this->repository->submissionDeadlines(
             $supplierId,
             $environment,
             $from,
             $to,
-        ) as $row) {
+        );
+        $bulkNotified = $this->healthNotifications?->bulkNotifiedAmong($supplierId, $environment, $rows) ?? [];
+        $items = [];
+        foreach ($rows as $row) {
+            $submissionStatus = $row['submission_status'] === null
+                ? null
+                : (string) $row['submission_status'];
+            if (PayrollPredecessorObligationScope::storedObligationHandledByPredecessor(
+                $startPeriod,
+                (string) $row['source_event_type'],
+                (string) $row['period_start'],
+                (string) $row['due_on'],
+                $submissionStatus,
+            )) {
+                continue;
+            }
+            if (isset($bulkNotified[(string) $row['source_event_reference']])
+                && (string) $row['source_event_type'] === HealthInsuranceSubmissionService::SOURCE_EVENT_NOTIFICATION
+            ) {
+                continue;
+            }
             $assessment = $this->assessments->assess(
                 (string) $row['earliest_submission_on'],
                 (string) $row['due_on'],
                 (string) $row['status'],
-                $row['submission_status'] === null
-                    ? null
-                    : (string) $row['submission_status'],
+                $submissionStatus,
             );
             // `not_open` a `fulfilled` do hlídače nepatří: první ještě nejde
             // podat, druhý je hotový. Kdyby se ukazovaly, tvořily by většinu
@@ -701,6 +761,7 @@ final readonly class PayrollDeadlineOverviewService
             )) {
                 continue;
             }
+            $submittedAt = $row['submission_submitted_at'] ?? null;
             $items[] = [
                 'source' => 'submission',
                 'reference' => 'payroll_obligation:' . (int) $row['obligation_id'],
@@ -721,8 +782,86 @@ final readonly class PayrollDeadlineOverviewService
                 'is_overdue' => $assessment->isOverdue,
                 'status' => (string) $row['status'],
                 'submission_status' => $row['submission_status'],
+                'submitted_at' => $submittedAt === null ? null : (string) $submittedAt,
+                // Den odeslání v pražském čase proti poslednímu dni lhůty.
+                'submitted_late' => $submittedAt !== null
+                    && self::pragueDate((string) $submittedAt) > (string) $row['due_on'],
+                'dispatched_via_isds' => (bool) ($row['dispatched_via_isds'] ?? false),
                 'ruleset_id' => (string) $row['ruleset_id'],
                 'path' => '/payroll/submissions',
+            ];
+        }
+
+        return $items;
+    }
+
+    private static function pragueDate(string $dateTime): string
+    {
+        return (new \DateTimeImmutable($dateTime, new \DateTimeZone('UTC')))
+            ->setTimezone(new \DateTimeZone('Europe/Prague'))
+            ->format('Y-m-d');
+    }
+
+    /**
+     * Měsíční hlášení JMHZ ze SCHVÁLENÉHO běhu, ke kterému v evidenci není
+     * povinnost ({@see PayrollMonthlyAgendaDutyService::unpreparedInWindow()}).
+     *
+     * Dřív přehled skládal měsíční hlášení jen z evidence, z převzatých měsíců
+     * a z měsíců BEZ schváleného běhu. Měsíc, ve kterém účetní běh schválila
+     * a hlášení nepřipravila, tak z hlídače zmizel přesně ve chvíli, kdy na
+     * ní byla řada — Měsíční přehled ho přitom hlásil jako „Nepřipraveno".
+     * Pramen je tentýž jako v Měsíčním přehledu, takže obě obrazovky mluví
+     * o téže povinnosti stejně, a disjunktní s ostatními: evidovanou
+     * povinnost vynechá doplněk k evidenci, převzatý měsíc ani měsíc bez
+     * schváleného běhu schválený vlastní běh nemají.
+     *
+     * Přehledy o platbě pojistného z téhož pramene se sem vědomě neberou.
+     * Hlídač se dívá 400 dnů zpět a přehled o platbě, který firma podává
+     * mimo aplikaci (portál pojišťovny), v MyÚčtu nejde označit jako podaný
+     * jinde. Každý měsíc by tak přidal po termínu jeden řádek za každou
+     * pojišťovnu, který nejde vyřídit, a mezi nimi by zaniklo to podstatné.
+     * Měsíční přehled je dál ukazuje za zvolený měsíc.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function agendaDutyItems(
+        int $supplierId,
+        string $environment,
+        string $from,
+        string $to,
+    ): array {
+        if ($this->agendaDuties === null) {
+            return [];
+        }
+        $items = [];
+        foreach ($this->agendaDuties->unpreparedInWindow(
+            $supplierId,
+            $environment,
+            $from,
+            $to,
+            [JmhzSubmissionBridgeService::AGENDA_CODE],
+        ) as $duty) {
+            if ($duty['phase'] === 'not_open') {
+                continue;
+            }
+            $items[] = [
+                'source' => 'submission',
+                'reference' => (string) $duty['key'],
+                'title' => (string) $duty['agenda_code'],
+                'subject' => 'schválený mzdový běh – hlášení není připravené',
+                'period' => (string) $duty['period'],
+                'due_on' => (string) $duty['due_on'],
+                'phase' => (string) $duty['phase'],
+                'days_to_due' => (int) $duty['days_to_due'],
+                'is_overdue' => (bool) $duty['is_overdue'],
+                'status' => 'not_prepared',
+                'submission_status' => null,
+                'submitted_at' => null,
+                'submitted_late' => false,
+                'dispatched_via_isds' => false,
+                'ruleset_id' => (string) $duty['deadline_ruleset_id'],
+                'run_id' => (int) $duty['run_id'],
+                'path' => '/payroll/submissions/jmhz',
             ];
         }
 
@@ -772,9 +911,8 @@ final readonly class PayrollDeadlineOverviewService
 
     /**
      * Hlášení JMHZ za měsíc vedení mezd, který ještě nemá schválený běh
-     * ({@see PayrollAwaitingRunDutyService}). Na rozdíl od podání z evidence
-     * se ukazuje i před otevřením lhůty: nejdřív se musí spočítat a schválit
-     * běh, a to je práce, na kterou hlídač upozorňuje.
+     * ({@see PayrollAwaitingRunDutyService}). Hlídač je zobrazí od otevření
+     * lhůty. Termín budoucí povinnosti ukazuje Měsíční přehled pro zvolené období.
      *
      * @return list<array<string,mixed>>
      */
@@ -785,7 +923,7 @@ final readonly class PayrollDeadlineOverviewService
         }
         $items = [];
         foreach ($this->awaitingRuns->missing($supplierId) as $gap) {
-            if ($gap['due_on'] < $from || $gap['due_on'] > $to) {
+            if ($gap['phase'] === 'not_open' || $gap['due_on'] < $from || $gap['due_on'] > $to) {
                 continue;
             }
             $items[] = [
@@ -795,7 +933,7 @@ final readonly class PayrollDeadlineOverviewService
                 'subject' => 'čeká na schválený mzdový běh',
                 'period' => $gap['period'],
                 'due_on' => $gap['due_on'],
-                'phase' => $gap['phase'] === 'not_open' ? 'due_soon' : $gap['phase'],
+                'phase' => $gap['phase'],
                 'days_to_due' => $gap['days_to_due'],
                 'is_overdue' => $gap['is_overdue'],
                 'status' => 'open',
@@ -852,7 +990,10 @@ final readonly class PayrollDeadlineOverviewService
     ): array {
         return array_map(
             fn (array $row): array => $this->checklistRowItem($row),
-            $this->repository->checklistDeadlines($supplierId, $from, $to, $itemKey),
+            $this->withoutBulkNotifiedChecklist(
+                $supplierId,
+                $this->repository->checklistDeadlines($supplierId, $from, $to, $itemKey),
+            ),
         );
     }
 
@@ -861,8 +1002,77 @@ final readonly class PayrollDeadlineOverviewService
     {
         return array_map(
             fn (array $row): array => $this->checklistRowItem($row),
-            $this->repository->checklistWithoutDeadline($supplierId, $itemKey),
+            $this->withoutBulkNotifiedChecklist(
+                $supplierId,
+                $this->repository->checklistWithoutDeadline($supplierId, $itemKey),
+            ),
         );
+    }
+
+    /**
+     * Oznámení pojišťovně o nástupu či skončení, které splnilo odeslané
+     * hromadné oznámení ({@see HealthBulkNotificationChecklistCoverage}).
+     * SQL doklad checklistu ho nepozná (věty jsou v šifrovaném XML), takže se
+     * dorovnává tady, stejně jako na kartě vztahu.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return list<array<string,mixed>>
+     */
+    private function withoutBulkNotifiedChecklist(int $supplierId, array $rows): array
+    {
+        $rows = $this->withoutHealthItemsOfNonParticipants($supplierId, $rows);
+        if ($this->checklistCoverage === null || $rows === []) {
+            return $rows;
+        }
+        $covered = $this->checklistCoverage->coveredItems($supplierId, array_map(
+            static fn (array $row): array => [
+                'item_id' => (int) $row['item_id'],
+                'employment_id' => (int) $row['employment_id'],
+                'item_key' => (string) $row['item_key'],
+            ],
+            $rows,
+        ));
+        if ($covered === []) {
+            return $rows;
+        }
+
+        return array_values(array_filter(
+            $rows,
+            static fn (array $row): bool => !isset($covered[(int) $row['item_id']]),
+        ));
+    }
+
+    /**
+     * Oznámení pojišťovně u vztahu, který zaměstnáním pro zdravotní pojištění
+     * není (dohoda pod rozhodnou částkou, vyloučená účast), povinností není.
+     * Jakmile účast doloží schválený mzdový běh, položka se do přehledu vrátí.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return list<array<string,mixed>>
+     */
+    private function withoutHealthItemsOfNonParticipants(int $supplierId, array $rows): array
+    {
+        $isHealth = static fn (array $row): bool
+            => isset(HealthBulkNotificationChecklistCoverage::ITEM_DUTY_KINDS[(string) $row['item_key']]);
+        if ($this->healthFacts === null || array_filter($rows, $isHealth) === []) {
+            return $rows;
+        }
+        $today = $this->today();
+        $outside = [];
+        foreach ($this->healthFacts->listNotificationFacts(
+            $supplierId,
+            $today->modify('-1 year')->format('Y-m-d'),
+            $today->format('Y-m-d'),
+        ) as $fact) {
+            if (!$fact['participates']) {
+                $outside[$fact['employment_id']] = true;
+            }
+        }
+
+        return array_values(array_filter(
+            $rows,
+            static fn (array $row): bool => !$isHealth($row) || !isset($outside[(int) $row['employment_id']]),
+        ));
     }
 
     /**
@@ -878,6 +1088,16 @@ final readonly class PayrollDeadlineOverviewService
     {
         $groups = [];
         foreach ($this->repository->checklistWithoutDeadlineCounts($supplierId) as $itemKey => $count) {
+            // Počet jde z SQL; oznámení pojišťovně pokrytá hromadným oznámením
+            // se odečtou nad týmž výběrem, jaký ukáže rozbalená skupina.
+            if (($this->checklistCoverage !== null || $this->healthFacts !== null)
+                && isset(HealthBulkNotificationChecklistCoverage::ITEM_DUTY_KINDS[(string) $itemKey])
+            ) {
+                $count = count($this->undatedChecklistItems($supplierId, (string) $itemKey));
+                if ($count < 1) {
+                    continue;
+                }
+            }
             $groups[] = [
                 'key' => self::UNDATED_PHASE . ':checklist:' . $itemKey,
                 'phase' => self::UNDATED_PHASE,
@@ -905,14 +1125,17 @@ final readonly class PayrollDeadlineOverviewService
     /**
      * Položka checklistu tak, jak ji vidí přehled. Bez termínu nese fázi
      * {@see self::UNDATED_PHASE} a `due_on` i `days_to_due` null, tedy nic,
-     * co by se dalo splést s lhůtou.
+     * co by se dalo splést s lhůtou. Stejně se čte položka, jejíž lhůta
+     * uplynula před aktivací mezd v MyÚčtu: tu nikdo v aplikaci zmeškat
+     * nemohl, takže po termínu není; původní lhůta zůstává v `lapsed_due_on`.
      *
      * @param array<string,mixed> $row
      * @return array<string,mixed>
      */
     private function checklistRowItem(array $row): array
     {
-        $dueOn = $row['due_date'] === null ? null : (string) $row['due_date'];
+        $lapsed = (bool) ($row['lapsed_before_activation'] ?? false) && $row['due_date'] !== null;
+        $dueOn = $row['due_date'] === null || $lapsed ? null : (string) $row['due_date'];
         $phase = $dueOn === null ? self::UNDATED_PHASE : $this->phase($dueOn);
 
         return [
@@ -932,8 +1155,10 @@ final readonly class PayrollDeadlineOverviewService
             'employment_id' => (int) $row['employment_id'],
             'employee_id' => (int) $row['employee_id'],
             'checklist_phase' => (string) $row['phase'],
+            'employment_end_date' => $row['employment_end_date'] ?? null,
             'deadline_source' => $row['deadline_source'],
             'deadline_source_status' => $row['deadline_source_status'],
+            'lapsed_due_on' => $lapsed ? (string) $row['due_date'] : null,
             // `/payroll/employees/{id}` neexistuje — ta cesta byla přepsaná
             // z názvu tabulky, ne z routeru, takže odkaz z přehledu termínů
             // vedl na prázdno. Adresa karty člověka je `/payroll/people/{id}`.
@@ -1020,11 +1245,15 @@ final readonly class PayrollDeadlineOverviewService
         );
         $lastYear = min(
             PayrollTaxStatementDeadlinePolicy::SUPPORTED_TO_YEAR,
-            PayrollTaxStatementDeadlinePolicy::LAST_STATEMENT_TAX_YEAR,
             (int) substr($to, 0, 4),
         );
         for ($year = $firstYear; $year <= $lastYear; ++$year) {
             foreach (TaxStatementService::FORMS as $formCode) {
+                if ($formCode === TaxStatementService::FORM_DEPENDENT_ACTIVITY
+                    && !PayrollTaxStatementDeadlinePolicy::statementRequiredForYear($year)
+                ) {
+                    continue;
+                }
                 $window = $this->taxStatementDeadlines->forYear($formCode, $year);
                 if ($window->dueOn >= $from && $window->dueOn <= $to) {
                     $windows[$formCode . ':' . $year] = $window;
@@ -1050,7 +1279,9 @@ final readonly class PayrollDeadlineOverviewService
         foreach ($windows as $window) {
             $year = $window->year;
             $yearBasis = $basis[$year] ?? null;
-            if ($yearBasis === null || $yearBasis['approved_runs'] < 1) {
+            if ($yearBasis === null
+                || ($window->formCode === TaxStatementService::FORM_DEPENDENT_ACTIVITY && $yearBasis['approved_runs'] < 1)
+            ) {
                 continue;
             }
             // Vyúčtování srážkové daně podává jen ten, kdo v roce opravdu
@@ -1437,7 +1668,7 @@ final readonly class PayrollDeadlineOverviewService
                 'employee_id' => $row['employee_id'],
                 'employment_id' => $row['employment_id'],
                 'request_id' => $row['request_id'],
-                'deadline_source' => '§ 38j odst. 3 zákona č. 586/1992 Sb. — do 10 dnů od žádosti ze dne '
+                'deadline_source' => '§ 38j odst. 3 zákona č. 586/1992 Sb., do 10 dnů od žádosti ze dne '
                     . (new \DateTimeImmutable($row['requested_on']))->format('j. n. Y'),
                 'deadline_source_status' => 'statute_verified',
                 'path' => '/payroll/people?' . http_build_query($query),

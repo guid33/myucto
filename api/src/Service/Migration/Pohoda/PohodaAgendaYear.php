@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Migration\Pohoda;
 
 use MyInvoice\Service\Accounting\FiscalCalendar;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Migration\Shared\FiscalYearMismatchException;
 use MyInvoice\Service\Migration\Shared\MigrationPeriods;
 
@@ -33,7 +34,6 @@ final class PohodaAgendaYear
 {
     /**
      * @param list<string> $sourceDates data zápisů roku agendy (s počátečními stavy) ke kontrole tvaru roku
-     * @param list<string> $dates data všech zápisů kromě počátečních stavů a uzávěrky
      */
     private function __construct(
         public readonly int $label,
@@ -42,7 +42,7 @@ final class PohodaAgendaYear
         public readonly FiscalCalendar $calendar,
         private readonly int $exportYear,
         private readonly array $sourceDates,
-        private readonly array $dates,
+        private readonly PohodaExport $export,
     ) {}
 
     public static function of(PohodaExport $export, FiscalCalendar $calendar): self
@@ -67,7 +67,7 @@ final class PohodaAgendaYear
         }
         if ($opening !== null) {
             $start = $opening;
-        } elseif ($calendar->isCalendar() || $earliest === null) {
+        } elseif ($calendar->usesCalendarYear($export->year) || $earliest === null) {
             $start = sprintf('%04d-01-01', $export->year);
         } else {
             $start = substr($earliest, 0, 8) . '01';
@@ -76,12 +76,17 @@ final class PohodaAgendaYear
         $end = $fiscal
             ? (new \DateTimeImmutable($start))->modify('+1 year')->modify('-1 day')->format('Y-m-d')
             : substr($start, 0, 4) . '-12-31';
+        // Přechodné období před návratem na kalendářní rok končí dřív než za rok.
+        $companyYear = $calendar->fiscalYearOfDate($start);
+        if ($calendar->isTransitional($companyYear)) {
+            $end = min($end, $calendar->periodEnd($companyYear));
+        }
         $sourceDates = array_values(array_filter($dates, static fn (string $d): bool => $d >= $start && $d <= $end));
         if ($opening !== null) {
             $sourceDates[] = $opening;
         }
-        $label = $calendar->isCalendar() ? $export->year : $calendar->fiscalYearOfDate($start);
-        return new self($label, $start, $end, $calendar, $export->year, $sourceDates, $dates);
+        $label = $calendar->isAlwaysCalendar() ? $export->year : $companyYear;
+        return new self($label, $start, $end, $calendar, $export->year, $sourceDates, $export);
     }
 
     /**
@@ -102,25 +107,16 @@ final class PohodaAgendaYear
             return null;
         }
         $year = $this->calendar->fiscalYearOfDate(substr($date, 0, 10));
-        return $year > $this->label ? $year : null;
+        return FiscalPeriodKey::compare($year, $this->label) > 0 ? $year : null;
     }
 
     /**
-     * Období firmy po období agendy, do kterých padají zápisy deníku (agenda POHODY vede
-     * doklady i po konci svého roku).
+     * Období firmy po období agendy, do kterých padají zápisy, doklady a úhrady.
      *
      * @return list<int>
      */
-    public function laterYears(): array
+    public function laterYears(?PohodaExport $export = null): array
     {
-        $years = [];
-        foreach ($this->dates as $date) {
-            $year = $this->laterYear($date);
-            if ($year !== null) {
-                $years[$year] = true;
-            }
-        }
-        ksort($years);
-        return array_keys($years);
+        return ($export ?? $this->export)->counts($this->calendar, $this->label)['later_years'];
     }
 }

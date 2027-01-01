@@ -5,14 +5,12 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollYearCloseAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\Payroll\PayrollAbsenceRepository;
 use MyInvoice\Repository\Payroll\PayrollEnforcementRepository;
 use MyInvoice\Repository\Payroll\PayrollModuleStateRepository;
-use MyInvoice\Repository\Payroll\PayrollRunRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
 use MyInvoice\Service\Payroll\PayrollOpeningBalanceService;
 use MyInvoice\Service\Payroll\PayrollYearClosedException;
@@ -37,7 +35,6 @@ final class PayrollYearCloseTest extends TestCase
     private PayrollAbsenceRepository $absences;
     private PayrollEnforcementRepository $enforcement;
     private PayrollRunCommandService $runs;
-    private PayrollRunRepository $runRepository;
     private PayrollSubmissionRepository $submissions;
     private int $supplierId;
     private int $otherSupplierId;
@@ -51,7 +48,7 @@ final class PayrollYearCloseTest extends TestCase
         }
 
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->service = $container->get(PayrollYearCloseService::class);
             $this->action = $container->get(PayrollYearCloseAction::class);
@@ -59,7 +56,6 @@ final class PayrollYearCloseTest extends TestCase
             $this->absences = $container->get(PayrollAbsenceRepository::class);
             $this->enforcement = $container->get(PayrollEnforcementRepository::class);
             $this->runs = $container->get(PayrollRunCommandService::class);
-            $this->runRepository = $container->get(PayrollRunRepository::class);
             $this->submissions = $container->get(PayrollSubmissionRepository::class);
         } catch (\Throwable $exception) {
             $this->markTestSkipped('DI/DB nedostupné: ' . $exception->getMessage());
@@ -148,7 +144,7 @@ final class PayrollYearCloseTest extends TestCase
             self::assertSame($employeeId, $blocker['people'][0]['employee_id']);
         }
 
-        $openings = Bootstrap::buildContainer()->get(PayrollOpeningBalanceService::class);
+        $openings = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(PayrollOpeningBalanceService::class);
         $months = [];
         for ($month = 1; $month <= 5; ++$month) {
             $months[] = [
@@ -467,6 +463,42 @@ final class PayrollYearCloseTest extends TestCase
         self::assertSame(1, $blockers['open_corrections']['count'] ?? null);
     }
 
+    public function testCancelledLeaveInTakenOverMonthDoesNotBlockClose(): void
+    {
+        $this->seedClosedMonths($this->supplierId, 2026, [3]);
+        $this->db->pdo()->prepare(
+            "INSERT INTO payroll_runs (supplier_id, period_start, payment_date, status, run_kind, created_by, updated_by)
+             VALUES (?, '2026-03-01', '2026-04-15', 'closed', 'takeover', ?, ?)",
+        )->execute([$this->supplierId, $this->userId, $this->userId]);
+
+        self::assertFalse($this->cancelApprovedLeave('2026-03-09', '2026-03-13')['correction_pending']);
+        $blockers = array_column($this->service->status($this->supplierId, 2026)['blockers'], null, 'code');
+        self::assertArrayNotHasKey('open_leave', $blockers);
+
+        self::assertTrue(
+            $this->cancelApprovedLeave('2026-03-30', '2026-04-02')['correction_pending'],
+            'Duben počítá MyÚčto, zrušení se do jeho mzdy musí promítnout opravou.',
+        );
+    }
+
+    public function testRepairClearsOnlyCorrectionsNoValidPayrollContains(): void
+    {
+        $runs = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(\MyInvoice\Repository\Payroll\PayrollRunRepository::class);
+        $this->seedClosedMonths($this->supplierId, 2026);
+        $corrected = $this->cancelApprovedLeave('2026-05-11', '2026-05-15');
+        $included = $this->cancelApprovedLeave('2026-06-08', '2026-06-12');
+        self::assertTrue($corrected['correction_pending']);
+        $this->seedApprovedRevision('2026-05-01', $corrected['employment_id'], []);
+        $this->seedApprovedRevision('2026-06-01', $included['employment_id'], [$included['id']]);
+
+        $settled = $runs->settledAbsenceCorrections($this->supplierId);
+        self::assertSame([$corrected['id']], array_column($settled, 'id'));
+        self::assertTrue($runs->clearSettledAbsenceCorrection($this->supplierId, $corrected['id'], $settled[0]['row_version']));
+        self::assertFalse($runs->clearSettledAbsenceCorrection($this->supplierId, $corrected['id'], $settled[0]['row_version']));
+        self::assertSame([], $runs->settledAbsenceCorrections($this->supplierId));
+        self::assertTrue($this->absences->find($this->supplierId, $included['id'])['correction_pending']);
+    }
+
     public function testMalformedApprovedSnapshotBlocksCloseAsReconciliationDifference(): void
     {
         $this->seedClosedMonths($this->supplierId, 2026);
@@ -516,41 +548,51 @@ final class PayrollYearCloseTest extends TestCase
         self::assertSame(1, $blockers['open_leave']['count'] ?? null);
     }
 
-    /**
-     * `correction_pending` se rozsvítí, když se zruší absence, která už byla
-     * ve schváleném běhu, a do opravy se NIKDE nezhasínal. Zrušená absence se
-     * přitom nedá znovu rozhodnout, takže rok zůstal neuzavíratelný napořád.
-     * Schválení revize za období ho nově uzavírá.
-     */
-    public function testApprovedPeriodClearsAbsenceCorrectionPending(): void
+    public function testSecondOfficeDraftBlocksClosingUntilCancelled(): void
     {
-        $this->seedClosedMonths($this->supplierId, 2026);
-        [, $employmentId] = $this->seedEmployment($this->supplierId);
-        $this->db->pdo()->prepare(
-            "INSERT INTO payroll_absences
-                (supplier_id, employment_id, absence_type, date_from, date_to,
-                 status, correction_pending)
-             VALUES (?, ?, 'vacation', '2026-12-07', '2026-12-11', 'cancelled', 1)",
-        )->execute([$this->supplierId, $employmentId]);
-        // Absence přes přelom měsíce: prosinec sám o sobě ji vyřídit nemůže.
-        $this->db->pdo()->prepare(
-            "INSERT INTO payroll_absences
-                (supplier_id, employment_id, absence_type, date_from, date_to,
-                 status, correction_pending)
-             VALUES (?, ?, 'vacation', '2026-12-28', '2027-01-05', 'cancelled', 1)",
-        )->execute([$this->supplierId, $employmentId]);
-
-        $blockers = array_column($this->service->status($this->supplierId, 2026)['blockers'], null, 'code');
-        self::assertSame(2, $blockers['open_leave']['count'] ?? null);
-
-        $cleared = $this->runRepository->clearAbsenceCorrectionPending(
-            $this->supplierId,
-            '2026-12-01',
+        $this->moduleState->setActivation($this->supplierId, true, '2026-01-01', 0, $this->userId);
+        $pdo = $this->db->pdo();
+        $office = $pdo->prepare(
+            'INSERT INTO payroll_offices (supplier_id, code, name) VALUES (?, ?, ?)',
         );
-        self::assertSame(1, $cleared);
+        $office->execute([$this->supplierId, 'A', 'Syntetická účtárna A']);
+        $firstOffice = (int) $pdo->lastInsertId();
+        $office->execute([$this->supplierId, 'B', 'Syntetická účtárna B']);
+        $secondOffice = (int) $pdo->lastInsertId();
+        $insert = $pdo->prepare(
+            'INSERT INTO payroll_runs
+                (supplier_id, office_id, period_start, payment_date, status, run_kind, created_by, updated_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        );
+        for ($month = 1; $month <= 12; ++$month) {
+            $insert->execute([
+                $this->supplierId, $firstOffice, sprintf('2026-%02d-01', $month),
+                sprintf('2026-%02d-15', $month), 'closed', 'calculated', $this->userId, $this->userId,
+            ]);
+        }
+        $insert->execute([
+            $this->supplierId, $secondOffice, '2026-12-01', '2026-12-15',
+            'draft', 'calculated', $this->userId, $this->userId,
+        ]);
+        $runId = (int) $pdo->lastInsertId();
+        $insert->execute([
+            $this->supplierId, null, '2026-12-01', '2026-12-15',
+            'cancelled', 'takeover', $this->userId, $this->userId,
+        ]);
 
-        $blockers = array_column($this->service->status($this->supplierId, 2026)['blockers'], null, 'code');
-        self::assertSame(1, $blockers['open_leave']['count'] ?? null);
+        try {
+            $this->service->close($this->supplierId, 2026, 0, $this->userId);
+            self::fail('Prosincový koncept druhé účtárny musí držet rok otevřený.');
+        } catch (PayrollYearCloseBlockedException $exception) {
+            $blockers = array_column($exception->blockers, null, 'code');
+            self::assertSame([[
+                'run_id' => $runId, 'office_id' => $secondOffice, 'office_name' => 'Syntetická účtárna B',
+                'period' => '2026-12', 'status' => 'draft',
+            ]], $blockers['unfinished_runs']['runs'] ?? null);
+        }
+
+        $this->runs->cancel($this->supplierId, $runId, 1, 'cancel-office-b-draft', $this->userId, 'Syntetický koncept');
+        self::assertSame('closed', $this->service->close($this->supplierId, 2026, 0, $this->userId)['status']);
     }
 
     /**
@@ -796,6 +838,35 @@ final class PayrollYearCloseTest extends TestCase
                 $this->userId,
             ]);
         }
+    }
+
+    /** @return array<string,mixed> */
+    private function cancelApprovedLeave(string $from, string $to): array
+    {
+        [, $employmentId] = $this->seedEmployment($this->supplierId);
+        $this->db->pdo()->prepare(
+            "INSERT INTO payroll_absences (supplier_id, employment_id, absence_type, date_from, date_to, status)
+             VALUES (?, ?, 'vacation', ?, ?, 'approved')",
+        )->execute([$this->supplierId, $employmentId, $from, $to]);
+        $id = (int) $this->db->pdo()->lastInsertId();
+
+        return $this->absences->cancel($this->supplierId, $id, 1, $this->userId);
+    }
+
+    /** @param list<int> $absenceIds */
+    private function seedApprovedRevision(string $period, int $employmentId, array $absenceIds): void
+    {
+        $snapshot = json_encode(['people' => [['employments' => [[
+            'employment' => ['id' => $employmentId],
+            'absences' => array_map(static fn (int $id): array => ['id' => $id], $absenceIds),
+        ]]]]], JSON_THROW_ON_ERROR);
+        $this->db->pdo()->prepare(
+            "INSERT INTO payroll_run_revisions
+                (supplier_id, run_id, revision_no, status, schema_version, ruleset_manifest_hash, input_snapshot_json, input_snapshot_hash,
+                 result_snapshot_json, result_snapshot_hash, idempotency_key_hash)
+             SELECT supplier_id, id, 1, 'approved', 'test', SHA2('test', 256), ?, ?, '{}', ?, UNHEX(SHA2(id, 256))
+               FROM payroll_runs WHERE supplier_id = ? AND period_start = ?",
+        )->execute([$snapshot, hash('sha256', $snapshot), hash('sha256', '{}'), $this->supplierId, $period]);
     }
 
     /** @return array{0:int,1:int} */

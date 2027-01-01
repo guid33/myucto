@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollSubmissionManualAcceptanceRepository;
 use MyInvoice\Repository\Payroll\PayrollSubmissionRepository;
@@ -76,7 +75,7 @@ final class PayrollJmhzCorrectiveSubmissionTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $connection = $container->get(Connection::class);
         $encryption = $container->get(SecretEncryption::class);
         self::assertInstanceOf(Connection::class, $connection);
@@ -87,9 +86,9 @@ final class PayrollJmhzCorrectiveSubmissionTest extends TestCase
         $pdo->beginTransaction();
         $this->supplierId = $this->createIsolatedSupplier($pdo, $source);
 
-        // Rozhodné období je BĚŽÍCÍ MĚSÍC: lhůta pro storno končí 20. dne měsíce
-        // následujícího, takže test nezestárne spolu s kalendářem.
-        $today = new \DateTimeImmutable('today', new \DateTimeZone('Europe/Prague'));
+        // Datové věty testu jsou ve verzi JMHZ 2026, období i hodiny proto drží rok 2026:
+        // lhůta pro storno končí 20. dne následujícího měsíce a podává se 2. den.
+        $today = new \DateTimeImmutable('2026-11-15', new \DateTimeZone('Europe/Prague'));
         $this->month = (int) $today->format('n');
         $this->year = (int) $today->format('Y');
 
@@ -744,7 +743,7 @@ final class PayrollJmhzCorrectiveSubmissionTest extends TestCase
 
     /**
      * Zúžení výsledku je jedna věc, cizí formulář druhá. Protokol, který mluví
-     * o součásti mimo zmrazené podání, je pořád tvrdá chyba — takový dokument
+     * o součásti mimo uložené podání, je pořád tvrdá chyba — takový dokument
      * k tomuhle podání nepatří, ať je podepsaný jakkoli.
      */
     public function testEffectiveFormLedgerFailsClosedForForeignFormInSignedProtocol(): void
@@ -767,7 +766,7 @@ final class PayrollJmhzCorrectiveSubmissionTest extends TestCase
         );
 
         $this->expectException(JmhzXmlException::class);
-        $this->expectExceptionMessage('mimo zmrazené podání');
+        $this->expectExceptionMessage('mimo uložené podání');
         $this->effectiveForms->resolve(
             $this->supplierId,
             self::ENVIRONMENT,

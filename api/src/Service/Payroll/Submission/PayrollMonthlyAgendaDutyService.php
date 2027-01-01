@@ -9,6 +9,7 @@ use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthInsuranceSubmissi
 use MyInvoice\Service\Payroll\Submission\HealthInsurance\HealthNotificationDeadlinePolicy;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzDeadlinePolicy;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSubmissionBridgeService;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 
 /**
  * MĚSÍČNÍ AGENDOVÉ POVINNOSTI, KTERÉ JEŠTĚ NEMAJÍ ZALOŽENÉ PODÁNÍ.
@@ -70,6 +71,11 @@ final readonly class PayrollMonthlyAgendaDutyService
      * vrací {@see \MyInvoice\Repository\Payroll\PayrollSubmissionRepository::listOverview()}
      * — tedy přesně to, co si volající o období z evidence přečetl.
      *
+     * Měsíční hlášení, které za období podal předchozí program nebo portál
+     * ČSSZ mimo MyÚčto (převzatý doklad i potvrzení účetní), povinnost
+     * splnilo: druhé řádné hlášení příprava stejně odmítne, takže nabízet ho
+     * jako nepřipravené by vedlo jen k chybě.
+     *
      * @param string $period RRRR-MM
      * @param list<array{agenda_code:string,subject_reference:string}> $registered
      * @return list<array{
@@ -85,11 +91,78 @@ final readonly class PayrollMonthlyAgendaDutyService
         array $registered,
     ): array {
         $duties = [];
+        $filedElsewhere = null;
         foreach ($this->all($supplierId, $period) as $duty) {
             if (self::isRegistered($duty, $registered)) {
                 continue;
             }
+            if ($duty['agenda_code'] === JmhzSubmissionBridgeService::AGENDA_CODE) {
+                $filedElsewhere ??= $this->repository->externallyFiledMonthlyPeriods($supplierId, [$period]);
+                if (in_array($period, $filedElsewhere, true)) {
+                    continue;
+                }
+            }
             $duties[] = $duty;
+        }
+
+        return $duties;
+    }
+
+    /**
+     * Agendové povinnosti bez evidovaného podání, jejichž lhůta padne do okna
+     * `[$fromDue, $toDue]` — pro hlídač termínů, který se neptá na jeden měsíc,
+     * ale na „co je po termínu a co hoří".
+     *
+     * Tatáž pravidla jako {@see self::unprepared()} pro jeden měsíc (stejná
+     * povinnost z {@see self::all()}, stejný doplněk k evidenci, stejné
+     * vyřazení hlášení podaného mimo MyÚčto), takže Termíny a Měsíční
+     * přehled o téže povinnosti nemůžou mluvit jinak. Evidence se čte JEDNÍM
+     * dotazem za celé okno; snímky běhů jen u měsíců, které schválený běh
+     * opravdu mají.
+     *
+     * @param list<string> $agendaCodes které agendy volajícího zajímají
+     * @return list<array<string,mixed>>
+     */
+    public function unpreparedInWindow(
+        int $supplierId,
+        string $environment,
+        string $fromDue,
+        string $toDue,
+        array $agendaCodes,
+    ): array {
+        // Lhůta měsíčního hlášení i přehledu o platbě padne do měsíce po
+        // období; dva měsíce rezervy pokryjí i posun lhůty přes svátky.
+        $fromPeriod = (new \DateTimeImmutable(substr($fromDue, 0, 7) . '-01'))
+            ->modify('-2 months')
+            ->format('Y-m-d');
+        $toPeriod = substr($toDue, 0, 7) . '-01';
+        $periods = $this->repository->approvedRunPeriods($supplierId, $fromPeriod, $toPeriod);
+        if ($periods === []) {
+            return [];
+        }
+        $registered = $this->repository->registeredObligations(
+            $supplierId,
+            $environment,
+            $agendaCodes,
+            $fromPeriod,
+            (new \DateTimeImmutable($toPeriod))->format('Y-m-t'),
+        );
+        $filedElsewhere = $this->repository->externallyFiledMonthlyPeriods($supplierId, $periods);
+
+        $duties = [];
+        foreach ($periods as $period) {
+            foreach ($this->all($supplierId, $period) as $duty) {
+                if (!in_array($duty['agenda_code'], $agendaCodes, true)
+                    || $duty['due_on'] < $fromDue
+                    || $duty['due_on'] > $toDue
+                    || self::isRegistered($duty, $registered)
+                    || ($duty['agenda_code'] === JmhzSubmissionBridgeService::AGENDA_CODE
+                        && in_array($period, $filedElsewhere, true))
+                ) {
+                    continue;
+                }
+                $duties[] = $duty;
+            }
         }
 
         return $duties;
@@ -132,7 +205,15 @@ final readonly class PayrollMonthlyAgendaDutyService
             if ($jmhz !== null) {
                 $duties[] = $jmhz;
             }
-            foreach ($run['insurer_codes'] as $insurerCode) {
+            /*
+             * Přehled o platbě pojistného patří jen pojišťovně, u které měl
+             * zaměstnavatel v měsíci pojištěnce (§ 24 zákona
+             * č. 592/1992 Sb.). Agentura s DPP pod rozhodným příjmem má
+             * pojišťovny ve snímku, ale nikoho pojištěného: šest nulových
+             * přehledů bylo zbytečných. Rozhoduje vypočtený zdravotní výsledek;
+             * bez něj kódy ze snímku.
+             */
+            foreach ($run['insured_codes'] ?? $run['insurer_codes'] as $insurerCode) {
                 $health = $this->healthDuty($run, $period, $insurerCode);
                 if ($health !== null) {
                     $duties[] = $health;
@@ -152,12 +233,8 @@ final readonly class PayrollMonthlyAgendaDutyService
     /**
      * Jedno měsíční hlášení zaměstnavatele za běh.
      *
-     * Podává se za REGISTRACI u OSSZ, takže běh přes víc účtáren zmrazí víc
-     * podání ({@see JmhzSubmissionBridgeService::runReference()}). Přehled
-     * o tom mluví jako o JEDNÉ povinnosti: seznam registrací zná až náhled
-     * PVPOJ nad revizí a tahat ho do čtecí cesty přehledu by znamenalo
-     * sestavovat sociální výsledek pokaždé, co se panel otevře. Rozpad na
-     * účtárny řeší až obrazovka JMHZ.
+     * Povinnost běhu je evidovaná, až když existuje řádek za každou jeho
+     * registraci u ČSSZ. Rozsah účtáren pochází ze schválené revize.
      *
      * @param array{run_id:int,revision_id:int,person_count:int,insurer_codes:list<string>} $run
      * @return array<string,mixed>|null
@@ -185,7 +262,7 @@ final readonly class PayrollMonthlyAgendaDutyService
             $window->dueOn,
             $window->calendarBasis,
             $window->rulesetId,
-        );
+        ) + ['office_ids' => $run['office_ids'] ?? []];
     }
 
     /**
@@ -272,10 +349,8 @@ final readonly class PayrollMonthlyAgendaDutyService
     }
 
     /**
-     * Řádek evidence pokrývá povinnost, když sedí agenda a — u zdravotní
-     * agendy — i pojišťovna. `subject_reference` u JMHZ nese navíc účtárnu
-     * (`payroll_run:8:office:4`), takže se porovnává jen PŘEDPONA běhu; jinak
-     * by se povinnost hlásila znovu vedle už založeného podání.
+     * Hlášení musí být evidované za všechny účtárny běhu. Samostatnou
+     * povinnost přehledu o platbě pokrývá pouze stejná pojišťovna a běh.
      *
      * @param array<string,mixed> $duty
      * @param list<array{agenda_code:string,subject_reference:string}> $registered
@@ -286,6 +361,35 @@ final readonly class PayrollMonthlyAgendaDutyService
         $runPrefix = 'payroll_run:' . $duty['run_id'];
         $insurerCode = $duty['insurer_code'];
 
+        if ($agendaCode === JmhzSubmissionBridgeService::AGENDA_CODE) {
+            $references = [];
+            foreach ($registered as $row) {
+                if (JmhzSpecVersion::canonicalAgendaCode($row['agenda_code']) === $agendaCode) {
+                    $references[$row['subject_reference']] = true;
+                }
+            }
+            $officeIds = $duty['office_ids'];
+            if (count($officeIds) <= 1 && isset($references[$runPrefix])) {
+                return true;
+            }
+            if ($officeIds === []) {
+                foreach (array_keys($references) as $reference) {
+                    if (str_starts_with($reference, $runPrefix . ':office:')) {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+            foreach ($officeIds as $officeId) {
+                if (!isset($references[JmhzSubmissionBridgeService::runReference((int) $duty['run_id'], $officeId)])) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         foreach ($registered as $row) {
             if ((string) $row['agenda_code'] !== $agendaCode) {
                 continue;
@@ -295,9 +399,6 @@ final readonly class PayrollMonthlyAgendaDutyService
                 && !str_starts_with($reference, $runPrefix . ':')
             ) {
                 continue;
-            }
-            if ($insurerCode === null) {
-                return true;
             }
             $parts = explode(':', $reference);
             if (end($parts) === $insurerCode) {

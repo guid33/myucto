@@ -12,18 +12,22 @@ const m = vi.hoisted(() => ({
   vatClassifications: vi.fn(),
   dismiss: vi.fn(),
   toastWarning: vi.fn(),
+  push: vi.fn(),
   requiresApproval: false,
   canTransition: true,
   types: () => [{ id: 1, name: 'Středisko', is_active: true, show_on_documents: true, requires_approval: m.requiresApproval }],
 }))
 
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
-vi.mock('vue-router', () => ({ RouterLink: { props: ['to'], template: '<a><slot /></a>' } }))
+vi.mock('vue-router', () => ({
+  RouterLink: { props: ['to'], template: '<a><slot /></a>' },
+  useRouter: () => ({ push: m.push, resolve: (to: string) => ({ href: to }) }),
+}))
 vi.mock('@/composables/useFormat', () => ({ formatDate: (v: string) => v, formatMoney: (v: number) => String(v) }))
 vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: m.toastWarning }),
 }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ isClientRole: false, canWrite: () => m.canTransition }) }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ isClientRole: false, canRead: () => false, canWrite: () => m.canTransition }) }))
 vi.mock('@/composables/useDimensions', () => ({
   useDimensions: () => ({
     enabled: { value: true },
@@ -120,6 +124,7 @@ describe('ExtractionReviewModal — dimenze', () => {
     ])
     m.dismiss.mockReset().mockImplementation((id: number) => Promise.resolve({ ...m.invoices[id], extraction_warning: null }))
     m.toastWarning.mockReset()
+    m.push.mockReset()
     m.requiresApproval = false
     m.canTransition = true
   })
@@ -174,7 +179,9 @@ describe('ExtractionReviewModal — dimenze', () => {
 
     const selects = wrapper.findAll('[data-test="review-item-vat-classification"]')
     expect(selects).toHaveLength(2)
-    await selects[0].setValue('24e')
+    await selects[0].get('input').trigger('focus')
+    await selects[0].get('input').setValue('24e')
+    await selects[0].get('input').trigger('keydown', { key: 'Enter' })
     await saveButton(wrapper).trigger('click')
     await flushPromises()
 
@@ -192,9 +199,9 @@ describe('ExtractionReviewModal — dimenze', () => {
     const kind = wrapper.get('[data-test="review-item-expense-kind"]')
     const vat = wrapper.get('[data-test="review-item-vat-classification"]')
     await kind.setValue('small_asset')
-    expect((vat.element as HTMLSelectElement).value).toBe('23')
+    expect(vat.get<HTMLInputElement>('input').element.value).toBe('23')
     await kind.setValue('small_intangible')
-    expect((vat.element as HTMLSelectElement).value).toBe('24e')
+    expect(vat.get<HTMLInputElement>('input').element.value).toBe('24e')
     await kind.setValue('material')
     await saveButton(wrapper).trigger('click')
     await flushPromises()
@@ -258,7 +265,7 @@ describe('ExtractionReviewModal — dimenze', () => {
     }) }
     m.setExpenseKinds.mockResolvedValue(m.invoices[2])
     const wrapper = await mountModal([2])
-    expect(wrapper.findAll('datalist option').map(option => option.attributes('value'))).toEqual(['518.200'])
+    expect(wrapper.findAll('datalist option').map(option => option.attributes('value'))).toEqual(['042', '378', '518.200', '602'])
     await wrapper.get('input[aria-label="purchase_invoice.items.expense_account"]').setValue('')
     await saveButton(wrapper).trigger('click')
     await flushPromises()
@@ -374,5 +381,66 @@ describe('ExtractionReviewModal — dimenze', () => {
     await saveButton(wrapper).trigger('click')
     await flushPromises()
     expect(m.dismiss).not.toHaveBeenCalled()
+  })
+
+  it('„Otevřít doklad" nejdřív uloží zvolený druh nákladu a středisko, hlášení nemaže', async () => {
+    m.invoices = { 2: invoice(2, { extraction_warning: 'Rozdíl součtů', review: { reasons: ['extraction_warning'], details: {} } }) }
+    m.setExpenseKinds.mockResolvedValue(m.invoices[2])
+    const wrapper = await mountModal([2])
+
+    await wrapper.get('[data-test="review-item-expense-kind"]').setValue('material')
+    wrapper.findComponent({ name: 'DimensionFields' }).vm.$emit('update:modelValue', { 1: 9 })
+    await flushPromises()
+    await wrapper.get('[data-test="review-open-invoice"]').trigger('click')
+    await flushPromises()
+
+    expect(m.setExpenseKinds).toHaveBeenCalledWith(2, [{ id: 102, expense_kind: 'material' }])
+    expect(m.saveDocument).toHaveBeenCalledWith('purchase-invoices', 2, { header: { 1: 9 } })
+    expect(m.dismiss).not.toHaveBeenCalled()
+    expect(m.push).toHaveBeenCalledWith('/purchase-invoices/2')
+    expect(wrapper.emitted('close')).toEqual([[true]])
+  })
+
+  it('„Otevřít doklad" beze změn nic neukládá a nedotčený návrh střediska nezapíše', async () => {
+    m.invoices = { 2: invoice(2, { review: missingCenter }) }
+    const wrapper = await mountModal([2])
+
+    await wrapper.get('[data-test="review-open-invoice"]').trigger('click')
+    await flushPromises()
+
+    expect(m.setExpenseKinds).not.toHaveBeenCalled()
+    expect(m.saveDocument).not.toHaveBeenCalled()
+    expect(m.push).toHaveBeenCalledWith('/purchase-invoices/2')
+  })
+
+  it('když uložení selže, okno zůstane otevřené a na detail se nepřejde', async () => {
+    m.invoices = { 2: invoice(2, { review: missingCenter }) }
+    m.setExpenseKinds.mockRejectedValue(new Error('boom'))
+    const wrapper = await mountModal([2])
+
+    await wrapper.get('[data-test="review-item-expense-kind"]').setValue('material')
+    await wrapper.get('[data-test="review-open-invoice"]').trigger('click')
+    await flushPromises()
+
+    expect(m.push).not.toHaveBeenCalled()
+    expect(wrapper.emitted('close')).toBeUndefined()
+  })
+
+  it('přeskočení s neuloženou volbou se potvrzuje a po odmítnutí okno zůstane', async () => {
+    m.invoices = { 2: invoice(2, { review: missingCenter }) }
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const wrapper = await mountModal([2])
+    const skip = wrapper.findAll('button').find(b => b.text() === 'purchase_invoice.extraction_review.close')!
+
+    await skip.trigger('click')
+    expect(confirm).not.toHaveBeenCalled()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+
+    const second = await mountModal([2])
+    await second.get('[data-test="review-item-expense-kind"]').setValue('material')
+    await second.findAll('button').find(b => b.text() === 'purchase_invoice.extraction_review.close')!.trigger('click')
+    expect(confirm).toHaveBeenCalledWith('purchase_invoice.extraction_review.discard_confirm')
+    expect(second.emitted('close')).toBeUndefined()
+    confirm.mockRestore()
   })
 })

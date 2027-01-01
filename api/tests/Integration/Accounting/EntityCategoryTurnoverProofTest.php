@@ -123,7 +123,7 @@ final class EntityCategoryTurnoverProofTest extends TestCase
         self::assertSame(self::cents($expectedTurnover), self::cents($purpose['checks']['net_turnover']));
         $category = $this->categories->evaluate($this->supplierId, $this->periodId);
         self::assertSame(0, self::cents($category['criteria']['assets_net']));
-        self::assertSame(11, $category['criteria']['employees']);
+        self::assertSame(11.0, $category['criteria']['employees']);
         self::assertSame($expectedRaw, $category['raw_current'], json_encode(['category_turnover' => $category['criteria']['net_turnover'], 'statement_turnover' => $statement['checks']['net_turnover'], 'purpose_turnover' => $purpose['checks']['net_turnover']], JSON_THROW_ON_ERROR));
         self::assertSame(self::cents($expectedTurnover), self::cents($category['criteria']['net_turnover']));
     }
@@ -181,6 +181,37 @@ final class EntityCategoryTurnoverProofTest extends TestCase
         $this->assertAllTurnovers(77.12);
         $this->posting->reverse($this->supplierId, $entry, ['entry_date' => '2025-03-05', 'user_id' => $this->userId]);
         $this->assertAllTurnovers(75.10);
+    }
+
+    public function testCommonRevenueAccountDoesNotIncludeTheWholePurposeRowOrDuplicateAmounts(): void
+    {
+        $this->prepareExtraPeriod();
+        $this->manual([self::l('221', 'debit', 200), self::l('641', 'credit', 150), self::l('648', 'credit', 50)], '2025-03-01');
+        $this->settings->setNetTurnoverExtraRows($this->supplierId, [
+            'income_statement'=>['III.1.'], 'income_statement_purpose'=>[], 'accounts'=>['641', '641'],
+        ]);
+        $this->assertAllTurnovers(150);
+    }
+
+    public function testIndividualAnalyticAndWholeSyntheticGiveDifferentConsistentTurnovers(): void
+    {
+        $this->prepareExtraPeriod();
+        $chart = new \MyInvoice\Repository\ChartOfAccountsRepository($this->db);
+        $parent = $chart->findByCode($this->supplierId, '641');
+        foreach (['641.911', '641.912'] as $code) {
+            $chart->insert($this->supplierId, [
+                'account_code' => $code, 'name' => $code, 'account_type' => 'revenue',
+                'normal_side' => 'credit', 'parent_id' => $parent['id'],
+            ], '2025-01-01');
+        }
+        $this->manual([
+            self::l('221', 'debit', 200), self::l('641.911', 'credit', 150), self::l('641.912', 'credit', 50),
+        ], '2025-03-01');
+        $rows = ['income_statement' => [], 'income_statement_purpose' => []];
+        $this->settings->setNetTurnoverExtraRows($this->supplierId, $rows + ['accounts' => ['641.911']]);
+        $this->assertAllTurnovers(150);
+        $this->settings->setNetTurnoverExtraRows($this->supplierId, $rows + ['accounts' => ['641', '641.911']]);
+        $this->assertAllTurnovers(200);
     }
 
     public function testEqualTotalsFromDifferentRevenueMembersAreAConflict(): void

@@ -1,22 +1,23 @@
 export const PERMISSION_KEYS = [
-  'dashboard', 'dashboard.portfolio',
+  'dashboard', 'dashboard.portfolio', 'dashboard.portfolio.agendas',
   'clients', 'clients.create', 'clients.archive', 'clients.public_links',
   'projects', 'projects.create', 'projects.archive',
   'invoices', 'invoices.create', 'invoices.issue', 'invoices.send',
+  'sales_quotes', 'sales_quotes.write', 'sales_quotes.send',
   'invoices.reminder', 'invoices.mark_paid', 'invoices.cancel', 'invoices.clone',
   'invoices.delete', 'invoices.approval', 'invoices.edit_issued',
   'purchase_invoices', 'purchase_invoices.create', 'purchase_invoices.transition',
   'purchase_invoices.scan', 'purchase_invoices.extract', 'purchase_invoices.payment_orders', 'purchase_invoices.delete',
-  'purchase_invoices.approve', 'purchase_invoices.vat_treatment',
+  'purchase_invoices.approve', 'purchase_invoices.recurring_contracts', 'purchase_invoices.vat_treatment',
   'price_list',
   'recurring', 'recurring.create', 'recurring.run', 'recurring.pause', 'recurring.delete',
   'bank', 'bank.import', 'bank.match', 'bank.ignore', 'bank.post', 'bank.unpost', 'bank.rules',
   'documents', 'documents.upload', 'documents.move', 'documents.delete',
-  'documents.restore', 'documents.requests', 'documents.inbox', 'documents.inbox.delete',
-  'documents.submit',
-  'accounting', 'other_items', 'accounting.journal.write', 'accounting.journal.post',
-  'accounting.periods.manage', 'accounting.periods.close', 'accounting.periods.close_override', 'accounting.offsets',
-  'accounting.templates',
+  'documents.restore', 'documents.requests', 'documents.messages', 'documents.messages.delete', 'documents.inbox', 'documents.inbox.delete',
+  'documents.submit', 'documents.cloud_settings',
+  'accounting', 'other_items', 'accounting.journal.write', 'accounting.journal.post', 'accounting.accruals', 'accounting.accruals.write',
+  'accounting.periods.manage', 'accounting.periods.close', 'accounting.periods.close_override', 'accounting.period_lock', 'accounting.journal.bulk_repost', 'accounting.bulk_changes', 'accounting.offsets',
+  'accounting.templates', 'accounting.membership_erasure',
   'tax_evidence', 'tax_evidence.classification.write', 'tax_evidence.export',
   'reports', 'reports.submissions', 'reports.submissions.manage', 'reports.finalize', 'reports.submit', 'reports.reopen', 'reports.export',
   'payroll', 'payroll.settings', 'payroll.person.read_sensitive', 'payroll.person.write', 'payroll.personnel',
@@ -26,9 +27,10 @@ export const PERMISSION_KEYS = [
   'payroll.insolvency', 'payroll.reports', 'payroll.rulesets', 'payroll.documents',
   'payroll.retention', 'payroll.erasure', 'payroll.health_evidence',
   'cash', 'cash.document.write', 'cash.close',
+  'pos.gastro', 'pos.gastro.manage', 'pos.kitchen', 'pos.price_levels',
   'eet', 'eet.accept_payment', 'eet.correct', 'eet.settings', 'eet.certificates', 'eet.export',
   'assets', 'assets.write', 'assets.depreciation', 'assets.dispose',
-  'stock', 'stock.items.write', 'stock.documents.write', 'stock.orders.write', 'stock.vendors.write',
+  'stock', 'stock.items.write', 'stock.documents.write', 'stock.orders.write', 'stock.orders.approve', 'stock.vendors.write',
   'stock.take', 'stock.close', 'stock.fulfillment.write', 'stock.fulfillment.override',
   'eshop', 'eshop.write', 'eshop.integrations',
   'logbook', 'logbook.write', 'logbook.import', 'logbook.delete',
@@ -41,7 +43,7 @@ export const PERMISSION_KEYS = [
   'property.opening.manage', 'property.opening.post', 'property.opening.revise',
   'property.payments.manage', 'property.payments.post', 'property.payments.reverse',
   'settings.company', 'settings.company.write', 'settings.domains', 'settings.bank_accounts',
-  'settings.email_profiles', 'settings.email_templates', 'settings.payment_qr', 'settings.signing_profiles',
+  'settings.email_profiles', 'settings.email_templates', 'settings.payment_qr', 'settings.invoice_defaults', 'settings.signing_profiles',
   'settings.branding', 'settings.ai_provider', 'settings.signing',
   'utilities', 'utilities.export', 'utilities.import', 'utilities.archives',
   'profile', 'profile.tokens', 'profile.mcp',
@@ -63,8 +65,8 @@ export const CLIENT_PERMISSION_KEYS = [
   'recurring', 'recurring.create', 'recurring.run', 'recurring.pause', 'recurring.delete',
   'bank', 'bank.import', 'bank.match', 'bank.ignore',
   'reports.submissions', 'reports.submit',
-  'documents.submit', 'settings.company', 'settings.branding',
-  'settings.email_profiles', 'settings.email_templates', 'settings.payment_qr', 'settings.signing_profiles',
+  'documents.submit', 'documents.messages', 'documents.cloud_settings', 'settings.company', 'settings.branding',
+  'settings.email_profiles', 'settings.email_templates', 'settings.payment_qr', 'settings.invoice_defaults', 'settings.signing_profiles',
   'projects', 'projects.create', 'projects.archive',
   'logbook', 'logbook.write', 'logbook.import', 'logbook.delete',
   'stock', 'stock.items.write', 'stock.fulfillment.write', 'profile', 'profile.mcp',
@@ -89,7 +91,8 @@ export const CLIENT_BANK_ACTION_KEYS = ['bank.import', 'bank.match', 'bank.ignor
 export function setRolePermission(
   permissions: Record<string, PermissionValue>, roleType: 'staff' | 'client', key: string, level: PermissionValue,
 ): void {
-  permissions[key] = roleType === 'client' && (key === 'bank' || key === 'stock' || key === 'reports.submissions') && level > 0 ? 1 : level
+  // Archiv připravených podání je jen ke čtení pro každý typ role (RoleRepository::validatePermissions).
+  permissions[key] = (key === 'reports.submissions' || (roleType === 'client' && (key === 'bank' || key === 'stock'))) && level > 0 ? 1 : level
   if (roleType !== 'client') return
   if (key === 'reports.submissions' && level === 0) {
     permissions['reports.submit'] = 0
@@ -109,12 +112,12 @@ export function setRolePermission(
   }
 }
 
-export const OPERATIONAL_SETTINGS_KEYS = ['settings.email_profiles', 'settings.email_templates', 'settings.branding', 'settings.payment_qr', 'settings.signing_profiles'] as const satisfies readonly PermissionKey[]
+export const OPERATIONAL_SETTINGS_KEYS = ['settings.email_profiles', 'settings.email_templates', 'settings.branding', 'settings.payment_qr', 'settings.invoice_defaults', 'settings.signing_profiles'] as const satisfies readonly PermissionKey[]
 
 /** Úrovně nabízené editorem respektují omezení klientských agend a samostatných akcí. */
 export function rolePermissionLevels(roleType: 'staff' | 'client', key: string): readonly PermissionValue[] {
   if (key === 'reports.submissions') return [0, 1]
-  if (key === 'reports.submissions.manage' || (roleType === 'client' && key === 'reports.submit')) return [0, 2]
+  if (key === 'reports.submissions.manage' || (roleType === 'client' && ['reports.submit', 'documents.cloud_settings'].includes(key))) return [0, 2]
   if ((OPERATIONAL_SETTINGS_KEYS as readonly string[]).includes(key)) return [0, 2]
   if (roleType === 'client' && (key === 'bank' || key === 'stock')) return [0, 1]
   if (roleType === 'client' && (CLIENT_STOCK_ACTION_KEYS as readonly string[]).includes(key)) return [0, 2]

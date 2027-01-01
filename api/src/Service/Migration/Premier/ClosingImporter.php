@@ -11,6 +11,7 @@ use MyInvoice\Service\Accounting\AccountingPeriodStatus;
 use MyInvoice\Service\Accounting\FiscalCalendar;
 use MyInvoice\Service\Accounting\Closing\ClosingException;
 use MyInvoice\Service\Accounting\Closing\ClosingService;
+use MyInvoice\Service\Accounting\Closing\ClosingSteps;
 
 /**
  * Uzávěrka převedeného roku, který je v PREMIER uzavřený.
@@ -130,19 +131,42 @@ final class ClosingImporter
         if (abs((float) $depreciation['total_accounting']) >= 0.005 || $depreciation['errors'] !== []) {
             throw new PremierException('depreciation_needed', 'hromadné účtování odpisů by zaúčtovalo odpisy, které v deníku PREMIER nejsou');
         }
-        foreach (['depreciation', 'estimates', 'deferrals', 'provisions', 'income_tax'] as $step) {
-            $this->closing->confirmStep($ctx->supplierId, $periodId, $step, 'done', self::NOTE, $version(), $meta);
-        }
+        // Kroky v pořadí průvodce: u neziskové organizace jdou Zásoby před daní.
         $state = $this->closing->state($ctx->supplierId, $periodId);
-        foreach ($state['steps'] as $s) {
-            if ($s['step_key'] === 'stock' && $s['status'] === 'pending') {
-                $this->closing->runStockValuation($ctx->supplierId, $periodId, $version(), $meta);
+        foreach (ClosingSteps::order($state['accounting_framework'] ?? null) as $step) {
+            if (in_array($step, ['depreciation', 'estimates', 'deferrals', 'provisions', 'income_tax'], true)) {
+                $this->closing->confirmStep($ctx->supplierId, $periodId, $step, 'done', self::NOTE, $version(), $meta);
+            } elseif ($step === 'stock') {
+                foreach ($this->closing->state($ctx->supplierId, $periodId)['steps'] as $s) {
+                    if ($s['step_key'] === 'stock' && $s['status'] === 'pending') {
+                        $result = $this->closing->runStockValuation($ctx->supplierId, $periodId, $version(), $meta);
+                        if (!empty($result['entry_ids']) || !empty($result['deleted'])) {
+                            throw new PremierException('stock_posting_needed', 'převod přebírá skladové účty z deníku PREMIER. Další zápis zásob vyžaduje ruční kontrolu');
+                        }
+                    }
+                }
             }
         }
+        // V.o.s. a k.s.: převod podílu společníkům je v deníku PREMIER, znovu se neúčtuje.
+        $this->closing->skipPartnerShareForConversion($ctx->supplierId, $periodId, self::NOTE, $version(), $meta);
         if (!$this->closing->state($ctx->supplierId, $periodId)['can_close']) {
             throw new PremierException('cannot_close', 'průvodce uzávěrky knihy uzavřít nedovolí');
         }
         $this->closing->closeBooks($ctx->supplierId, $periodId, $version(), $meta);
+        $this->ensureSourceSuccessor($ctx, (string) $state['period']['ends_on']);
         $this->closing->openNext($ctx->supplierId, $periodId, $version(), $meta);
+    }
+
+    private function ensureSourceSuccessor(PremierContext $ctx, string $endsOn): void
+    {
+        ['fiscal_year' => $year, 'starts_on' => $nextStart, 'ends_on' => $nextEnd] = AccountingPeriodRepository::nextPeriodBounds($endsOn);
+        if (!in_array($year, $ctx->backup->fiscalYears($ctx->calendar), true)
+            || $ctx->calendar->periodStart($year) !== $nextStart
+            || $ctx->calendar->periodEnd($year) !== $nextEnd
+            || $this->periods->findByYear($ctx->supplierId, $year, true) !== null
+            || $this->periods->overlapping($ctx->supplierId, $nextStart, $nextEnd) !== null) {
+            return;
+        }
+        $this->periods->create($ctx->supplierId, $year, $nextStart, $nextEnd);
     }
 }

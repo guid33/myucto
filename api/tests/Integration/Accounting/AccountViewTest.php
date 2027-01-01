@@ -243,14 +243,16 @@ final class AccountViewTest extends TestCase
     public function testExportsRender(): void
     {
         $this->seedScenario();
-        $view = $this->statements->accountView($this->supplierId, $this->periodId, self::AS_OF);
+        $view = $this->statements->accountView($this->supplierId, $this->periodId, self::AS_OF, null, ['hide_zero' => true, 'analytics' => true]);
 
         foreach (['balance', 'profit_loss'] as $part) {
             foreach (['czk', 'thousands'] as $unit) {
                 $xlsx = $this->xlsx->accountView($view, $part, $unit);
                 self::assertStringStartsWith('PK', $xlsx['bytes']);
-                $pdf = $this->pdf->render($view + ['part' => $part, 'unit' => $unit]);
-                self::assertStringStartsWith('%PDF', $pdf);
+                foreach (['side', 'stack'] as $layout) {
+                    $pdf = $this->pdf->render($view + ['part' => $part, 'unit' => $unit, 'layout' => $layout]);
+                    self::assertStringStartsWith('%PDF', $pdf);
+                }
             }
         }
     }

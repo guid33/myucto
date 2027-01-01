@@ -31,8 +31,8 @@ final class KontrolniHlaseniAction
         private readonly IpMatcher $ipMatcher,
         private readonly \MyInvoice\Service\Report\TaxSubmissionArchiver $archiver,
         private readonly \MyInvoice\Service\Currency\MissingExchangeRateFiller $rateFiller,
-        // Fronta „doklady změněné po podání" — podklad pro rozhodnutí o opravném hlášení.
-        private readonly \MyInvoice\Service\Report\VatPostFilingChangesService $postFilingChanges,
+        // Rozdíly proti podanému KH — podklad pro rozhodnutí o opravném hlášení.
+        private readonly \MyInvoice\Service\Report\KhEvidenceService $evidence,
         private readonly \MyInvoice\Service\Report\VatCrossCheckService $crossCheck,
     ) {}
 
@@ -76,20 +76,15 @@ final class KontrolniHlaseniAction
         } catch (\Throwable $e) {
             return ReportBuildError::toJson($response, $e);
         }
-        // Fronta „doklady změněné po podání" — bez ní nemá UI z čeho nabídnout opravné
-        // hlášení, protože samo nepozná, že je období už podané. Fail-open: je to podklad
-        // k rozhodnutí, ne součást výkazu, a její selhání nesmí shodit náhled.
+        // Rozdíly proti podanému KH. Rychlá odpověď na výzvu oddíly nemá, není co porovnat.
+        // Fail-open: je to podklad k rozhodnutí, ne součást výkazu, a jeho selhání nesmí
+        // shodit náhled.
         $postFiling = ['has_filing' => false, 'snapshot_available' => false, 'submission' => null, 'documents' => []];
-        try {
-            $postFiling = $this->postFilingChanges->changes(
-                $supplierId,
-                $year,
-                $month,
-                $period ?? 'monthly',
-                'dphkh1',
-                ['B', 'O', 'N', 'E'],
-            );
-        } catch (\Throwable) {
+        if (!in_array($variant, ['vyzva_nulove', 'vyzva_potvrzeni'], true)) {
+            try {
+                $postFiling = $this->evidence->postFilingChanges($supplierId, $year, $month, $period ?? 'monthly', (string) $result['xml']);
+            } catch (\Throwable) {
+            }
         }
 
         return Json::ok($response, [
@@ -101,9 +96,9 @@ final class KontrolniHlaseniAction
     }
 
     /**
-     * Přijaté doklady ve schvalování (týž nález jako v náhledu přiznání DPH). Rychlá
-     * odpověď na výzvu oddíly A/B nemá, tam kontrola nedává smysl. Fail-open: čtecí
-     * kontrola nesmí shodit náhled ani podání.
+     * Přijaté doklady ve schvalování a DIČ protistran tuzemských oddílů (tytéž nálezy jako
+     * v náhledu přiznání DPH). Rychlá odpověď na výzvu oddíly A/B nemá, tam kontrola nedává
+     * smysl. Fail-open: čtecí kontrola nesmí shodit náhled ani podání.
      *
      * @return list<array<string,mixed>>
      */
@@ -113,7 +108,7 @@ final class KontrolniHlaseniAction
             return [];
         }
         try {
-            return $this->crossCheck->pendingApprovalCheck($supplierId, $year, $month, $period);
+            return $this->crossCheck->khCheck($supplierId, $year, $month, $period);
         } catch (\Throwable) {
             return [];
         }
@@ -158,8 +153,9 @@ final class KontrolniHlaseniAction
         $userId = (int) ($user['id'] ?? 0);
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
 
-        // Stejná brána jako u přiznání DPH: blokující nález (samovyměření ve schvalování)
-        // → 409 s daty, s ?acknowledge_mismatch=1 projde a vědomé potvrzení se zaloguje.
+        // Stejná brána jako u přiznání DPH: blokující nález (samovyměření ve schvalování,
+        // neplatné DIČ protistrany) → 409 s daty, s ?acknowledge_mismatch=1 projde a vědomé
+        // potvrzení se zaloguje.
         $crossCheck = $this->approvalCheck($supplierId, $year, $month, $period, $variant);
         if ($this->crossCheck->hasBlockingMismatch($crossCheck)) {
             $acknowledged = in_array((string) ($request->getQueryParams()['acknowledge_mismatch'] ?? ''), ['1', 'true'], true);
@@ -167,8 +163,12 @@ final class KontrolniHlaseniAction
                 return Json::error(
                     $response,
                     'vat_cross_check_mismatch',
-                    'V kontrolním hlášení chybí přijaté doklady se samovyměřením, které čekají na schválení. '
-                        . 'Zkontroluj je, nebo stáhni znovu s potvrzením (acknowledge_mismatch=1).',
+                    'Kontrola kontrolního hlášení našla blokující nález ('
+                        . implode(', ', array_map(
+                            static fn (array $f): string => (string) $f['label'],
+                            array_values(array_filter($crossCheck, static fn (array $f): bool => !empty($f['blocking']))),
+                        ))
+                        . '). Zkontroluj doklady, nebo stáhni znovu s potvrzením (acknowledge_mismatch=1).',
                     409,
                     ['cross_check' => $crossCheck],
                 );

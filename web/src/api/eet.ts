@@ -3,10 +3,12 @@ import { appendStepUpProof, stepUpProofBody, type EpoStepUpProof } from './epoSu
 
 export type EetEnvironment = 'playground' | 'production'
 export type EetRegime = 'standard' | 'exempt' | 'eet_off'
-export type EetUnitKind = 'premises' | 'online' | 'vehicle' | 'mobile' | 'other'
+export type EetUnitKind = 'premises' | 'mobile' | 'vending' | 'online' | 'vehicle' | 'taxpayer' | 'other'
 export type EetPermissionLevel = 'none' | 'read' | 'write'
 /** Evidence v pověření: none = sám nebo v zastoupení, single = situace 4, multiple = situace 5. */
 export type EetDelegationMode = 'none' | 'single' | 'multiple'
+export const EET_POS_PROFILES = ['standard', 'quick', 'retail', 'gastro', 'kitchen'] as const
+export type EetPosProfile = typeof EET_POS_PROFILES[number]
 
 /** Aktivní zařízení z capabilities (výběr v dialogu i bez práva eet.settings). */
 export interface EetCapabilityDevice {
@@ -16,8 +18,18 @@ export interface EetCapabilityDevice {
   unit_id: number
   unit_number: number
   unit_name: string
+  unit_valid_from?: string
+  unit_valid_to?: string | null
   /** Účetní pokladna namapovaná na zařízení (tržby z jejích příjmových dokladů jdou na něj). */
   cash_register_id: number | null
+  pos_profile?: EetPosProfile
+  stock_warehouse_id?: number | null
+  stock_warehouse_name?: string | null
+  stock_warehouse_available?: boolean
+  stock_warehouse_token?: string
+  stock_warehouse_token_expires_at?: string
+  offline_cash_token?: string
+  offline_cash_token_expires_at?: string
   delegation?: EetDelegationMode
   delegating_eic?: string | null
 }
@@ -29,6 +41,7 @@ export interface EetCapabilities {
   regime: EetRegime
   eic: string | null
   active_from: string | null
+  active_to?: string | null
   supported_scenarios: string[]
   unsupported_scenarios: string[]
   permissions: Record<string, EetPermissionLevel>
@@ -49,6 +62,7 @@ export interface EetSettings {
   exemption_reason: string | null
   default_device_id: number | null
   response_timeout_ms: number
+  show_on_invoice_pdf: boolean
   dispatch_blocked: boolean
   row_version: number
   updated_by: number | null
@@ -57,7 +71,7 @@ export interface EetSettings {
 
 export type EetSettingsPatch = Partial<Pick<EetSettings,
   'enabled' | 'environment' | 'eic' | 'active_from' | 'active_to' | 'regime'
-  | 'exemption_reason' | 'default_device_id' | 'response_timeout_ms'>> & { row_version?: number }
+  | 'exemption_reason' | 'default_device_id' | 'response_timeout_ms' | 'show_on_invoice_pdf'>> & { row_version: number }
 
 export interface EetActivationObstacle {
   code: string
@@ -77,9 +91,31 @@ export interface EetSettingsResponse {
   history?: EetSettingsHistoryItem[]
 }
 
-export interface EetUnit {
+/** Druh dopravního prostředku podle DIS+ (A osobní … J jiné). */
+export type EetVehicleKind = 'A' | 'N' | 'B' | 'M' | 'V' | 'T' | 'P' | 'L' | 'J'
+
+/** Údaje evidenční jednotky pro oznámení v DIS+ (hromadný import CSV). */
+export interface EetUnitDisFields {
+  nace_code: string | null
+  activity_note: string | null
+  records_sales: boolean
+  indirect_representation: boolean
+  ruian_code: number | null
+  street: string | null
+  house_number: string | null
+  orientation_number: string | null
+  municipality: string | null
+  municipality_part: string | null
+  postal_code: string | null
+  location_text: string | null
+  vehicle_kind: EetVehicleKind | null
+  vehicle_kind_note: string | null
+}
+
+export interface EetUnit extends EetUnitDisFields {
   id: number
-  unit_number: number
+  /** id_jednotky z DIS+; null = jednotka připravená k importu, DIS+ ji ještě neočísloval. */
+  unit_number: number | null
   name: string
   kind: EetUnitKind
   valid_from: string
@@ -89,8 +125,8 @@ export interface EetUnit {
   updated_at: string | null
 }
 
-export interface EetUnitInput {
-  unit_number: number
+export interface EetUnitInput extends Partial<EetUnitDisFields> {
+  unit_number: number | null
   name: string
   kind: EetUnitKind
   valid_from: string
@@ -104,6 +140,10 @@ export interface EetDevice {
   code: string
   name: string | null
   cash_register_id: number | null
+  pos_profile?: EetPosProfile
+  stock_warehouse_id?: number | null
+  stock_warehouse_name?: string | null
+  stock_warehouse_available?: boolean
   delegation: EetDelegationMode
   delegating_eic: string | null
   active: boolean
@@ -122,6 +162,8 @@ export interface EetDeviceInput {
   code: string
   name?: string | null
   cash_register_id?: number | null
+  pos_profile?: EetPosProfile
+  stock_warehouse_id?: number | null
   delegation?: EetDelegationMode
   delegating_eic?: string | null
   active?: boolean

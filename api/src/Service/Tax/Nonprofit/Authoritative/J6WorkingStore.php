@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Tax\Nonprofit\Authoritative;
 
+use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxAssessmentException;
 use MyInvoice\Service\Tax\Nonprofit\NonprofitTaxRules;
 use PDO;
 
@@ -38,6 +39,7 @@ final class J6WorkingStore
         $this->pdo = $pdo;
         $this->prefix = 'j6w_' . bin2hex(random_bytes(8)) . '_';
         try {
+            J6TemporaryTables::drop($pdo, []);
             $this->schema();
         } catch (\Throwable $failure) {
             $this->closeAndDelete();
@@ -135,11 +137,11 @@ final class J6WorkingStore
         $stmt->execute([$this->identifier($id), NonprofitTaxRules::canonicalJson($payload), $recordHash]);
     }
 
-    public function activity(string $id): array
+    /** Doložení druhu činnosti z konceptu; null = koncept druh nedokládá (posoudí J6AuthoritativeCalculator::activityGroup). */
+    public function activity(string $id): ?array
     {
         $json = $this->scalar('SELECT payload_json FROM {activities} WHERE activity_kind_id=?', [$this->identifier($id)]);
-        if (!is_string($json)) throw new \UnexpectedValueException('J6 activity definition is missing.');
-        return json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+        return is_string($json) ? json_decode($json, true, flags: JSON_THROW_ON_ERROR) : null;
     }
 
     public function activities(): iterable
@@ -167,12 +169,29 @@ final class J6WorkingStore
         $decision = $row['decision'] ?? null;
         if (!is_array($decision)) throw new \InvalidArgumentException('J6 classified decision is invalid.');
         $stmt = $this->prepare('INSERT INTO {sources}
-            (source_id,current_row,row_json,kind,amount_cents,deductible_cents,activity_kind_id,group_id,cohort,regime,method,title,reference_current)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)');
+            (source_id,current_row,row_json,kind,amount_cents,deductible_cents,activity_kind_id,group_id,cohort,regime,method,title,reference_current,funding_owner)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
         $stmt->execute([$id, $current ? 1 : 0, NonprofitTaxRules::canonicalJson($row), $row['kind'] ?? null,
             $amount, $deductible, $activity, $group, $this->label((string) ($decision['cohort'] ?? ''), true),
             $classification['regime'], $classification['method'],
-            $decision['title'] ?? null, ($row['reference_current'] ?? $current) === true ? 1 : 0]);
+            $decision['title'] ?? null, ($row['reference_current'] ?? $current) === true ? 1 : 0,
+            NonprofitTaxRules::fundingSourceOwned($row) ? 1 : 0]);
+    }
+
+    /** @return array<string,mixed>|null zařazený řádek posuzovaného období */
+    public function currentSource(string $id): ?array
+    {
+        $json = $this->scalar('SELECT row_json FROM {sources} WHERE source_id=? AND current_row=1', [$this->identifier($id)]);
+        return $json === false ? null : json_decode((string) $json, true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    /** Nahradí uznatelnou část nákladu posuzovaného období (náklad hrazený z osvobozeného čerpání fondu). */
+    public function replaceCurrentSource(array $row): void
+    {
+        $stmt = $this->prepare('UPDATE {sources} SET row_json=?, deductible_cents=? WHERE source_id=? AND current_row=1');
+        $stmt->execute([NonprofitTaxRules::canonicalJson($row), $this->cents($row['deductible_cents'] ?? 0),
+            $this->identifier($row['id'] ?? null)]);
+        if ($stmt->rowCount() !== 1) throw new \InvalidArgumentException('J6 working source is missing.');
     }
 
     public function appendPool(string $kind, string $anchor, array $payload, string $recordHash): void
@@ -192,7 +211,13 @@ final class J6WorkingStore
         }
         $stmt = $this->prepare('INSERT IGNORE INTO {funding_members}(pool_kind,anchor,member_id) VALUES(?,?,?)');
         $stmt->execute([$kind, $anchor, $this->identifier($memberId)]);
-        if ($stmt->rowCount() !== 1) NonprofitTaxRules::invalid('Člen fondu financování smí být uveden právě jednou.');
+        if ($stmt->rowCount() !== 1) {
+            // Řádek už drží jiný fond: chyba nese kotvy obou, aby šlo poznat, ze kterého ho odebrat.
+            $holder = (string) $this->scalar('SELECT anchor FROM {funding_members} WHERE pool_kind=? AND member_id=?', [$kind, $memberId]);
+            throw new NonprofitTaxAssessmentException('nonprofit_tax_facts_incomplete',
+                'Řádek je členem dvou fondů téhož druhu, smí být jen v jednom. Odeberte ho z fondu, kam nepatří; fond, jehož je kotvou, jde jen zrušit celý.',
+                sourceId: $memberId, context: ['pool_anchors' => $memberId === $anchor ? [$anchor, $holder] : [$holder, $anchor]]);
+        }
     }
 
     public function appendLink(string $sourceId, string $costId, array $payload, string $recordHash): void
@@ -217,6 +242,25 @@ final class J6WorkingStore
             ($row['current'] ?? false) === true ? 1 : 0, $this->identifier($row['anchor'] ?? null),
             $this->identifier($row['member_id'] ?? null), $row['net_source_cents'], $row['prior_drawdown_cents'],
             $row['drawdown_cents'], $row['remaining_cents'], $hash, NonprofitTaxRules::canonicalJson($row)]);
+    }
+
+    public function relevantFundingHash(): ?string
+    {
+        $hash = hash_init('sha256');
+        $found = false;
+        foreach ($this->stream("SELECT s.source_id,s.row_json FROM {sources} s
+            JOIN {funding_members} m ON m.pool_kind='revenue' AND m.member_id=s.source_id
+            WHERE s.current_row=0", [], 'source_id') as $row) {
+            hash_update($hash, "reference\0" . $row['row_json'] . "\0");
+            $found = true;
+        }
+        if (!$found) return null;
+        foreach ($this->stream("SELECT h.assessment_id,h.anchor,h.member_id,h.row_json FROM {funding_history} h
+            JOIN {funding_members} m ON m.pool_kind='revenue' AND m.member_id=h.member_id",
+            [], 'assessment_id,anchor,member_id') as $row) {
+            hash_update($hash, "history\0" . $row['row_json'] . "\0");
+        }
+        return hash_final($hash);
     }
 
     public function fundingReferenceEvidencePages(int $limit = 500): iterable
@@ -264,16 +308,13 @@ final class J6WorkingStore
         $pdo = $this->pdo;
         $this->pdo = null;
         if ($pdo === null) return;
-        $failure = null;
-        foreach (array_keys($this->tables) as $name) {
-            try {
-                $pdo->exec('DROP TEMPORARY TABLE IF EXISTS `' . $this->prefix . $name . '`');
-            } catch (\Throwable $error) {
-                $failure ??= $error;
-            }
-        }
+        $names = array_map(fn (string $name): string => $this->prefix . $name, array_keys($this->tables));
         $this->tables = [];
-        if ($failure !== null) throw new \RuntimeException('J6 working store cleanup failed.', 0, $failure);
+        try {
+            J6TemporaryTables::drop($pdo, $names);
+        } catch (\Throwable $failure) {
+            throw new \RuntimeException('J6 working store cleanup failed.', 0, $failure);
+        }
     }
 
     public function __destruct()
@@ -300,7 +341,7 @@ final class J6WorkingStore
                 source_id $id PRIMARY KEY,
                 current_row TINYINT NOT NULL CHECK(current_row IN (0,1)),
                 row_json $json CHECK(JSON_VALID(row_json)),
-                kind VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL CHECK(kind IN ('revenue','expense')),
+                kind VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL CHECK(kind IN ('revenue','expense','receipt')),
                 amount_cents BIGINT NOT NULL,
                 deductible_cents BIGINT NOT NULL,
                 activity_kind_id $id,
@@ -310,6 +351,7 @@ final class J6WorkingStore
                 method $code,
                 title $code,
                 reference_current TINYINT NOT NULL CHECK(reference_current IN (0,1)),
+                funding_owner TINYINT NOT NULL CHECK(funding_owner IN (0,1)),
                 KEY ix_j6_sources_activity(activity_kind_id,group_id,source_id),
                 KEY ix_j6_sources_group(group_id,source_id)
             ) ENGINE=InnoDB",

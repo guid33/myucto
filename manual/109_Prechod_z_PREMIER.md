@@ -61,6 +61,12 @@ před převodem kontaktuje podporu.
    období. Podle zdaňovacího období v podaném přiznání k DPPO převod ověří, že
    PREMIER vede rok stejně; když ne, zastaví se a navrhne správný měsíc.
 5. **Klid ve firmě** pro zkoušku nanečisto.
+6. **Kurzy ČNB.** Má-li záloha doklady, bankovní účty nebo pokladny v cizí
+   měně, potřebuje převod kurzy ČNB od posledního dne před převáděným rokem do dneška. Zpracování
+   souboru i převod chybějící roky samy stáhnou z ČNB, server proto potřebuje přístup na
+   `www.cnb.cz`. Bez kurzů kontrola před převodem hlásí chybu a převod se nespustí.
+   Pokrytí kurzů uvede protokol převodu v kroku kontroly před převodem. Převod jen
+   v korunách kurzy nepotřebuje.
 
 > [!TIP]
 > Převod je určen pro menší množství dat. Převody z jiných systémů jejich
@@ -159,6 +165,7 @@ v konceptu ani nepřijaté rozdíly a obraty v MyÚčtu odpovídají PREMIERu.
 <!-- cols: 30 34 36 -->
 | Co vidíte | Proč | Co udělat |
 |---|---|---|
+| Kontrola před převodem hlásí chybějící kurzy ČNB | Server nemá přístup na `www.cnb.cz` a kurzy cizí měny za převáděné období chybí | Povolte serveru přístup na `www.cnb.cz` a převod spusťte znovu, nebo kurzy doplňte příkazem `php api/bin/backfill-cnb-rates.php --from=ROK --to=ROK --apply` (rok z hlášení) |
 | **Záloha neobsahuje žádný rok s IČO firmy v MyÚčtu** | IČO v záloze se liší od IČO firmy | Zkontrolujte IČO v nastavení firmy |
 | **Firma ... nemá vyplněné IČO** | Chybí IČO v MyÚčtu | Doplňte IČO a nahrajte zálohu znovu |
 | Kontrola před převodem hlásí chybu | Jiné IČO, chybí deník/osnova/číselník kódů DPH, zápisy v období nebo uzavřené období | Opravte příčinu a nahrajte zálohu znovu |
@@ -207,7 +214,7 @@ Další rok převedete i později zopakováním postupu (§ 109.8.4).
 | Z PREMIER | Do MyÚčta |
 |---|---|
 | účtová osnova (jen účty, na které se účtovalo) | analytiky pod syntetiky osnovy (`518100` → `518.100`) včetně daňové uznatelnosti účtu |
-| účetní rok | účetní období 1. 1. až 31. 12. |
+| účetní rok | účetní období podle účetního kalendáře firmy, včetně hospodářského roku |
 | počáteční stavy spočtené z předchozích let | otevírací zápis k 1. dni období (účty proti 701, výsledek na 431) |
 | účetní deník | účetní zápisy, přesná kopie |
 | adresář partnerů | klienti, párování podle IČO |
@@ -223,15 +230,16 @@ Další rok převedete i později zopakováním postupu (§ 109.8.4).
 | ruční úpravy základu daně z přiznání k DPPO | položky rozpracovaného přiznání k DPPO |
 | uzavřený rok | uzávěrka roku v MyÚčtu (702/710) a navazující počáteční stavy |
 
-**Faktura v cizí měně.** Převezme se v měně a kurzu dokladu, když částky
-položek v měně přepočtené kurzem dávají na haléř koruny ze zaúčtování
-v deníku (z nich PREMIER počítá přiznání). DPH, kontrolní hlášení i deník
-tak zůstávají v Kč přesně stejné a platbu v měně jde spárovat s fakturou
-včetně kurzového rozdílu. Když přepočet na haléř nesedí (položka složená
-z deníku, haléřový rozdíl kurzu dorovnaný na největší položku), u samovyměření,
-u částečně uhrazené vydané faktury nebo když firma nemá měnu v číselníku měn,
-se faktura převede v Kč podle zaúčtování a poznámka dokladu i protokol uvedou
-důvod.
+Při přeúčtování přeplatku mezi vydanými fakturami se bankovní a pokladní úhrady
+zpracují společně podle data a při shodném datu podle pořadí řádků deníku PREMIER.
+
+**Faktura v cizí měně.** Vydaná faktura s odpovídajícími položkami v obou
+měnách se převezme v měně a kurzu dokladu i při drobném rozdílu zaokrouhlení.
+Základy a daň v Kč zůstanou podle zaúčtování PREMIERu. Běžná přijatá faktura
+se převezme v měně, když přepočet odpovídá na haléř. Převod používá Kč podle
+zaúčtování i s důvodem v poznámce a protokolu například u položek bez částek
+v měně, při samovyměření, při částečné úhradě vydané faktury bez částky v měně
+nebo když firma nemá měnu v číselníku.
 
 **Klasifikace DPH.** PREMIER vede u každé položky dokladu kód DPH a jeho
 definici v číselníku kódů: řádky přiznání a oddíl kontrolního hlášení. Převod
@@ -310,7 +318,7 @@ a protokol to řekne; po zakoupení doplňku převod roku zopakujte a mzdy se do
   něj druh vztahu nemá; protokol ho vypíše.
 - **Registrace ČSSZ.** Přihlášky, dohlášení a odhlášky (REGZEC) a částečná
   přihlášení (PREZEC), které PREMIER odeslal a ČSSZ přijala, převod zapíše
-  stejným importem registrací jako Mzdy → Importy, věty po jedné v pořadí
+  stejným importem registrací jako `Mzdy → Podání a hlášení → Import podání ČSSZ`, věty po jedné v pořadí
   odeslání. Z nich se doplní profil přihlášky A1, OIČ a ID pracovněprávního
   vztahu, rezidence, adresy po složkách, důchodové údaje a další pole, takže
   je nemusíte zadávat ručně. Podání, které ČSSZ odmítla, a věty odmítnuté
@@ -322,7 +330,7 @@ a protokol to řekne; po zakoupení doplňku převod roku zopakujte a mzdy se do
   nepřepisuje.
 - **Podání dávek ČSSZ.** Oznámení o žádosti o dávku (NEMPRI) a hlášení při
   ukončení pracovní neschopnosti (HZUPN), které PREMIER odeslal a ČSSZ přijala,
-  převod zapíše stejným importem jako Mzdy → Importy. K převzatému vztahu
+  převod zapíše stejným importem jako `Mzdy → Podání a hlášení → Import podání ČSSZ`. K převzatému vztahu
   vznikne případ dávky, ve kterém je podání vedené jako vyřízené předchozím
   programem, takže ho hlídač lhůt znovu nepožaduje. HZUPN k neschopnosti,
   ke které ho PREMIER neodeslal, zůstává v hlídači otevřené. Věty jdou po jedné
@@ -401,8 +409,11 @@ Zkontrolujte po převodu:
   profilu registrace vztahu). Doklad, který profil už vede, ani profil odeslané
   registrace převod nemění. DIČ, které nemá tvar identifikátoru, a platnost
   dokladu doplňte ručně.
-- **Sklad, zakázky a CRM.** Zápisy jsou v převedeném deníku, evidence se
-  zakládá v MyÚčtu.
+- **Sklad, zakázky a CRM.** Zápisy jsou v převedeném deníku, evidenci založte
+  v MyÚčtu. Karty a ocenění převezměte zvlášť jako počáteční stav.
+  U způsobu A před uzávěrkou porovnejte sklad s převedeným deníkem.
+  Při nesouladu nebo hrozícím dvojím zaúčtování zásob se automatická uzávěrka
+  nedokončí. Zkontrolujte protokol a uzavřete rok po odstranění příčiny.
 - **Objednávky, nabídky a přílohy dokladů.** Skeny dokladů připojíte zvlášť
   v `Dokumenty → Skeny k dokladům`.
 - **Podaná přiznání a hlášení.** Zůstávají v PREMIERu, proti nim ale
@@ -505,7 +516,9 @@ právnických osob, nebo rok celý zamčený v PREMIERu v „Zamykání period".
 - Dohadné položky, časové rozlišení, opravné položky a daň z příjmů se
   potvrdí jako zaúčtované v PREMIERu.
 - Uzavření knih zaúčtuje zápis na 702 a 710 a otevření dalšího roku převezme
-  počáteční stavy z převodu (musí sedět účet po účtu).
+  počáteční stavy z převodu (musí sedět účet po účtu). Pokud bezprostředně
+  navazující období chybí a záloha ho obsahuje, převod ho založí i v případě,
+  že v MyÚčtu už existuje pozdější období.
 
 Uzávěrka proběhne jen tehdy, když převod roku skončil bez chyb a bez
 přijatých rozdílů a předchozí rok je uzavřený. Když by musela zaúčtovat cokoli navíc nebo něco nesouhlasí,

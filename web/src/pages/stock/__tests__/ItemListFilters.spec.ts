@@ -4,6 +4,8 @@ import { reactive, ref } from 'vue'
 
 const m = vi.hoisted(() => ({
   listItems: vi.fn(),
+  route: { query: {} as Record<string, string> },
+  replace: vi.fn(),
   listWarehouses: vi.fn(),
   listManufacturers: vi.fn(),
   listCategories: vi.fn(),
@@ -11,9 +13,12 @@ const m = vi.hoisted(() => ({
   listAttributes: vi.fn(),
   listAttributeOptions: vi.fn(),
   listClients: vi.fn(),
+  getClient: vi.fn(),
+  applyDefault: vi.fn(),
   canWrite: vi.fn(),
   savedConfig: undefined as any,
   tableOptions: {} as Record<string, unknown>,
+  supplier: { is_vat_payer: true, default_prices_include_vat: false },
 }))
 
 vi.mock('@/api/stock', () => ({
@@ -28,10 +33,14 @@ vi.mock('@/api/eshop', () => ({
     listAttributeOptions: m.listAttributeOptions,
   },
 }))
-vi.mock('@/api/clients', () => ({ clientsApi: { list: m.listClients } }))
+vi.mock('@/api/clients', () => ({ clientsApi: { list: m.listClients, get: m.getClient } }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => true, canWrite: m.canWrite }) }))
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: vi.fn() }) }))
-vi.mock('@/composables/useFormat', () => ({ formatMoney: (value: string) => value }))
+vi.mock('@/composables/useFormat', () => ({ formatMoney: (value: string) => value, formatUnitPrice: (value: number) => value.toFixed(2) }))
+vi.mock('@/stores/supplier', () => ({ useSupplierStore: () => ({ currentSupplier: m.supplier }) }))
+vi.mock('@/api/codebooks', () => ({
+  codebooksApi: { vatRates: vi.fn(async () => [{ id: 1, rate_percent: 21, is_reverse_charge: false }]) },
+}))
 vi.mock('@/composables/useRowLink', () => ({ useRowLink: () => vi.fn() }))
 vi.mock('@/composables/useTablePrefs', () => ({
   useTablePrefs: () => {
@@ -46,13 +55,15 @@ vi.mock('@/composables/useTablePrefs', () => ({
 vi.mock('@/composables/useSavedFilters', () => ({
   useSavedFilters: (_key: string, config: any) => {
     m.savedConfig = config
-    return { filters: ref([]), activeId: ref(null), applyDefaultIfAny: vi.fn(async () => false), clearActive: vi.fn(), apply: vi.fn() }
+    return { filters: ref([]), activeId: ref(null), applyDefaultIfAny: m.applyDefault, clearActive: vi.fn(), apply: vi.fn() }
   },
   savedFilterTone: () => 'neutral',
 }))
 vi.mock('@/components/ui/buttonStyles', () => ({ ICONS: new Proxy({}, { get: () => 'M0 0' }), btnFilled: () => '', btnOutline: () => '' }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), RouterLink: { template: '<a><slot /></a>' } }))
+vi.mock('vue-router', () => ({
+  useRoute: () => m.route, useRouter: () => ({ replace: m.replace }), RouterLink: { template: '<a><slot /></a>' },
+}))
 
 import ItemList from '../ItemList.vue'
 
@@ -61,6 +72,8 @@ const filterBar = { template: '<div><slot name="primary" /><slot /><slot name="a
 describe('ItemList catalog filters', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    m.route.query = {}
+    m.supplier = { is_vat_payer: true, default_prices_include_vat: false }
     for (const key of Object.keys(m.tableOptions)) delete m.tableOptions[key]
     m.canWrite.mockReturnValue(false)
     m.listItems.mockResolvedValue({ data: [], meta: { total: 0, pages: 1 } })
@@ -70,8 +83,10 @@ describe('ItemList catalog filters', () => {
     m.listTags.mockResolvedValue([{ id: 13, name: 'Sale', archived: false }])
     m.listAttributes.mockResolvedValue([{ id: 14, name: 'Colour', data_type: 'enum', is_filterable: true, archived: false }])
     m.listAttributeOptions.mockResolvedValue([{ id: 15, label: 'Blue' }])
-    m.listClients.mockImplementation((params: { page?: number }) => Promise.resolve(params.page === 2
-      ? { data: [{ id: 516, company_name: 'Vendor on page two' }], meta: { pages: 2 } }
+    m.applyDefault.mockResolvedValue(false)
+    m.getClient.mockResolvedValue({ id: 516, company_name: 'Vendor on page two' })
+    m.listClients.mockImplementation((params: { q?: string }) => Promise.resolve(params.q
+      ? { data: [{ id: 516, company_name: 'Vendor on page two' }], meta: { pages: 1 } }
       : { data: [{ id: 16, company_name: 'Vendor Ltd' }], meta: { pages: 2 } }))
   })
 
@@ -89,7 +104,17 @@ describe('ItemList catalog filters', () => {
     expect(wrapper.text()).not.toContain('/12/')
 
     await wrapper.get('select[title="stock.items.filter_manufacturer"]').setValue('11')
-    await wrapper.get('select[title="stock.items.filter_vendor"]').setValue('516')
+    const vendor = wrapper.get('input[aria-label="stock.items.filter_vendor"]')
+    expect(m.listClients).not.toHaveBeenCalled()
+    await vendor.trigger('focus')
+    await flushPromises()
+    expect(m.listClients).toHaveBeenCalledExactlyOnceWith({ q: undefined, role: 'vendors', per_page: 50, sort: 'name' })
+    expect(wrapper.get('[data-test="searchable-select-truncated"]').text()).toBe('stock.items.vendor_results_truncated')
+    await vendor.setValue('page two')
+    await vi.waitFor(() => expect(m.listClients).toHaveBeenLastCalledWith({ q: 'page two', role: 'vendors', per_page: 50, sort: 'name' }))
+    await flushPromises()
+    await wrapper.get('button[role="option"]').trigger('click')
+    expect(m.getClient).not.toHaveBeenCalled()
     await wrapper.get('select[title="stock.items.filter_category"]').setValue('12')
     await wrapper.get('select[title="stock.items.filter_availability"]').setValue('out_of_stock')
     await wrapper.get('select[title="stock.items.filter_tags"]').setValue(['13'])
@@ -113,6 +138,58 @@ describe('ItemList catalog filters', () => {
       attribute_filters: [],
       page: 1,
     }), expect.anything())
+  })
+
+  it('filtry drží v adrese a po návratu z karty je obnoví', async () => {
+    const global = { stubs: {
+      FilterBar: filterBar, SavedFiltersMenu: true, ColumnPicker: true, DensityToggle: true,
+      SortableTh: true, EmptyState: true, RouterLink: { template: '<a><slot /></a>' },
+    } }
+    const wrapper = mount(ItemList, { global })
+    await flushPromises()
+    await wrapper.get('select[title="stock.items.filter_manufacturer"]').setValue('11')
+    expect(m.replace).toHaveBeenLastCalledWith({ query: { manufacturer_id: '11' } })
+    wrapper.unmount()
+
+    m.listItems.mockClear()
+    m.route.query = { manufacturer_id: '11', q: 'filtr' }
+    mount(ItemList, { global })
+    await flushPromises()
+    expect(m.listItems).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ manufacturer_id: 11, q: 'filtr' }), expect.anything())
+    expect(m.applyDefault).toHaveBeenCalledTimes(1)
+  })
+
+  it('loads the first page without waiting for codebooks or loading the vendor directory', async () => {
+    m.listManufacturers.mockReturnValue(new Promise(() => {}))
+    m.listAttributes.mockReturnValue(new Promise(() => {}))
+    const wrapper = mount(ItemList, { global: { stubs: { FilterBar: filterBar, SavedFiltersMenu: true, ColumnPicker: true, DensityToggle: true, SortableTh: true, EmptyState: true, RouterLink: true } } })
+    await flushPromises()
+
+    expect(m.listItems).toHaveBeenCalledTimes(1)
+    expect(m.listItems).toHaveBeenCalledBefore(m.listManufacturers)
+    expect(m.listClients).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('applies a pinned vendor before that vendor name loads', async () => {
+    let resolveVendor!: (vendor: { id: number; company_name: string }) => void
+    m.getClient.mockReturnValue(new Promise(resolve => { resolveVendor = resolve }))
+    m.applyDefault.mockImplementationOnce(async () => {
+      m.savedConfig.applyQuery({ vendor_id: '516' })
+      return true
+    })
+    const wrapper = mount(ItemList, { global: { stubs: { FilterBar: filterBar, SavedFiltersMenu: true, ColumnPicker: true, DensityToggle: true, SortableTh: true, EmptyState: true, RouterLink: true } } })
+    await flushPromises()
+
+    expect(m.listItems).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ vendor_id: 516 }), expect.anything())
+    expect(m.listClients).not.toHaveBeenCalled()
+    expect(m.getClient).toHaveBeenCalledExactlyOnceWith(516)
+    const input = wrapper.get<HTMLInputElement>('input[aria-label="stock.items.filter_vendor"]')
+    expect(input.element.value).toBe('#516')
+    resolveVendor({ id: 516, company_name: 'Vendor on page two' })
+    await flushPromises()
+    expect(input.element.value).toBe('Vendor on page two')
+    wrapper.unmount()
   })
 
   it('shows the chosen parameter in its own column and asks the server only for that value', async () => {
@@ -198,5 +275,26 @@ describe('ItemList catalog filters', () => {
 
     expect(wrapper.findComponent(quickDrawer).props('itemId')).toBe(31)
     expect(wrapper.findComponent(quickDrawer).props('neighbors')).toEqual(expect.objectContaining({ ids: [31], active: true }))
+  })
+  it('shows the sale price with VAT prominently for a company invoicing with prices including VAT', async () => {
+    const row = {
+      id: 1, sku: 'A', name: 'Gross card', item_type: 'goods', unit: 'ks', vat_rate_id: 1, is_active: true,
+      sale_price_without_vat: '123.884298', sale_price_with_vat: '149.90', effective_price: '123.884298', promo_price: null,
+    }
+    m.listItems.mockResolvedValue({ data: [row], meta: { total: 1, pages: 1 } })
+    const stubs = { FilterBar: filterBar, SavedFiltersMenu: true, ColumnPicker: true, DensityToggle: true, SortableTh: true, EmptyState: true, RouterLink: true }
+
+    const plain = mount(ItemList, { global: { stubs } })
+    await flushPromises()
+    expect(plain.find('[data-test="sale-price-gross-primary"]').exists()).toBe(false)
+    plain.unmount()
+
+    m.supplier = { is_vat_payer: true, default_prices_include_vat: true }
+    const gross = mount(ItemList, { global: { stubs } })
+    await flushPromises()
+    const cell = gross.get('[data-test="sale-price-gross-primary"]')
+    expect(cell.find('div').text()).toBe('149.90')
+    expect(cell.find('.text-xs').text()).toBe('stock.item_detail.price_without_vat')
+    gross.unmount()
   })
 })

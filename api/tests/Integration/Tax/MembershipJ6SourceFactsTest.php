@@ -140,7 +140,8 @@ final class MembershipJ6SourceFactsTest extends TestCase
 
         $source = (string) file_get_contents((new \ReflectionClass(MembershipJ6SourceFacts::class))->getFileName());
         self::assertStringContainsString('MembershipChargeRepository::claimRecord($claimRecord)', $source);
-        self::assertStringContainsString('MembershipRepository::revisionRecord($revisionRecord)', $source);
+        // Pečeť výmazu a kotvu v J6 dokládá chováním MembershipErasureTest (testJ6RejectsSealedRowWhoseContentDiffersFromItsAnchoredSeal,
+        // testSealsAreAnchoredInTheAuditChain).
     }
 
     private function member(): array
@@ -166,6 +167,31 @@ final class MembershipJ6SourceFactsTest extends TestCase
             'classification' => $this->classification];
         $preview = $this->charges->previewIssue($this->supplier, $request);
         return $this->charges->confirmIssue($this->supplier, $request, $preview['expected_case_version'], $preview['preview_hash'], $key, $this->actor);
+    }
+
+    /**
+     * Fakta stránky se čtou od operací řádků stránky po indexu výnosového řádku. Bez pevného pořadí optimalizátor
+     * začínal od právního profilu (jeden řádek) a pro stránku četl celou tabulku operací všech firem.
+     */
+    public function testCaptureReadsOnlyTheOperationsOfThePage(): void
+    {
+        $member = $this->member();
+        $page = [];
+        for ($index = 1; $index <= 3; ++$index) $page[] = $this->row($this->issue($member['id'], 'page-' . $index, 'page-' . $index)['operation']);
+        $provider = new MembershipJ6SourceFacts($this->db);
+        $before = $this->handlerReads(fn () => $provider->capture($this->supplier, $page, true));
+        for ($index = 1; $index <= 60; ++$index) $this->issue($member['id'], 'other-' . $index, 'other-' . $index);
+        $after = $this->handlerReads(fn () => $provider->capture($this->supplier, $page, true));
+        self::assertLessThanOrEqual($before + 20, $after, sprintf(
+            'Fakta tří řádků stránky přečetla %d záznamů před a %d po dalších 60 předpisech: dotaz čte operace mimo stránku.', $before, $after));
+    }
+
+    private function handlerReads(callable $work): int
+    {
+        $sum = fn (): int => array_sum(array_map('intval', array_column($this->pdo->query("SHOW SESSION STATUS LIKE 'Handler_read%'")->fetchAll(PDO::FETCH_NUM), 1)));
+        $before = $sum();
+        $work();
+        return $sum() - $before;
     }
 
     private function row(array $operation): array

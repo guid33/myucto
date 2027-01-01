@@ -1,14 +1,14 @@
 {
-    "manifest_sha256": "39bb516b4fff204c44f0b8a6b9e0ec40601ef73af79460bdf937777e046c00d8",
+    "manifest_sha256": "f5ca58736eb35747b1a8b30bb79e474363bece7b2b4269d16028d2a183c0e9df",
     "payload": {
         "schema_version": "jmhz-spec-package.v1",
-        "package_key": "jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.11_manifest-v1",
+        "package_key": "jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.12-rev20261217_manifest-v1",
         "versions": {
             "xsd": "1.4.3.6",
             "dictionary": "1.4.1.6",
-            "control_catalog": "1.4.2.11",
+            "control_catalog": "1.4.2.12",
             "process": "1.4.0.2",
-            "instructions": "1.4.13"
+            "instructions": "1.4.14"
         },
         "sources": [
             {
@@ -18,8 +18,8 @@
             },
             {
                 "role": "control_catalog_source",
-                "filename": "Katalog kontrol MH(public)_1.4.2.11.xlsx",
-                "sha256": "e5b664c135b63774b555e067c5ed83991bd919f023f3f577bcfafd030b441b62"
+                "filename": "Katalog kontrol MH(public)_1.4.2.12.xlsx",
+                "sha256": "9f6f9533f00d754a684c7d8c19d73570a05b2a2c9cf4fa53c6842e5bdf09debd"
             }
         ],
         "counts": {

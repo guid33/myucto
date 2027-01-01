@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration;
 
+use MyInvoice\Repository\EntityTagRepository;
+use MyInvoice\Repository\TagTarget;
+use MyInvoice\Service\Accounting\Bulk\BulkTransaction;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\RecurringTemplateRepository;
@@ -1053,7 +1056,7 @@ final class RecurringGeneratorTest extends TestCase
         ]);
 
         $this->expectException(\DomainException::class);
-        $this->expectExceptionMessage('Výsledná částka k úhradě musí být větší než 0. Pro čistě záporný nebo nulový doklad použij dobropis.');
+        $this->expectExceptionMessage('Pro tento doklad musí být částka k úhradě kladná. Pro opravu původní faktury použijte dobropis.');
 
         try {
             $this->generator->generate($tplId, $today, $this->userId, '127.0.0.1', 'phpunit');
@@ -1316,6 +1319,40 @@ final class RecurringGeneratorTest extends TestCase
         self::assertNull($rows[1]['vat_classification_code']);
     }
 
+    /** Popis faktury ve šabloně (#522): placeholdery období se vyhodnotí k DUZP, šablona zůstane. */
+    public function testInvoiceDescriptionPlaceholdersAreResolvedOnGeneratedInvoice(): void
+    {
+        $today = new \DateTimeImmutable('today');
+        $tplId = $this->createPeriodTemplate($today->format('Y-m-d'), [
+            'draft_open_mode' => 'at_issue',
+            'invoice_description' => 'Správa aplikace {YYYY}/Q{Q} – {MM}',
+        ]);
+
+        $res = $this->generator->generate($tplId, null, $this->userId, '127.0.0.1', 'phpunit');
+        $this->createdInvoiceIds[] = $res['invoice_id'];
+
+        $stmt = $this->db->pdo()->prepare('SELECT invoice_description, tax_date FROM invoices WHERE id = ?');
+        $stmt->execute([$res['invoice_id']]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        $taxDate = new \DateTimeImmutable((string) $row['tax_date']);
+        $expected = sprintf('Správa aplikace %s/Q%d – %s', $taxDate->format('Y'), intdiv((int) $taxDate->format('n') - 1, 3) + 1, $taxDate->format('m'));
+        self::assertSame($expected, $row['invoice_description']);
+        self::assertSame('Správa aplikace {YYYY}/Q{Q} – {MM}', $this->repo->find($tplId)['invoice_description']);
+    }
+
+    /** Šablona bez popisu dává fakturu bez popisu (dosavadní chování). */
+    public function testTemplateWithoutDescriptionGeneratesInvoiceWithoutDescription(): void
+    {
+        $tplId = $this->createPeriodTemplate((new \DateTimeImmutable('today'))->format('Y-m-d'), ['draft_open_mode' => 'at_issue']);
+
+        $res = $this->generator->generate($tplId, null, $this->userId, '127.0.0.1', 'phpunit');
+        $this->createdInvoiceIds[] = $res['invoice_id'];
+
+        $stmt = $this->db->pdo()->prepare('SELECT invoice_description FROM invoices WHERE id = ?');
+        $stmt->execute([$res['invoice_id']]);
+        self::assertNull($stmt->fetchColumn());
+    }
+
     public function testTemplateWithOnlyTextRowsDoesNotGenerate(): void
     {
         $tplId = $this->createPeriodTemplate((new \DateTimeImmutable('today'))->format('Y-m-d'));
@@ -1553,6 +1590,29 @@ final class RecurringGeneratorTest extends TestCase
         $this->assertSame('2026-06-01', RecurringInvoiceGenerator::draftOpenDate('2026-06-30'));
     }
 
+    public function testInvoiceKeepsTagSnapshotWhenTemplateChangesAndDraftIsReopened(): void
+    {
+        $templateId = $this->createPeriodTemplate('2096-07-31', ['end_of_month' => true]);
+        $tagName = 'PHPUnit-' . bin2hex(random_bytes(6));
+        $tags = new EntityTagRepository($this->db);
+        $pdo = $this->db->pdo();
+        try {
+            BulkTransaction::run($pdo, fn () => $tags->replace(TagTarget::RecurringTemplate, $this->supplierId, $templateId, [$tagName]));
+            $draft = $this->generator->openDraft($templateId, $this->userId);
+            $id = $this->createdInvoiceIds[] = $draft['invoice_id'];
+            BulkTransaction::run($pdo, fn () => $tags->replace(TagTarget::RecurringTemplate, $this->supplierId, $templateId, []));
+            self::assertFalse($this->generator->openDraft($templateId, $this->userId)['created']);
+            $assigned = $tags->forEntities(TagTarget::Invoice, $this->supplierId, [$id]);
+            self::assertSame([$tagName], array_column($assigned[$id] ?? [], 'name'));
+
+            $next = $this->generator->generate($templateId, '2096-08-31', $this->userId, forceDraft: true);
+            $this->createdInvoiceIds[] = $next['invoice_id'];
+            self::assertSame([], $tags->forEntities(TagTarget::Invoice, $this->supplierId, [$next['invoice_id']]));
+        } finally {
+            $pdo->prepare('DELETE FROM entity_tags WHERE supplier_id = ? AND name = ?')->execute([$this->supplierId, $tagName]);
+        }
+    }
+
     public function testOpenDraftIsIdempotent(): void
     {
         $tplId = $this->createPeriodTemplate('2026-07-31', ['end_of_month' => true]);
@@ -1684,6 +1744,9 @@ final class RecurringGeneratorTest extends TestCase
             $container->get(\MyInvoice\Service\Oss\OssItemDeriver::class),
             $container->get(\MyInvoice\Repository\ClientRepository::class),
             $container->get(\MyInvoice\Service\Invoice\InvoicePaymentService::class),
+            $container->get(\MyInvoice\Service\Invoice\InvoiceIssueTaxGate::class),
+            $container->get(\MyInvoice\Service\Invoice\RecyclingFeeLines::class),
+            $container->get(\MyInvoice\Service\Bank\IssuedBankRematch::class),
         );
 
         $tplId = $this->createPeriodTemplate(
@@ -1729,6 +1792,9 @@ final class RecurringGeneratorTest extends TestCase
             $container->get(\MyInvoice\Service\Oss\OssItemDeriver::class),
             $container->get(\MyInvoice\Repository\ClientRepository::class),
             $container->get(\MyInvoice\Service\Invoice\InvoicePaymentService::class),
+            $container->get(\MyInvoice\Service\Invoice\InvoiceIssueTaxGate::class),
+            $container->get(\MyInvoice\Service\Invoice\RecyclingFeeLines::class),
+            $container->get(\MyInvoice\Service\Bank\IssuedBankRematch::class),
         );
 
         // auto_issue=true, auto_send_email=false → větev issueOnlyWithoutSend()

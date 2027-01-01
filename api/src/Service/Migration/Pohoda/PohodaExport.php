@@ -4,7 +4,11 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Migration\Pohoda;
 
+use MyInvoice\Service\Accounting\FiscalCalendar;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
+use MyInvoice\Service\Migration\Pohoda\PayrollBuiltin\PohodaMzdyAdapter;
 use MyInvoice\Service\Migration\Pohoda\Payroll\PohodaPayrollConverter;
+use MyInvoice\Service\Migration\Shared\NonprofitChart;
 use MyInvoice\Support\CompanyIdNormalizer;
 
 /**
@@ -19,7 +23,17 @@ final class PohodaExport
 {
     private ?PohodaMdbAccounting $mdb = null;
     private array $warnings = [];
-    private bool $warningsScanned = false;
+    private ?PohodaPostingDates $postingDates = null;
+    private ?array $journalDateCorrections = null;
+    private array $accountingDateWarnings = [];
+    private array $countsByPeriod = [];
+    /** Osnova pro neziskové organizace ({@see hasNonprofitChart()}), spočtená při prvním dotazu. */
+    private ?bool $nonprofitChart = null;
+    /** Typ účetní jednotky z přehledu jednotek ({@see unitType()}); `false` = ještě nečteno. */
+    private string|null|false $unitType = false;
+
+    /** Typ účetní jednotky POHODY pro daňovou evidenci (`acu:unitType`). */
+    public const UNIT_TYPE_TAX_EVIDENCE = 'singleEntry';
 
     public const FILES = [
         'journal' => '01_ucetni_denik.xml',
@@ -48,6 +62,8 @@ final class PohodaExport
         'addressbook' => '30_adresar.xml',
         'bank_accounts' => '31_bankovni_ucty.xml',
         'cash_registers' => '32_pokladny.xml',
+        'activities' => '34_cinnosti.xml',
+        'contracts' => '35_zakazky.xml',
         // Tabulky z datového souboru POHODY (XML export je nemá), vytváří je exportní nástroj.
         'assets' => '90_majetek.xml',
         'payroll' => '91_mzdy.xml',
@@ -122,20 +138,31 @@ final class PohodaExport
     public static function locate(string $root, string $ico, ?int $year): self
     {
         $root = rtrim($root, '/\\');
-        $found = [];
-        foreach (glob($root . DIRECTORY_SEPARATOR . $ico . '_*', GLOB_ONLYDIR) ?: [] as $dir) {
-            if (preg_match('/_(\d{4})$/', basename($dir), $m) === 1) {
-                $found[(int) $m[1]] = $dir;
-            }
-        }
+        $found = self::agendaDirs($root, $ico);
         if ($found === []) {
             throw new \RuntimeException("V {$root} není export agendy IČO {$ico} (složka {$ico}_<rok>).");
         }
-        ksort($found);
         if ($year !== null && !isset($found[$year])) {
             throw new \RuntimeException("V {$root} není export IČO {$ico} za rok {$year} (jsou: " . implode(', ', array_keys($found)) . ').');
         }
         return self::open($found[$year ?? array_key_last($found)]);
+    }
+
+    /**
+     * Složky agend firmy `<kořen>\<IČO>_<rok>` podle roku vzestupně.
+     *
+     * @return array<int,string> rok => složka agendy
+     */
+    public static function agendaDirs(string $root, string $ico): array
+    {
+        $found = [];
+        foreach (glob(rtrim($root, '/\\') . DIRECTORY_SEPARATOR . $ico . '_*', GLOB_ONLYDIR) ?: [] as $dir) {
+            if (preg_match('/_(\d{4})$/', basename($dir), $m) === 1) {
+                $found[(int) $m[1]] = $dir;
+            }
+        }
+        ksort($found);
+        return $found;
     }
 
     public function path(string $key): ?string
@@ -155,21 +182,59 @@ final class PohodaExport
      */
     public function hasNonprofitChart(): bool
     {
-        $equity504 = false;
-        foreach ($this->records('chart', 'itemAccount') as $r) {
-            $code = (string) ($r['@code'] ?? '');
-            if (str_starts_with($code, '411')) {
-                return false;
+        return $this->nonprofitChart ??= NonprofitChart::matches((function (): \Generator {
+            foreach ($this->records('chart', 'itemAccount') as $row) {
+                yield (string) ($row['@code'] ?? '');
             }
-            $equity504 = $equity504 || str_starts_with($code, '901') || str_starts_with($code, '931');
+        })());
+    }
+
+    /**
+     * Typ účetní jednotky agendy (`doubleEntry`, `doubleEntryNonProfit`, `singleEntry` …)
+     * z přehledu účetních jednotek v kořeni exportu. Agenda daňové evidence odpoví na
+     * export účetního deníku i bez chyby, jen prázdným seznamem, takže spolehlivě ji
+     * pozná jen tenhle údaj. MDB export ho nese v `sKonfig.RelUTyp`. Export bez přehledu
+     * jednotek vrací `null`.
+     */
+    public function unitType(): ?string
+    {
+        if ($this->unitType !== false) {
+            return $this->unitType;
         }
-        return $equity504;
+        $this->unitType = null;
+        if ($this->mdb?->unitType !== null) {
+            return $this->unitType = $this->mdb->unitType;
+        }
+        $file = dirname($this->dir) . DIRECTORY_SEPARATOR . self::UNITS_FILE;
+        if (!is_file($file)) {
+            return null;
+        }
+        foreach (PohodaXml::records($file, 'itemAccountingUnit') as $unit) {
+            $ico = CompanyIdNormalizer::ic((string) self::firstValue($unit, 'ico')) ?? '';
+            if ($ico === $this->ico && (int) self::firstValue($unit, 'year') === $this->year) {
+                $type = (string) self::firstValue($unit, 'unitType');
+                return $this->unitType = $type !== '' ? $type : null;
+            }
+        }
+        return null;
     }
 
     /**
      * @return \Generator<int,array<string,mixed>>
      */
     public function records(string $key, string $tag): \Generator
+    {
+        if ($key === 'journal') {
+            $this->scanAccountingDates();
+        }
+        foreach ($this->rawRecords($key, $tag) as $record) {
+            yield $key === 'journal'
+                ? $this->correctJournalDate($record)
+                : $this->correctDocumentDate($key, $record);
+        }
+    }
+
+    private function rawRecords(string $key, string $tag): \Generator
     {
         if ($this->mdb !== null && $this->mdb->has($key)) {
             yield from $this->mdb->records($key);
@@ -203,21 +268,154 @@ final class PohodaExport
         }
     }
 
+    public function hasMdbAccounting(): bool
+    {
+        return $this->mdb !== null;
+    }
+
+    public function hasTaxDocumentPaymentRefs(): bool
+    {
+        return $this->mdb?->tables->hasColumn('Uhrady', 'RefDD') ?? false;
+    }
+
+    /**
+     * @return array<string,list<array{doc:string,advance:string,number:string}>> id DDKP => zálohy, ke kterým ho POHODA váže úhradou
+     *         ({@see PohodaMdbAccounting::taxDocumentPaymentRefs()})
+     */
+    public function taxDocumentPaymentRefs(): array
+    {
+        return $this->mdb !== null && $this->hasTaxDocumentPaymentRefs() ? $this->mdb->taxDocumentPaymentRefs() : [];
+    }
+
+    /**
+     * Objednávky z převodu datového souboru ({@see PohodaMdbAccounting::orders()}); `null` =
+     * export je nenese (XML export POHODY, převodník před přidáním objednávek).
+     */
+    public function orders(): ?\Generator
+    {
+        return $this->mdb !== null && $this->mdb->hasOrders() ? $this->mdb->orders() : null;
+    }
+
     public function sourceWarnings(): array
     {
-        if (!$this->warningsScanned) {
+        $this->scanAccountingDates();
+        if ($this->mdb !== null) {
+            $this->counts();
+        }
+        return array_merge(array_values($this->warnings), $this->mdb?->warnings() ?? [], $this->accountingDateWarnings);
+    }
+
+    /** @param list<int> $skipYears @param list<int>|null $selectedYears */
+    public function withPostingYears(FiscalCalendar $calendar, int $year, array $skipYears, ?array $selectedYears = null): self
+    {
+        $export = clone $this;
+        $export->postingDates = new PohodaPostingDates($calendar, $year, $skipYears, $selectedYears);
+        $export->journalDateCorrections = null;
+        $export->accountingDateWarnings = [];
+        $export->countsByPeriod = [];
+        return $export;
+    }
+
+    private static function documentHeaderName(string $key): ?string
+    {
+        return match ($key) {
+            'cash' => 'voucherHeader',
+            'bank' => 'bankHeader',
+            'internal' => 'intDocHeader',
+            default => str_contains(self::FILES[$key] ?? '', '_faktury_') ? 'invoiceHeader' : null,
+        };
+    }
+
+    private function scanAccountingDates(): void
+    {
+        if ($this->journalDateCorrections !== null) {
+            return;
+        }
+
+        $docs = (function (): \Generator {
             if ($this->mdb !== null) {
-                $this->counts();
-            } else {
-                foreach (self::FILES as $key => $file) {
-                    $tag = str_contains($file, '_faktury_') ? 'invoice'
-                        : match ($key) { 'cash' => 'voucher', 'bank' => 'bank', default => null };
-                    if ($tag !== null) foreach ($this->records($key, $tag) as $_) {}
+                yield from $this->mdb->postingDateCandidates();
+                return;
+            }
+            foreach (array_keys(self::FILES) as $key) {
+                if (self::documentHeaderName($key) === null) {
+                    continue;
+                }
+                $tag = match ($key) { 'cash' => 'voucher', 'bank' => 'bank', 'internal' => 'intDoc', default => 'invoice' };
+                foreach ($this->rawRecords($key, $tag) as $record) {
+                    yield $key => $record;
                 }
             }
-            $this->warningsScanned = true;
+        })();
+        $corrections = [];
+        foreach ($docs as $key => $record) {
+            $this->correctDocumentDate($key, $record, $corrections);
         }
-        return array_merge(array_values($this->warnings), $this->mdb?->warnings() ?? []);
+        $this->journalDateCorrections = $corrections;
+    }
+
+    private function correctDocumentDate(string $key, array $record, ?array &$corrections = null): array
+    {
+        $headerName = self::documentHeaderName($key);
+        if ($headerName === null) {
+            return $record;
+        }
+        $header = $record[$headerName] ?? null;
+        if (!is_array($header)) {
+            return $record;
+        }
+        $accounting = PohodaXml::date($header, 'dateAccounting');
+        $document = PohodaXml::date($header, 'date') ?? match ($key) {
+            'cash' => PohodaXml::date($header, 'datePayment'),
+            'bank' => PohodaXml::date($header, 'dateStatement') ?? PohodaXml::date($header, 'datePayment'),
+            default => null,
+        };
+        $this->postingDates ??= new PohodaPostingDates(FiscalCalendar::calendar(), $this->year);
+        if (!$this->postingDates->needsCorrection($accounting, $document)) {
+            return $record;
+        }
+        $record[$headerName]['sourceAccountingDate'] = $accounting;
+        $record[$headerName]['dateAccounting'] = $document;
+        if ($corrections !== null) {
+            $number = PohodaXml::text($header, 'number/numberRequested') ?: PohodaXml::text($header, 'number');
+            $id = PohodaXml::text($header, 'id');
+            $source = match ($key) {
+                'cash' => PohodaJournal::CASH,
+                'bank' => PohodaJournal::BANK,
+                'internal' => PohodaJournal::INTERNAL,
+                'receivable', 'penalty' => PohodaJournal::RECEIVABLE,
+                'commitment' => PohodaJournal::COMMITMENT,
+                default => str_starts_with($key, 'issued') ? PohodaJournal::ISSUED : PohodaJournal::RECEIVED,
+            };
+            if ($number !== '') {
+                $match = $source . '|' . $number . '|' . $accounting;
+                if ($id !== '') {
+                    $corrections[$match . '|' . $id] = $document;
+                }
+                $corrections[$match] = !array_key_exists($match, $corrections) || $corrections[$match] === $document
+                    ? $document : null;
+            }
+            $this->accountingDateWarnings[] = [
+                'level' => 'warning',
+                'code' => 'accounting_date_corrected',
+                'message' => "Doklad {$number}: datum zaúčtování {$accounting} převod nahradil datem dokladu {$document}.",
+                'context' => ['document_no' => $number, 'accounting_date' => $accounting, 'document_date' => $document],
+            ];
+        }
+        return $record;
+    }
+
+    private function correctJournalDate(array $item): array
+    {
+        $date = PohodaXml::date($item, 'date');
+        $key = PohodaJournal::source($item) . '|' . PohodaJournal::number($item) . '|' . $date;
+        $id = PohodaXml::text($item, 'sourceId');
+        $corrected = $this->journalDateCorrections[$id === '' ? $key : $key . '|' . $id] ?? null;
+        if ($corrected !== null) {
+            $item['sourceDate'] = $date;
+            $item['date'] = $corrected;
+        }
+        return $item;
     }
 
     /**
@@ -419,6 +617,10 @@ final class PohodaExport
                         $stock = null;
                     }
                 }
+                $counts = $export->counts();
+                if (PohodaImporter::isTaxEvidenceAgenda($export)) {
+                    $counts['later_years'] = [];
+                }
                 $out[] = [
                     'dir' => basename($dir),
                     'ico' => $export->ico,
@@ -426,7 +628,8 @@ final class PohodaExport
                     'company' => $names[$export->ico . '_' . $export->year] ?? '',
                     'program' => $export->info['program'],
                     'exported_at' => $export->info['timestamp'] !== '' ? $export->info['timestamp'] : null,
-                    'counts' => $export->counts(),
+                    'counts' => $counts,
+                    'later_years_complete' => true,
                     'files' => array_map(static fn (array $f): array => ['file' => $f['file'], 'state' => $f['state'], 'note' => $f['note']], $export->files()),
                     'has_accounting' => true,
                     'has_payroll' => $payroll !== null,
@@ -448,7 +651,7 @@ final class PohodaExport
                 'company' => $names[$ico . '_' . $year] ?? '',
                 'program' => 'POHODA Mzdy',
                 'exported_at' => null,
-                'counts' => ['journal' => 0, 'opening' => 0, 'first_date' => null, 'last_date' => null, 'issued' => 0, 'purchase' => 0, 'internal' => 0, 'cash' => 0, 'bank' => 0, 'partners' => 0],
+                'counts' => ['journal' => 0, 'opening' => 0, 'first_date' => null, 'last_date' => null, 'issued' => 0, 'purchase' => 0, 'internal' => 0, 'cash' => 0, 'bank' => 0, 'partners' => 0, 'contracts' => 0, 'activities' => 0],
                 'files' => [['file' => self::FILES['payroll'], 'state' => 'ok', 'note' => '']],
                 'has_accounting' => false,
                 'has_payroll' => true,
@@ -470,7 +673,10 @@ final class PohodaExport
      * Přehled se počítá v jobu nahrání a z `meta.json` ho čte náhled průvodce, takže
      * kontrola před převodem soubor mezd znovu nečte. Jeden průchod souborem.
      *
-     * @return array{ico:string,employees:int,months:int,payslips:int,first:?string,last:?string,last_overall:?string,exported_on:?string,open:array<string,int>}
+     * `source` = kdo mzdy vedl: `pamica`, nebo `pohoda` (agenda Mzdy přímo v POHODĚ bez
+     * pracovních poměrů, {@see PohodaMzdyAdapter}).
+     *
+     * @return array{ico:string,employees:int,months:int,payslips:int,first:?string,last:?string,last_overall:?string,exported_on:?string,open:array<string,int>,source:string}
      */
     public static function payrollSummary(string $file, int $year): array
     {
@@ -480,11 +686,18 @@ final class PohodaExport
         $open = [];
         $lastOverall = null;
         $employees = 0;
-        foreach (PohodaXml::scan($file, ['MZ', 'ZAM']) as $tag => $row) {
+        $relations = 0;
+        $payslipWithRelation = false;
+        foreach (PohodaXml::scan($file, ['MZ', 'ZAM', 'ZAMpomer']) as $tag => $row) {
             if ($tag === 'ZAM') {
                 $employees++;
                 continue;
             }
+            if ($tag === 'ZAMpomer') {
+                $relations++;
+                continue;
+            }
+            $payslipWithRelation = $payslipWithRelation || PohodaXml::text($row, 'RefPomer') !== '';
             $rowYear = (int) PohodaXml::text($row, 'Rok');
             $period = sprintf('%04d-%02d', $rowYear, (int) PohodaXml::text($row, 'RelMes'));
             if (PohodaPayrollConverter::openPeriod($period, $exportedOn)) {
@@ -508,23 +721,51 @@ final class PohodaExport
             'last_overall' => $lastOverall,
             'exported_on' => $exportedOn,
             'open' => $open,
+            'source' => PohodaMzdyAdapter::variant($employees, $relations, $payslipWithRelation),
         ];
     }
 
     /**
      * Počty záznamů agendy pro náhled: řádky deníku (z toho počáteční stavy), rozsah dat,
-     * vydané a přijaté doklady, interní doklady, pokladna, banka a adresář. `later_years` =
-     * roky po roce agendy, do kterých padají zápisy deníku ({@see PohodaJournal::laterYear()}).
+     * vydané a přijaté doklady, interní doklady, pokladna, banka, adresář, zakázky a činnosti. `later_years` =
+     * roky po roce agendy, do kterých padají zápisy, doklady nebo úhrady.
      *
-     * @return array{journal:int,opening:int,first_date:?string,last_date:?string,later_years:list<int>,issued:int,purchase:int,internal:int,cash:int,bank:int,partners:int}
+     * `currencies` = cizí měny dokladů a bankovních účtů, `first_document_date` = nejstarší
+     * datum dokladu nebo úhrady: podle nich příprava převodu doplní kurzy ČNB
+     * ({@see PohodaImporter::fxRequirement()}).
+     *
+     * @return array{journal:int,opening:int,first_date:?string,last_date:?string,later_years:list<int>,issued:int,purchase:int,internal:int,cash:int,bank:int,partners:int,contracts:int,activities:int,currencies:list<string>,first_document_date:?string}
      */
-    public function counts(): array
+    public function counts(?FiscalCalendar $calendar = null, ?int $year = null): array
     {
+        $calendar ??= FiscalCalendar::calendar();
+        $year ??= $this->year;
+        $periodKey = $calendar->periodStart($year);
+        if (isset($this->countsByPeriod[$periodKey])) {
+            return $this->countsByPeriod[$periodKey];
+        }
+        $this->scanAccountingDates();
         $journal = 0;
         $opening = 0;
         $first = null;
         $last = null;
         $later = [];
+        $firstDocument = null;
+        $rememberLaterYear = static function (?string $date) use ($calendar, $year, &$later, &$firstDocument): void {
+            if ($date !== null && ($firstDocument === null || $date < $firstDocument)) {
+                $firstDocument = $date;
+            }
+            if ($date !== null && FiscalPeriodKey::compare($laterYear = $calendar->fiscalYearOfDate($date), $year) > 0) {
+                $later[$laterYear] = true;
+            }
+        };
+        $currencies = [];
+        $rememberCurrency = static function (string $key, array $record) use (&$currencies): void {
+            $code = self::documentCurrency($key, $record);
+            if ($code !== null) {
+                $currencies[$code] = true;
+            }
+        };
         $groups = [
             'issued' => [['issued', 'issued_credit', 'issued_debit', 'issued_advance', 'issued_proforma', 'issued_corrective', 'receivable'], 'invoice'],
             'purchase' => [['received', 'received_credit', 'received_debit', 'received_advance', 'received_proforma', 'received_corrective', 'commitment'], 'invoice'],
@@ -532,24 +773,34 @@ final class PohodaExport
             'cash' => [['cash'], 'voucher'],
             'bank' => [['bank'], 'bank'],
             'partners' => [['addressbook'], 'addressbook'],
+            'contracts' => [['contracts'], 'contract'],
+            'activities' => [['activities'], 'activity'],
         ];
         // Z MDB převodu se deník i všechny počítané agendy čtou jedním průchodem souborem.
         $tally = [];
-        $journalItems = (function () use ($groups, &$tally): \Generator {
+        $journalItems = (function () use ($groups, &$tally, $rememberLaterYear, $rememberCurrency): \Generator {
             if ($this->mdb === null) {
                 yield from $this->records('journal', 'accountingItem');
                 return;
             }
             $keys = array_values(array_filter(
-                array_merge(['journal'], ...array_map(static fn (array $group): array => $group[0], array_values($groups))),
+                array_merge(['journal', 'bank_accounts'], ...array_map(static fn (array $group): array => $group[0], array_values($groups))),
                 fn (string $key): bool => $this->mdb->has($key),
             ));
             foreach ($this->mdb->recordsOf($keys) as $key => $record) {
                 if ($key === 'journal') {
-                    yield $record;
+                    yield $this->correctJournalDate($record);
+                    continue;
+                }
+                if ($key === 'bank_accounts') {
+                    $rememberCurrency($key, $record);
                     continue;
                 }
                 $tally[$key] = ($tally[$key] ?? 0) + 1;
+                $rememberCurrency($key, $record);
+                foreach (self::documentDates($key, $this->correctDocumentDate($key, $record)) as $date) {
+                    $rememberLaterYear($date);
+                }
             }
         })();
         foreach ($journalItems as $item) {
@@ -558,21 +809,30 @@ final class PohodaExport
                 $opening++;
                 continue;
             }
-            $laterYear = PohodaJournal::laterYear($item, $this->year);
-            if ($laterYear !== null) {
-                $later[$laterYear] = true;
-            }
             $date = PohodaXml::date($item, 'date');
+            if (!PohodaJournal::isYearEndClosing($item)) {
+                $rememberLaterYear($date);
+            }
             if ($date !== null) {
                 $first = $first === null || $date < $first ? $date : $first;
                 $last = $last === null || $date > $last ? $date : $last;
             }
         }
-        $sum = function (array $keys, string $tag) use (&$tally): int {
+        $sum = function (array $keys, string $tag) use (&$tally, $rememberLaterYear, $rememberCurrency): int {
             $n = 0;
             foreach ($keys as $key) {
                 if ($this->mdb !== null && $this->mdb->has($key)) {
                     $n += $tally[$key] ?? 0;
+                    continue;
+                }
+                if (in_array($tag, ['invoice', 'intDoc', 'voucher', 'bank'], true)) {
+                    foreach ($this->records($key, $tag) as $record) {
+                        $n++;
+                        $rememberCurrency($key, $record);
+                        foreach (self::documentDates($key, $record) as $date) {
+                            $rememberLaterYear($date);
+                        }
+                    }
                     continue;
                 }
                 $path = $this->path($key);
@@ -580,18 +840,64 @@ final class PohodaExport
             }
             return $n;
         };
-        ksort($later);
         $out = [
             'journal' => $journal,
             'opening' => $opening,
             'first_date' => $first,
             'last_date' => $last,
-            'later_years' => array_keys($later),
+            'later_years' => [],
         ];
         foreach ($groups as $name => [$keys, $tag]) {
             $out[$name] = $sum($keys, $tag);
         }
-        return $out;
+        uksort($later, FiscalPeriodKey::compare(...));
+        $out['later_years'] = array_keys($later);
+        if ($this->mdb === null || !$this->mdb->has('bank_accounts')) {
+            foreach ($this->records('bank_accounts', 'bankAccount') as $account) {
+                $rememberCurrency('bank_accounts', $account);
+            }
+        }
+        ksort($currencies);
+        $out['currencies'] = array_keys($currencies);
+        $out['first_document_date'] = $firstDocument;
+        return $this->countsByPeriod[$periodKey] = $out;
+    }
+
+    /** Cizí měna dokladu (`<hlavička>Summary/foreignCurrency`) nebo bankovního účtu, null u Kč. */
+    private static function documentCurrency(string $key, array $record): ?string
+    {
+        if ($key === 'bank_accounts') {
+            return self::currencyCode(PohodaXml::text(PohodaXml::get($record, 'bankAccountHeader'), 'currency/ids'));
+        }
+        $headerName = self::documentHeaderName($key);
+        if ($headerName === null) {
+            return null;
+        }
+        return self::currencyCode(PohodaXml::text($record, str_replace('Header', 'Summary', $headerName) . '/foreignCurrency/currency/ids'));
+    }
+
+    private static function currencyCode(string $code): ?string
+    {
+        $code = strtoupper(trim($code));
+        return preg_match('/^[A-Z]{3}$/D', $code) === 1 && $code !== 'CZK' ? $code : null;
+    }
+
+    private static function documentDates(string $key, array $record): \Generator
+    {
+        $headerName = self::documentHeaderName($key);
+        if ($headerName === null) {
+            return;
+        }
+        $header = PohodaXml::get($record, $headerName);
+        yield match ($key) {
+            'cash' => PohodaXml::date($header, 'date') ?? PohodaXml::date($header, 'datePayment'),
+            'bank' => PohodaXml::date($header, 'datePayment') ?? PohodaXml::date($header, 'dateStatement'),
+            default => PohodaXml::date($header, 'dateAccounting') ?? PohodaXml::date($header, 'date'),
+        };
+        yield PohodaXml::date($header, 'liquidation/date');
+        foreach (PohodaXml::all($record, 'liquidations/liquidation') as $liquidation) {
+            yield PohodaXml::date($liquidation, 'date');
+        }
     }
 
     /** První hodnota klíče v libovolné hloubce záznamu (přehled účetních jednotek). */

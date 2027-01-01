@@ -15,11 +15,11 @@ final class JmhzOfficialExamplePackageBuilder
     private const XML_COUNT = 35;
     private const UNCOMPRESSED_BYTES = 286380;
     private const SPEC_PACKAGE_KEY =
-        'jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.11_manifest-v1';
+        'jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.12-rev20261217_manifest-v1';
     private const SPEC_MANIFEST_SHA256 =
-        '39bb516b4fff204c44f0b8a6b9e0ec40601ef73af79460bdf937777e046c00d8';
+        'f5ca58736eb35747b1a8b30bb79e474363bece7b2b4269d16028d2a183c0e9df';
     private const XSD_INVENTORY_SHA256 =
-        '7a7be1c395125c683c28d6cd7aa7899b4acf5f3a791389b75c2fe51ad94c605a';
+        'cae8404dff6292810750ac1b5f2fefef11bbb63b0ac036c24d88ad8d16e19fa5';
 
     /** @var array<string, array{target_key:string,agenda:string,version:string,entrypoint:string,entrypoint_sha256:string,official_xsd_archive_sha256:string}> */
     private const TARGETS = [

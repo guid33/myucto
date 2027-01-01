@@ -7,15 +7,13 @@ namespace MyInvoice\Action\Accounting;
 use MyInvoice\Http\GuardsAccountingMode;
 use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
-use MyInvoice\Repository\ChartOfAccountsRepository;
-use MyInvoice\Repository\DimensionAssignmentRepository;
-use MyInvoice\Repository\JournalEntryRepository;
+use MyInvoice\Service\Accounting\AccountingDocument\DocumentJournalEntries;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
 /**
  * GET /api/accounting/journal/for-document/{source}/{id} — zaúčtování faktury
- * (vydané i přijaté) i s řádky.
+ * (vydané i přijaté) nebo ostatní pohledávky či závazku i s řádky.
  *
  * Podklad pro sbalenou sekci „Zaúčtování" na detailu faktury. Detail dosud uměl
  * jen odskok do deníku, takže účetní musel kvůli jednomu pohledu na kontaci
@@ -40,13 +38,12 @@ final class JournalForDocumentAction
     private const SOURCES = [
         'invoices'           => 'invoice',
         'purchase-invoices'  => 'purchase_invoice',
+        'other-items'        => 'other_item',
     ];
 
     public function __construct(
-        private readonly JournalEntryRepository $journal,
-        private readonly ChartOfAccountsRepository $accounts,
+        private readonly DocumentJournalEntries $entries,
         private readonly Connection $db,
-        private readonly DimensionAssignmentRepository $dimensions,
     ) {}
 
     public function __invoke(Request $request, Response $response, array $args): Response
@@ -62,90 +59,15 @@ final class JournalForDocumentAction
             return Json::ok($response, ['items' => []]);
         }
 
-        $entries = array_map(
-            static fn (array $e): array => $e + ['relation' => 'own'],
-            $this->journal->listBySourceWithLines($supplierId, $sourceType, $docId),
-        );
-        if ($entries === []) {
-            $entries = $this->advanceEntries($supplierId, $sourceType, $docId);
-        }
-        if ($entries !== []) {
-            $accMap = $this->accounts->idToAccountMap($supplierId);
-            // Dimenze řádků (Firma → Dimenze) — štítky v sekci Zaúčtování.
-            $lineIds = [];
-            foreach ($entries as $entry) {
-                foreach ($entry['lines'] as $line) {
-                    $lineIds[] = (int) $line['id'];
-                }
-            }
-            $lineDims = $this->dimensions->lineDimensions($supplierId, $lineIds);
-            foreach ($entries as $i => $entry) {
-                $entries[$i]['lines'] = array_map(static function (array $line) use ($accMap, $lineDims): array {
-                    $acc = $accMap[(int) $line['account_id']] ?? null;
-                    $line['account_code'] = $acc['code'] ?? null;
-                    $line['account_name'] = $acc['name'] ?? null;
-                    $line['dimensions'] = (object) ($lineDims[(int) $line['id']] ?? []);
-                    return $line;
-                }, $entry['lines']);
-            }
-        }
+        // Dimenze řádků (Firma → Dimenze) jako objekt: prázdná mapa musí v JSON zůstat {}.
+        $entries = array_map(static function (array $entry): array {
+            $entry['lines'] = array_map(static function (array $line): array {
+                $line['dimensions'] = (object) $line['dimensions'];
+                return $line;
+            }, $entry['lines']);
+            return $entry;
+        }, $this->entries->forSource($supplierId, $sourceType, $docId));
 
         return Json::ok($response, ['items' => $entries]);
-    }
-
-    /**
-     * Záloha (zálohová PF, proforma) vlastní zápis nemá — zaúčtuje se její úhrada
-     * (314/221, 221/324) a zúčtování v konečné faktuře. Prázdná sekce Zaúčtování
-     * vypadala jako chyba „nic se nezaúčtovalo", proto se ukážou živé zápisy úhrad
-     * (banka, pokladna) a konečné faktury, označené vztahem k záloze.
-     *
-     * @return list<array<string,mixed>>
-     */
-    private function advanceEntries(int $supplierId, string $sourceType, int $docId): array
-    {
-        $pdo = $this->db->pdo();
-        if ($sourceType === 'purchase_invoice') {
-            $kind = $pdo->prepare('SELECT document_kind FROM purchase_invoices WHERE id = ? AND supplier_id = ?');
-            $kind->execute([$docId, $supplierId]);
-            if ($kind->fetchColumn() !== 'advance') {
-                return [];
-            }
-            $sources = [
-                'bank' => 'SELECT DISTINCT bank_transaction_id FROM payment_matches
-                            WHERE supplier_id = ? AND purchase_invoice_id = ? AND bank_transaction_id IS NOT NULL',
-                'cash' => 'SELECT id FROM cash_documents WHERE supplier_id = ? AND purchase_invoice_id = ?',
-                'purchase_invoice' => "SELECT id FROM purchase_invoices
-                            WHERE supplier_id = ? AND advance_purchase_invoice_id = ? AND status <> 'cancelled'",
-            ];
-        } else {
-            $kind = $pdo->prepare('SELECT invoice_type FROM invoices WHERE id = ? AND supplier_id = ?');
-            $kind->execute([$docId, $supplierId]);
-            if ($kind->fetchColumn() !== 'proforma') {
-                return [];
-            }
-            $sources = [
-                'bank' => 'SELECT DISTINCT bank_transaction_id FROM invoice_payments
-                            WHERE supplier_id = ? AND invoice_id = ? AND bank_transaction_id IS NOT NULL',
-                'cash' => 'SELECT id FROM cash_documents WHERE supplier_id = ? AND invoice_id = ?',
-                'invoice' => "SELECT id FROM invoices
-                            WHERE supplier_id = ? AND parent_invoice_id = ? AND invoice_type = 'invoice' AND status <> 'cancelled'",
-            ];
-        }
-
-        $out = [];
-        foreach ($sources as $type => $sql) {
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute([$supplierId, $docId]);
-            foreach (array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN) ?: []) as $id) {
-                foreach ($this->journal->listBySourceWithLines($supplierId, $type, $id) as $entry) {
-                    if ($entry['reversed_by'] !== null || $entry['posted_at'] === null || $entry['source_id'] === null) {
-                        continue; // jen živé zaúčtování, historii ukazuje doklad, kterému patří
-                    }
-                    $entry['relation'] = in_array($type, ['bank', 'cash'], true) ? 'advance_payment' : 'advance_final';
-                    $out[] = $entry;
-                }
-            }
-        }
-        return $out;
     }
 }

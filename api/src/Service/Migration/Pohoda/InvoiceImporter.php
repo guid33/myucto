@@ -7,9 +7,12 @@ namespace MyInvoice\Service\Migration\Pohoda;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\PohodaImportRepository;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Service\Invoice\InvoicePaymentService;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Migration\OssMigrationPolicy;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyDecision;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyTakeover;
+use MyInvoice\Service\Migration\Shared\MigratedClientCountry;
 use MyInvoice\Service\Migration\Shared\MigratedDocumentItem;
 use MyInvoice\Service\Migration\Shared\MigratedDocumentWriter;
 use MyInvoice\Service\Migration\Shared\MigratedIssuedDocument;
@@ -18,7 +21,9 @@ use MyInvoice\Service\Migration\Shared\MigrationHomeCurrency;
 use MyInvoice\Service\Migration\Shared\MigrationVatRateLookup;
 use MyInvoice\Service\Migration\Shared\VatReturnLineClassifier;
 use MyInvoice\Repository\Section74bCorrectionRepository;
+use MyInvoice\Service\Report\VatLedgerService;
 use MyInvoice\Service\Stats\StatsRecomputer;
+use MyInvoice\Support\PohodaPaymentType;
 use MyInvoice\Support\Sql\PayablePredicate;
 
 /**
@@ -44,8 +49,8 @@ use MyInvoice\Support\Sql\PayablePredicate;
  * rekapitulaci; jinak z rekapitulace po sazbách. Ceny jsou vždy bez DPH.
  *
  * **Doklad v cizí měně** (`foreignCurrency`, v MDB `RefCM`/`CmKurs`/`CmMnoz` a na položkách
- * `Cm`/`CmDPH`) se převezme v měně a kurzu dokladu, když částky položek v měně kurzem dají
- * přesně Kč z POHODY ({@see ForeignCurrencyTakeover}); jinak v Kč s důvodem v poznámce.
+ * `Cm`/`CmDPH`) se převezme v měně a kurzu dokladu s částkami v Kč ze zdroje. Větší
+ * odchylka nebo nedoložené částky v měně zůstanou v Kč s důvodem v poznámce.
  *
  * **Odpočet zálohy** (`invoiceAdvancePaymentItem`): zdaněná záloha (daňový doklad k platbě)
  * je záporná položka se sazbou a daní - v přiznání i v KH je za konečnou fakturu jen
@@ -74,6 +79,11 @@ final class InvoiceImporter
     /** Limit KH pro jednotlivý doklad (A.4/B.2), vč. DPH. */
     private const KH_LIMIT = 10000.0;
 
+    private const UNPAID = ['paid' => 0.0, 'settled' => false, 'paid_at' => null];
+
+    /** @var \WeakMap<\MyInvoice\Service\Migration\MoneyS3\ImportProtocol,array<string,true>>|null členění ohlášená {@see noteOutsideCoefficient()} */
+    private ?\WeakMap $coefficientNoted = null;
+
     /**
      * Ostatní pohledávka či závazek POHODY v přiznání DPH vstupuje do evidence DPH a KH jen
      * jako faktura; agenda Ostatní pohledávky a závazky řádky DPH nevede. Poznámka dokladu
@@ -84,7 +94,7 @@ final class InvoiceImporter
         'commitment' => 'v POHODĚ ostatní závazek; v přiznání DPH, proto převeden jako přijatá faktura',
     ];
 
-    private const ISSUED_AGENDAS = [
+    public const ISSUED_AGENDAS = [
         'issued' => 'invoice',
         'issued_debit' => 'invoice',
         'issued_credit' => 'credit_note',
@@ -94,7 +104,7 @@ final class InvoiceImporter
         'receivable' => 'invoice',
     ];
 
-    private const PURCHASE_AGENDAS = [
+    public const PURCHASE_AGENDAS = [
         'received' => 'invoice',
         'received_debit' => 'invoice',
         'received_credit' => 'credit_note',
@@ -102,17 +112,6 @@ final class InvoiceImporter
         'received_advance' => 'advance',
         'received_proforma' => 'advance',
         'commitment' => 'invoice',
-    ];
-
-    /** `typ:paymentType` Pohody → způsob úhrady MyÚčta. */
-    private const PAYMENT_TYPES = [
-        '' => 'bank_transfer',
-        'draft' => 'bank_transfer',
-        'cash' => 'cash',
-        'creditcard' => 'card',
-        'delivery' => 'cash_on_delivery',
-        'encashment' => 'direct_debit',
-        'compensation' => 'offset',
     ];
 
     /** Přihrádky rekapitulace a jejich výchozí sazba, když export `@rate` nenese. */
@@ -126,8 +125,20 @@ final class InvoiceImporter
 
     private readonly ForeignCurrencyTakeover $foreignCurrency;
 
+    private readonly MigratedClientCountry $clientCountry;
+
     /** @var array<string,\PDOStatement> */
     private array $stmts = [];
+
+    /**
+     * Klíče mapy převodu (`agenda|číslo|datum`) ostatních pohledávek a závazků, které už jsou
+     * ostatní položkou nebo předpisem zálohy ({@see OtherItemImporter}, oprava
+     * {@see PohodaOtherLiabilityRepair}). Faktura se z nich znovu nezakládá, ani když
+     * členění POHODY doklad řadí do přiznání.
+     *
+     * @var array<string,true>
+     */
+    private array $otherItemKeys = [];
 
     public function __construct(
         private readonly Connection $db,
@@ -141,11 +152,13 @@ final class InvoiceImporter
     ) {
         $this->rates = new MigrationVatRateLookup($db);
         $this->foreignCurrency = new ForeignCurrencyTakeover($db, createMissingCurrency: true);
+        $this->clientCountry = new MigratedClientCountry($db);
     }
 
     public function importIssued(PohodaContext $ctx): void
     {
         $existing = $this->map->all($ctx->supplierId, PohodaImportRepository::KIND_INVOICE);
+        $this->otherItemKeys = $this->otherItemKeys($ctx, 'receivable');
         foreach (self::ISSUED_AGENDAS as $agenda => $kind) {
             foreach ($ctx->export->records($agenda, 'invoice') as $r) {
                 $this->importIssuedDocument($ctx, self::STEP_ISSUED, $r, $agenda, $kind, 'invoice', $existing);
@@ -157,6 +170,7 @@ final class InvoiceImporter
     public function importPurchases(PohodaContext $ctx): void
     {
         $existing = $this->map->all($ctx->supplierId, PohodaImportRepository::KIND_PURCHASE_INVOICE);
+        $this->otherItemKeys = $this->otherItemKeys($ctx, 'commitment');
         $selfAssessed = $this->selfAssessments($ctx);
         $used = [];
         foreach (self::PURCHASE_AGENDAS as $agenda => $kind) {
@@ -236,7 +250,9 @@ final class InvoiceImporter
             return;
         }
         $key = 'internal|' . $number . '|' . $date;
-        if ($this->map->get($ctx->supplierId, PohodaImportRepository::KIND_S74B_CORRECTION, $key) !== null) {
+        $original = PohodaXml::date($h, 'sourceAccountingDate');
+        if ($this->map->get($ctx->supplierId, PohodaImportRepository::KIND_S74B_CORRECTION, $key) !== null
+            || ($original !== null && $this->map->get($ctx->supplierId, PohodaImportRepository::KIND_S74B_CORRECTION, 'internal|' . $number . '|' . $original) !== null)) {
             $p->count(self::STEP_INTERNAL, 'existing');
             return;
         }
@@ -246,7 +262,8 @@ final class InvoiceImporter
         $summary = PohodaXml::get($r, 'intDocSummary/homeCurrency');
         $vat = round(PohodaXml::num($summary, 'priceHighVAT') + PohodaXml::num($summary, 'priceLowVAT') + PohodaXml::num($summary, 'price3VAT'), 2);
         $text = PohodaXml::text($h, 'text');
-        $target = preg_match('/dokladu\s+([^\s,]+)/u', $text, $m) === 1 ? $m[1] : '';
+        $target = self::debtorCorrectionTarget($text, static fn (string $number): bool =>
+            isset($ctx->purchaseInvoices[$number]) || isset($ctx->commitments[$number]));
         $invoiceId = $ctx->purchaseInvoices[$target] ?? $ctx->commitments[$target] ?? null;
         if ($invoiceId === null || abs($vat) < 0.005) {
             $p->count(self::STEP_INTERNAL, 's74b_review');
@@ -272,6 +289,28 @@ final class InvoiceImporter
     }
 
     /**
+     * Číslo opravovaného dokladu z textu opravy § 74b („…dokladu 252 1086, datum splatnosti…").
+     * Číslo dokladu POHODY smí obsahovat mezery, proto vyhrává nejdelší úsek do čárky, který
+     * je mezi převedenými doklady; jinak první slovo (pro hlášení v protokolu).
+     *
+     * @param callable(string):bool $known
+     */
+    public static function debtorCorrectionTarget(string $text, callable $known): string
+    {
+        if (preg_match('/dokladu\s+([^,;]+)/u', $text, $m) !== 1) {
+            return '';
+        }
+        $words = array_slice(preg_split('/\s+/u', trim($m[1])) ?: [], 0, 4);
+        for ($n = count($words); $n > 0; $n--) {
+            $candidate = implode(' ', array_slice($words, 0, $n));
+            if ($known($candidate)) {
+                return $candidate;
+            }
+        }
+        return $words[0] ?? '';
+    }
+
+    /**
      * Seznam klientů čte cache statistik - převedené faktury by v něm bez přepočtu chyběly.
      * Běží mimo transakci kroku, zkouška nanečisto ho vynechá.
      */
@@ -283,25 +322,47 @@ final class InvoiceImporter
         $this->stats->recomputeMany(array_values(array_unique($ctx->statsClients)));
     }
 
+    /** @return array<string,true> */
+    private function otherItemKeys(PohodaContext $ctx, string $agenda): array
+    {
+        $keys = [];
+        foreach ([PohodaImportRepository::KIND_OTHER_ITEM, PohodaImportRepository::KIND_TAX_ADVANCE] as $kind) {
+            $keys += array_fill_keys(array_keys($this->map->all($ctx->supplierId, $kind, $agenda . '|')), true);
+        }
+        return $keys;
+    }
+
     /** @param array<string,int> $existing */
     private function importIssuedDocument(PohodaContext $ctx, string $step, array $r, string $agenda, string $kind, string $prefix, array $existing): void
     {
         $p = $ctx->protocol;
         $bucket = match ($agenda) { 'receivable' => 'receivable', 'internal' => 'internal_sale', default => 'issued' };
-        $doc = self::withoutSkippedPayments($ctx, $this->header($r, $prefix), $r);
+        $doc = self::withoutSkippedPayments($ctx, self::withoutFxRevaluations($this->header($r, $prefix), $r), $r);
         if ($doc['number'] === '' || $doc['issue'] === null) {
             $p->warn($step, 'missing_number_or_date', "Doklad {$doc['number']} ({$agenda}) nemá číslo nebo datum, nepřevzat.");
             return;
         }
+        if ($ctx->skipsDate($doc['accounting'])) {
+            $p->count($step, 'later_year_skipped');
+            return;
+        }
         $key = $agenda . '|' . $doc['number'] . '|' . $doc['issue'];
+        if (!isset($existing[$key]) && isset($this->otherItemKeys[$key])) {
+            $p->count($step, 'existing');
+            return;
+        }
         if (isset($existing[$key])) {
             $this->remember($ctx, $bucket, $doc['number'], $existing[$key]);
             self::rememberRemaining($ctx, 'invoice', $existing[$key], $doc);
+            self::rememberSplits($ctx, 'invoice', $existing[$key], $r, $prefix);
             $this->captureLiquidations($ctx, 'invoice', $existing[$key], $doc['number'], $r);
             // Vazby na deník se při opakovaném běhu hodnotí znovu: doklad minulého období
             // zápis v deníku roku nemá a nesmí se napodruhé hlásit jako nezaúčtovaný.
             if ($this->isPreviousPeriod($ctx, $doc)) {
                 $ctx->previousPeriod['invoice|' . $existing[$key]] = true;
+                if ($kind === 'proforma' && $doc['without_accounting']) {
+                    $ctx->previousPeriodUnbooked['invoice|' . $existing[$key]] = true;
+                }
             }
             $p->count($step, 'existing');
             $this->reportChanged($ctx, $step, 'invoices', $existing[$key], $doc['number'], $r, $prefix);
@@ -311,12 +372,14 @@ final class InvoiceImporter
         if ($ctx->skipsNew($step)) {
             return;
         }
-        if ($ctx->skipsDate($doc['accounting'])) {
-            $p->count($step, 'later_year_skipped');
-            return;
-        }
         $amounts = $this->amounts($ctx, $step, $doc, $r, $prefix);
         $class = $this->classifyIssued($ctx, $kind, $doc['vat_class'], $amounts);
+        if ($class['code'] !== null) {
+            $this->noteOutsideCoefficient($ctx, $step, $doc['vat_class'], $doc['number']);
+        }
+        if (OtherItemImporter::outsideReturnWithoutVatClass($agenda, $doc['vat_class'], $amounts['vat'])) {
+            $class['in_return'] = false;
+        }
         if (($agenda === 'receivable' || $agenda === 'internal') && !$class['in_return']) {
             // Pohledávka mimo přiznání (odvod, půjčka…) zůstává jen v deníku.
             $p->count($step, 'journal_only');
@@ -331,10 +394,17 @@ final class InvoiceImporter
         }
         $snapshot = PartnerImporter::snapshot(PohodaXml::get($doc['h'], 'partnerIdentity'));
         $clientId = $this->partners->resolvePartner($ctx, $snapshot);
+        // Ř. 26 u tuzemského odběratele je § 71i, ne služba mimo tuzemsko.
+        $class['code'] = $this->clientCountry->saleCode($class['code'], $ctx->supplierId, $clientId);
+        foreach ($amounts['items'] as $i => $item) {
+            if (isset($item['code'])) {
+                $amounts['items'][$i]['code'] = $this->clientCountry->saleCode($item['code'], $ctx->supplierId, $clientId);
+            }
+        }
         if (!$this->rateIssuedItems($ctx, $step, $doc, $amounts, $class, $clientId, $snapshot)) {
             return;
         }
-        $review = $class['reasons'] !== [];
+        $review = self::heldForReview($class['reasons'], $previous, $ctx->taxEvidence);
         $notes = $bucket === 'receivable' ? [self::OTHER_ITEM_IN_VAT_NOTE['receivable']] : [];
         if ($snapshot['dic'] !== '' && $ctx->vat->forcesA5($doc['vat_class']) && abs($amounts['total']) > self::KH_LIMIT) {
             // Pohoda doklad vykázala v KH A.5 (odběratel bez DIČ plátce) - MyÚčto rozhoduje
@@ -344,19 +414,30 @@ final class InvoiceImporter
             $p->info($step, 'kh_a5_forced', "Doklad {$doc['number']} ({$snapshot['name']}, DIČ {$snapshot['dic']}) má v Pohodě členění {$doc['vat_class']}, které ho podle číselníku členění DPH řadí do oddílu A.5 kontrolního hlášení, přestože je nad 10 000 Kč a odběratel má DIČ. Ověřte, že odběratel není plátce DPH.", ['document_no' => $doc['number']]);
             $snapshot['dic'] = '';
         }
-        $pay = $type === 'tax_document'
-            ? ['paid' => $amounts['total'], 'settled' => true, 'paid_at' => $doc['tax'] ?? $doc['issue']]
-            : self::payment($doc, $amounts);
+        $pay = match (true) {
+            $type === 'tax_document' => ['paid' => $amounts['total'], 'settled' => true, 'paid_at' => $doc['tax'] ?? $doc['issue']],
+            // Daňová evidence: zaplaceno až podle navázaných úhrad ({@see PohodaTaxEvidenceImporter::payments()}).
+            $ctx->taxEvidence => self::UNPAID,
+            default => self::payment($doc, $amounts, $type === 'proforma'),
+        };
         $status = $review ? 'draft' : ($pay['settled'] ? 'paid' : 'sent');
-        $booked = !$review && $type !== 'proforma';
-        if ($doc['foreign'] !== '') {
-            $amounts['items'] = ForeignCurrencyTakeover::withDerivedAmounts($amounts['items'], $doc['foreign_rate'], $doc['foreign_units'], $doc['foreign_total']);
+        $booked = !$ctx->taxEvidence && !$review && $type !== 'proforma' && !self::postedLater($doc);
+        $amounts = self::issuedCurrencyItems($doc, $amounts);
+        $deferred = $ctx->verifyPaidIssuedCurrency && (str_starts_with($agenda, 'issued') || $agenda === 'internal')
+            && ($type === 'tax_document' || $pay['paid'] !== 0.0 || $doc['paid_date'] !== null
+                || PohodaXml::all($r, 'liquidations/liquidation') !== []);
+        $blocked = $deferred ? PohodaForeignIssuedRepair::PAYMENT_PENDING
+            : ForeignCurrencyTakeover::paymentBlock(0.0, $pay['paid'], round($amounts['total'] - $amounts['advance'], 2));
+        if (!$deferred && $ctx->taxEvidence && ($doc['paid_date'] !== null || PohodaXml::all($r, 'liquidations/liquidation') !== []
+            || (is_numeric($doc['remaining']) && !self::fxOnly($doc, $amounts['total'] - $amounts['advance'])
+                && abs((float) $doc['remaining'] - ($amounts['total'] - $amounts['advance'])) >= 0.005))) {
+            $blocked = 'převod úhrad v daňové evidenci vyžaduje doložené párování v Kč';
         }
-        $fx = $this->foreignCurrency->decide($ctx->supplierId, $doc['foreign'], $doc['foreign_rate'], $doc['foreign_units'], $amounts['items'], $amounts['total'],
-            ForeignCurrencyTakeover::paymentBlock($amounts['advance'], $pay['paid'], round($amounts['total'] - $amounts['advance'], 2)));
+        $blocked ??= $this->revaluationBlock($ctx, $doc);
+        $fx = $this->foreignCurrency->decideIssued($ctx->supplierId, $doc['foreign'], $doc['foreign_rate'], $doc['foreign_units'], $amounts,
+            self::issuedForeignTotal($doc, $amounts), $blocked);
         if ($fx->inForeignCurrency()) {
-            $amounts = self::inForeignCurrency($amounts);
-            $pay['paid'] = ForeignCurrencyTakeover::paidInForeignCurrency($pay['paid'], $amounts['total']);
+            $pay['paid'] = ForeignCurrencyTakeover::paidInForeignCurrency($pay['paid'], round($amounts['total'] - $amounts['advance'], 2));
         }
         try {
             $id = $this->writer->insertIssued(new MigratedIssuedDocument(
@@ -367,7 +448,6 @@ final class InvoiceImporter
                 issueDate: $doc['issue'],
                 taxDate: $type === 'proforma' ? $doc['tax'] : ($doc['tax'] ?? $doc['issue']),
                 dueDate: $doc['due'],
-                // Doklad v cizí měně v ní, když částky v měně kurzem dají Kč z Pohody ({@see ForeignCurrencyTakeover}).
                 currencyId: $fx->currencyId ?? $this->homeCurrency->id($ctx->supplierId),
                 exchangeRate: $fx->rate,
                 // Položky i rekapitulace Pohody jsou bez DPH.
@@ -375,7 +455,7 @@ final class InvoiceImporter
                 // Tuzemské přenesení daňové povinnosti (ř. 25) nese kód zařazení i příznak hlavičky.
                 reverseCharge: VatReturnLineClassifier::isDomesticReverseSale([$class['code'], ...array_column($amounts['items'], 'code')]),
                 noteAboveItems: $doc['text'] !== '' ? mb_substr($doc['text'], 0, 1000) : null,
-                noteBelowItems: self::note($doc['number'], $class['reasons'], $previous, $fx, $notes),
+                noteBelowItems: self::note($doc['number'], $class['reasons'], $previous && !$ctx->taxEvidence, $fx, $notes),
                 clientSnapshot: PartnerImporter::snapshotJson($snapshot),
                 totalWithoutVat: $amounts['base'],
                 totalVat: $amounts['vat'],
@@ -394,6 +474,7 @@ final class InvoiceImporter
                 bookedBy: $booked ? $ctx->userOrNull() : null,
                 vatClassificationCode: $class['code'],
                 paymentMethod: $doc['payment'],
+                czkSnapshot: $amounts['snapshot'] ?? [],
             ));
         } catch (\PDOException $e) {
             if ((string) $e->getCode() !== '23000') {
@@ -409,16 +490,26 @@ final class InvoiceImporter
                 $item['rate_id'], $item['rate'], $item['base'], $item['vat'], round($item['base'] + $item['vat'], 2),
                 $item['code'] ?? $class['code'],
                 $item['oss'] ?? OssMigrationPolicy::DOMESTIC_COLUMNS,
+                importTaxBaseCzk: $item['home_base'] ?? null,
+                importTaxVatCzk: $item['home_vat'] ?? null,
             );
         }
         $this->writer->insertIssuedItems($id, $items);
-        ForeignCurrencyTakeover::report($p, $step, $doc['number'], $fx);
+        if ($deferred && $fx->isForeignDocument()) {
+            $ctx->foreignIssuedPaymentIds[] = $id;
+        } else {
+            ForeignCurrencyTakeover::report($p, $step, $doc['number'], $fx);
+        }
         $this->map->put($ctx->supplierId, PohodaImportRepository::KIND_INVOICE, $key, $id, $ctx->runId);
         $this->remember($ctx, $bucket, $doc['number'], $id);
         self::rememberRemaining($ctx, 'invoice', $id, $doc);
+        self::rememberSplits($ctx, 'invoice', $id, $r, $prefix);
         $this->captureLiquidations($ctx, 'invoice', $id, $doc['number'], $r);
         if ($previous) {
             $ctx->previousPeriod['invoice|' . $id] = true;
+            if ($type === 'proforma' && $doc['without_accounting']) {
+                $ctx->previousPeriodUnbooked['invoice|' . $id] = true;
+            }
             $p->count($step, 'previous_period');
         }
         $ctx->statsClients[] = $clientId;
@@ -427,7 +518,7 @@ final class InvoiceImporter
         if ($amounts['advance_items'] > 0) {
             $p->count($step, 'advance_deductions_with_vat', $amounts['advance_items']);
         }
-        $this->reportNumberAndReview($ctx, $step, $doc['number'], $number, $class['reasons']);
+        $this->reportNumberAndReview($ctx, $step, $doc['number'], $number, $class['reasons'], $review);
     }
 
     /**
@@ -439,15 +530,24 @@ final class InvoiceImporter
     {
         $p = $ctx->protocol;
         $bucket = match ($agenda) { 'commitment' => 'commitment', 'internal' => 'internal_purchase', default => 'purchase' };
-        $doc = self::withoutSkippedPayments($ctx, $this->header($r, $prefix), $r);
+        $doc = self::withoutSkippedPayments($ctx, self::withoutFxRevaluations($this->header($r, $prefix), $r), $r);
         if ($doc['number'] === '' || $doc['issue'] === null) {
             $p->warn($step, 'missing_number_or_date', "Doklad {$doc['number']} ({$agenda}) nemá číslo nebo datum, nepřevzat.");
             return;
         }
-        $key = $agenda . '|' . $doc['number'] . '|' . $doc['issue'];
+        if ($ctx->skipsDate($doc['accounting'])) {
+            $p->count($step, 'later_year_skipped');
+            return;
+        }
+        $key = self::mapKey($agenda, $doc['number'], $doc['issue']);
+        if (!isset($existing[$key]) && isset($this->otherItemKeys[$key])) {
+            $p->count($step, 'existing');
+            return;
+        }
         if (isset($existing[$key])) {
             $this->remember($ctx, $bucket, $doc['number'], $existing[$key]);
             self::rememberRemaining($ctx, 'purchase_invoice', $existing[$key], $doc);
+            self::rememberSplits($ctx, 'purchase_invoice', $existing[$key], $r, $prefix);
             $this->captureLiquidations($ctx, 'purchase_invoice', $existing[$key], $doc['number'], $r);
             if ($this->isPreviousPeriod($ctx, $doc)) {
                 $ctx->previousPeriod['purchase_invoice|' . $existing[$key]] = true;
@@ -465,12 +565,16 @@ final class InvoiceImporter
         if ($ctx->skipsNew($step)) {
             return;
         }
-        if ($ctx->skipsDate($doc['accounting'])) {
-            $p->count($step, 'later_year_skipped');
-            return;
-        }
+        // DUZP z dokladu dodavatele a datum odpočtu ({@see PohodaPurchaseVatDates}); `tax`
+        // dál nese DUZP, u zahraničního přenesení ho upraví až země dodavatele níž.
+        $deduction = $doc['tax'];
+        $doc['tax'] = $doc['kh'] ?? $doc['tax'];
         $amounts = $this->amounts($ctx, $step, $doc, $r, $prefix);
         $class = $this->classifyPurchase($ctx, $kind, $doc['vat_class'], $amounts);
+        if (OtherItemImporter::outsideReturnWithoutVatClass($agenda, $doc['vat_class'], $amounts['vat'])) {
+            // Ostatní závazek bez členění s nulovou daní (mzdy v MDB exportu) není přijatá faktura.
+            $class['in_return'] = false;
+        }
         if (($agenda === 'commitment' || $agenda === 'internal') && !$class['in_return']) {
             $p->count($step, 'journal_only');
             return;
@@ -478,6 +582,7 @@ final class InvoiceImporter
         if (!$class['reverse'] && $kind !== 'advance' && $class['reasons'] === [] && isset($selfAssessed[$doc['number']])) {
             $class = self::selfAssessedByInternalDocuments($class, $selfAssessed[$doc['number']], $amounts);
         }
+        $assessedHere = false;
         if ($class['reverse']) {
             $sa = $selfAssessed[$doc['number']] ?? null;
             if ($sa === null) {
@@ -486,20 +591,19 @@ final class InvoiceImporter
                 $class['reasons'][] = 'samovyměření z interního dokladu ' . $sa['doc'] . ': ' . $sa['error'];
             } else {
                 $used[$doc['number']] = true;
+                // Data samovyměření nese interní doklad s vyměřením daně, se stejným
+                // významem jako u faktury: dateKHDPH = DUZP, dateTax = přiznání a odpočet.
+                // Interní doklad bez data KH DPH přebírá DUZP z faktury.
+                $deduction = $sa['date'] ?? $deduction;
+                $doc['tax'] = $sa['kh'] ?? $doc['kh'] ?? $sa['date'] ?? $doc['tax'];
                 $amounts = $this->applySelfAssessment($sa, $amounts, $doc['tax'] ?? $doc['issue']);
-                $doc['tax'] = $sa['date'] ?? $doc['tax'];
+                $assessedHere = true;
                 $p->count($step, 'self_assessed');
             }
         }
-        // Přijatá strana OSS nezná (režim je pro plnění, která poskytujeme), takže se sazba
-        // páruje tuzemsky - jen až tady, protože `amounts()` ji kvůli vydané větvi nechává
-        // nenapárovanou. Nenalezená sazba je pořád tvrdá chyba celého běhu jako dřív.
-        foreach ($amounts['items'] as $i => $item) {
-            $amounts['items'][$i]['rate_id'] ??= $this->rateId((float) $item['rate'], $doc['tax'] ?? $doc['issue']);
-        }
         $type = $kind === 'invoice' && $amounts['gross_total'] < 0 ? 'credit_note' : $kind;
-        $review = $class['reasons'] !== [];
         $previous = $this->isPreviousPeriod($ctx, $doc);
+        $review = self::heldForReview($class['reasons'], $previous, $ctx->taxEvidence);
         $number = $this->freeNumber('purchase_invoices', $ctx->supplierId, $doc['number'], (int) substr($doc['issue'], 0, 4));
         if ($number === null) {
             $p->warn($step, 'number_taken', "Číslo dokladu {$doc['number']} už ve firmě má jiný doklad, nepřevzat.", ['document_no' => $doc['number']]);
@@ -507,29 +611,74 @@ final class InvoiceImporter
         }
         $snapshot = PartnerImporter::snapshot(PohodaXml::get($doc['h'], 'partnerIdentity'));
         $vendorId = $this->partners->resolvePartner($ctx, $snapshot);
+        $foreignReverse = VatLedgerService::purchaseClaimFollowsTaxDate(
+            $class['reverse'], null, array_column($amounts['items'], 'code'), $this->clientCountry->iso2($ctx->supplierId, $vendorId),
+        );
+        $dates = PohodaPurchaseVatDates::fromPohoda($doc['tax'], $deduction, $foreignReverse);
+        if ($dates['kept_deduction']) {
+            $p->count($step, 'foreign_reverse_dppd_kept');
+            $p->info($step, 'foreign_reverse_dppd_kept', sprintf(
+                'Doklad %s: zahraniční plnění v přenesení daňové povinnosti má DUZP %s (datum KH DPH) v jiném měsíci než datum, '
+                    . 'ke kterému POHODA daň přiznala (%s). Evidence DPH řadí samovyměření podle DUZP, proto převod jako DUZP '
+                    . 'ponechal %s - přiznání sedí na podané z POHODY, kontrolní hlášení ponese toto datum místo %s.',
+                $doc['number'], $doc['tax'], $deduction, $deduction, $doc['tax'],
+            ), ['document_no' => $doc['number']]);
+        }
+        $doc['tax'] = $dates['tax'];
+        // Přijatá strana OSS nezná (režim je pro plnění, která poskytujeme), takže se sazba
+        // páruje tuzemsky - jen až tady, protože `amounts()` ji kvůli vydané větvi nechává
+        // nenapárovanou. Sazba platí ke dni plnění (DUZP). Nenalezená sazba je pořád tvrdá
+        // chyba celého běhu jako dřív.
+        foreach ($amounts['items'] as $i => $item) {
+            $amounts['items'][$i]['rate_id'] ??= $this->rateId((float) $item['rate'], $doc['tax'] ?? $doc['issue']);
+        }
         $vendorNumber = mb_substr(self::vendorDocumentNumber($doc), 0, 50);
         $duplicate = $this->stmt('purchase_duplicate', 'SELECT 1 FROM purchase_invoices WHERE supplier_id = ? AND vendor_id = ? AND vendor_invoice_number = ? AND issue_date = ? LIMIT 1');
         $duplicate->execute([$ctx->supplierId, $vendorId, $vendorNumber, $doc['issue']]);
         if ($duplicate->fetchColumn() !== false) {
             $vendorNumber = mb_substr($vendorNumber . ' (' . $doc['number'] . ')', 0, 50);
         }
-        $pay = $type === 'tax_document'
-            ? ['paid' => $amounts['total'], 'settled' => true, 'paid_at' => $doc['tax'] ?? $doc['issue']]
-            : self::payment($doc, $amounts);
-        $unbooked = $review || $type === 'advance';
+        // Daňová evidence: zaplaceno až podle navázaných úhrad ({@see PohodaTaxEvidenceImporter::payments()}).
+        // Přijatý doklad zaplacený bez vazby na pohyb by peněžní deník započetl jako virtuální
+        // výdaj vedle skutečného pohybu; u daňového dokladu k záloze by byl výdajem podruhé.
+        $pay = match (true) {
+            $ctx->taxEvidence => self::UNPAID,
+            $type === 'tax_document' => ['paid' => $amounts['total'], 'settled' => true, 'paid_at' => $doc['tax'] ?? $doc['issue']],
+            default => self::payment($doc, $amounts),
+        };
+        $unbooked = $ctx->taxEvidence || $review || $type === 'advance' || self::postedLater($doc);
         $status = $review ? 'draft' : ($pay['settled'] ? 'paid' : ($unbooked ? 'received' : 'booked'));
-        // Datum pro KH je v Pohodě den, ke kterému účetní odpočet uplatnila - MyÚčto
-        // ho respektuje jen jako ručně zadané datum přijetí (§ 73).
-        $claim = $doc['claim'];
         $assets = array_map(static fn (array $item): bool => MigratedDocumentItem::fixedAssetLine($class['fixed_asset'], (float) $item['rate'], (float) $item['vat'],
             ($item['code'] ?? null) === VatReturnLineClassifier::PURCHASE_OUTSIDE_SCOPE_CODE ? null : ($item['code'] ?? null)), $amounts['items']);
-        if ($doc['foreign'] !== '') {
-            $amounts['items'] = ForeignCurrencyTakeover::withDerivedAmounts($amounts['items'], $doc['foreign_rate'], $doc['foreign_units'], $doc['foreign_total']);
+        // Samovyměření z interního dokladu jde v měně dokladu jednou položkou se základem
+        // v Kč ze zdroje ({@see PohodaSelfAssessedCurrency}); bez něj zůstává v Kč.
+        $candidate = $amounts['items'];
+        $block = ForeignCurrencyTakeover::purchaseBlock($class['reverse'], $class['deduction']);
+        if ($doc['foreign'] !== '' && $assessedHere) {
+            $merged = PohodaSelfAssessedCurrency::merge($amounts['items'], $doc['foreign_total']);
+            if (is_string($merged)) {
+                $block = $merged;
+            } else {
+                $candidate = $merged;
+                $block = ForeignCurrencyTakeover::purchaseBlock(false, $class['deduction']);
+            }
+        } elseif ($doc['foreign'] !== '') {
+            $candidate = ForeignCurrencyTakeover::withDerivedAmounts($amounts['items'], $doc['foreign_rate'], $doc['foreign_units'], $doc['foreign_total']);
         }
         // Přijatý doklad úhradu v částce nevede (jen stav), částečná úhrada ho proto neblokuje.
-        $fx = $this->foreignCurrency->decide($ctx->supplierId, $doc['foreign'], $doc['foreign_rate'], $doc['foreign_units'], $amounts['items'], $amounts['total'],
-            ForeignCurrencyTakeover::purchaseBlock($class['reverse'], $class['deduction']) ?? ForeignCurrencyTakeover::paymentBlock($amounts['advance'], 0.0, 0.0));
+        $block ??= $this->revaluationBlock($ctx, $doc);
+        $fx = $this->foreignCurrency->decide($ctx->supplierId, $doc['foreign'], $doc['foreign_rate'], $doc['foreign_units'], $candidate, $amounts['total'],
+            $block ?? ForeignCurrencyTakeover::paymentBlock($amounts['advance'], 0.0, 0.0));
+        $notes = $bucket === 'commitment' ? [self::OTHER_ITEM_IN_VAT_NOTE['commitment']] : [];
         if ($fx->inForeignCurrency()) {
+            if (count($candidate) !== count($amounts['items'])) {
+                $assets = [$assets[0]];
+                $taxBaseNote = PohodaSelfAssessedCurrency::note($candidate[0]['tax_base_czk'], $fx->currency);
+                if ($taxBaseNote !== null) {
+                    $notes[] = $taxBaseNote;
+                }
+            }
+            $amounts['items'] = $candidate;
             $amounts = self::inForeignCurrency($amounts);
         }
         try {
@@ -543,8 +692,9 @@ final class InvoiceImporter
                 issueDate: $doc['issue'],
                 taxDate: $doc['tax'] ?? $doc['issue'],
                 dueDate: $doc['due'],
-                receivedAt: $claim ?? ($doc['tax'] ?? $doc['issue']),
-                receivedAtSource: $claim !== null ? 'manual' : 'import',
+                // Odpočet uplatněný v POHODĚ po DUZP je ručně zadané datum přijetí (§ 73).
+                receivedAt: $dates['received'] ?? ($doc['tax'] ?? $doc['issue']),
+                receivedAtSource: $dates['received'] !== null ? 'manual' : 'import',
                 currencyId: $fx->currencyId ?? $this->homeCurrency->id($ctx->supplierId),
                 exchangeRate: $fx->rate,
                 // Položky i rekapitulace Pohody jsou bez DPH.
@@ -559,13 +709,13 @@ final class InvoiceImporter
                 status: $status,
                 vatDeduction: $class['deduction'],
                 noteAboveItems: $doc['text'] !== '' ? mb_substr($doc['text'], 0, 1000) : null,
-                noteBelowItems: self::note($doc['number'], $class['reasons'], $previous, $fx, $bucket === 'commitment' ? [self::OTHER_ITEM_IN_VAT_NOTE['commitment']] : []),
+                noteBelowItems: self::note($doc['number'], $class['reasons'], $previous && !$ctx->taxEvidence, $fx, $notes),
                 createdBy: $ctx->userId,
                 advancePaidAmount: $amounts['advance'],
                 paymentVariableSymbol: preg_match('/^\d{1,10}$/', $doc['symvar']) === 1 ? $doc['symvar'] : null,
                 paymentConstantSymbol: preg_match('/^\d{1,4}$/', $doc['symconst']) === 1 ? $doc['symconst'] : null,
-                paymentAccountNumber: $doc['account_no'] !== '' ? mb_substr($doc['account_no'], 0, 34) : null,
-                paymentBankCode: $doc['bank_code'] !== '' ? mb_substr($doc['bank_code'], 0, 10) : null,
+                paymentAccountNumber: MigratedPurchaseDocument::paymentIdentifier($doc['account_no'], MigratedPurchaseDocument::PAYMENT_ACCOUNT_LENGTH),
+                paymentBankCode: MigratedPurchaseDocument::paymentIdentifier($doc['bank_code'], MigratedPurchaseDocument::PAYMENT_BANK_CODE_LENGTH),
                 paymentMethod: $doc['payment'],
                 paidAt: $pay['settled'] ? $pay['paid_at'] : null,
                 bookedAt: $unbooked ? null : $doc['accounting'] . ' 00:00:00',
@@ -587,14 +737,16 @@ final class InvoiceImporter
                 $item['rate_id'], $item['rate'], $item['base'], $item['vat'], round($item['base'] + $item['vat'], 2),
                 $item['code'] ?? null,
                 $assets[$i],
+                importTaxBaseCzk: $item['tax_base_czk'] ?? null,
             );
         }
         $this->writer->insertPurchaseItems($id, $items);
-        $this->claimPeriod($ctx, $step, $doc, $type);
+        $this->claimPeriod($ctx, $step, $doc, $type, $deduction, $foreignReverse);
         ForeignCurrencyTakeover::report($p, $step, $doc['number'], $fx);
         $this->map->put($ctx->supplierId, PohodaImportRepository::KIND_PURCHASE_INVOICE, $key, $id, $ctx->runId);
         $this->remember($ctx, $bucket, $doc['number'], $id);
         self::rememberRemaining($ctx, 'purchase_invoice', $id, $doc);
+        self::rememberSplits($ctx, 'purchase_invoice', $id, $r, $prefix);
         $this->captureLiquidations($ctx, 'purchase_invoice', $id, $doc['number'], $r);
         if ($previous) {
             $ctx->previousPeriod['purchase_invoice|' . $id] = true;
@@ -605,7 +757,18 @@ final class InvoiceImporter
         if ($amounts['advance_items'] > 0) {
             $p->count($step, 'advance_deductions_with_vat', $amounts['advance_items']);
         }
-        $this->reportNumberAndReview($ctx, $step, $doc['number'], $number, $class['reasons']);
+        $this->reportNumberAndReview($ctx, $step, $doc['number'], $number, $class['reasons'], $review);
+    }
+
+    /**
+     * Předkontace „Nevím" (zaúčtuje se později): POHODA doklad do deníku nezapsala, takže
+     * převzatý doklad zaúčtovaný není a dostupné musí zůstat jeho zaúčtování. Jiné doklady
+     * bez zápisu se stejným číslem (předkontace „Bez", mzdové závazky, nulové doklady,
+     * zápis pod jiným číslem) se tím nemění, příznak zaúčtování u nich zůstává.
+     */
+    private static function postedLater(array $doc): bool
+    {
+        return mb_strtolower(trim(PohodaXml::text($doc['h'], 'accounting/ids'))) === 'nevím';
     }
 
     /** @return array<string,mixed> */
@@ -619,8 +782,13 @@ final class InvoiceImporter
             'issue' => $issue,
             'tax' => PohodaXml::date($h, 'dateTax'),
             'accounting' => PohodaXml::date($h, 'dateAccounting') ?? $issue,
+            // Doklad bez zaúčtování (předkontace „Bez“): v deníku ani v počátečních stavech není.
+            'without_accounting' => PohodaXml::text($h, 'accounting/accountingType') === 'withoutAccounting',
             'due' => PohodaXml::date($h, 'dateDue') ?? $issue,
-            'claim' => PohodaXml::date($h, 'dateKHDPH'),
+            // „Datum KH DPH": u přijatého dokladu DUZP z dokladu dodavatele (DPPD v KH),
+            // `dateTax` je tam datum odpočtu ({@see PohodaPurchaseVatDates}). Vydaný doklad ho
+            // nevede nebo je shodné s DUZP, převod ho u něj nepoužívá.
+            'kh' => PohodaXml::date($h, 'dateKHDPH'),
             'vat_class' => PohodaXml::text($h, 'classificationVAT/ids'),
             'text' => PohodaXml::text($h, 'text'),
             'symvar' => PohodaXml::text($h, 'symVar'),
@@ -632,16 +800,64 @@ final class InvoiceImporter
             'kh_number' => PohodaXml::text($h, 'numberKHDPH'),
             'account_no' => PohodaXml::text($h, 'paymentAccount/accountNo'),
             'bank_code' => PohodaXml::text($h, 'paymentAccount/bankCode'),
-            'payment' => self::PAYMENT_TYPES[PohodaXml::text($h, 'paymentType/paymentType')] ?? 'other',
+            'payment' => PohodaPaymentType::fromPohoda(PohodaXml::text($h, 'paymentType/paymentType')),
             'remaining' => PohodaXml::text($h, 'liquidation/amountHome'),
             'paid_date' => PohodaXml::date($h, 'liquidation/date'),
+            // Stát spotřeby dokladu v režimu OSS; POHODA element vynechává, není-li doklad v OSS.
+            'moss' => strtoupper(PohodaXml::text($h, 'MOSS/ids')),
+        ] + self::foreignCurrency($r, $prefix);
+    }
+
+    /**
+     * Klíč dokladu v mapě převodu (`pohoda_import_map`) a měna dokladu ze souhrnu - sdílí
+     * převod a oprava dokladů převzatých v Kč ({@see PohodaForeignPurchaseRepair}).
+     *
+     * @return array{key:string,number:string,foreign:string,foreign_rate:float,foreign_units:float,foreign_total:float}
+     */
+    public static function purchaseSource(array $r, string $agenda, string $prefix = 'invoice'): array
+    {
+        $h = PohodaXml::get($r, $prefix . 'Header') ?? [];
+        $number = PohodaXml::text($h, 'number/numberRequested');
+        $issue = PohodaXml::date($h, 'date') ?? PohodaXml::date($h, 'dateAccounting');
+        $settlement = self::withoutFxRevaluations([
+            'remaining' => PohodaXml::text($h, 'liquidation/amountHome'),
+            'paid_date' => PohodaXml::date($h, 'liquidation/date'),
+        ], $r);
+        return ['key' => self::mapKey($agenda, $number, $issue), 'number' => $number] + self::foreignCurrency($r, $prefix) + $settlement;
+    }
+
+    /** @return array{doc:array<string,mixed>,amounts:array<string,mixed>,id:string,advance_links:list<string>} */
+    public function issuedRepairSource(PohodaContext $ctx, array $record, string $agenda): array
+    {
+        $prefix = $agenda === 'internal' ? 'intDoc' : 'invoice';
+        $doc = self::withoutFxRevaluations($this->header($record, $prefix), $record);
+        $amounts = self::issuedCurrencyItems($doc, $this->amounts($ctx, self::STEP_ISSUED, $doc, $record, $prefix));
+        $doc['foreign_total'] = self::issuedForeignTotal($doc, $amounts);
+        return [
+            'doc' => $doc, 'amounts' => $amounts, 'id' => PohodaXml::text($doc['h'], 'id'),
+            'advance_links' => array_values(array_filter(array_map(
+                static fn (array $link): string => PohodaXml::text($link, 'sourceAgenda') === 'issuedAdvanceInvoice'
+                    ? PohodaXml::text($link, 'sourceDocument/number') : '',
+                PohodaXml::all($record, 'linkedDocuments/link'),
+            ))),
+        ];
+    }
+
+    private static function mapKey(string $agenda, string $number, ?string $issue): string
+    {
+        return $agenda . '|' . $number . '|' . $issue;
+    }
+
+    /** @return array{foreign:string,foreign_rate:float,foreign_units:float,foreign_total:float,foreign_total_provided:bool} */
+    private static function foreignCurrency(array $r, string $prefix): array
+    {
+        return [
             'foreign' => PohodaXml::text($r, $prefix . 'Summary/foreignCurrency/currency/ids'),
             // Kurz dokladu za `amount` jednotek měny (MDB: `CmKurs` za `CmMnoz`).
             'foreign_rate' => PohodaXml::num($r, $prefix . 'Summary/foreignCurrency/rate'),
             'foreign_units' => PohodaXml::num($r, $prefix . 'Summary/foreignCurrency/amount') ?: 1.0,
             'foreign_total' => PohodaXml::num($r, $prefix . 'Summary/foreignCurrency/priceSum'),
-            // Stát spotřeby dokladu v režimu OSS; POHODA element vynechává, není-li doklad v OSS.
-            'moss' => strtoupper(PohodaXml::text($h, 'MOSS/ids')),
+            'foreign_total_provided' => is_numeric(PohodaXml::text($r, $prefix . 'Summary/foreignCurrency/priceSum')),
         ];
     }
 
@@ -666,7 +882,7 @@ final class InvoiceImporter
      * Položky a součty dokladu v Kč.
      *
      * @param array<string,mixed> $doc
-     * @return array{items:list<array<string,mixed>>,base:float,vat:float,total:float,gross_total:float,rounding:float,advance:float,advance_items:int,source:string}
+     * @return array{items:list<array<string,mixed>>,base:float,vat:float,total:float,gross_total:float,rounding:float,advance:float,advance_items:int,advance_rows:list<array>,source:string}
      */
     private function amounts(PohodaContext $ctx, string $step, array $doc, array $r, string $prefix): array
     {
@@ -693,8 +909,24 @@ final class InvoiceImporter
         };
 
         $items = [];
+        $headerInReturn = !$ctx->vat->outsideReturn($doc['vat_class']);
         foreach (PohodaXml::all($r, $prefix . 'Detail/' . $prefix . 'Item') as $it) {
             $base = round(PohodaXml::num($it, 'homeCurrency/price'), 2);
+            $itemVat = round(PohodaXml::num($it, 'homeCurrency/priceVAT'), 2);
+            // Položka s členěním mimo přiznání na dokladu v přiznání: POHODA ji do DPH
+            // nezahrne. Haléřové zaokrouhlení v sazbě („Zaokrouhlení (21 %)" s `PN`) je
+            // zaokrouhlení dokladu - bez položky ho dopočte `rounding` níž. Jinou takovou
+            // položku s daní převod neumí rozdělit a jen ji ohlásí.
+            if ($headerInReturn && abs($itemVat) >= 0.005 && $ctx->vat->outsideReturn(PohodaXml::text($it, 'classificationVAT/ids'))) {
+                if (abs($base + $itemVat) <= self::ROUNDING_LIMIT) {
+                    $ctx->protocol->count($step, 'rounding_item_outside_return');
+                    continue;
+                }
+                $ctx->protocol->warn($step, 'item_outside_return_with_vat', sprintf(
+                    'Doklad %s: položka „%s" má v POHODĚ členění mimo přiznání DPH, ale daň %s Kč. Převod ji vede s daní jako zbytek dokladu, zkontrolujte ji.',
+                    $doc['number'], PohodaXml::text($it, 'text'), number_format($itemVat, 2, ',', ' '),
+                ), ['document_no' => $doc['number']]);
+            }
             $qty = PohodaXml::num($it, 'quantity');
             $percent = PohodaXml::text($it, 'percentVAT');
             $items[] = [
@@ -703,7 +935,7 @@ final class InvoiceImporter
                 'unit' => mb_substr(PohodaXml::text($it, 'unit'), 0, 20) ?: null,
                 'unit_price' => $qty !== 0.0 ? round($base / $qty, 6) : $base,
                 'base' => $base,
-                'vat' => round(PohodaXml::num($it, 'homeCurrency/priceVAT'), 2),
+                'vat' => $itemVat,
                 'rate' => $itemRate($it),
                 // Skutečné procento sazby, která se do české úrovně nevejde - čte ho jen OSS
                 // větev ({@see rateIssuedItems()}), tuzemské párování zůstává na `rate`.
@@ -746,7 +978,8 @@ final class InvoiceImporter
 
         $grossTotal = round(array_sum(array_column($items, 'base')) + array_sum(array_column($items, 'vat')), 2);
         $rounding = round($docTotal - $grossTotal, 2);
-        if (abs($rounding) > self::ROUNDING_LIMIT) {
+        $summaryMismatch = abs($rounding) > self::ROUNDING_LIMIT;
+        if ($summaryMismatch) {
             $ctx->protocol->warn($step, 'total_mismatch', sprintf(
                 'Doklad %s: položky %s nesedí na celkem %s z Pohody.',
                 $doc['number'], number_format($grossTotal, 2, ',', ' '), number_format($docTotal, 2, ',', ' ')
@@ -756,20 +989,41 @@ final class InvoiceImporter
 
         // Rekapitulace Pohody je před odpočtem záloh - odpočty se přidávají až teď.
         $advance = 0.0;
+        $foreignAdvance = 0.0;
+        $hasForeignAdvance = true;
+        $foreignTaxAdvance = 0.0;
         $advanceItems = 0;
+        $advanceRows = [];
         foreach (PohodaXml::all($r, $prefix . 'Detail/invoiceAdvancePaymentItem') as $a) {
             $vat = round(PohodaXml::num($a, 'homeCurrency/priceVAT'), 2);
+            $number = PohodaXml::text($a, 'sourceDocument/number');
+            $currency = strtoupper(PohodaXml::text($a, 'foreignCurrency/currency/ids'));
             if (abs($vat) < 0.005) {
-                $advance += PohodaXml::num($a, 'homeCurrency/priceSum');
+                $home = PohodaXml::num($a, 'homeCurrency/priceSum');
+                $advance += $home;
+                $foreign = PohodaXml::text($a, 'foreignCurrency/priceSum');
+                $advanceRows[] = ['number' => $number, 'currency' => $currency, 'home' => round(-$home, 2),
+                    'foreign' => is_numeric($foreign) && (float) $foreign !== 0.0 ? round(-(float) $foreign, 2) : null, 'item_index' => null];
+                if (abs($home) >= 0.005 && (!is_numeric($foreign) || (float) $foreign === 0.0
+                    || ($currency !== '' && strcasecmp($currency, $doc['foreign']) !== 0))) {
+                    $hasForeignAdvance = false;
+                } elseif (abs($home) >= 0.005) {
+                    $foreignAdvance += (float) $foreign;
+                }
                 continue;
             }
             $base = round(PohodaXml::num($a, 'homeCurrency/price'), 2);
-            $ref = PohodaXml::text($a, 'note') ?: PohodaXml::text($a, 'sourceDocument/number');
+            $ref = PohodaXml::text($a, 'note') ?: $number;
+            $foreignItem = self::foreignAmounts($a);
+            $advanceRows[] = ['number' => $number, 'currency' => $currency, 'home' => round(-($base + $vat), 2),
+                'foreign' => $foreignItem === [] ? null : round(-($foreignItem['foreign_base'] + $foreignItem['foreign_vat']), 2),
+                'item_index' => count($items)];
+            $foreignTaxAdvance += ($foreignItem['foreign_base'] ?? 0.0) + ($foreignItem['foreign_vat'] ?? 0.0);
             $items[] = [
                 'description' => 'Odpočet zálohy' . ($ref !== '' ? ' ' . $ref : ''),
                 'quantity' => 1.0, 'unit' => null, 'unit_price' => $base,
                 'base' => $base, 'vat' => $vat, 'rate' => $itemRate($a),
-            ] + self::foreignAmounts($a);
+            ] + $foreignItem;
             $advanceItems++;
         }
         foreach ($items as &$item) {
@@ -790,7 +1044,11 @@ final class InvoiceImporter
             'gross_total' => round($grossTotal + $rounding, 2),
             'rounding' => $rounding,
             'advance' => round(-$advance, 2),
+            'foreign_advance' => $hasForeignAdvance ? round(-$foreignAdvance, 2) : null,
+            'foreign_tax_advance' => round($foreignTaxAdvance, 2),
+            'summary_mismatch' => $summaryMismatch,
             'advance_items' => $advanceItems,
+            'advance_rows' => $advanceRows,
             'source' => $source,
         ];
     }
@@ -805,6 +1063,10 @@ final class InvoiceImporter
      */
     private function refreshSettlement(PohodaContext $ctx, string $step, string $table, int $id, array $doc): void
     {
+        // Daňová evidence vede úhradu jen z navázaných pohybů ({@see PohodaTaxEvidenceImporter::payments()}).
+        if ($ctx->taxEvidence || ($doc['payment_outside_selection'] ?? false) || ($doc['fx_has_no_liquidation'] ?? false)) {
+            return;
+        }
         $remaining = is_numeric($doc['remaining']) ? round((float) $doc['remaining'], 2) : 0.0;
         $settled = abs($remaining) < 0.005;
         if ($table === 'purchase_invoices') {
@@ -839,17 +1101,26 @@ final class InvoiceImporter
      *
      * @param array<string,mixed> $doc
      * @param array{total:float,advance:float} $amounts
+     * @param bool $proforma zálohový list: nedoplatek do {@see InvoicePaymentService::TOLERANCE} je uhrazeno
+     *                       stejně jako u platby zadané v MyÚčtu. POHODA ho nechává otevřený, když klient
+     *                       zaplatí kulatou částku proformy s haléři; účetní doklad to není, v deníku nic nezbývá.
+     *                       Faktury zůstávají přesně: jejich nedoplatek je i v hlavní knize 311.
      * @return array{paid:float,settled:bool,paid_at:?string}
      */
-    private static function payment(array $doc, array $amounts): array
+    private static function payment(array $doc, array $amounts, bool $proforma = false): array
     {
         $toPay = round($amounts['total'] - $amounts['advance'], 2);
+        if (($doc['payment_outside_selection'] ?? false) || self::fxOnly($doc, $toPay)) {
+            return ['paid' => 0.0, 'settled' => false, 'paid_at' => null];
+        }
         $remaining = is_numeric($doc['remaining']) ? round((float) $doc['remaining'], 2) : 0.0;
-        $settled = abs($remaining) < 0.005;
+        $paid = round($toPay - $remaining, 2);
+        $settled = abs($remaining) < 0.005
+            || ($proforma && $remaining > 0 && $paid > 0 && $remaining <= InvoicePaymentService::TOLERANCE + 0.0001);
         return [
-            'paid' => round($toPay - $remaining, 2),
+            'paid' => $paid,
             'settled' => $settled,
-            'paid_at' => $doc['paid_date'] ?? ($settled && abs($toPay) < 0.005 ? $doc['issue'] : null),
+            'paid_at' => $doc['paid_date'] ?? ($settled && (abs($toPay) < 0.005 || abs($remaining) >= 0.005) ? $doc['issue'] : null),
         ];
     }
 
@@ -937,7 +1208,7 @@ final class InvoiceImporter
             if ($rateId === null) {
                 $p->difference($step, 'unknown_vat_rate', sprintf(
                     'Doklad %s: sazba DPH %s %% není v číselníku sazeb firmy, nepřevzat. Založte ji '
-                        . 'v Nastavení → Číselníky → DPH sazby (u zahraniční sazby nezapomeňte na sloupec '
+                        . 'v Systém → Sazby a číselníky → Sazby DPH (u zahraniční sazby nezapomeňte na sloupec '
                         . 'Stát, formulář ho předvyplňuje na CZ) a převod zopakujte.',
                     $doc['number'],
                     rtrim(rtrim(number_format((float) $item['rate'], 2, ',', ''), '0'), ','),
@@ -1014,6 +1285,33 @@ final class InvoiceImporter
     }
 
     /**
+     * Členění s řádkem plnění a ř. 51 (`UKSregEU` „nezapočítat do koeficientu") převod zařadí
+     * na řádek plnění ({@see PohodaVat::sale()}), ř. 51 ale nevyplní: MyÚčto pro taková plnění
+     * kód nemá a koeficient § 76 je započte. Protokol to řekne jednou za členění.
+     */
+    private function noteOutsideCoefficient(PohodaContext $ctx, string $step, string $code, string $docNo): void
+    {
+        $line = $ctx->vat->outsideCoefficientLine($code);
+        if ($line === null) {
+            return;
+        }
+        $p = $ctx->protocol;
+        $p->count($step, 'outside_coefficient_not_filled');
+        $this->coefficientNoted ??= new \WeakMap();
+        $noted = $this->coefficientNoted[$p] ?? [];
+        if (isset($noted[$code])) {
+            return;
+        }
+        $noted[$code] = true;
+        $this->coefficientNoted[$p] = $noted;
+        $p->info($step, 'vat_outside_coefficient_not_filled', sprintf(
+            'Členění DPH „%s“ (%s) převod zařadil na ř. %d přiznání, ř. 51 (plnění nezapočítávaná do koeficientu) ale nevyplní: '
+            . 'MyÚčto pro tato plnění samostatný kód nemá. Krátíte-li odpočet koeficientem, upravte ř. 51 a výpočet koeficientu ručně. Poprvé u dokladu %s.',
+            $code, $ctx->vat->name($code), $line, $docNo,
+        ), ['vat_class' => $code, 'line' => $line, 'document_no' => $docNo]);
+    }
+
+    /**
      * @param array{items:list<array<string,mixed>>,vat:float} $amounts
      * @return array{reasons:list<string>,deduction:string,in_return:bool,reverse:bool,fixed_asset:bool}
      */
@@ -1048,7 +1346,7 @@ final class InvoiceImporter
      * (`PD…` - ř. 43, 44). Rozhoduje jen u faktury, která sama členění samovyměření nemá
      * ({@see selfAssessedByInternalDocuments()}).
      *
-     * @return array<string,array{doc:string,date:?string,lines:list<array{base:float,rate:float,code:string}>,error:?string,deducted:bool}>
+     * @return array<string,array{doc:string,date:?string,kh:?string,lines:list<array{base:float,rate:float,code:string}>,error:?string,deducted:bool}>
      */
     private function selfAssessments(PohodaContext $ctx): array
     {
@@ -1071,7 +1369,7 @@ final class InvoiceImporter
                 continue;
             }
             $docNo = PohodaXml::text($h, 'number/numberRequested');
-            $entry = ['doc' => $docNo, 'date' => PohodaXml::date($h, 'dateTax'), 'lines' => [], 'error' => null];
+            $entry = ['doc' => $docNo, 'date' => PohodaXml::date($h, 'dateTax'), 'kh' => PohodaXml::date($h, 'dateKHDPH'), 'lines' => [], 'error' => null];
             foreach (PohodaXml::all($r, 'intDocDetail/intDocItem') as $it) {
                 $code = $ctx->vat->selfAssessmentCode(PohodaXml::text($it, 'classificationVAT/ids')) ?? $headerCode;
                 $rate = PohodaXml::attr($it, 'rateVAT', 'value');
@@ -1195,6 +1493,13 @@ final class InvoiceImporter
 
     private function captureLiquidations(PohodaContext $ctx, string $docType, int $docId, string $number, array $r): void
     {
+        if (!$ctx->taxEvidence) {
+            foreach ($r['fxRevaluations'] ?? [] as $revaluation) {
+                if (!$ctx->skipsDate($revaluation['date'])) {
+                    $ctx->invoiceRevaluations[$docType][$docId][] = $revaluation;
+                }
+            }
+        }
         foreach (PohodaXml::all($r, 'liquidations/liquidation') as $l) {
             $ctx->liquidations[] = [
                 'doc' => $docType,
@@ -1206,8 +1511,43 @@ final class InvoiceImporter
                 'date' => PohodaXml::date($l, 'date'),
                 'amount' => PohodaXml::num($l, 'amount'),
                 'liq' => PohodaXml::text($l, 'id') ?: substr(md5((string) json_encode($l)), 0, 12),
+                'tax_document_ref' => PohodaXml::text($l, 'taxDocumentRef'),
             ];
         }
+    }
+
+    private static function withoutFxRevaluations(array $doc, array $record): array
+    {
+        $revaluations = $record['fxRevaluations'] ?? [];
+        if ($revaluations === [] || !is_numeric($doc['remaining'])) {
+            return $doc;
+        }
+        $remaining = (float) $doc['remaining'];
+        $liquidations = PohodaXml::all($record, 'liquidations/liquidation');
+        $doc['fx_revaluations'] = $revaluations;
+        $doc['fx_raw_remaining'] = $remaining;
+        $doc['fx_has_no_liquidation'] = $liquidations === [] && $doc['paid_date'] === null;
+        if (abs($remaining) >= 0.005 || $doc['fx_has_no_liquidation']) {
+            $doc['remaining'] = number_format($remaining - array_sum(array_column($revaluations, 'delta')), 2, '.', '');
+        }
+        return $doc;
+    }
+
+    private function revaluationBlock(PohodaContext $ctx, array $doc): ?string
+    {
+        if ($ctx->taxEvidence || !isset($doc['fx_revaluations'])) {
+            return null;
+        }
+        $revaluations = array_filter($doc['fx_revaluations'],
+            static fn (array $fx): bool => !$ctx->skipsDate($fx['date']) && $fx['date'] >= $ctx->periodStart());
+        $links = $ctx->invoiceFxLinks ??= new PohodaInvoiceFxLinker($this->db);
+        return $links->entries($ctx->supplierId, $ctx->year(), $revaluations, $ctx->previousYear()) === null
+            ? PohodaForeignPurchaseRepair::UNVERIFIED_REVALUATION : null;
+    }
+
+    private static function fxOnly(array $doc, float $toPay): bool
+    {
+        return ($doc['fx_has_no_liquidation'] ?? false) && abs($toPay - (float) $doc['remaining']) <= 0.035;
     }
 
     /**
@@ -1219,12 +1559,19 @@ final class InvoiceImporter
      */
     private static function withoutSkippedPayments(PohodaContext $ctx, array $doc, array $r): array
     {
-        if ($ctx->skippedYears === []) {
+        if ($ctx->skippedYears === [] && $ctx->selectedYears === null && $ctx->ownJournalFrom === null) {
             return $doc;
         }
         $skipped = 0.0;
         $last = null;
-        foreach (PohodaXml::all($r, 'liquidations/liquidation') as $l) {
+        $liquidations = PohodaXml::all($r, 'liquidations/liquidation');
+        if ($liquidations === [] && $ctx->skipsDate($doc['paid_date'])) {
+            $doc['remaining'] = '';
+            $doc['paid_date'] = null;
+            $doc['payment_outside_selection'] = true;
+            return $doc;
+        }
+        foreach ($liquidations as $l) {
             $date = PohodaXml::date($l, 'date');
             if ($ctx->skipsDate($date)) {
                 $skipped += PohodaXml::num($l, 'amount');
@@ -1239,6 +1586,26 @@ final class InvoiceImporter
         $doc['remaining'] = number_format($remaining + $skipped, 2, '.', '');
         $doc['paid_date'] = $last;
         return $doc;
+    }
+
+    /**
+     * Zakázka a činnost dokladu z exportu (`typ:contract`, `typ:activity` hlavičky a položek)
+     * pro {@see PohodaSplitDimension}. Zapisuje se i u dokladu z dřívějšího převodu, ať je
+     * opakovaný převod doplní.
+     *
+     * @param array<string,mixed> $r
+     */
+    private static function rememberSplits(PohodaContext $ctx, string $docType, int $id, array $r, string $prefix): void
+    {
+        $headerNode = PohodaXml::get($r, $prefix . 'Header');
+        $itemNodes = PohodaXml::all($r, $prefix . 'Detail/' . $prefix . 'Item');
+        foreach (PohodaSplitDimension::SPLITS as $split) {
+            $header = PohodaSplitDimension::code($headerNode, $split);
+            $items = array_map(static fn (mixed $item): string => PohodaSplitDimension::code($item, $split), $itemNodes);
+            if ($header !== '' || array_filter($items, static fn (string $code): bool => $code !== '') !== []) {
+                $ctx->splitDocuments[$split][$docType][$id] = ['header' => $header, 'items' => $items];
+            }
+        }
     }
 
     /**
@@ -1267,30 +1634,31 @@ final class InvoiceImporter
     }
 
     /**
-     * Odpočet, který Pohoda uplatnila (datum pro KH) dřív, než ho MyÚčto připustí - před
-     * datem plnění nebo vystavení (§ 73). Evidence DPH ho zařadí až do období plnění,
-     * protokol na posun upozorní stejně jako převod z PREMIER.
+     * Odpočet, který POHODA uplatnila (datum odp./doruč.) dřív, než ho MyÚčto připustí -
+     * před DUZP z dokladu dodavatele nebo před datem vystavení (§ 73). Evidence DPH ho
+     * zařadí až do období DUZP, protokol na posun upozorní stejně jako převod z PREMIER.
+     * Odpočet po DUZP je běžný stav (doklad došel později) a varování nedostane.
      *
-     * Doklad minulého období s datem pro KH v minulém roce zařadí Pohoda do prvního
-     * období agendy - tam ho porovnává i tato kontrola. DPH takového dokladu převod
-     * nevyřazuje: odvody DPH v Pohodě ukazují, že ho přiznání převáděného roku obsahuje.
+     * Doklad minulého období s odpočtem v minulém roce zařadí POHODA do prvního období
+     * agendy - tam ho porovnává i tato kontrola. DPH takového dokladu převod nevyřazuje:
+     * odvody DPH v POHODĚ ukazují, že ho přiznání převáděného roku obsahuje. Zahraniční
+     * přenesení se řadí podle DUZP, období drží {@see PohodaPurchaseVatDates}.
      *
-     * @param array<string,mixed> $doc
+     * @param array<string,mixed> $doc `tax` = DUZP, jak se zapsalo do `tax_date`
      */
-    private function claimPeriod(PohodaContext $ctx, string $step, array $doc, string $type): void
+    private function claimPeriod(PohodaContext $ctx, string $step, array $doc, string $type, ?string $deduction, bool $foreignReverse): void
     {
-        $claim = $doc['claim'];
-        if ($claim === null || $type === 'advance') {
+        if ($deduction === null || $type === 'advance' || $foreignReverse) {
             return;
         }
         $earliest = max((string) ($doc['tax'] ?? $doc['issue']), (string) $doc['issue']);
-        $claim = max($claim, $ctx->periodStart());
-        if ($claim >= $earliest || substr($claim, 0, 7) === substr($earliest, 0, 7)) {
+        $deduction = max($deduction, $ctx->periodStart());
+        if ($deduction >= $earliest || PohodaPurchaseVatDates::sameMonth($deduction, $earliest)) {
             return;
         }
         $ctx->protocol->warn($step, 'claim_before_document', sprintf(
-            'Doklad %s: Pohoda uplatnila odpočet k %s, dřív než je datum plnění nebo vystavení (%s). MyÚčto odpočet před držením dokladu nepřipustí - doklad je v DPH v období %s.',
-            $doc['number'], $claim, $earliest, substr($earliest, 0, 7)
+            'Doklad %s: POHODA uplatnila odpočet k %s (datum odp./doruč.), dřív než je DUZP z dokladu dodavatele (datum KH DPH) nebo datum vystavení (%s). MyÚčto odpočet před DUZP nepřipustí - doklad je v DPH v období %s.',
+            $doc['number'], $deduction, $earliest, substr($earliest, 0, 7)
         ), ['document_no' => $doc['number']]);
         $ctx->protocol->count($step, 'claim_moved');
     }
@@ -1299,6 +1667,19 @@ final class InvoiceImporter
     private function isPreviousPeriod(PohodaContext $ctx, array $doc): bool
     {
         return (string) $doc['accounting'] < $ctx->periodStart();
+    }
+
+    /**
+     * Koncept k ruční kontrole jen u dokladu, jehož DPH převod přebírá. Doklad minulého období
+     * v podvojném účetnictví má DPH podanou původním programem a zůstatek v počátečních stavech:
+     * koncept by na ní nic neopravil a jen by ho vyřadil ze saldokonta, otevírací zápis by
+     * pak nesl doklad, který sestava nevidí. Důvody zůstanou v poznámce dokladu a v protokolu.
+     *
+     * @param list<string> $reasons
+     */
+    private static function heldForReview(array $reasons, bool $previous, bool $taxEvidence): bool
+    {
+        return $reasons !== [] && !($previous && !$taxEvidence);
     }
 
     /**
@@ -1323,14 +1704,18 @@ final class InvoiceImporter
      * @param array{number:string,suffixed:bool} $number
      * @param list<string> $reasons
      */
-    private function reportNumberAndReview(PohodaContext $ctx, string $step, string $docNo, array $number, array $reasons): void
+    private function reportNumberAndReview(PohodaContext $ctx, string $step, string $docNo, array $number, array $reasons, bool $review): void
     {
         $p = $ctx->protocol;
         if ($number['suffixed']) {
             $p->count($step, 'suffixed');
             $p->info($step, 'number_suffixed', "Doklad {$docNo}: číslo už ve firmě je, převzat jako {$number['number']}.", ['document_no' => $docNo]);
         }
-        if ($reasons !== []) {
+        if ($reasons !== [] && !$review) {
+            $p->count($step, 'previous_period_vat_kept');
+            $p->info($step, 'previous_period_vat_kept', "Doklad {$docNo} minulého období převzat bez kontroly DPH, období podal původní program: "
+                . self::reasonList($reasons) . '.', ['document_no' => $docNo, 'reasons' => $reasons]);
+        } elseif ($reasons !== []) {
             $p->count($step, 'review');
             $p->warn($step, 'needs_review', "Doklad {$docNo} převzat jako koncept k ruční kontrole: " . self::reasonList($reasons)
                 . '. Do DPH ani do účtování nevstoupí, dokud ho neopravíte a nepotvrdíte.', ['document_no' => $docNo, 'reasons' => $reasons]);
@@ -1351,8 +1736,9 @@ final class InvoiceImporter
                 $pohoda = round($pohoda + PohodaXml::num($a, 'homeCurrency/priceSum'), 2);
             }
         }
-        // Doklad převzatý v cizí měně se porovná v Kč přepočtený kurzem dokladu.
-        $stmt = $this->stmt('changed_' . $table, 'SELECT ' . ForeignCurrencyTakeover::homeAmountSql('total_with_vat', 'exchange_rate') . " FROM {$table} WHERE id = ? AND supplier_id = ?");
+        $home = ForeignCurrencyTakeover::homeAmountSql('d.total_with_vat', 'd.exchange_rate');
+        $total = $table === 'invoices' ? IssuedCzkAmounts::grossSql('d', $home) : $home;
+        $stmt = $this->stmt('changed_' . $table, "SELECT {$total} FROM {$table} d WHERE id = ? AND supplier_id = ?");
         $stmt->execute([$id, $ctx->supplierId]);
         $stored = $stmt->fetchColumn();
         if ($stored === false || abs((float) $stored - $pohoda) < 0.005) {
@@ -1381,7 +1767,11 @@ final class InvoiceImporter
         foreach ($notes as $n) {
             $note .= '; ' . $n;
         }
-        return $reasons === [] ? $note : $note . '. K ruční kontrole: ' . self::reasonList($reasons) . '.';
+        if ($reasons === []) {
+            return $note;
+        }
+        // Doklad minulého období se nekontroluje ({@see self::heldForReview()}), důvod je jen informace.
+        return $note . ($previous ? '. Členění DPH z POHODY, období už podané: ' : '. K ruční kontrole: ') . self::reasonList($reasons) . '.';
     }
 
     /**
@@ -1402,6 +1792,31 @@ final class InvoiceImporter
         $amounts['rounding'] = 0.0;
         $amounts['advance'] = 0.0;
         return $amounts;
+    }
+
+    /** @param array<string,mixed> $doc @param array<string,mixed> $amounts @return array<string,mixed> */
+    private static function issuedCurrencyItems(array $doc, array $amounts): array
+    {
+        if ($doc['foreign'] !== '') {
+            $amounts['items'] = ForeignCurrencyTakeover::withDerivedAmounts($amounts['items'], $doc['foreign_rate'], $doc['foreign_units'], $doc['foreign_total']);
+        }
+        return $amounts;
+    }
+
+    /** @param array<string,mixed> $doc @param array<string,mixed> $amounts */
+    private static function issuedForeignTotal(array $doc, array $amounts): ?float
+    {
+        if (!$doc['foreign_total_provided']) {
+            return null;
+        }
+        $total = $doc['foreign_total'];
+        if ($amounts['foreign_tax_advance'] !== 0.0) {
+            $gross = round(array_sum(array_column($amounts['items'], 'foreign_base')) + array_sum(array_column($amounts['items'], 'foreign_vat')), 2);
+            if (abs($total + $amounts['foreign_tax_advance'] - $gross) < 0.005) {
+                $total = $gross;
+            }
+        }
+        return $total;
     }
 
     /**

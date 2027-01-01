@@ -1,5 +1,5 @@
 import axios from 'axios'
-import type { PaymentMethod } from './invoices'
+import type { PaymentMethod, PublicInvoiceRetention } from './invoices'
 
 // Samostatný axios klient — web faktura je veřejná (bez přihlášení), proto
 // neimplementujeme 401 redirect na /login (to dělá @/api/client). Vzor approval.ts,
@@ -39,6 +39,7 @@ export interface PublicInvoiceHeader {
   /** Efektivní platební VS (#249) — samostatný, jinak číslice z čísla dokladu. */
   payment_varsymbol?: string
   invoice_type: 'invoice' | 'proforma' | 'credit_note' | 'cancellation' | 'tax_document' | 'rent_calendar' | 'advance_calendar'
+  is_consumer_sale?: boolean
   status: 'issued' | 'sent' | 'reminded' | 'paid' | 'cancelled'
   payment_status: 'unpaid' | 'partially_paid' | 'paid' | 'overpaid' | null
   language: 'cs' | 'en'
@@ -49,6 +50,7 @@ export interface PublicInvoiceHeader {
   due_date: string
   paid_at: string | null
   payment_method: PaymentMethod
+  payment_gateway_name?: string | null
   reverse_charge: boolean
   prices_include_vat: boolean
   note_above_items: string | null
@@ -57,6 +59,10 @@ export interface PublicInvoiceHeader {
   paid_total: number
   /** Zaplaceno pro klienta (InvoicePaidState) — status 'paid' s reálným doplatkem dává false. */
   is_paid?: boolean
+  /** Nulová faktura (InvoicePaidState): klient nic neplatil ani platit nemá. */
+  nothing_to_pay?: boolean
+  /** Pozastávka (zádržné); null = doklad ji nemá. */
+  retention?: PublicInvoiceRetention | null
   totals: {
     without_vat: number
     vat: number

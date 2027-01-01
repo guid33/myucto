@@ -3,11 +3,15 @@ import { requestSupplierId } from '@/workspace/supplierContext'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useYearOptions } from '@/composables/useYearOptions'
+import { useYearQuery } from '@/composables/useTaxYear'
 import { btnOutline, ICONS } from '@/components/ui/buttonStyles'
+import { useAuthStore } from '@/stores/auth'
+import PohodaSchedulePanel from './PohodaSchedulePanel.vue'
 
 const { t, tm, rt } = useI18n()
+const auth = useAuthStore()
 
-type Format = 'pdf-zip' | 'isdoc' | 'pohoda' | 'stereo' | 'money_s3' | 'csv'
+type Format = 'pdf-zip' | 'isdoc' | 'pohoda' | 'stereo' | 'money_s3' | 'abra_flexi' | 'csv'
 type PeriodType = 'monthly' | 'quarterly'
 
 // Default = předchozí měsíc: export se dělá po uzávěrce právě skončeného měsíce,
@@ -20,7 +24,7 @@ const defMonth = prev.getMonth() + 1
 const format = ref<Format>('pdf-zip')
 const periodType = ref<PeriodType>('monthly')
 const month = ref(`${defYear}-${String(defMonth).padStart(2, '0')}`) // YYYY-MM
-const year = ref(defYear)
+const year = useYearQuery({ fallback: () => defYear })
 const quarter = ref(Math.ceil(defMonth / 3))
 const type = ref<'' | 'invoice' | 'proforma' | 'credit_note'>('')
 const dateBy = ref<'issue' | 'tax'>('issue')
@@ -78,7 +82,7 @@ async function downloadExport() {
     if (type.value) params.set('type', type.value)
     if (format.value === 'pdf-zip' && mergePdf.value) params.set('merge_pdf', '1')
     if (format.value === 'pdf-zip' && mergePdf.value && signPdf.value) params.set('sign_pdf', '1')
-    const url = `/api/admin/export?${params.toString()}`
+    const url = `/api/invoices/export?${params.toString()}`
 
     // fetch + Blob → trigger download. Posíláme X-Supplier-Id explicitně (není to axios).
     const sid = requestSupplierId() || ''
@@ -93,7 +97,7 @@ async function downloadExport() {
     const blob = await resp.blob()
     const dispo = resp.headers.get('Content-Disposition') || ''
     const m = dispo.match(/filename="?([^"]+)"?/)
-    const ext = ['pohoda', 'stereo', 'money_s3'].includes(format.value) ? 'xml' : (format.value === 'isdoc' ? 'isdoc' : (format.value === 'csv' ? 'csv' : (mergePdf.value ? 'pdf' : 'zip')))
+    const ext = ['pohoda', 'stereo', 'money_s3', 'abra_flexi'].includes(format.value) ? 'xml' : (format.value === 'isdoc' ? 'isdoc' : (format.value === 'csv' ? 'csv' : (mergePdf.value ? 'pdf' : 'zip')))
     const filename = m ? m[1] : `myucto-${periodFileLabel.value}.${ext}`
 
     const a = document.createElement('a')
@@ -135,6 +139,7 @@ const monthLabel = (m: string): string => {
               { val: 'pohoda' as Format,  label: t('export.format_pohoda'),  hint: t('export.format_pohoda_hint') },
               { val: 'stereo' as Format,  label: t('export.format_stereo'),  hint: t('export.format_stereo_hint') },
               { val: 'money_s3' as Format, label: t('export.format_money_s3'), hint: t('export.format_money_s3_hint') },
+              { val: 'abra_flexi' as Format, label: t('export.format_abra_flexi'), hint: t('export.format_abra_flexi_hint') },
               { val: 'csv' as Format,     label: t('export.format_csv'),     hint: t('export.format_csv_hint') },
             ]"
             :key="opt.val"
@@ -150,7 +155,7 @@ const monthLabel = (m: string): string => {
                 <path fill="#ffffff" opacity="0.35" d="M20 2v8h8z"/>
                 <text x="16" y="26" fill="#ffffff" font-family="Arial,Helvetica,sans-serif" font-size="8" font-weight="700" text-anchor="middle" letter-spacing="0.3">PDF</text>
               </svg>
-              <svg v-else-if="opt.val === 'pohoda' || opt.val === 'stereo' || opt.val === 'money_s3'" class="w-5 h-5 text-warning-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5.586a1 1 0 0 1 .707.293l5.414 5.414"/></svg>
+              <svg v-else-if="opt.val === 'pohoda' || opt.val === 'stereo' || opt.val === 'money_s3' || opt.val === 'abra_flexi'" class="w-5 h-5 text-warning-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5.586a1 1 0 0 1 .707.293l5.414 5.414"/></svg>
               <svg v-else-if="opt.val === 'csv'" class="w-5 h-5 text-success-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18M9 6v12m6-12v12M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/></svg>
               <svg v-else class="w-5 h-5 text-primary-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2"/></svg>
               <span class="text-sm font-medium">{{ opt.label }}</span>
@@ -261,5 +266,7 @@ const monthLabel = (m: string): string => {
         </button>
       </div>
     </div>
+
+    <PohodaSchedulePanel v-if="auth.scheduledPohodaExportEnabled" />
   </div>
 </template>

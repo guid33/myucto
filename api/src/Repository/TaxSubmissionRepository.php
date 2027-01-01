@@ -15,7 +15,9 @@ use MyInvoice\Infrastructure\Database\Connection;
  * ── Write-once vůči tomu, co odešlo ────────────────────────────────────────────────
  * Snapshot se po založení nikdy nepřepisuje: {@see archive()} vždy VKLÁDÁ nový řádek
  * a jediné, co se na existujícím mění, jsou metadata podání ({@see markSubmitted()}) —
- * `xml_content`, `xml_sha256` ani `summary_json` se nedotkne nic. Nová podoba období
+ * `xml_content`, `xml_sha256` ani částek v `summary_json` se nedotkne nic. Starším XML přiznání
+ * k dani z příjmů se do `summary_json` jen jednou doplní chybějící druh a pořadí
+ * ({@see TaxReturnRepository::setLastSubmission()}). Nová podoba období
  * tedy vzniká vedle té staré, ne místo ní, a {@see delete()} odmítá zahodit řádek,
  * který systém opustil. Na tom stojí rekonciliace: bez toho by ji šlo umlčet prostým
  * opakovaným stažením (viz {@see findLatestArchivedForPeriod()}).
@@ -107,6 +109,7 @@ final class TaxSubmissionRepository
         ?int $month,
         ?int $quarter,
         array $variants,
+        bool $currentRead = false,
     ): ?array {
         $variants = array_values(array_filter($variants, static fn ($v) => $v !== ''));
         if ($variants === []) {
@@ -129,7 +132,7 @@ final class TaxSubmissionRepository
                 AND status IN ('submitted','accepted')
                 AND validation_status <> 'failed'
            ORDER BY submitted_at DESC, generated_at DESC, id DESC
-              LIMIT 1";
+              LIMIT 1" . ($currentRead ? ' FOR UPDATE' : '');
         $params = array_merge(
             [$supplierId, $formCode, $year, $month !== null ? $month : $quarter],
             $variants,
@@ -138,6 +141,149 @@ final class TaxSubmissionRepository
         $stmt->execute($params);
         $row = $stmt->fetch(\PDO::FETCH_ASSOC);
         return $row !== false ? $this->normalize($row) : null;
+    }
+
+    public function filedDphCoefficients(int $supplierId, array $years, bool $includeAmendedSettlement = true): array
+    {
+        if ($years === []) return [];
+        $marks = implode(',', array_fill(0, count($years), '?'));
+        $stmt = $this->db->pdo()->prepare("WITH recent AS (
+            SELECT id,period_year,period_month,period_quarter,
+                ROW_NUMBER() OVER (PARTITION BY period_year,period_month,period_quarter
+                    ORDER BY submitted_at DESC,generated_at DESC,id DESC) AS position
+            FROM tax_submissions
+            WHERE supplier_id=? AND form_code='dphdp3' AND period_year IN ($marks)
+                AND status IN ('submitted','accepted') AND validation_status<>'failed' AND form_variant IN ('B','O')
+        )
+        SELECT r.period_year,r.period_month,r.period_quarter,s.xml_content,
+            NOT EXISTS (SELECT 1 FROM tax_submissions corr
+                WHERE corr.supplier_id=s.supplier_id AND corr.form_code=s.form_code AND corr.period_year=s.period_year
+                    AND corr.period_month<=>s.period_month AND corr.period_quarter<=>s.period_quarter
+                    AND corr.status IN ('submitted','accepted') AND corr.validation_status<>'failed'
+                    AND corr.form_variant IN ('D','E') AND corr.submitted_at>=s.submitted_at) AS has_original_amount
+        FROM recent r JOIN tax_submissions s ON s.id=r.id
+        WHERE r.position=1");
+        $stmt->execute([$supplierId, ...$years]);
+        $result = [];
+        while ($row = $stmt->fetch(\PDO::FETCH_ASSOC)) {
+            $xml = simplexml_load_string($row['xml_content'], options: LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+            if ($xml === false) continue;
+            $values = $xml->DPHDP3->Veta5;
+            $provisional = isset($values['koef_p20_nov']) ? (int) $values['koef_p20_nov'] : null;
+            $deduction = isset($values['odp_uprav_kf']) ? (float) $values['odp_uprav_kf'] : 0.0;
+            $final = isset($values['koef_p20_vypor']) ? (int) $values['koef_p20_vypor'] : null;
+            $year = (int) $row['period_year'];
+            $quarter = (int) $row['period_quarter'];
+            $month = (int) $row['period_month'];
+            if ($provisional !== null) {
+                if ($month > 0) $result[$year]['months'][$month] = $provisional;
+                elseif ($quarter > 0) $result[$year]['quarters'][$quarter] = $provisional;
+            }
+            if ((bool) $row['has_original_amount']) {
+                if ($month > 0) $result[$year]['applied_months'][$month] = $deduction;
+                elseif ($quarter > 0) $result[$year]['applied_quarters'][$quarter] = $deduction;
+            }
+            if ($final !== null && ($month === 12 || $quarter === 4)) {
+                $result[$year]['final_percent'] = $final;
+            }
+        }
+        $settledYears = $includeAmendedSettlement ? array_keys(array_filter(
+            $result, static fn (array $filed): bool => isset($filed['final_percent']),
+        )) : [];
+        if ($settledYears !== []) {
+            foreach ($this->amendedDphSettlements($supplierId, $settledYears) as $year => $percent) {
+                $result[$year]['final_percent'] = $percent;
+            }
+        }
+        return $result;
+    }
+
+    /** @return list<string> */
+    public function filedDphPeriodTypes(int $supplierId, int $year): array
+    {
+        $stmt = $this->db->pdo()->prepare("SELECT DISTINCT IF(period_month IS NULL, 'quarterly', 'monthly')
+            FROM tax_submissions WHERE supplier_id=? AND form_code='dphdp3' AND period_year=?
+              AND ((period_month BETWEEN 1 AND 12 AND period_quarter IS NULL)
+                OR (period_month IS NULL AND period_quarter BETWEEN 1 AND 4))
+              AND status IN ('submitted','accepted') AND validation_status<>'failed' AND form_variant IN ('B','O')");
+        $stmt->execute([$supplierId, $year]);
+        return $stmt->fetchAll(\PDO::FETCH_COLUMN);
+    }
+
+    public function filedDphAnnualChain(int $supplierId, int $year, bool $quarterly): array
+    {
+        return $this->filedDphChains($supplierId, [$year], $quarterly);
+    }
+
+    public function filedDphChains(int $supplierId, array $years, ?bool $quarterly = null): array
+    {
+        if ($years === []) return [];
+        $marks = implode(',', array_fill(0, count($years), '?'));
+        $periodFilter = match ($quarterly) {
+            true => 'period_quarter BETWEEN 1 AND 4 AND period_month IS NULL',
+            false => 'period_month BETWEEN 1 AND 12 AND period_quarter IS NULL',
+            null => '((period_month BETWEEN 1 AND 12 AND period_quarter IS NULL) OR
+                (period_month IS NULL AND period_quarter BETWEEN 1 AND 4))',
+        };
+        $stmt = $this->db->pdo()->prepare("WITH filed AS (
+            SELECT id, period_year, period_quarter IS NOT NULL AS quarterly,
+                COALESCE(period_month, period_quarter) AS period_slot, form_variant, submitted_at, generated_at
+            FROM tax_submissions WHERE supplier_id=? AND form_code='dphdp3' AND period_year IN ($marks)
+              AND {$periodFilter}
+              AND status IN ('submitted','accepted') AND validation_status<>'failed'
+        ), originals AS (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY period_year, quarterly, period_slot
+                ORDER BY submitted_at DESC, generated_at DESC, id DESC) AS position
+            FROM filed WHERE form_variant IN ('B','O')
+        )
+        SELECT f.id,f.period_year,f.quarterly,f.period_slot,f.form_variant,f.submitted_at,f.generated_at,s.xml_content,
+            JSON_VALUE(s.summary_json,'$.reference_submission_id') AS reference_submission_id
+        FROM filed f JOIN tax_submissions s ON s.id=f.id
+        LEFT JOIN originals o ON o.period_year=f.period_year AND o.quarterly=f.quarterly AND o.period_slot=f.period_slot AND o.position=1
+        WHERE f.id=o.id OR (f.form_variant IN ('D','E') AND (o.id IS NULL OR f.submitted_at>=o.submitted_at))
+        ORDER BY f.period_year,f.quarterly,f.period_slot, f.form_variant NOT IN ('B','O'), f.submitted_at, f.generated_at, f.id");
+        $stmt->execute([$supplierId, ...$years]);
+        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+    }
+
+    /** @return array<int,int> */
+    private function amendedDphSettlements(int $supplierId, array $years): array
+    {
+        $tips = [];
+        $latest = [];
+        $types = [];
+        $invalid = [];
+        foreach ($this->filedDphChains($supplierId, $years) as $row) {
+            $year = (int) $row['period_year'];
+            $quarterly = (bool) $row['quarterly'];
+            $slot = (int) $row['period_slot'];
+            $key = $year . ':' . (int) $quarterly . ':' . $slot;
+            $variant = $row['form_variant'];
+            $types[$year][(int) $quarterly] = true;
+            if ($variant === 'E' || ($variant === 'D' && ($tips[$key] ?? null) !== (int) $row['reference_submission_id'])) {
+                $invalid[$year] = true;
+                continue;
+            }
+            $xml = simplexml_load_string($row['xml_content'], options: LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+            if ($xml === false || !isset($xml->DPHDP3)) {
+                $invalid[$year] = true;
+                continue;
+            }
+            $tips[$key] = (int) $row['id'];
+            $value = $xml->DPHDP3->Veta5['koef_p20_vypor'];
+            if ($value === null || ($variant !== 'D' && $slot !== ($quarterly ? 4 : 12))) continue;
+            $order = [$row['submitted_at'], $row['generated_at'], (int) $row['id']];
+            if (!isset($latest[$year]) || $order > $latest[$year]['order']) {
+                $latest[$year] = ['order' => $order, 'percent' => (int) $value, 'variant' => $variant];
+            }
+        }
+        $result = [];
+        foreach ($latest as $year => $row) {
+            if ($row['variant'] === 'D' && !isset($invalid[$year]) && count($types[$year]) === 1) {
+                $result[$year] = $row['percent'];
+            }
+        }
+        return $result;
     }
 
     /**
@@ -582,7 +728,7 @@ final class TaxSubmissionRepository
     /**
      * Smazat archivovaný snapshot. Co OPUSTILO systém, se smazat nedá.
      *
-     * Archiv je write-once vůči odeslanému výkazu: `xml_content` ani `summary_json` nikdo
+     * Archiv je write-once vůči odeslanému výkazu: `xml_content` ani částky v `summary_json` nikdo
      * nepřepisuje (nová podoba období = nový řádek) a doložené podání (`submitted`/
      * `accepted`) navíc nejde ani zahodit — je to důkaz pro správce daně, základna
      * opravného tvrzení a reference rekonciliace zároveň. Smazatelné zůstává jen to, co

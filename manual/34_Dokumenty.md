@@ -26,7 +26,8 @@ pod jinou neuvidíte.
 
 - **Firma.** V přepínači firem mějte zvolenou firmu, do jejíhož úložiště soubory patří.
 - **Oprávnění.** Procházet, otevírat, hledat a stahovat smí i uživatel jen pro čtení.
-  Nahrávat, mazat, přesouvat, označovat tagy a vytvářet vazby smí účetní a administrátor.
+  Zápisové akce se povolují samostatnými právy pro nahrávání, přesun a vazby,
+  mazání, obnovu a požadavky. Vlastní role může mít jen některé z nich.
 - **Osobní, nebo firemní.** Nad seznamem je přepínač **Firemní / Osobní**. Zvolte
   vrstvu, do které soubor patří (viz [§ 34.10.4](#34104-firemni-a-osobni-dokumenty)).
 - **Klientský portál.** Chcete-li po klientovi chybějící doklady, musí mít klient
@@ -38,7 +39,7 @@ pod jinou neuvidíte.
    soubory se vždy nahrají do **aktuálně otevřené složky**.
 2. Zvolte způsob nahrání vpravo nahoře:
    - **Nahrát soubory** vybere jeden nebo více souborů,
-   - **Vyfotit** (jen na telefonu a tabletu) vyfotí doklad fotoaparátem, navrhne ořez podle okrajů dokladu (rohy jdou posunout), doklad narovná, zmenší na JPEG (zhruba 150 kB) a po potvrzení náhledu nahraje do aktuální složky,
+   - **Vyfotit** (na telefonu a tabletu fotoaparát, na počítači připojená webkamera) vyfotí doklad, navrhne ořez podle okrajů dokladu (rohy jdou posunout), doklad narovná, zmenší na JPEG (zhruba 150 kB) a po potvrzení náhledu nahraje do aktuální složky,
    - **Nahrát složku** vybere celý adresář z disku, podsložky se v aplikaci vytvoří,
    - nebo soubory či celé složky přetáhněte kamkoli do okna sekce (**Přetáhni sem soubory nebo celé složky**).
 3. Nahráváte-li archiv ZIP, zvolte přepínačem **Soubory ZIP**, co se s ním stane:
@@ -46,6 +47,9 @@ pod jinou neuvidíte.
      a každý soubor uloží samostatně,
    - **Nahrát jako jeden ZIP** nechá archiv jako jediný soubor ke stažení.
 4. Velké soubory a složky se nahrávají na pozadí. Průběh uvidíte v panelu úloh.
+   Soubor větší než limit jednoho dokumentu aplikace odmítne hned, ještě před přenosem.
+   Úloha na pozadí u každého přeskočeného souboru uvede název a důvod; když se nenahraje
+   žádný soubor, skončí stavem **Chyba**.
 
 **Jak poznáte, že je hotovo:** soubory se objeví v seznamu a ohlásí se hláška
 o počtu nahraných souborů. Co se nenahrálo, aplikace vypíše i s důvodem (například
@@ -143,7 +147,7 @@ hlásí aplikace **Koš je prázdný**.
 
 Postup je pro účetní nebo administrátora. Klient odpovídá v klientském portálu.
 
-1. Otevřete `Firma → Chybějící doklady` (stránka **Vyžádané doklady**).
+1. Otevřete `Dokumenty → Chybějící doklady` (stránka **Vyžádané doklady**).
 2. Klikněte na **Nový požadavek**.
 3. Vyplňte povinný **Popis** (co chybí, například doklad k platbě). Volitelně
    doplňte **Částku**, **Datum (kontext)** a **Termín**.
@@ -169,12 +173,12 @@ Seznam filtrujete podle stavu (**Všechny stavy**). Prošlý termín je v seznam
 <!-- cols: 30 35 35 -->
 | Co vidíte | Proč | Co udělat |
 |---|---|---|
-| Nelze nahrávat, mazat ani přesouvat | Máte oprávnění jen pro čtení | Požádejte administrátora o roli účetní |
+| Nelze nahrávat, mazat ani přesouvat | Máte oprávnění jen pro čtení | Požádejte správce o konkrétní právo k požadované akci |
 | **Nic nenalezeno** u dokumentu, který určitě máte | Sken bez textové vrstvy se neindexuje podle obsahu | Hledejte podle názvu nebo tagu, případně přidejte popis a tag |
 | Soubor se nenahrál (**nepodporovaný typ**, **spustitelný soubor**) | Typ se ověřuje podle obsahu a spustitelné soubory, HTML a SVG jsou z bezpečnostních důvodů odmítnuty | Soubor nenahrávejte, nebo ho zabalte jinak, než jako spustitelný obsah |
-| Soubor je **příliš velký** | Překročen limit velikosti souboru, který aplikace u nahrávání uvádí | Soubor zmenšete, nebo ho rozdělte |
+| Soubor je **příliš velký** | Překročen limit velikosti souboru, který aplikace u nahrávání uvádí | Soubor zmenšete nebo rozdělte, pošlete ho jinou cestou, případně požádejte správce o zvýšení limitu |
 | Náhled souboru se nezobrazí | Ostatní typy souborů se nabízejí jen ke stažení; velký textový soubor má náhled zkrácený | Soubor stáhněte tlačítkem **Stáhnout**, celý originál je vždy dostupný |
-| Cizí osobní dokument nevidím | Osobní dokumenty vidí běžný uživatel jen své | Požádejte administrátora, ten vidí osobní dokumenty všech |
+| Cizí osobní dokument nevidím | Osobní dokumenty vidí běžný uživatel jen své | Požádejte superadministrátora; správce firmy cizí osobní dokumenty nevidí |
 | Koš po vysypání nechal několik dokladů | Doklady jsou navázané jinou agendou | Odpojte vazbu v jiné agendě a koš vysypejte znovu |
 | Požadavek zmizel z fronty **K doúčtování**, ale bankovní pohyb zůstal v Úplnosti dokladů | Založení požadavku pohyb nevyřeší | Doložte doklad a nechte ho správně zaúčtovat |
 
@@ -197,6 +201,13 @@ Velikost každé složky je vidět přímo v dlaždici.
 
 Rozbalený archiv ZIP se zpracovává bezpečně. Podsložky uvnitř se promítnou do stromu
 složek.
+
+Soubor v archivu, který je větší než limit jednoho dokumentu (stejný jako při nahrání
+jednotlivého souboru), import nezastaví. Nerozbalí se a úloha ho v panelu úloh vypíše
+s velikostí a limitem; ostatní soubory se uloží a úloha skončí stavem **Hotovo
+s upozorněním**. Aby se obsah neztratil, uloží se v cílové složce i celý ZIP jako jeden
+soubor. Archiv, který vypadá jako dekompresní bomba (extrémní komprese, příliš velký
+rozbalený obsah nebo příliš mnoho souborů), se dál odmítne celý.
 
 Nahraná **ZFO** (stažená nebo odeslaná datová zpráva) se automaticky rozbalí:
 
@@ -225,7 +236,7 @@ Přepínač **Firemní / Osobní** řídí, kterou vrstvu dokumentů procházít
 
 - **Firemní.** Klasické sdílené úložiště. Vidí ho každý, kdo má k sekci Dokumenty přístup.
 - **Osobní.** Dokumenty patřící konkrétnímu uživateli. Běžný uživatel vidí jen svoje
-  vlastní. Administrátor vidí osobní dokumenty všech uživatelů firmy a vedle přepínače
+  vlastní. Superadministrátor vidí osobní dokumenty všech uživatelů firmy a vedle přepínače
   má výběr konkrétního vlastníka (nebo volbu **Všichni vlastníci**).
 
 Rozlišení firemní a osobní je vlastnost každého jednotlivého dokumentu, ne složky.
@@ -242,7 +253,10 @@ nezobrazí v žádném z těchto míst, ani v hromadném exportu ZIP.
 ### 34.10.5 Oprávnění
 
 - **Jen pro čtení.** Procházení, náhledy, fulltext, stahování a export.
-- **Účetní a administrátor.** Navíc nahrávání, mazání, přesouvání, tagy a vazby.
+- **Zápisové akce.** Řídí se samostatnými právy: nahrání `documents.upload`,
+  přesun a vazby `documents.move`, mazání a vysypání koše `documents.delete`,
+  obnova `documents.restore` a požadavky `documents.requests`. Vlastní role
+  může mít tyto činnosti povolené odděleně; samotný název role oprávnění neurčuje.
 
 ### 34.10.6 Stavy požadavků na chybějící podklady
 
@@ -267,7 +281,8 @@ je v [§ 9.4 Klientský portál](09_Klientsky_portal.md#94-krok-za-krokem-predan
 Klient může vlastní čekající předání odstranit před zahájením zpracování. Originál se
 přesune do koše a související nahraný požadavek se vrátí do stavu **Vyžádáno**.
 Odmítnutí účetní s povinným důvodem naopak originál zachová a klient může nahrát
-opravenou náhradu. Doklady již použité v jiné agendě a vyřízené požadavky jsou proti
+opravenou náhradu, nebo odmítnuté předání sám smazat. Totéž platí pro předání
+vrácené k doplnění. Doklady již použité v jiné agendě a vyřízené požadavky jsou proti
 smazání podání chráněné.
 
 Otevřený požadavek ve stavu **Vyžádáno** se promítá také do
@@ -326,18 +341,17 @@ uvidíte přehled, co se povedlo a co ne, s důvodem (například „už evidov�
 - **Čtení** seznamu příloh u zápisu: kdokoli s přístupem k účetnímu deníku (od role jen pro čtení).
 - **Nahrávání, mazání a úprava popisku:** jen role účetní nebo administrátor.
 
-> [!WARNING]
-> Plánovaná úloha `cron-backup-documents` (viz [§ 34.10.8](#34108-zalohovani))
-> zálohuje jen `storage/documents/`. Přílohy účetního deníku (`storage/journal/`)
-> v ní aktuálně obsažené nejsou. Počítejte s tím při plánování celkové zálohy databáze
-> a souborového úložiště.
-
 ### 34.10.8 Zálohování
 
 Dokumenty zálohuje samostatná plánovaná úloha `cron-backup-documents` (viz
-`Systém → Plánované úlohy`), oddělená od zálohy PDF faktur. Zálohuje celé úložiště
-`storage/documents/` (všechny typy souborů) do `storage/backup/{db}-documents-RRRR-MM-DD.zip`
-s retencí 30 denních a 12 měsíčních záloh. Náhledy se nezálohují, regenerují se. Zálohu
+`Systém → Plánované úlohy`), oddělená od zálohy PDF faktur. Zahrnuje dokumenty,
+přílohy účetního deníku, účetní archivy, uzávěrkové balíčky a loga firem. Dokumenty
+a přílohy ukládá do čitelných složek pod původními názvy; soubory bez dohledaných
+metadat do složky `_neprirazene`. Archiv má název
+`{db}-documents-RRRR-MM-DD_HH-mm.zip` v nastaveném adresáři záloh
+(výchozí `storage/backup/`). Úloha drží zálohy 30 dnů, zálohy z prvního dne
+měsíce 365 dnů; samostatná retenční úloha může dobu zkrátit, viz
+[§ 5.9.5](05_Po_instalaci.md#595-uklid-zaloh-a-logu). Náhledy se nezálohují, regenerují se. Zálohu
 lze volitelně šifrovat heslem `cron.backup.password` v `cfg.php` (AES-256, společné pro
 všechny typy záloh, viz [§ 5.5 Cron skripty](05_Po_instalaci.md#55-krok-za-krokem-naplanovani-uloh-cron)).
 
@@ -347,6 +361,86 @@ Sekce přijímá libovolné soubory, proto je nahrávání chráněné. Typ se o
 obsahu (ne podle přípony), spustitelné soubory a HTML či SVG jsou odmítnuty, rozbalování
 ZIP má ochranu proti „zip bombě" i průniku cesty (Zip Slip) a parsování ZFO a XML je
 chráněno proti útokům přes XML entity (XXE).
+
+### 34.10.10 Zprávy mezi klientem a účetní
+
+1. Přepněte se do správné firmy a otevřete **Dokumenty → Zprávy**. Zprávy otevřou
+   téma s nejnovější zprávou z dosud neuzavřených témat.
+2. Klikněte na **Nové téma**, vyplňte název a popis a téma založte. Pro další
+   odpovědi otevřete stejné téma.
+3. K první zprávě i odpovědi můžete přiložit jeden soubor do 10 MiB. Příjemce
+   jej stáhne kliknutím na jeho název.
+
+Nové zprávy od druhé strany se zobrazí v **Akcích pro tebe** na Přehledu.
+Otevřením tématu si uživatel označí zobrazené zprávy jako přečtené. V **Přehledu
+firem** se u jednotlivých firem ukazuje počet nepřečtených témat. Filtrem
+**Firmy s nepřečtenými zprávami** lze zobrazit jen firmy, které čekají na přečtení.
+
+Účetní může u tématu určit řešitele a označit téma jako vyřešené. Volitelný
+**Termín splnění** vybere z kalendáře při založení tématu nebo přes **Upravit požadavek**.
+Pokud potřebuje reakci klienta, u zprávy zvolí **Vyžádat odpověď od klienta**.
+Odpovědí klienta se téma vrátí účetní. **Akce pro tebe** připomínají i přečtená
+témata, u kterých je potřeba jednat. V **Přehledu firem** lze filtrovat požadavky
+čekající na klienta, moje požadavky, témata bez řešitele nebo témata po termínu.
+Nesplněná témata se po uplynutí termínu zvýrazní ve **Zprávách** a zobrazí se v
+**Akcích pro tebe**. Klient vidí termíny a připomínky u témat čekajících na jeho odpověď.
+Jakmile existuje aktivní termín, nad seznamem témat se zobrazí kalendář **Termíny témat**.
+Kliknutím na zvýrazněný den zobrazíte jeho témata a otevřete je přímo z kalendáře.
+Termíny po datu splnění jsou označené červeně. Šipky přecházejí mezi měsíci s termíny.
+
+Klient dostává e-mailem oznámení o zprávách účetní, žádostech o odpověď a jednu
+připomínku po uplynutí termínu, pokud se stále čeká na jeho odpověď. E-mail obsahuje
+odkaz na konverzaci. V **Profilu → Upozornění** si klient může příjem e-mailů vypnout.
+Účetní má při založení nebo úpravě tématu volbu **Notifikovat e-mailem**.
+Obě volby jsou ve výchozím nastavení zapnuté. Interní poznámka se zobrazí jen účetnímu týmu.
+
+V detailu dokumentu, příchozího dokladu, přijaté nebo vydané faktury a
+bankovního pohybu najdete v nabídce **…** položku **Konverzace**. Otevře související
+téma nebo připraví nové s vazbou na daný doklad či platbu. Účetní může ve stejné
+nabídce zvolit **Vyžádat odpověď od klienta**, napsat dotaz a odeslat ho. Téma se poté
+zobrazí jako **Čeká na klienta**. U archivované konverzace je nejprve potřeba
+obnovit téma.
+
+V rozepsaném i odeslaném tématu k faktuře se zobrazí karta s číslem dokladu,
+variabilním symbolem, dodavatelem, odběratelem, datem vystavení a částkou.
+Z karty lze otevřít detail faktury nebo rozbalit **Náhled PDF** přímo ve zprávách.
+Pokud originální PDF není dostupné, náhled se vytvoří z údajů dokladu.
+Kartu i náhled vidí účetní nebo klient s oprávněním číst danou fakturu.
+
+Účetní s právem zápisu do Příchozích dokladů může klientovu přílohu přímo ze
+zprávy předat ke zpracování. Předaná příloha se objeví ve frontě příchozích
+dokladů a účetní ji tam zkontroluje stejným způsobem jako ostatní podání.
+
+Přístup řídí oprávnění **Zprávy klienta a účetní**. Čtení dovoluje procházet témata
+a stahovat přílohy. Zápis dovoluje také zakládat témata, odpovídat, archivovat a obnovovat.
+
+V detailu tématu použijte **Archivovat téma**, jakmile je konverzace hotová.
+Archivovaná témata najdete přes filtr **Archivovaná témata**. V archivu lze číst
+zprávy a stahovat přílohy. Téma se přestane počítat do upozornění a pro další
+odpovědi ho nejprve **Obnovte z archivu**.
+
+Akce **Trvale smazat** po potvrzení odstraní téma se všemi zprávami a přílohami.
+Vyžaduje samostatné oprávnění **Trvale smazat téma zpráv**, které mají ve výchozím
+nastavení správci.
+
+### 34.10.11 Pravidelné předávání podkladů
+
+1. V **Dokumenty → Předávání podkladů** otevřete **Nastavit pravidelné předávání**.
+   Vyberte měsíční nebo čtvrtletní četnost, den předání v následujícím měsíci
+   a napište, které podklady má klient dodat. První seznam vznikne za poslední
+   skončené období.
+2. Klient u položek nahraje soubory, připojí už předané doklady nebo označí
+   položky, které se za dané období nedodávají. Pokud předal podklad jinou
+   cestou, označí to v seznamu.
+3. Po doplnění seznamu použije **Předat ke kontrole**. Za období bez dokladů
+   může použít **Za období nemám doklady**.
+4. Účetní podklady zkontroluje a potvrdí jejich převzetí nebo je vrátí klientovi
+   k doplnění. Nahrané soubory najde také v **Nákup → Příchozí doklady**.
+
+Volitelné e-mailové připomínky se posílají po termínu, dokud v otevřeném
+období něco chybí. Další období a připomínky zajišťuje plánovaná úloha
+`cron-document-request-reminders`. Předání a potvrzení převzetí jsou kroky v přehledu podkladů.
+Doručené doklady zpracovává účetní samostatně.
 
 ## 34.11 Související kapitoly
 

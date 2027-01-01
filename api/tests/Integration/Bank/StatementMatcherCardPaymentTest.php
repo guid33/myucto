@@ -428,6 +428,85 @@ final class StatementMatcherCardPaymentTest extends TestCase
         self::assertSame(0, $this->matchCount($tx));
     }
 
+    public function testFioPurchaseSymbolIsNotAnInvoiceReference(): void
+    {
+        $pdo = $this->db->pdo();
+        $this->account = '1000000005';
+        $this->bankCode = '2010';
+        $pdo->prepare("INSERT INTO currencies (supplier_id, code, label, symbol, name_cs, name_en, account_number, bank_code)
+                       VALUES (?, 'CZK', ?, 'CZK', 'CZK', 'CZK', ?, ?)")
+            ->execute([$this->supplierId, self::MARKER, $this->account, $this->bankCode]);
+        $doc = $this->seedPurchase(321.50, self::DAY, '2222');
+        $pdo->prepare("UPDATE purchase_invoices SET varsymbol = '1234' WHERE id = ?")->execute([$doc]);
+        $tx = $this->seedTransaction($this->seedStatement(), -321.50, self::DAY, '1234', 'Nákup: TEST');
+        $pdo->prepare("UPDATE bank_transactions SET variable_symbol = '1234' WHERE id = ?")->execute([$tx]);
+        $result = $this->matcher->matchBatch([$tx])[$tx];
+        self::assertSame('unmatched', $result['status']);
+        self::assertSame('received', $this->purchaseStatus($doc));
+        self::assertSame(0, $this->matchCount($tx));
+
+        $rightDoc = $this->seedPurchase(321.50, self::DAY, '1234');
+        $result = $this->matcher->matchBatch([$tx])[$tx];
+        self::assertSame('auto_exact', $result['status']);
+        self::assertSame($rightDoc, $result['purchase_invoice_id']);
+        self::assertSame('received', $this->purchaseStatus($doc));
+    }
+
+    /**
+     * Platba telefonem: na účtence je číslo zařízení, které se ve výpisu nikdy neobjeví.
+     * Shoda obchodníka, částky a data stačí ke spárování.
+     */
+    public function testDeviceNumberOnReceiptDoesNotExcludeDocumentOfSameMerchant(): void
+    {
+        $vendor = $this->seedVendor('Zzyxqa Synthetic s.r.o.');
+        $doc = $this->seedPurchase(431.20, '2093-06-14', '9071', 'card', 0.0, $vendor);
+        $tx = $this->seedTransaction($this->seedStatement(), -431.20, self::DAY, '1111', null, 'ZZYXQA PRAHA');
+
+        $res = $this->matcher->matchBatch([$tx])[$tx];
+
+        self::assertSame('auto_exact', $res['status'] ?? null, (string) json_encode($res));
+        self::assertSame($doc, $res['purchase_invoice_id'] ?? null);
+        self::assertSame('9071', $this->db->pdo()->query("SELECT card_last4 FROM purchase_invoices WHERE id = {$doc}")->fetchColumn());
+    }
+
+    /** Neznámé číslo a jiný obchodník: může jít o cizí kartu, rozhodne člověk. */
+    public function testUnknownNumberWithOtherMerchantIsOnlySuggested(): void
+    {
+        $doc = $this->seedPurchase(431.20, '2093-06-14', '9071');
+        $tx = $this->seedTransaction($this->seedStatement(), -431.20, self::DAY, '1111', null, 'QQVVX NEZNAMY');
+
+        $res = $this->matcher->matchBatch([$tx])[$tx];
+
+        self::assertSame('unmatched', $res['status'] ?? null);
+        self::assertSame($doc, $res['purchase_invoice_id'] ?? null);
+        self::assertSame('received', $this->purchaseStatus($doc));
+    }
+
+    /** Číslo zařízení dvakrát potvrzené s jednou kartou platí dál jako její druhé číslo. */
+    public function testConfirmedDeviceNumberIsLearnedForThatCardOnly(): void
+    {
+        foreach (['2093-05-01', '2093-05-02'] as $day) {
+            $doc = $this->seedPurchase(50.00, $day, '9071');
+            $tx = $this->seedTransaction($this->seedStatement(), -50.00, $day, '1111');
+            $this->db->pdo()->prepare(
+                "INSERT INTO payment_matches (supplier_id, bank_transaction_id, purchase_invoice_id, amount, match_type, match_confidence) VALUES (?, ?, ?, 50, 'manual', 100)"
+            )->execute([$this->supplierId, $tx, $doc]);
+            $this->db->pdo()->exec("UPDATE purchase_invoices SET status = 'paid' WHERE id = {$doc}");
+            $this->markManual($tx);
+        }
+        $doc = $this->seedPurchase(431.20, '2093-06-14', '9071');
+        $otherCard = $this->seedTransaction($this->seedStatement(), -431.20, '2093-06-14', '2222', null, 'QQVVX NEZNAMY');
+        $res = $this->matcher->match($otherCard);
+        self::assertArrayNotHasKey('purchase_invoice_id', $res, (string) json_encode($res));
+        $this->markManual($otherCard);
+
+        $tx = $this->seedTransaction($this->seedStatement(), -431.20, self::DAY, '1111', null, 'QQVVX NEZNAMY');
+        $res = $this->matcher->match($tx);
+
+        self::assertSame('auto_exact', $res['status'] ?? null, (string) json_encode($res));
+        self::assertSame($doc, $res['purchase_invoice_id'] ?? null);
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────
 
     private function vendorName(): string

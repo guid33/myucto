@@ -6,8 +6,12 @@ namespace MyInvoice\Service\Accounting\Archive;
 
 use MyInvoice\Infrastructure\Config\RuntimePaths;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\DimensionAssignmentRepository;
 use MyInvoice\Service\Accounting\Closing\ClosingSourceId;
+use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Anonymization\MembershipCloneScrubber;
 use MyInvoice\Service\Document\JournalAttachmentStorage;
+use MyInvoice\Service\Export\Instance\InstanceExportBinaryCodec;
 use PDO;
 use Psr\Log\LoggerInterface;
 use ZipArchive;
@@ -52,6 +56,7 @@ final class ArchiveRestoreService
      */
     private const RESTORE_ORDER = [
         'supplier',
+        'supplier_accounting_frameworks',
         'accounting_periods',
         'chart_of_accounts',
         'currencies',
@@ -59,6 +64,12 @@ final class ArchiveRestoreService
         'posting_rules',
         'bank_rule_templates',
         'cost_centers',
+        'dimension_types',
+        'dimension_values',
+        'dimension_account_rules',
+        'dimension_account_map',
+        'dimension_value_implications',
+        'nonprofit_membership_rates',
         'accounting_supplier_settings',
         'accounting_document_series',
         'invoices',
@@ -79,6 +90,7 @@ final class ArchiveRestoreService
         'cash_registers',
         'cash_documents',
         'cash_document_vat_lines',
+        'other_item_kinds',
         'other_items',
         'other_item_schedules',
         'other_item_schedule_occurrences',
@@ -95,6 +107,7 @@ final class ArchiveRestoreService
         'warehouses',
         'warehouse_locations',
         'stock_items',
+        'stock_sales_retired_skus',
         'stock_item_units',
         'stock_packaging_units',
         'stock_tracking_units',
@@ -125,8 +138,41 @@ final class ArchiveRestoreService
         'stock_item_vendors',
         'stock_item_i18n',
         'stock_levels',
+        'stock_accounting_methods',
+        'stock_accounting_tax_settings',
+        'stock_warehouse_accounts',
         'stock_documents',
+        'stock_accounting_adjustments',
         'stock_document_lines',
+        'stock_purchase_matches',
+        'stock_cutoff_evidence',
+        'stock_return_matches',
+        'stock_dated_cost_adjustments',
+        'stock_dated_cost_parts',
+        'stock_dated_cost_breakdown',
+        'stock_price_credits',
+        'stock_direct_consumption_rules',
+        'stock_tax_norms',
+        'stock_tax_assessments',
+        'stock_tax_norm_allocations',
+        'stock_tax_norm_reclassifications',
+        'stock_tax_gift_reviews',
+        'stock_tax_vat_reviews',
+        'stock_tax_vat_sources',
+        'stock_tax_allowance_events',
+        'stock_acquisition_invoice_rows',
+        'stock_acquisition_cases',
+        'stock_acquisition_events',
+        'stock_tax_recoveries',
+        'stock_acquisition_reviews',
+        'stock_fifo_book_allocations',
+        'stock_opening_reviews',
+        'stock_delivery_cases',
+        'stock_fifo_pools',
+        'stock_fifo_layers',
+        'stock_fifo_movements',
+        'stock_location_levels',
+        'stock_location_movements',
         'external_entity_map',
         'stock_tracking_allocations',
         'stock_cycle_counts',
@@ -143,6 +189,7 @@ final class ArchiveRestoreService
         'sales_order_reservations',
         'sales_order_operation_keys',
         'sales_order_invoice_links',
+        'stock_receipt_invoice_links',
         'sales_order_returns',
         'fulfillment_tasks',
         'fulfillment_task_lines',
@@ -152,6 +199,12 @@ final class ArchiveRestoreService
         'fulfillment_returns',
         'fulfillment_return_items',
         'sales_order_fulfillment_links',
+        // Dimenze až po všech dokladech, kartách a řádcích deníku, na které odkazují.
+        'dimension_defaults',
+        'journal_entry_line_dimensions',
+        'journal_entry_line_dimension_splits',
+        'document_dimensions',
+        'document_dimension_splits',
         'journal_entry_attachments',
         'exchange_rates',
     ];
@@ -170,7 +223,9 @@ final class ArchiveRestoreService
         'stock_documents' => [
             'stock_take_id' => 'stock_takes',
             'reversal_document_id' => 'stock_documents',
+            'fifo_assembly_issue_document_id' => 'stock_documents',
         ],
+        'stock_document_lines' => ['fifo_return_issue_line_id' => 'stock_document_lines'],
         'stock_takes' => [
             'receipt_document_id' => 'stock_documents',
             'issue_document_id' => 'stock_documents',
@@ -184,15 +239,48 @@ final class ArchiveRestoreService
         'clients' => ['price_level_id' => 'stock_price_levels'],
         // Cenová hladina zvolená na dokladu (1880) — totéž, bez remapu by faktura mířila na hladinu jiné firmy.
         'invoices' => ['price_level_id' => 'stock_price_levels'],
+        // Řádek recyklačního příspěvku (2408): typ poplatku a řádek zboží téhož dokladu, bez FK.
+        'invoice_items' => ['fee_type_id' => 'stock_fee_types', 'parent_item_id' => 'invoice_items'],
+        'stock_price_credits' => ['credit_id' => 'purchase_invoices', 'credit_item_id' => 'purchase_invoice_items',
+            'credit_entry_id' => 'journal_entries', 'purchase_id' => 'purchase_invoices', 'receipt_line_id' => 'stock_document_lines',
+            'adjustment_id' => 'stock_dated_cost_adjustments', 'reversal_id' => 'stock_dated_cost_adjustments'],
+        'stock_tax_vat_reviews' => ['journal_entry_id' => 'journal_entries'],
+        'stock_purchase_matches' => ['vendor_id' => 'clients'],
+        'stock_return_matches' => ['vendor_id' => 'clients', 'purchase_invoice_id' => 'purchase_invoices', 'stock_document_id' => 'stock_documents', 'stock_document_line_id' => 'stock_document_lines'],
+        'stock_dated_cost_adjustments' => ['price_credit_invoice_id' => 'purchase_invoices', 'reverse_adjustment_id' => 'stock_dated_cost_adjustments'],
+        'stock_dated_cost_parts' => ['warehouse_id' => 'warehouses', 'stock_item_id' => 'stock_items', 'source_line_id' => 'stock_document_lines',
+            'basis_line_id' => 'stock_document_lines', 'basis_warehouse_id' => 'warehouses'],
+        'stock_dated_cost_breakdown' => ['warehouse_id' => 'warehouses', 'stock_item_id' => 'stock_items', 'source_line_id' => 'stock_document_lines',
+            'target_line_id' => 'stock_document_lines', 'target_document_id' => 'stock_documents',
+            'basis_line_id' => 'stock_document_lines', 'basis_warehouse_id' => 'warehouses'],
+        'stock_fifo_layers' => ['warehouse_id' => 'warehouses', 'stock_item_id' => 'stock_items', 'source_line_id' => 'stock_document_lines'],
+        'stock_delivery_cases' => ['warehouse_id' => 'warehouses', 'stock_item_id' => 'stock_items', 'stock_document_line_id' => 'stock_document_lines'],
+        'stock_fifo_pools' => ['warehouse_id' => 'warehouses', 'stock_item_id' => 'stock_items'],
+        'stock_fifo_movements' => ['source_line_id' => 'stock_document_lines'],
+        'stock_fifo_book_allocations' => ['source_line_id' => 'stock_document_lines'],
+        'stock_direct_consumption_rules' => ['stock_item_id' => 'stock_items'],
+        'stock_tax_norms' => ['warehouse_id' => 'warehouses', 'stock_item_id' => 'stock_items'],
+        'stock_tax_assessments' => ['stock_document_id' => 'stock_documents', 'norm_id' => 'stock_tax_norms', 'compensation_entry_id' => 'journal_entries', 'vat_journal_entry_id' => 'journal_entries'],
+        'stock_tax_norm_allocations' => ['assessment_id' => 'stock_tax_assessments', 'norm_id' => 'stock_tax_norms', 'stock_item_id' => 'stock_items'],
+        'stock_tax_norm_reclassifications' => ['assessment_id' => 'stock_tax_assessments', 'journal_entry_id' => 'journal_entries'],
+        'stock_tax_gift_reviews' => ['assessment_id' => 'stock_tax_assessments'],
+        'stock_tax_recoveries' => ['journal_entry_id' => 'journal_entries'],
+        'stock_tax_vat_sources' => ['stock_item_id' => 'stock_items', 'purchase_invoice_id' => 'purchase_invoices', 'purchase_invoice_item_id' => 'purchase_invoice_items'],
+        'stock_tax_allowance_events' => ['warehouse_id' => 'warehouses', 'stock_item_id' => 'stock_items', 'creation_id' => 'stock_tax_allowance_events',
+            'journal_entry_id' => 'journal_entries', 'stock_document_id' => 'stock_documents'],
     ];
 
     /** Tabulky bez sloupce `id` (PK = supplier_id / kompozit) — bez id-mapy. */
     private const NO_ID_TABLES = [
+        'stock_dated_cost_parts',
         'sales_order_operation_keys',
         'sales_order_invoice_links',
+        'stock_receipt_invoice_links',
         'sales_order_fulfillment_links',
         'accounting_supplier_settings',
         'stock_levels',
+        'stock_fifo_pools',
+        'stock_fifo_book_allocations',
         'product_sets',
         'stock_cycle_count_documents',
         'stock_item_categories',
@@ -203,6 +291,30 @@ final class ArchiveRestoreService
         'product_variant_i18n_inheritance',
         'exchange_rates',
         'internal_document_lines',
+        'journal_entry_line_dimensions',
+        'journal_entry_line_dimension_splits',
+        'document_dimensions',
+        'document_dimension_splits',
+    ];
+
+    /**
+     * Přiřazení dimenzí — importují se dávkově ({@see importDimensionAssignments()}),
+     * cíl přiřazení se překládá přes mapy obnovených řádků deníku a dokladů.
+     */
+    private const DIMENSION_ASSIGNMENT_TABLES = [
+        'journal_entry_line_dimensions',
+        'journal_entry_line_dimension_splits',
+        'document_dimensions',
+        'document_dimension_splits',
+    ];
+
+    /** Vlastník výchozí dimenze (právě jeden sloupec je vyplněný, chk_dimdef_owner). */
+    private const DIMENSION_DEFAULT_OWNERS = [
+        'client_id' => 'clients',
+        'project_id' => 'projects',
+        'product_id' => 'stock_items',
+        'product_category_id' => 'stock_categories',
+        'supplier_bank_account_id' => 'supplier_bank_accounts',
     ];
 
     /** @var array<string, array<string,string>> table → col → referenced_table (z info_schema) */
@@ -229,9 +341,18 @@ final class ArchiveRestoreService
     /** @var list<array{table:string,newId:int,col:string,ref:string,old:int,special?:string,type?:string}> */
     private array $deferred = [];
 
+    /**
+     * Sdílené typy a hodnoty dimenzí skupiny firem ověřené v cílové instanci
+     * (dimension_types|dimension_values → id → true). Ponechávají si původní id.
+     *
+     * @var array<string, array<int,bool>>
+     */
+    private array $sharedDimensions = [];
+
     public function __construct(
         private readonly Connection $db,
         private readonly LoggerInterface $logger,
+        private readonly ActivityLogger $activity,
     ) {}
 
     /**
@@ -403,6 +524,7 @@ final class ArchiveRestoreService
 
         $this->maps = [];
         $this->deferred = [];
+        $this->sharedDimensions = [];
         $warnings = [];
         $counts = [];
         $newSupplierId = 0;
@@ -440,10 +562,15 @@ final class ArchiveRestoreService
                 if ($table === 'supplier') {
                     $newSupplierId = $this->maps['supplier'][$oldSupplierId]
                         ?? throw new RestoreException('supplier_map', 'Nový supplier_id se nepodařilo zjistit.');
+                    $this->verifySharedDimensions((array) ($manifest['shared_dimensions'] ?? []), $newSupplierId);
                 }
             }
 
             $this->runDeferred($warnings);
+            if (isset($tables['nonprofit_membership_rates'])) {
+                // JSON není FK: původní ID hodnot by jinak dál mířila do zdrojové firmy.
+                MembershipCloneScrubber::remapRateClassifications($this->db, $newSupplierId, $this->maps['dimension_values'] ?? []);
+            }
             if (isset($tables['product_variants'])) {
                 $variants = $pdo->prepare('SELECT master_id, stock_item_id FROM product_variants WHERE supplier_id = ?');
                 $variants->execute([$newSupplierId]);
@@ -468,6 +595,12 @@ final class ArchiveRestoreService
                 throw new RestoreException('unbalanced', 'Kontrola Σ MD = Σ D po obnově selhala (' . $detail . ').');
             }
 
+            if (!empty($this->maps['journal_entries'])) {
+                $this->activity->logEntities('journal.restored', null, 'journal_entry', array_values($this->maps['journal_entries']), [
+                    'source_supplier_id' => $oldSupplierId,
+                    'journal_sha256' => $tables['journal_entries']['sha256'],
+                ], $newSupplierId);
+            }
             if ($ownTx) {
                 $pdo->commit();
             }
@@ -513,8 +646,12 @@ final class ArchiveRestoreService
         if (!is_file($path)) {
             return 0;
         }
+        if (in_array($table, self::DIMENSION_ASSIGNMENT_TABLES, true)) {
+            return $this->importDimensionAssignments($table, $path, $target, $warnings);
+        }
         $processedSet = array_fill_keys($processed, true);
         $hasId = !in_array($table, self::NO_ID_TABLES, true);
+        $skippedDefaults = 0;
         $isExchange = $table === 'exchange_rates';
         $isBankStatement = $table === 'bank_statements';
         $pdo = $this->db->pdo();
@@ -533,6 +670,7 @@ final class ArchiveRestoreService
                 if (!is_array($row)) {
                     throw new RestoreException('json_row', "{$table}: neparsovatelný řádek");
                 }
+                $row = InstanceExportBinaryCodec::decodeRow($row);
                 $oldId = $hasId ? ($row['id'] ?? null) : null;
 
                 if ($isExchange) {
@@ -550,6 +688,12 @@ final class ArchiveRestoreService
                     continue;
                 }
 
+                if ($table === 'dimension_defaults' && !$this->dimensionDefaultOwnerRestored($row)) {
+                    // Vlastník (projekt, bankovní účet, karta bez skladu) v archivu není a jiný
+                    // vlastník být nesmí (chk_dimdef_owner) — výchozí hodnotu nelze k ničemu připojit.
+                    $skippedDefaults++;
+                    continue;
+                }
                 [$cols, $vals, $rowDefers] = $this->buildInsert($table, $row, $target, $processedSet, $warnings);
                 $placeholders = implode(', ', array_fill(0, count($cols), '?'));
                 $sql = 'INSERT INTO `' . $table . '` (`' . implode('`, `', $cols) . '`) VALUES (' . $placeholders . ')';
@@ -573,7 +717,226 @@ final class ArchiveRestoreService
         } finally {
             fclose($fh);
         }
+        if ($skippedDefaults > 0) {
+            $warnings[] = "dimension_defaults: {$skippedDefaults}× výchozí dimenze vynechána (vlastník — projekt, bankovní účet nebo karta — v archivu není)";
+        }
         return $inserted;
+    }
+
+    /** @param array<string,mixed> $row */
+    private function dimensionDefaultOwnerRestored(array $row): bool
+    {
+        foreach (self::DIMENSION_DEFAULT_OWNERS as $column => $ownerTable) {
+            if (($row[$column] ?? null) !== null) {
+                return isset($this->maps[$ownerTable][(int) $row[$column]]);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Dávkový import přiřazení dimenzí (řádky deníku, doklady a jejich rozpady na podíly).
+     * Cíl přiřazení se překládá přes mapy obnovených řádků deníku a dokladů podle `doc_type`,
+     * typ a hodnota dimenze přes mapy číselníku, sdílené hodnoty skupiny si nechají id.
+     * Přiřazení k cíli, který archiv nenese (šablony, doklad mimo archiv), se nevkládá —
+     * vynechané se vykážou souhrnně ve varováních, obnova kvůli nim nepadá.
+     *
+     * @param list<string> $warnings (by-ref)
+     */
+    private function importDimensionAssignments(string $table, string $path, int $target, array &$warnings): int
+    {
+        $fh = fopen($path, 'rb');
+        if ($fh === false) {
+            throw new RestoreException('read_failed', "Nelze číst {$table}.jsonl");
+        }
+        $pdo = $this->db->pdo();
+        $isLine = str_starts_with($table, 'journal_entry_line_');
+        $inserted = 0;
+        $skipped = [];
+        $columns = null;
+        $batch = [];
+        $flush = function () use (&$batch, &$columns, &$inserted, $table, $pdo): void {
+            if ($batch === [] || $columns === null) {
+                return;
+            }
+            $row = '(' . implode(', ', array_fill(0, count($columns), '?')) . ')';
+            $pdo->prepare('INSERT INTO `' . $table . '` (`' . implode('`, `', $columns) . '`) VALUES '
+                . implode(', ', array_fill(0, count($batch), $row)))
+                ->execute(array_merge(...$batch));
+            $inserted += count($batch);
+            $batch = [];
+        };
+        try {
+            while (($line = fgets($fh)) !== false) {
+                if (trim($line) === '') {
+                    continue;
+                }
+                $row = json_decode($line, true);
+                if (!is_array($row)) {
+                    throw new RestoreException('json_row', "{$table}: neparsovatelný řádek");
+                }
+                $row = InstanceExportBinaryCodec::decodeRow($row);
+                $reason = null;
+                if ($isLine) {
+                    $newLine = $this->maps['journal_entry_lines'][(int) ($row['line_id'] ?? 0)] ?? null;
+                    if ($newLine === null) {
+                        $reason = 'řádek deníku v archivu není';
+                    } else {
+                        $row['line_id'] = $newLine;
+                    }
+                } else {
+                    $docType = (string) ($row['doc_type'] ?? '');
+                    $docTable = DimensionAssignmentRepository::DOC_TYPE_TABLES[$docType] ?? null;
+                    $newDoc = $docTable === null ? null : ($this->maps[$docTable][(int) ($row['doc_id'] ?? 0)] ?? null);
+                    if ($newDoc !== null) {
+                        $row['doc_id'] = $newDoc;
+                    } elseif ($docTable !== null && in_array($docTable, self::RESTORE_ORDER, true)) {
+                        $reason = "doklad typu {$docType} v archivu není";
+                    } else {
+                        $reason = "archiv doklady typu {$docType} nepřenáší";
+                    }
+                }
+                if ($reason === null) {
+                    $typeId = $this->dimensionRef('dimension_types', $row['dimension_type_id'] ?? null);
+                    $valueId = $this->dimensionRef('dimension_values', $row['dimension_value_id'] ?? null);
+                    if ($typeId === null || $valueId === null) {
+                        $reason = 'typ nebo hodnota dimenze v archivu není';
+                    } else {
+                        $row['dimension_type_id'] = $typeId;
+                        $row['dimension_value_id'] = $valueId;
+                    }
+                }
+                if ($reason !== null) {
+                    $skipped[$reason] = ($skipped[$reason] ?? 0) + 1;
+                    continue;
+                }
+                $row['supplier_id'] = $target;
+                if (array_key_exists('assignment_origin_ref', $row)) {
+                    $row['assignment_origin_ref'] = $this->remapAssignmentOriginRef($row['assignment_origin_ref']);
+                }
+                foreach (array_keys($row) as $col) {
+                    if (isset($this->generated[$table][$col])) {
+                        unset($row[$col]);
+                    }
+                }
+                $keys = array_keys($row);
+                if ($columns !== $keys) {
+                    $flush();
+                    $columns = $keys;
+                }
+                $batch[] = array_map([$this, 'scalar'], array_values($row));
+                if (count($batch) >= 500) {
+                    $flush();
+                }
+            }
+            $flush();
+        } finally {
+            fclose($fh);
+        }
+        foreach ($skipped as $reason => $count) {
+            $warnings[] = "{$table}: {$count}× přiřazení dimenze vynecháno ({$reason})";
+        }
+        return $inserted;
+    }
+
+    /** Nové id typu/hodnoty dimenze: přemapované z archivu, nebo ověřené sdílené id skupiny. */
+    private function remapStockDimensions(array $dimensions): array
+    {
+        $mapped = [];
+        foreach ($dimensions as $typeId => $valueId) {
+            $targetType = $this->dimensionRef('dimension_types', $typeId);
+            $targetValue = $this->dimensionRef('dimension_values', $valueId);
+            if ($targetType !== null && $targetValue !== null) {
+                $mapped[$targetType] = $targetValue;
+            }
+        }
+        return $mapped;
+    }
+
+    private function dimensionRef(string $table, mixed $old): ?int
+    {
+        if ($old === null) {
+            return null;
+        }
+        $old = (int) $old;
+        return $this->maps[$table][$old] ?? (isset($this->sharedDimensions[$table][$old]) ? $old : null);
+    }
+
+    /**
+     * Původ přiřazení `document:{doc_type}:{doc_id}:{item_no}` ukazuje na doklad, ze
+     * kterého se dimenze převzala — id se přeloží na obnovený doklad. Ostatní původy
+     * (pravidlo, zápočet, modul) jsou popis provenience a zůstávají beze změny.
+     */
+    private function remapAssignmentOriginRef(mixed $ref): mixed
+    {
+        if (!is_string($ref) || preg_match('/^document:([a-z_]+):(\d+):(\d+)$/', $ref, $m) !== 1) {
+            return $ref;
+        }
+        $docTable = DimensionAssignmentRepository::DOC_TYPE_TABLES[$m[1]] ?? null;
+        $newDoc = $docTable === null ? null : ($this->maps[$docTable][(int) $m[2]] ?? null);
+        return $newDoc === null ? $ref : 'document:' . $m[1] . ':' . $newDoc . ':' . $m[3];
+    }
+
+    /**
+     * Ověří sdílené (skupinové) typy a hodnoty dimenzí, na které archiv odkazuje: v cílové
+     * instanci musí existovat se stejným id, kódem a skupinou a obnovená firma musí do té
+     * skupiny patřit. Jinak by přiřazení tiše ukázala na jinou hodnotu nebo cizí skupinu,
+     * proto obnova skončí chybou (transakce se vrátí) s výpisem rozdílů.
+     *
+     * @param array<string,mixed> $shared sekce `shared_dimensions` manifestu
+     */
+    private function verifySharedDimensions(array $shared, int $newSupplierId): void
+    {
+        $this->sharedDimensions = [];
+        $expected = [
+            'dimension_types' => is_array($shared['types'] ?? null) ? $shared['types'] : [],
+            'dimension_values' => is_array($shared['values'] ?? null) ? $shared['values'] : [],
+        ];
+        if ($expected['dimension_types'] === [] && $expected['dimension_values'] === []) {
+            return;
+        }
+        $pdo = $this->db->pdo();
+        $stmt = $pdo->prepare('SELECT supplier_group_id FROM supplier WHERE id = ?');
+        $stmt->execute([$newSupplierId]);
+        $group = $stmt->fetchColumn();
+        $group = $group === false || $group === null ? null : (int) $group;
+
+        $problems = [];
+        foreach ($expected as $table => $rows) {
+            $ids = array_values(array_unique(array_map(static fn (array $r): int => (int) ($r['id'] ?? 0), $rows)));
+            $actual = [];
+            foreach (array_chunk($ids, 500) as $chunk) {
+                $cols = $table === 'dimension_values' ? 'id, type_id, code, supplier_id, supplier_group_id' : 'id, code, supplier_id, supplier_group_id';
+                $q = $pdo->prepare("SELECT {$cols} FROM {$table} WHERE id IN (" . implode(', ', array_fill(0, count($chunk), '?')) . ')');
+                $q->execute($chunk);
+                foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $actual[(int) $r['id']] = $r;
+                }
+            }
+            foreach ($rows as $r) {
+                $id = (int) ($r['id'] ?? 0);
+                $label = ($table === 'dimension_types' ? 'typ' : 'hodnota') . " #{$id} „" . ($r['code'] ?? '') . '"';
+                $have = $actual[$id] ?? null;
+                $expectedGroup = isset($r['supplier_group_id']) ? (int) $r['supplier_group_id'] : null;
+                if ($have === null) {
+                    $problems[] = "{$label} v této instanci neexistuje";
+                } elseif ($have['supplier_id'] !== null || (string) $have['code'] !== (string) ($r['code'] ?? '')
+                    || ($have['supplier_group_id'] === null ? null : (int) $have['supplier_group_id']) !== $expectedGroup
+                    || ($table === 'dimension_values' && (int) $have['type_id'] !== (int) ($r['type_id'] ?? 0))) {
+                    $problems[] = "{$label} má v této instanci jiný kód, typ nebo vlastníka („" . $have['code'] . '")';
+                } elseif ($expectedGroup === null || $expectedGroup !== $group) {
+                    $problems[] = "{$label} patří skupině firem #" . ($expectedGroup ?? '-') . ', obnovená firma je ve skupině #' . ($group ?? '-');
+                } else {
+                    $this->sharedDimensions[$table][$id] = true;
+                }
+            }
+        }
+        if ($problems !== []) {
+            $count = count($problems);
+            throw new RestoreException('shared_dimensions', "Archiv odkazuje na sdílené dimenze skupiny firem, které v této instanci nesouhlasí ({$count}):\n  - "
+                . implode("\n  - ", array_slice($problems, 0, 20)) . ($count > 20 ? "\n  - …" : '')
+                . "\nObnovu proveďte do instance se stejnou skupinou firem a jejími dimenzemi (obnova nic nezměnila).");
+        }
     }
 
     /**
@@ -601,6 +964,23 @@ final class ArchiveRestoreService
         $nonFk = self::NONFK_REFS[$table] ?? [];
 
         foreach ($row as $col => $val) {
+            if (isset($nonFk[$col]) && (string) $val === '0' && in_array($col, ['basis_line_id', 'basis_warehouse_id'], true)) {
+                unset($nonFk[$col]);
+            }
+            if ($table === 'stock_document_lines' && $val !== null && in_array($col, ['accounting_dimensions', 'accounting_posting_plan'], true)) {
+                $data = json_decode((string) $val, true, 512, JSON_THROW_ON_ERROR);
+                if ($col === 'accounting_dimensions') {
+                    $data = $this->remapStockDimensions($data);
+                } else {
+                    $data['dims'] = $this->remapStockDimensions($data['dims'] ?? []);
+                    foreach ($data['resolved_dimensions'] ?? [] as $side => $dims) {
+                        $data['resolved_dimensions'][$side] = $this->remapStockDimensions($dims);
+                    }
+                }
+                $cols[] = $col;
+                $vals[] = json_encode($data, JSON_THROW_ON_ERROR);
+                continue;
+            }
             if ($table === 'other_item_schedules' && $col === 'template_json') {
                 $template = json_decode((string) $val, true, 512, JSON_THROW_ON_ERROR);
                 if (!is_array($template)) {
@@ -610,6 +990,10 @@ final class ArchiveRestoreService
                     $oldPartnerId = (int) $template['partner_id'];
                     $template['partner_id'] = $this->maps['clients'][$oldPartnerId]
                         ?? throw new RestoreException('snapshot_reference', 'Chybí mapování protistrany opakovaného dokladu.');
+                }
+                if (array_key_exists('kind_id', $template) && $template['kind_id'] !== null) {
+                    $template['kind_id'] = $this->maps['other_item_kinds'][(int) $template['kind_id']]
+                        ?? throw new RestoreException('snapshot_reference', 'Chybí mapování druhu opakovaného dokladu.');
                 }
                 $cols[] = $col;
                 $vals[] = json_encode($template, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
@@ -735,6 +1119,7 @@ final class ArchiveRestoreService
     {
         $columns = match ($table) {
             'stock_document_lines' => ['tracking_input_json'],
+            'stock_tax_assessments' => ['document_snapshot'],
             'product_sets', 'product_set_revisions' => ['definition_json'],
             'product_assemblies' => ['definition_json', 'components_json'],
             'sales_order_lines' => ['product_snapshot', 'component_snapshot'],
@@ -755,7 +1140,7 @@ final class ArchiveRestoreService
             'stock_item_id' => 'stock_items', 'item_id' => 'stock_items',
             'warehouse_id' => 'warehouses', 'warehouse_to_id' => 'warehouses',
             'order_id' => 'sales_orders', 'invoice_id' => 'invoices',
-            'invoice_item_id' => 'invoice_items',
+            'invoice_item_id' => 'invoice_items', 'stock_document_id' => 'stock_documents', 'stock_document_line_id' => 'stock_document_lines',
             'issue_document_line_id' => 'stock_document_lines',
             'task_id' => 'fulfillment_tasks', 'task_line_id' => 'fulfillment_task_lines',
             'stock_tracking_unit_id' => 'stock_tracking_units',
@@ -854,6 +1239,10 @@ final class ArchiveRestoreService
             // řádky, jinak FK spadne (rollback).
             return $old;
         }
+        // Sdílená hodnota/typ dimenze skupiny firem — ověřená v cíli, id platí instančně.
+        if (isset($this->sharedDimensions[$refTable][$old]) && !isset($this->maps[$refTable][$old])) {
+            return $old;
+        }
         // Tenant tabulka (přímo nebo tranzitivně) — MUSÍ se remapovat přes mapu.
         if (isset($processedSet[$refTable])) {
             if (isset($this->maps[$refTable][$old])) {
@@ -922,6 +1311,12 @@ final class ArchiveRestoreService
         }
 
         $docMap = [
+            'stock' => 'stock_documents',
+            'stock_adjustment' => 'stock_accounting_adjustments',
+            'stock_tax' => 'stock_tax_allowance_events',
+            'stock_acquisition' => 'stock_acquisition_events',
+            'stock_return_match' => 'stock_return_matches',
+            'stock_tax_vat' => 'stock_tax_assessments',
             'invoice' => 'invoices',
             'purchase_invoice' => 'purchase_invoices',
             'other_item' => 'other_items',
@@ -945,7 +1340,11 @@ final class ArchiveRestoreService
             return null;
         }
         // závěrkové rodiny — source_id kóduje period_id (příp. slot)
-        if (in_array($sourceType, ['opening', 'income_tax', 'profit_distribution'], true)) {
+        if ($sourceType === 'profit_distribution' && $old >= ClosingSourceId::OPENING_PROFIT_DISTRIBUTION_BASE) {
+            $period = $this->maps['accounting_periods'][$old - ClosingSourceId::OPENING_PROFIT_DISTRIBUTION_BASE] ?? null;
+            return $period === null ? null : ClosingSourceId::openingProfitDistribution((int) $period);
+        }
+        if (in_array($sourceType, ['opening', 'income_tax', 'partner_share', 'profit_distribution'], true)) {
             return $this->maps['accounting_periods'][$old] ?? null; // plain period id
         }
         if ($sourceType === 'fx_revaluation') {

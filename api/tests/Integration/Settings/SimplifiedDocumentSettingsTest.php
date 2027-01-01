@@ -81,21 +81,27 @@ final class SimplifiedDocumentSettingsTest extends TestCase
 
         self::assertNull($data['simplified_number_format']);
         self::assertFalse($data['simplified_hide_customer_default']);
+        self::assertFalse($data['simplified_no_bank_transfer']);
     }
 
     public function testSettingsRoundTrip(): void
     {
-        $response = $this->save(['simplified_number_format' => ' ZD{YYYY}{CCCC} ', 'simplified_hide_customer_default' => true]);
+        $response = $this->save(['simplified_number_format' => ' ZD{YYYY}{CCCC} ', 'simplified_hide_customer_default' => true, 'simplified_no_bank_transfer' => true]);
         self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
 
         $data = $this->supplier();
         self::assertSame('ZD{YYYY}{CCCC}', $data['simplified_number_format']);
         self::assertTrue($data['simplified_hide_customer_default']);
+        self::assertTrue($data['simplified_no_bank_transfer']);
 
         $this->save(['simplified_number_format' => '', 'simplified_hide_customer_default' => false]);
         $data = $this->supplier();
         self::assertNull($data['simplified_number_format'], 'Prázdné pole = zpět na řadu faktur.');
         self::assertFalse($data['simplified_hide_customer_default']);
+        self::assertTrue($data['simplified_no_bank_transfer']);
+        self::assertSame(400, $this->save(['simplified_no_bank_transfer' => 'false'])->getStatusCode());
+        self::assertSame(200, $this->save(['simplified_no_bank_transfer' => false])->getStatusCode());
+        self::assertFalse($this->supplier()['simplified_no_bank_transfer']);
     }
 
     public function testTemplateWithoutCounterIsRejected(): void

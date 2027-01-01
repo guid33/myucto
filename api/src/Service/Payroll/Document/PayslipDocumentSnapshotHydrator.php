@@ -16,6 +16,7 @@ final class PayslipDocumentSnapshotHydrator
     private const SUPPORTED_SCHEMA_VERSIONS = [
         'payroll-payslip-document.v1',
         'payroll-payslip-document.v2',
+        'payroll-payslip-document.v3',
     ];
 
     private const DETAIL_SCHEMA_VERSION = 'payroll-payslip-document.v2';
@@ -32,9 +33,13 @@ final class PayslipDocumentSnapshotHydrator
         if (!is_string($schemaVersion)
             || !in_array($schemaVersion, self::SUPPORTED_SCHEMA_VERSIONS, true)
         ) {
-            throw new \DomainException('Výsledek osoby nemá podporovaný snapshot výplatní pásky.');
+            throw new \DomainException('Výsledek osoby nemá podporovaný podklad výplatní pásky.');
         }
-        $detailRecorded = $schemaVersion === self::DETAIL_SCHEMA_VERSION;
+        $detailRecorded = $schemaVersion !== 'payroll-payslip-document.v1';
+        $hourly = $schemaVersion === 'payroll-payslip-document.v3';
+        if ($hourly && (!is_array($snapshot['hourly_claims'] ?? null) || !array_is_list($snapshot['hourly_claims']) || $snapshot['hourly_claims'] === [])) {
+            throw new \DomainException('Hodinová páska nemá uložené nároky.');
+        }
 
         return new PayslipDocumentData(
             revisionId: $revisionId,
@@ -45,7 +50,7 @@ final class PayslipDocumentSnapshotHydrator
             employeeDisplayName: $this->text($snapshot, 'employee_display_name'),
             period: $period,
             employmentLabel: $this->text($snapshot, 'employment_label'),
-            incomeLines: $this->lines($snapshot, 'income_lines', $detailRecorded),
+            incomeLines: $this->lines($snapshot, 'income_lines', $detailRecorded, $hourly),
             grossMinorUnits: $this->integer($snapshot, 'gross_minor_units'),
             employeeSocialMinorUnits:
                 $this->integer($snapshot, 'employee_social_minor_units'),
@@ -89,6 +94,7 @@ final class PayslipDocumentSnapshotHydrator
                 ? PayslipDocumentData::INCOME_DETAIL_RECORDED
                 : PayslipDocumentData::INCOME_DETAIL_NOT_RECORDED,
             revisionNumber: $revisionNumber,
+            hourlyClaims: $hourly ? $snapshot['hourly_claims'] : [],
         );
     }
 
@@ -97,7 +103,7 @@ final class PayslipDocumentSnapshotHydrator
     {
         $value = $snapshot[$key] ?? null;
         if (!is_string($value) || trim($value) === '') {
-            throw new \DomainException("Snapshot výplatní pásky nemá pole {$key}.");
+            throw new \DomainException("Podklad výplatní pásky nemá pole {$key}.");
         }
         return $value;
     }
@@ -107,7 +113,7 @@ final class PayslipDocumentSnapshotHydrator
     {
         $value = $snapshot[$key] ?? null;
         if (!is_int($value)) {
-            throw new \DomainException("Snapshot výplatní pásky nemá celé číslo {$key}.");
+            throw new \DomainException("Podklad výplatní pásky nemá celé číslo {$key}.");
         }
         return $value;
     }
@@ -117,7 +123,7 @@ final class PayslipDocumentSnapshotHydrator
     {
         $value = $snapshot[$key] ?? null;
         if (!is_bool($value)) {
-            throw new \DomainException("Snapshot výplatní pásky nemá logickou hodnotu {$key}.");
+            throw new \DomainException("Podklad výplatní pásky nemá logickou hodnotu {$key}.");
         }
         return $value;
     }
@@ -126,17 +132,17 @@ final class PayslipDocumentSnapshotHydrator
      * @param array<string,mixed> $snapshot
      * @return list<PayslipLine>
      */
-    private function lines(array $snapshot, string $key, bool $detailRecorded): array
+    private function lines(array $snapshot, string $key, bool $detailRecorded, bool $hourly = false): array
     {
         $rows = $snapshot[$key] ?? null;
         if (!is_array($rows) || !array_is_list($rows)) {
-            throw new \DomainException("Snapshot výplatní pásky nemá seznam {$key}.");
+            throw new \DomainException("Podklad výplatní pásky nemá seznam {$key}.");
         }
         $result = [];
         foreach ($rows as $index => $row) {
             if (!is_array($row) || array_is_list($row)) {
                 throw new \DomainException(
-                    "Řádek {$key}.{$index} ve snapshotu výplatní pásky není objekt.",
+                    "Řádek {$key}.{$index} v podkladu výplatní pásky není objekt.",
                 );
             }
             $line = [];
@@ -163,6 +169,7 @@ final class PayslipDocumentSnapshotHydrator
                 $this->integer($line, 'amount_minor_units'),
                 $basis,
                 $exemptPart,
+                $hourly ? ($line['hourly_detail'] ?? null) : null,
             );
         }
         return $result;

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Eet;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Pos\PosDeviceProfile;
 use PDO;
 use Psr\Clock\ClockInterface;
 
@@ -63,7 +64,16 @@ final class EetCashDocumentRecorder
      * @param array<string,mixed> $doc řádek cash_documents (stav před označením posted)
      * @throws EetCommandException
      */
-    public function afterPost(int $supplierId, array $doc, ?int $invoicePaymentId, ?int $explicitDeviceId, ?int $userId): ?int
+    public function afterPost(
+        int $supplierId,
+        array $doc,
+        ?int $invoicePaymentId,
+        ?int $explicitDeviceId,
+        ?int $userId,
+        ?string $receivedAt = null,
+        ?int $existingEventId = null,
+        ?string $receiptContactContext = null,
+    ): ?int
     {
         if (($doc['doc_type'] ?? null) !== 'in' || !in_array((string) ($doc['purpose'] ?? ''), self::SUBJECT_PURPOSES, true)) {
             return null;
@@ -73,10 +83,20 @@ final class EetCashDocumentRecorder
         if ($invoiceId !== null) {
             $this->assertNoQrOverlap($supplierId, $invoiceId, $doc);
         }
+        if ($existingEventId !== null) {
+            if ($invoiceId === null || $invoicePaymentId === null) {
+                throw new \LogicException('Pokladní doklad musí mít vytvořenou úhradu rychlé účtenky.');
+            }
+            $this->events->attachQuickReceiptPayment($supplierId, $existingEventId, 'cash', EetValues::amount((string) $doc['total_amount']),
+                $invoiceId, $invoicePaymentId, $cashDocumentId);
+            return null;
+        }
         $now = EetValues::local($this->clock->now());
-        $saleAt = self::saleTime($doc, $now);
+        $saleAt = $receivedAt !== null
+            ? EetValues::clientTime($receivedAt, $now, 'received_at', allowLate: true)
+            : self::saleTime($doc, $now);
         $settings = $this->settings->get($supplierId);
-        if (!$this->policy->activeAt($settings, $saleAt)) {
+        if ($receiptContactContext === null && !$this->policy->activeAt($settings, $saleAt)) {
             return null;
         }
         // Tržbu dokladu pozná alokace na doklad, ne klíč: klíč by šel obsadit zvenčí.
@@ -106,13 +126,14 @@ final class EetCashDocumentRecorder
         if ($decision->decision === EetPolicyDecision::UNSUPPORTED) {
             throw EetCommandException::unsupported($decision->messageCs, $decision->reasonCode);
         }
-        if (!$decision->createsRecord()) {
+        $recordsSale = $decision->createsRecord();
+        if (!$recordsSale && $receiptContactContext === null) {
             return null;
         }
         $deviceId = $explicitDeviceId !== null && $explicitDeviceId > 0
-            ? $this->ownedDevice($supplierId, $explicitDeviceId)
+            ? $this->ownedDevice($supplierId, $explicitDeviceId, allowKitchen: $receiptContactContext !== null)
             : ($this->deviceForRegister($supplierId, (int) $doc['register_id']) ?? $this->defaultDevice($supplierId, $settings));
-        if ($deviceId === null) {
+        if ($recordsSale && $deviceId === null) {
             throw new EetCommandException('eet_device_required',
                 'Firma eviduje tržby (EET) a hotovostní příjem se musí evidovat, ale pokladna nemá přiřazené pokladní zařízení '
                 . 'a firma nemá výchozí aktivní zařízení. V Nastavení EET přiřaďte pokladně zařízení, nebo zvolte zařízení u dokladu.',
@@ -127,7 +148,7 @@ final class EetCashDocumentRecorder
             'origin' => 'cash_document',
             'payment_method' => 'cash',
             'channel' => 'cash',
-            'contact_context' => 'in_person',
+            'contact_context' => $receiptContactContext ?? 'in_person',
             'business_purpose' => $purpose,
             'amount' => $amount,
             'currency' => 'CZK',
@@ -137,7 +158,7 @@ final class EetCashDocumentRecorder
             'exchange_rate_source' => $fx['exchange_rate_source'],
             'received_at' => EetValues::dbTime($saleAt),
             'recorded_at' => EetValues::dbTime($now),
-            'paid_on' => (string) $doc['issue_date'],
+            'paid_on' => $receivedAt !== null ? $saleAt->format('Y-m-d') : (string) $doc['issue_date'],
             'payment_order_status' => 'settled',
             'bank_verification_status' => 'not_applicable',
             'accounting_settlement_status' => 'settled',
@@ -153,6 +174,15 @@ final class EetCashDocumentRecorder
             'invoice_payment_id' => $invoicePaymentId,
             'cash_document_id' => $cashDocumentId,
         ]);
+        if (!$recordsSale) {
+            if ($deviceId !== null) {
+                $pdo = $this->db->pdo();
+                $pdo->prepare('UPDATE payment_events e JOIN eet_devices d ON d.id = ? AND d.supplier_id = e.supplier_id
+                    SET e.device_id = d.id, e.unit_id = d.unit_id WHERE e.id = ? AND e.supplier_id = ?')
+                    ->execute([$deviceId, $eventId, $supplierId]);
+            }
+            return null;
+        }
         // Úhrada faktury z PPD nese podíl položek hodnotového poukazu / kreditu faktury.
         $topUp = $this->storedValue->forCashDocument($supplierId, $doc, EetValues::toCents($amount));
         $record = $this->records->create($supplierId, $eventId, $settings, [
@@ -172,6 +202,15 @@ final class EetCashDocumentRecorder
         return $record['id'];
     }
 
+    /** @param array<string,mixed> $doc */
+    public function lockQuickReceiptPayment(int $supplierId, int $eventId, array $doc): void
+    {
+        if ($doc['doc_type'] !== 'in' || $doc['purpose'] !== 'invoice_payment' || $doc['invoice_id'] === null || $doc['currency_code'] !== 'CZK') {
+            throw new \LogicException('Původní platbu lze přiřadit pouze ke korunovému příjmu na doklad účtenky.');
+        }
+        $this->events->lockQuickReceiptPayment($supplierId, $eventId, 'cash', EetValues::amount((string) $doc['total_amount']));
+    }
+
     /**
      * Při stornu dokladu (v jeho transakci), PŘED zrušením navázané úhrady faktury.
      * Vrací id opravy, nebo null (doklad bez tržby, tržba už opravená celá).
@@ -181,13 +220,19 @@ final class EetCashDocumentRecorder
     public function afterReverse(int $supplierId, int $cashDocumentId, ?string $reason, ?int $userId, ?string $note = null, ?int $deviceId = null): ?int
     {
         if ($deviceId !== null && $deviceId > 0) {
-            $deviceId = $this->ownedDevice($supplierId, $deviceId);
+            $deviceId = $this->ownedDevice($supplierId, $deviceId, allowKitchen: true);
         }
         if ($this->refundEvents($supplierId, $cashDocumentId) !== []) {
             return $this->reverseCashRefund($supplierId, $cashDocumentId, $userId, $note, $deviceId);
         }
         $recordId = $this->saleRecordId($supplierId, $cashDocumentId);
         if ($recordId === null) {
+            $this->db->pdo()->prepare("UPDATE payment_event_allocations a
+                JOIN payment_events e ON e.id = a.payment_event_id AND e.supplier_id = a.supplier_id
+                 SET e.payment_order_status = 'cancelled', e.accounting_settlement_status = 'not_applicable'
+               WHERE a.supplier_id = ? AND a.cash_document_id = ? AND e.kind = 'payment'
+                 AND e.channel = 'cash' AND e.payment_order_status = 'settled'")
+                ->execute([$supplierId, $cashDocumentId]);
             return null;
         }
         $reason = $reason === null || $reason === '' ? 'refund' : $reason;
@@ -294,7 +339,7 @@ final class EetCashDocumentRecorder
         $docStmt->execute([$cashDocumentId, $supplierId]);
         $doc = $docStmt->fetch(PDO::FETCH_ASSOC) ?: ['register_id' => 0, 'invoice_id' => null];
         $deviceId = $deviceId !== null && $deviceId > 0
-            ? $deviceId
+            ? $this->ownedDevice($supplierId, $deviceId)
             : ($this->deviceForRegister($supplierId, (int) $doc['register_id']) ?? $this->defaultDevice($supplierId, $settings));
         if ($deviceId === null) {
             throw new EetCommandException('eet_device_required',
@@ -498,28 +543,36 @@ final class EetCashDocumentRecorder
             return null;
         }
         // Výchozí zařízení dostává vlastní tržby; zařízení v pověření jen výslovnou volbou.
-        $stmt = $this->db->pdo()->prepare("SELECT id FROM eet_devices WHERE id = ? AND supplier_id = ? AND active = 1 AND delegation = 'none'");
-        $stmt->execute([$deviceId, $supplierId]);
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT id FROM eet_devices WHERE id = ? AND supplier_id = ? AND active = 1 AND delegation = 'none'
+              AND pos_profile <> ? FOR UPDATE",
+        );
+        $stmt->execute([$deviceId, $supplierId, PosDeviceProfile::Kitchen->value]);
         return $stmt->fetchColumn() === false ? null : $deviceId;
     }
 
     private function deviceForRegister(int $supplierId, int $registerId): ?int
     {
         $stmt = $this->db->pdo()->prepare(
-            "SELECT id FROM eet_devices WHERE supplier_id = ? AND cash_register_id = ? AND active = 1 AND delegation = 'none' ORDER BY id LIMIT 1"
+            "SELECT id FROM eet_devices WHERE supplier_id = ? AND cash_register_id = ? AND active = 1 AND delegation = 'none'
+              AND pos_profile <> ? ORDER BY id LIMIT 1 FOR UPDATE",
         );
-        $stmt->execute([$supplierId, $registerId]);
+        $stmt->execute([$supplierId, $registerId, PosDeviceProfile::Kitchen->value]);
         $id = $stmt->fetchColumn();
         return $id === false ? null : (int) $id;
     }
 
     /** @throws EetCommandException */
-    private function ownedDevice(int $supplierId, int $deviceId): int
+    private function ownedDevice(int $supplierId, int $deviceId, bool $allowKitchen = false): int
     {
-        $stmt = $this->db->pdo()->prepare('SELECT id FROM eet_devices WHERE id = ? AND supplier_id = ?');
+        $stmt = $this->db->pdo()->prepare('SELECT pos_profile FROM eet_devices WHERE id = ? AND supplier_id = ? FOR UPDATE');
         $stmt->execute([$deviceId, $supplierId]);
-        if ($stmt->fetchColumn() === false) {
+        $profile = $stmt->fetchColumn();
+        if ($profile === false) {
             throw EetCommandException::validation('Pokladní zařízení EET nenalezeno.', 'eet_device_id');
+        }
+        if (!$allowKitchen && $profile === PosDeviceProfile::Kitchen->value) {
+            throw EetCommandException::validation('Kuchyňský displej nepřijímá platby. Vyberte pokladní zařízení.', 'eet_device_id');
         }
         return $deviceId;
     }

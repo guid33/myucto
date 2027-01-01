@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollAnnualSettlementRepository;
 use MyInvoice\Tests\Support\IsolatedSupplierTrait;
@@ -41,7 +40,7 @@ final class PayrollAnnualSettlementListPaginationTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->repository = $container->get(PayrollAnnualSettlementRepository::class);
         } catch (\Throwable $e) {
@@ -71,6 +70,26 @@ final class PayrollAnnualSettlementListPaginationTest extends TestCase
         if (isset($this->db)) {
             $this->db->close();
         }
+    }
+
+    public function testPersonalNumberMatchesOnlyOnceAcrossEmployments(): void
+    {
+        $id = $this->seedEmployee();
+        $this->seedEmployee();
+        $pdo = $this->db->pdo();
+        $pdo->prepare('INSERT INTO payroll_offices (supplier_id, code, name, is_active) VALUES (?, "PERS", "Syntetická účtárna", 1)')
+            ->execute([$this->supplierId]);
+        $office = (int) $pdo->lastInsertId();
+        foreach (['TEST_1', 'TEST_2'] as $code) {
+            $pdo->prepare(
+                'INSERT INTO payroll_employments
+                    (supplier_id, employee_id, office_id, code, relation_type, status, start_date, actual_start_date, is_primary)
+                 VALUES (?, ?, ?, ?, "dpp", "active", "2026-01-01", "2026-01-01", 0)'
+            )->execute([$this->supplierId, $id, $office, $code]);
+        }
+        $page = $this->repository->listForYear($this->supplierId, self::YEAR, 2, 0, 'TEST_');
+        self::assertSame([$id], $this->ids($page));
+        self::assertSame(1, $page['total']);
     }
 
     public function testPageIsBoundedAndTotalCountsTheWholeList(): void
@@ -195,6 +214,41 @@ final class PayrollAnnualSettlementListPaginationTest extends TestCase
             'settled',
         );
         self::assertSame(0, $settled['total']);
+    }
+
+    public function testWhoDidNotWorkHereInTheYearIsNotListed(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare('INSERT INTO payroll_offices (supplier_id, code, name, is_active) VALUES (?, "ROK", "Syntetická účtárna", 1)')
+            ->execute([$this->supplierId]);
+        $office = (int) $pdo->lastInsertId();
+        $ids = [];
+        foreach ([
+            'later' => [sprintf('%04d-01-04', self::YEAR + 1), null, false],
+            'before' => [sprintf('%04d-01-01', self::YEAR - 2), sprintf('%04d-12-31', self::YEAR - 1), false],
+            'lastDay' => [sprintf('%04d-12-31', self::YEAR), null, false],
+            'firstDay' => [sprintf('%04d-01-01', self::YEAR - 1), sprintf('%04d-01-01', self::YEAR), false],
+            'answered' => [sprintf('%04d-01-04', self::YEAR + 1), null, true],
+        ] as $case => [$start, $end, $requested]) {
+            $ids[$case] = $this->seedEmployee(null, $requested);
+            $pdo->prepare(
+                'INSERT INTO payroll_employments
+                    (supplier_id, employee_id, office_id, code, relation_type, status, start_date, actual_start_date, end_date, is_primary)
+                 VALUES (?, ?, ?, ?, "employment", ?, ?, ?, ?, 1)'
+            )->execute([$this->supplierId, $ids[$case], $office, $case, $end === null ? 'active' : 'ended', $start, $start, $end]);
+        }
+
+        foreach (['all', 'unsettled'] as $state) {
+            self::assertEqualsCanonicalizing(
+                [$ids['lastDay'], $ids['firstDay'], $ids['answered']],
+                $this->ids($this->repository->listForYear($this->supplierId, self::YEAR, 100, 0, '', $state)),
+                $state,
+            );
+        }
+        self::assertSame(
+            [$ids['later']],
+            $this->ids($this->repository->listForYear($this->supplierId, self::YEAR, 100, 0, '', 'all', [$ids['later']])),
+        );
     }
 
     public function testUnknownStateIsRejected(): void

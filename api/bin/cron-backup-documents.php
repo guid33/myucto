@@ -69,10 +69,13 @@ $extra = \MyInvoice\Service\Backup\BackupFileCollector::collect(
         [RuntimePaths::storage('archives'), null, 'storage/archives'],
         [RuntimePaths::storage('closing-packages'), null, 'storage/closing-packages'],
         [RuntimePaths::storage('supplier-logos'), null, 'storage/supplier-logos'],
+        [RuntimePaths::storage('offers'), null, 'storage/offers'],
     ],
     [],
     ['.tmp-'],
-    static fn (string $abs): int => fprintf(STDERR, "  ✗ soubor mimo zdrojový adresář, přeskočen: %s\n", $abs),
+    static function (string $abs): void {
+        fprintf(STDERR, "  ✗ soubor mimo zdrojový adresář, přeskočen: %s\n", $abs);
+    },
 );
 foreach ($extra as $source => $entry) {
     $files[] = ['source' => $source, 'entry' => $entry];

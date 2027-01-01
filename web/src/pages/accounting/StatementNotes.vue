@@ -8,6 +8,7 @@ import { useToast } from '@/composables/useToast'
 import { formatDate } from '@/composables/useFormat'
 import { useAuthStore } from '@/stores/auth'
 import { btnFilled, btnOutline } from '@/components/ui/buttonStyles'
+import { fiscalPeriodLabel } from '@/utils/accountingPeriod'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -31,7 +32,7 @@ const carryingOver = ref(false)
 function applyNotes(n: StatementNotes) {
   notes.value = n
   const d: Record<string, string> = {}
-  for (const s of n.sections) d[s.key] = s.content ?? ''
+  for (const s of n.sections) d[s.key] = s.content ?? (canWrite.value ? s.suggestion : null) ?? ''
   drafts.value = d
 }
 
@@ -118,7 +119,7 @@ onMounted(load)
         <h1 class="text-2xl font-semibold">{{ t('accounting.statement_notes.title') }}</h1>
         <p class="text-sm text-neutral-500 mt-0.5">{{ notes?.accounting_framework === 'cz_504' ? t('accounting.statement504.notes_subtitle') : t('accounting.statement_notes.subtitle') }}</p>
         <p v-if="state" class="text-sm text-neutral-600 mt-1">
-          {{ state.period.fiscal_year }} · {{ formatDate(state.period.starts_on) }} – {{ formatDate(state.period.ends_on) }}
+          {{ fiscalPeriodLabel(state.period.fiscal_year) }} · {{ formatDate(state.period.starts_on) }} – {{ formatDate(state.period.ends_on) }}
         </p>
       </div>
       <RouterLink :to="{ name: 'accounting-closing-package', params: { id: periodId } }" class="text-sm text-neutral-500 hover:text-neutral-700">
@@ -197,12 +198,16 @@ onMounted(load)
         <p v-if="s.readonly" class="whitespace-pre-wrap text-sm text-neutral-700">{{ s.content }}</p>
         <textarea v-else
           v-model="drafts[s.key]"
+          :data-section="s.key"
           rows="4"
           :disabled="!canWrite"
           :placeholder="s.auto ? t('accounting.statement_notes.auto_placeholder') : t('accounting.statement_notes.placeholder')"
           class="w-full text-sm border border-neutral-300 rounded-md p-2.5 focus:ring-primary-500 focus:border-primary-500 disabled:bg-neutral-50 disabled:text-neutral-500"
         ></textarea>
 
+        <p v-if="s.suggestion && canWrite" class="text-xs text-warning-700">
+          {{ t('accounting.statement_notes.suggestion_hint') }}
+        </p>
         <p v-if="s.auto && !s.readonly" class="text-[11px] text-neutral-400">{{ t('accounting.statement_notes.auto_hint') }}</p>
         <p v-if="s.carried_over_from_year" class="text-[11px] text-warning-700">
           {{ t('accounting.statement_notes.carried_over_hint', { year: s.carried_over_from_year }) }}

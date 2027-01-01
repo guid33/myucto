@@ -2,10 +2,13 @@
 import { reactive, ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { taxApi, type TaxAnalysis, type TaxProfile } from '@/api/tax'
+import TaxAmountInput from '@/components/tax/TaxAmountInput.vue'
+import { useRejectedFields } from '@/composables/useRejectedFields'
 import { useToast } from '@/composables/useToast'
 import { formatMoney, formatMonth } from '@/composables/useFormat'
 import { compare as engineCompare, predict as enginePredict, regular as engineRegular, pausalPeriods, pausalRateChange, type EngineProfile } from '@/composables/useTaxEngine'
 import { ICONS, btnFilled } from '@/components/ui/buttonStyles'
+import TaxOptimizerEetOff from '@/components/tax/TaxOptimizerEetOff.vue'
 
 const { t } = useI18n()
 const toast = useToast()
@@ -30,6 +33,16 @@ const profile = reactive<TaxProfile>({
   activities: [], children: [], spouse_claim: null, osvc_months: [],
 })
 
+const { rejectFields, rejectedError, clearRejected } = useRejectedFields(() => profile)
+const unreadable = reactive(new Set<string>())
+/** Navázání číselného pole: hláška a hlášení textu, který nejde přečíst jako číslo. */
+function profileField(path: 'actual_expenses' | 'mortgage_interest' | 'pension_contrib') {
+  return {
+    error: unreadable.has(path) ? t('taxReturn.profile_not_number') : rejectedError(path),
+    onUnreadable: (bad: boolean) => { if (bad) unreadable.add(path); else unreadable.delete(path) },
+  }
+}
+
 async function load(y: number) {
   loading.value = true
   error.value = ''
@@ -38,6 +51,8 @@ async function load(y: number) {
     analysis.value = a
     year.value = a.year
     Object.assign(profile, a.profile)
+    clearRejected()
+    unreadable.clear()
   } catch (e: any) {
     error.value = e?.response?.data?.error?.message || t('common.error')
   } finally {
@@ -115,6 +130,12 @@ function monthLabel(m: number | null): string {
   return formatMonth(`${year.value}-${String(Math.min(12, m)).padStart(2, '0')}`)
 }
 async function save() {
+  if (!profile.use_actual_expenses) unreadable.delete('actual_expenses')
+  if (unreadable.size) {
+    toast.error(t('tax.not_saved'))
+    return
+  }
+  clearRejected()
   saving.value = true
   try {
     // Rodinu (děti, manžel) edituje jen přiznání. Rodná čísla chodí maskovaná a backend
@@ -122,8 +143,9 @@ async function save() {
     const { children: _children, spouse_claim: _spouse, ...rest } = profile
     await taxApi.saveProfile({ year: year.value, ...rest })
     if (analysis.value) analysis.value.profile = { ...profile, saved: true }
-    toast.success(t('tax.saved'))
+    toast.success(t('tax.saved_for_year', { year: year.value }))
   } catch (e: any) {
+    rejectFields(e)
     toast.error(e?.response?.data?.error?.message || t('common.error'))
   } finally {
     saving.value = false
@@ -139,9 +161,9 @@ async function save() {
     </div>
 
     <!-- Přepínač roku / režimu -->
-    <div v-if="analysis" class="inline-flex gap-1.5 bg-neutral-100 border border-neutral-200 rounded-xl p-1.5 mb-6">
+    <div v-if="analysis" class="inline-flex gap-1.5 bg-neutral-100 border border-neutral-200 rounded-xl p-1.5 mb-6 max-md:flex max-md:max-w-full max-md:overflow-x-auto">
       <button v-for="y in analysis.available_years" :key="y" @click="load(y)" type="button"
-        class="flex flex-col items-center min-w-[7.5rem] px-5 py-2 rounded-lg transition cursor-pointer border"
+        class="flex flex-col items-center min-w-[7.5rem] max-md:min-w-[5.5rem] max-md:shrink-0 px-5 max-md:px-3 py-2 rounded-lg transition cursor-pointer border"
         :class="y === year
           ? 'bg-primary-600 border-primary-600 text-white shadow-md'
           : 'bg-surface border-neutral-200 text-neutral-600 hover:border-primary-300 hover:text-neutral-900'">
@@ -182,9 +204,8 @@ async function save() {
                 :class="profile.use_actual_expenses ? 'bg-primary-600 text-white' : 'bg-surface text-neutral-700 hover:bg-neutral-50'"
                 class="flex-1 px-3 h-9 cursor-pointer border-l border-neutral-300">{{ t('tax.expense_actual') }}</button>
             </div>
-            <input v-if="profile.use_actual_expenses" v-model.number="profile.actual_expenses" type="number" min="0"
-              :placeholder="t('tax.expense_actual_ph')"
-              class="w-full h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm font-mono" />
+            <TaxAmountInput v-if="profile.use_actual_expenses" v-model="profile.actual_expenses" v-bind="profileField('actual_expenses')"
+              min="0" :placeholder="t('tax.expense_actual_ph')" class="bg-surface text-sm font-mono" />
             <p class="text-xs text-neutral-400 mt-1">{{ t('tax.expense_mode_hint') }}</p>
           </div>
 
@@ -233,8 +254,7 @@ async function save() {
 
           <div>
             <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('tax.mortgage') }}</label>
-            <input v-model.number="profile.mortgage_interest" type="number" min="0" step="1000"
-              class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm text-right">
+            <TaxAmountInput v-model="profile.mortgage_interest" v-bind="profileField('mortgage_interest')" min="0" step="1000" class="text-sm text-right" />
             <p class="text-[11px] text-neutral-400 mt-1">{{ t('tax.mortgage_hint') }}</p>
             <label class="flex items-center gap-2 mt-2 text-xs text-neutral-700">
               <input v-model="profile.mortgage_pre_2021" type="checkbox" class="rounded border-neutral-300">
@@ -244,8 +264,7 @@ async function save() {
 
           <div>
             <label class="block text-xs font-medium text-neutral-700 mb-1">{{ t('tax.pension') }}</label>
-            <input v-model.number="profile.pension_contrib" type="number" min="0" step="1000"
-              class="w-full h-9 px-3 border border-neutral-300 rounded-md text-sm text-right">
+            <TaxAmountInput v-model="profile.pension_contrib" v-bind="profileField('pension_contrib')" min="0" step="1000" class="text-sm text-right" />
             <p class="text-[11px] text-neutral-400 mt-1">{{ t('tax.pension_hint') }}</p>
           </div>
 
@@ -259,6 +278,13 @@ async function save() {
 
       <!-- ── VÝSLEDKY ── -->
       <div>
+        <TaxOptimizerEetOff
+          v-if="analysis.eet_off_terms && analysis.profile.flat_tax_band === 'band1' && profile.flat_tax_band === 'band1'"
+          :key="year"
+          :year="year"
+          :terms="analysis.eet_off_terms"
+          class="mb-4"
+        />
         <!-- Čistý příjem za minulý měsíc (odhad, nezávisle na zvoleném roce) -->
         <div v-if="analysis.last_month" class="bg-surface border border-neutral-200 rounded-lg shadow-sm mb-6 overflow-hidden">
           <button type="button" @click="lastMonthOpen = !lastMonthOpen"

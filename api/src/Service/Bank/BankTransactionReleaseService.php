@@ -190,6 +190,19 @@ final class BankTransactionReleaseService
         $advances = $this->bankPosting->advancesOfTransaction($supplierId, $txId);
 
         $journal = $this->releaseJournal($supplierId, $txId, $mode, $userId);
+        // Úhrada ostatní položky: storno bankovního zápisu ji stornuje samo
+        // (PostingService::reverse), bez zápisu (daňová evidence, položka bez účtu) se storno
+        // zapíše tady. Stornované přiřazení automatika znovu nepřiřadí, ručně jde obnovit
+        // jen k původní položce.
+        $releasedItems = $pdo->prepare(
+            'UPDATE other_item_allocations SET reversed_on = CURDATE()
+              WHERE supplier_id = ? AND bank_transaction_id = ? AND reversed_on IS NULL'
+        );
+        $releasedItems->execute([$supplierId, $txId]);
+        if ($releasedItems->rowCount() > 0) {
+            \MyInvoice\Service\Invoice\InvoiceOtherItemPayments::syncForItems($pdo, $supplierId,
+                \MyInvoice\Service\Invoice\InvoiceOtherItemPayments::itemsOfPayment($pdo, $supplierId, 'bank_transaction_id', $txId));
+        }
 
         $purchaseStmt = $pdo->prepare(
             'SELECT purchase_invoice_id FROM payment_matches
@@ -244,6 +257,9 @@ final class BankTransactionReleaseService
         }
         // Konečná faktura krytá zálohou přestává být uhrazená spolu se zálohou.
         (new AdvanceCoveredPaidStatus($this->db))->afterPaymentsChanged($supplierId, $purchaseInvoiceIds);
+        // Doklad, který zůstal uhrazený jen podle zdroje importu (Fakturoid, iDoklad), dostane
+        // zpět krytí, které mu párování snížilo.
+        \MyInvoice\Service\Import\ImportedPaidPurchase::restoreAfterPaymentRemoved($pdo, $supplierId, $purchaseInvoiceIds);
         $this->restoreRefundDocuments($pdo, $supplierId, $refundInvoiceIds, $postedAt);
         // Konečná faktura zálohy už nesmí čerpat 314/324 za úhradu, která tu není.
         $this->bankPosting->syncAdvanceSettlements($supplierId, $advances, $userId);

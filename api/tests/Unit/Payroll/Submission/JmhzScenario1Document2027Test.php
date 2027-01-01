@@ -4,9 +4,14 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Unit\Payroll\Submission;
 
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzBlockerRemediationPath;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1Blocker;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSchemaCatalog;
+
 use MyInvoice\Service\Payroll\Ruleset\CzechPayrollRulesets;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzAnnualEvidenceService;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlContext;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzFormExclusion;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzScenario1ControlValidator;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationSnapshot;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzPreparationSnapshotBuilder;
@@ -53,7 +58,7 @@ final class JmhzScenario1Document2027Test extends TestCase
     /**
      * Dokument 2027 nese klíče kontraktu přímo (žádný vedlejší blok s jinými
      * názvy). Kontrakt pak nenajde nic chybějícího a serializér 2027 ho
-     * sestaví do XML, které projde XSD 1.5.0.3.
+     * sestaví do XML, které projde XSD 1.5.0.4.
      */
     public function testResolved2027DocumentMeetsTheContractAndIsSchemaValid(): void
     {
@@ -82,28 +87,26 @@ final class JmhzScenario1Document2027Test extends TestCase
     }
 
     /**
-     * Datová věta 2027 z resolveru projde kontrolami katalogu 1.5.0.4. Jediné
-     * nepropustné nálezy jsou kontroly obce a státu místa výkonu (152, 153,
-     * 335): číselníky obcí a států s účinností pro rok 2027 připnuté nejsou
-     * (fail-closed), proto hlášení za 2027 zatím nejde zmrazit.
+     * Datová věta 2027 z resolveru projde kontrolami katalogu 1.5.0.5. Za
+     * poslední měsíc číselníků obcí a států chybou nekončí nic, za první
+     * nepokrytý měsíc zastaví jen kontroly obce a státu místa výkonu.
      */
-    public function testDataSentence2027PassesControlsExceptUnpinnedCodebooks(): void
+    public function testDataSentence2027PassesControlsWhileCodebooksCoverThePeriod(): void
     {
-        $abroad = $this->completePayload('2027-04-01');
-        $domestic = $this->completePayload('2027-04-01');
-        $term = &$domestic['people'][0]['employments'][0]['term'];
-        $term['work_place'] = 'Brno';
-        $term['jmhz_workplace_municipality_code'] = '582786';
-        $term['jmhz_workplace_country_code'] = 'CZ';
-        $term['jmhz_workplace_house_number'] = '120';
-        $term['jmhz_workplace_postal_code'] = '60200';
-        unset($term);
+        foreach (['2027-04-01' => [[], []], '2027-09-01' => [[153 => 'unverifiable'], [152 => 'unverifiable']]] as $period => $expected) {
+            $abroad = $this->completePayload($period);
+            $domestic = $this->completePayload($period);
+            $term = &$domestic['people'][0]['employments'][0]['term'];
+            $term['work_place'] = 'Brno';
+            $term['jmhz_workplace_municipality_code'] = '582786';
+            $term['jmhz_workplace_country_code'] = 'CZ';
+            $term['jmhz_workplace_house_number'] = '120';
+            $term['jmhz_workplace_postal_code'] = '60200';
+            unset($term);
 
-        self::assertSame([153 => 'unverifiable'], $this->controlStoppers($abroad));
-        self::assertSame(
-            [152 => 'unverifiable', 153 => 'unverifiable', 335 => 'unverifiable'],
-            $this->controlStoppers($domestic),
-        );
+            self::assertSame($expected[0], $this->controlStoppers($abroad, $period), $period);
+            self::assertSame($expected[1], $this->controlStoppers($domestic, $period), $period);
+        }
     }
 
     /**
@@ -112,13 +115,14 @@ final class JmhzScenario1Document2027Test extends TestCase
      * @param array<string,mixed> $payload
      * @return array<int,string>
      */
-    private function controlStoppers(array $payload): array
+    private function controlStoppers(array $payload, string $period): array
     {
-        $resolution = $this->resolveForSubmission($payload, '2027-04-01');
+        $resolution = $this->resolveForSubmission($payload, $period);
         self::assertSame([], $this->blockers($resolution));
-        $xml = $this->validator()->dryRun($resolution, $this->envelope())['xml'];
+        $filedOn = (new \DateTimeImmutable($period))->modify('+1 month +11 days')->format('Y-m-d');
+        $xml = $this->validator()->dryRun($resolution, $this->envelope($filedOn . 'T09:30:00Z'))['xml'];
         $report = JmhzScenario1ControlValidator::create(CzechPayrollRulesets::provider(), null, JmhzSpecVersion::V2027)
-            ->validate($xml, new JmhzControlContext('2027-05-12', schemaValidated: true));
+            ->validate($xml, new JmhzControlContext($filedOn, schemaValidated: true));
         $stoppers = [];
         foreach ([...$report->blocking(), ...$report->coverageGaps()] as $finding) {
             $stoppers[$finding->controlId] = $finding->outcome->value;
@@ -161,7 +165,7 @@ final class JmhzScenario1Document2027Test extends TestCase
         self::assertSame('blocked', $resolution->status());
         self::assertSame(
             [
-                [self::SOURCE_MISSING, 'employment', 101, ['10550', '10551', '10552', '10553', '10554']],
+                [self::SOURCE_MISSING, 'employment', 101, ['10552', '10554']],
                 [self::SOURCE_MISSING, 'person', 11, ['10577']],
                 [self::SOURCE_MISSING, 'revision', 301, ['10214']],
             ],
@@ -220,7 +224,9 @@ final class JmhzScenario1Document2027Test extends TestCase
             ['base' => 1000, 'withheld' => 150],
             $document['people'][0]['summary'][Jmhz2027DocumentContract::SUMMARY_PARAGRAPH6_TAX],
         );
+        self::assertSame(150, $document['employer']['summary_totals']['advance_tax_after_credits']);
         $xml = $this->validator()->dryRun($resolution, $this->envelope())['xml'];
+        self::assertStringContainsString('<so:danZalohaPoSleve>150</so:danZalohaPoSleve>', $xml);
         self::assertStringContainsString('<form:prijemPar6>1000</form:prijemPar6>', $xml);
         self::assertStringContainsString('<form:prijem>0</form:prijem>', $xml);
         $report = JmhzScenario1ControlValidator::create(CzechPayrollRulesets::provider(), null, JmhzSpecVersion::V2027)
@@ -230,10 +236,81 @@ final class JmhzScenario1Document2027Test extends TestCase
             $failed[] = $finding->controlId;
         }
         self::assertNotContains(304, $failed);
+        self::assertNotContains(384, $failed);
+    }
+
+    public function testSeparateBaseEntersTheEmployerTotalsInBothFormExclusionModes(): void
+    {
+        $period = '2027-04-01';
+        $payload = $this->withSeparateBase($this->completePayload($period), 100_000);
+        $ordinary = $this->completePayload($period)['people'][0];
+        $ordinary['employee_id'] = 12;
+        $ordinary['employments'][0]['employment_id'] = 102;
+        $ordinary['employments'][0]['identity']['person_external_identifier']['value'] = '1000000012';
+        $ordinary['employments'][0]['identity']['jmhz_employment_external_identifier']['value'] = '2000000000000000000002';
+        $ordinary['employments'][0]['insurance']['relationship_id'] = 'employment:102';
+        $ordinary['employments'][0]['insurance']['participation']['relationship_id'] = 'employment:102';
+        $ordinary['person_summary']['statutory']['net_pay']['relationships'][0]['relationship_id'] = 'employment:102';
+        $payload['people'][] = $ordinary;
+        $payload['ordinary_evidence'][] = [
+            'scope' => ['employee_id' => 12, 'employment_id' => 102],
+            'attribute_values' => ['10116' => false, '10546' => false],
+        ];
+
+        $full = $this->resolveForSubmission($payload, $period);
+        self::assertSame([], $this->blockers($full));
+        self::assertSame(300, $full->candidate?->payload['employer']['summary_totals']['advance_tax_after_credits']);
+
+        foreach ([JmhzFormExclusion::deferral([101], [5]), JmhzFormExclusion::correctionScope([101])] as $exclusion) {
+            $partial = (new JmhzScenario1DocumentResolver())->resolveExcluding(
+                $this->snapshot($payload, $period),
+                $this->pvpoj('2027-04', true),
+                null,
+                null,
+                [],
+                $exclusion,
+            );
+            $document = $partial->candidate?->payload ?? [];
+            self::assertSame([12], array_column($document['people'], 'employee_id'));
+            self::assertSame(300, $document['employer']['summary_totals']['advance_tax_after_credits']);
+            self::assertSame([], $document['provenance']['form_exclusion']['summary_excluded_employee_ids']);
+        }
+
+        $payload['people'][0]['person_summary']['statutory']['income_tax']['withholding_tax_minor_units'] = 15_050;
+        $full = $this->resolveForSubmission($payload, $period);
+        self::assertContains(
+            ['jmhz_scenario1_whole_czk_required', 'person', 11, ['10309']],
+            $this->blockers($full),
+        );
+        self::assertNull($full->candidate?->payload['employer']['summary_totals']['advance_tax_after_credits']);
+        $partial = (new JmhzScenario1DocumentResolver())->resolveExcluding(
+            $this->snapshot($payload, $period),
+            $this->pvpoj('2027-04', true),
+            null,
+            null,
+            [],
+            JmhzFormExclusion::correctionScope([101]),
+        );
+        self::assertContains(
+            ['jmhz_excluded_summary_unavailable', 'person', 11, ['10034', '10035']],
+            $this->blockers($partial),
+        );
+        self::assertSame([11], $partial->candidate?->payload['provenance']['form_exclusion']['summary_excluded_employee_ids']);
+    }
+
+    public function testWithholdingTaxDoesNotEnterTheEmployerAdvanceTotalsIn2026(): void
+    {
+        $period = '2026-07-01';
+        $payload = $this->withSeparateBase($this->completePayload($period), 100_000);
+
+        $document = $this->resolve($payload, $period)->candidate?->payload ?? [];
+
+        self::assertSame(150, $document['people'][0]['summary']['withholding_tax_czk']['tax']);
+        self::assertSame(0, $document['employer']['summary_totals']['advance_tax_after_credits']);
     }
 
     /**
-     * 10555 je podle slovníku 1.5.0.3 „celé číslo" bez pravidla zaokrouhlení:
+     * 10555 je podle slovníku 1.5.0.4 „celé číslo" bez pravidla zaokrouhlení:
      * haléře nezaokrouhleného příjmu jsou nález vztahu, ne zaokrouhlení.
      * Zaokrouhlení nahoru (§ 6 odst. 18) patří jen samostatnému základu 10307.
      */
@@ -419,6 +496,58 @@ final class JmhzScenario1Document2027Test extends TestCase
         }
     }
 
+    public function testJanuaryNonResidentStudentCreditPassesXmlAndControls(): void
+    {
+        $payload = $this->withAnnualCertificate($this->completePayload('2027-01-01'), 2026);
+        $person = &$payload['people'][0];
+        $person['annual_evidence']['monthly_bonus_total_minor_units'] = 0;
+        $person['employments'][0]['identity']['identity'] = [
+            'first_name' => 'Jana', 'last_name' => 'Testová', 'birth_date' => '2005-07-14',
+        ];
+        $person['employments'][0]['term']['tax_declaration_signed'] = true;
+        $person['employments'][0]['term']['tax_declaration_signed_on'] = '2027-01-02';
+        $tax = &$person['person_summary']['statutory']['income_tax'];
+        $tax['tax_residence'] = 'non-resident';
+        $tax['claimed_non_refundable_credits_minor_units'] = 290_500;
+        $tax['applied_non_refundable_credits_minor_units'] = 15_000;
+        $tax['claimed_non_refundable_credit_breakdown'] = ['taxpayer' => 257_000, 'student' => 33_500];
+        $tax['advance_tax']['non_refundable_credits_minor_units'] = 15_000;
+        $tax['advance_tax']['tax_after_credits_minor_units'] = 0;
+        unset($tax, $person);
+
+        $resolution = $this->resolveForSubmission($payload, '2027-01-01');
+        self::assertSame([], $this->blockers($resolution));
+        self::assertSame('non-resident', $resolution->candidate?->payload['people'][0]['summary']['tax_residence']);
+        $xml = $this->validator()->dryRun($resolution, $this->envelope('2027-02-05T09:30:00Z'))['xml'];
+        self::assertStringNotContainsString('<form:datumNarozeni>', $xml);
+        self::assertStringContainsString('<form:vyseSlevy>335</form:vyseSlevy>', $xml);
+        self::assertStringContainsString('<form:doktorant>false</form:doktorant>', $xml);
+        self::assertStringNotContainsString('<form:danBonus>', $xml);
+        $validator = JmhzScenario1ControlValidator::create(CzechPayrollRulesets::provider(), null, JmhzSpecVersion::V2027);
+        $concurrent = $payload['people'][0]['employments'][0];
+        $concurrent['employment_id'] = 102;
+        $concurrent['identity']['jmhz_employment_external_identifier']['value'] = '2000000000000000000002';
+        $payload['people'][0]['employments'][] = $concurrent;
+        foreach ([$resolution->requireResolvedDocument(), $this->snapshot($payload, '2027-01-01')] as $source) {
+            $report = $validator->validate($xml, new JmhzControlContext(
+                '2027-02-12',
+                schemaValidated: true,
+                studentBirthDates: JmhzControlContext::studentBirthDates($source),
+            ));
+            self::assertSame([], $report->blocking());
+            self::assertSame([], $report->coverageGaps());
+        }
+        foreach ([null, '2001-01-01'] as $date) {
+            $payload['people'][0]['employments'][0]['identity']['identity']['birth_date'] = $date;
+            $report = $validator->validate($xml, new JmhzControlContext(
+                '2027-02-12',
+                schemaValidated: true,
+                studentBirthDates: JmhzControlContext::studentBirthDates($this->snapshot($payload, '2027-01-01')),
+            ));
+            self::assertSame([366], array_column($report->blocking(), 'controlId'));
+        }
+    }
+
     /** Prohlášení bez slevy na studenta: klíč je doložené „neuplatněna" (`null`). */
     public function testDeclarantWithoutStudentCreditCarriesNullStudentCredit(): void
     {
@@ -447,10 +576,10 @@ final class JmhzScenario1Document2027Test extends TestCase
     /**
      * Riziková práce: kategorie s odpracovanými hodinami po odečtu
      * náhradního volna (150,5 h − 8 h = 142,5 h), ze kterých serializér
-     * vykáže celé hodiny nahoru. Kategorie 1 (práce kategorie 4) vyžaduje
+     * vykáže celé hodiny nahoru. Kategorie 1 (práce kategorie 4) připouští
      * počet směn 10580 (IN42), který jádro neeviduje.
      */
-    public function testRiskWorkCategoryFourReportsCategoryHoursAndBlocksShifts(): void
+    public function testRiskWorkCategoryFourReportsCategoryHoursWithoutMandatoryShifts(): void
     {
         $payload = $this->completePayload('2027-04-01');
         $employment = &$payload['people'][0]['employments'][0];
@@ -467,7 +596,7 @@ final class JmhzScenario1Document2027Test extends TestCase
 
         $resolution = $this->resolve($payload, '2027-04-01');
 
-        self::assertContains([self::SOURCE_MISSING, 'employment', 101, ['10580']], $this->blockers($resolution));
+        self::assertNotContains([self::SOURCE_MISSING, 'employment', 101, ['10580']], $this->blockers($resolution));
         self::assertSame(
             [
                 'categorization_codes' => ['1'],
@@ -477,7 +606,7 @@ final class JmhzScenario1Document2027Test extends TestCase
         );
     }
 
-    /** Záchranář (kategorie 6) počet směn nevykazuje (kontrola 386). */
+    /** Záchranář (kategorie 6) počet směn nevykazuje. */
     public function testRescueWorkReportsHoursWithoutShiftBlocker(): void
     {
         $payload = $this->completePayload('2027-04-01');
@@ -507,10 +636,30 @@ final class JmhzScenario1Document2027Test extends TestCase
         $domestic['people'][0]['employments'][0]['term']['jmhz_workplace_country_code'] = 'CZ';
 
         self::assertSame(
-            [[self::SOURCE_MISSING, 'employment', 101, ['10550', '10551', '10552', '10553', '10554']]],
+            [[self::SOURCE_MISSING, 'employment', 101, ['10552', '10554']]],
             $this->blockers($this->resolve($domestic, '2027-04-01')),
         );
         self::assertSame([], $this->blockers($this->resolve($this->completePayload('2027-04-01'), '2027-04-01')));
+    }
+
+    public function testPartialAddressNamesOnlyTheMissingMandatoryField(): void
+    {
+        $payload = $this->completePayload('2027-04-01');
+        $term = &$payload['people'][0]['employments'][0]['term'];
+        $term['jmhz_workplace_municipality_code'] = '582786';
+        $term['jmhz_workplace_country_code'] = 'CZ';
+        $term['jmhz_workplace_house_number'] = '12';
+        $term['jmhz_workplace_postal_code'] = null;
+        self::assertSame(
+            [[self::SOURCE_MISSING, 'employment', 101, ['10554']]],
+            $this->blockers($this->resolve($payload, '2027-04-01')),
+        );
+        $term['jmhz_workplace_postal_code'] = '60200';
+        $term['jmhz_workplace_house_number'] = ' ';
+        self::assertSame(
+            [[self::SOURCE_MISSING, 'employment', 101, ['10552']]],
+            $this->blockers($this->resolve($payload, '2027-04-01')),
+        );
     }
 
     /** Státní zástupce (10587) je povinný jen ve scénáři K až S. */
@@ -599,15 +748,39 @@ final class JmhzScenario1Document2027Test extends TestCase
             '2026-12-15',
             $resolution->candidate?->payload['people'][0]['summary'][Jmhz2027DocumentContract::SUMMARY_DECLARATION_SIGNED_ON],
         );
-        $xml = $this->validator()->dryRun($resolution, $this->envelope())['xml'];
+        $dryRun = $this->validator()->dryRun($resolution, $this->envelope());
+        self::assertSame(JmhzSchemaCatalog::PACKAGE_KEY_2027, $dryRun['schema']['package_key']);
+        $xml = $dryRun['xml'];
         self::assertStringContainsString('<form:datumPodpisu>2026-12-15</form:datumPodpisu>', $xml);
+
+        $missing = $payload;
+        unset($missing['people'][0]['employments'][0]['term']['tax_declaration_signed_on']);
+        $blocker = $this->resolve($missing, '2027-04-01')->blockers[0];
+        self::assertSame(['10575'], $blocker->attributeIds);
+        self::assertSame(
+            '/payroll/people?person=11&panel=statutory_evidence&field=statutory.tax_declarations',
+            JmhzBlockerRemediationPath::forBlocker($blocker, '2027-04-01'),
+        );
+
+        $other = new JmhzScenario1Blocker(self::SOURCE_MISSING, 'person', 12, ['10575']);
+        $group = JmhzBlockerRemediationPath::payload([$blocker, $other], null, 1, '2027-04-01');
+        self::assertSame(
+            array_fill(0, 2, '/payroll/people?bulk=tax_declaration_signed_on&period=2027-04'),
+            array_column($group, 'bulk_remediation_path'),
+        );
 
         $late = $payload;
         $late['people'][0]['employments'][0]['term']['tax_declaration_signed_on'] = '2027-05-02';
+        $lateResolution = $this->resolve($late, '2027-04-01');
         self::assertSame(
             [[self::SOURCE_MISSING, 'person', 11, ['10575']]],
-            $this->blockers($this->resolve($late, '2027-04-01')),
+            $this->blockers($lateResolution),
         );
+        $group = JmhzBlockerRemediationPath::payload([
+            $other, $lateResolution->blockers[0],
+        ], null, 1, '2027-04-01');
+        self::assertArrayNotHasKey('bulk_remediation_path', $group[1]);
+        self::assertStringContainsString('až po vykazovaném měsíci', $group[1]['reason']);
     }
 
     /**
@@ -729,9 +902,8 @@ final class JmhzScenario1Document2027Test extends TestCase
     }
 
     /**
-     * Datový slovník 1.5.0.3 připouští zápor u rozpadu mzdy (10329 až 10343):
-     * ve verzi 2027 se neořezává. Mzda zúčtovaná (10328) zápornost nemá a
-     * dál se vykazuje nulou. Ve verzi 2026 se ořezávají obě.
+     * Datový slovník 1.5.0.4 připouští zápor u rozpadu mzdy (10329 až 10343):
+     * ve verzi 2027 se neořezává. Totéž platí pro celkovou mzdu (10328). Ve verzi 2026 se ořezávají obě.
      */
     public function testNegativeWageBreakdownIsSignedOnlyIn2027(): void
     {
@@ -749,11 +921,11 @@ final class JmhzScenario1Document2027Test extends TestCase
 
         self::assertSame(0, $earnings2026['10328']);
         self::assertSame(0, $earnings2026['10329']);
-        self::assertSame(0, $earnings2027['10328']);
+        self::assertSame(-1000, $earnings2027['10328']);
         self::assertSame(-1000, $earnings2027['10329']);
     }
 
-    /** Ořez 2027 odpovídá přesně atributům bez „zápornost" ve slovníku 1.5.0.3. */
+    /** Ořez 2027 odpovídá přesně atributům bez „zápornost" ve slovníku 1.5.0.4. */
     public function testClamp2027MatchesDictionarySignedness(): void
     {
         $manifest = (new JmhzSpecPackageCatalog(dirname(__DIR__, 4) . '/resources/payroll/jmhz'))->load(
@@ -764,7 +936,7 @@ final class JmhzScenario1Document2027Test extends TestCase
         foreach ($manifest['payload']['dictionary_attributes'] as $attribute) {
             $id = $attribute['attribute_id'];
             if (in_array($id, JmhzScenario1DocumentResolver::NEGATIVE_INCOME_REPORTED_AS_ZERO_2027, true)
-                || in_array($id, ['10329', '10330', '10331', '10337', '10338', '10269'], true)
+                || in_array($id, ['10328', '10329', '10330', '10331', '10337', '10338', '10268', '10269'], true)
             ) {
                 $unsigned[$id] = !str_contains((string) $attribute['data_type_refinement'], 'zápornost');
             }
@@ -773,9 +945,10 @@ final class JmhzScenario1Document2027Test extends TestCase
 
         self::assertSame(
             [
+                '10268' => false,
                 '10269' => false,
                 '10286' => true,
-                '10328' => true,
+                '10328' => false,
                 '10329' => false,
                 '10330' => false,
                 '10331' => false,
@@ -916,12 +1089,12 @@ final class JmhzScenario1Document2027Test extends TestCase
         return new JmhzScenario1XmlValidator(buildableGate: static function (JmhzSpecVersion $version): void {});
     }
 
-    private function envelope(): JmhzSubmissionEnvelope
+    private function envelope(string $filledAt = '2027-05-05T09:30:00Z'): JmhzSubmissionEnvelope
     {
         return JmhzSubmissionEnvelope::create(
             '0195e2c4-1a2b-7c3d-8e4f-5a6b7c8d9e0f',
             [101 => '0195E2C4-1A2B-7C3D-8E4F-5A6B7C8D9E10'],
-            '2027-05-05T09:30:00Z',
+            $filledAt,
             'MyÚčto.cz',
             '6.0.0',
         );

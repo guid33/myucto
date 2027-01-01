@@ -1,5 +1,6 @@
 import { onBeforeUnmount, onMounted } from 'vue'
 import { usePaneActivity } from '@/workspace/paneActivity'
+import { shouldHandleShortcut } from '@/composables/useKeyboardShortcuts'
 
 /**
  * Globální keyboard shortcuts.
@@ -18,9 +19,13 @@ export function useHotkey(combo: string, handler: (e: KeyboardEvent) => void) {
   function onKey(e: KeyboardEvent) {
     if (!paneActive.value) return
     if (e.key.toLowerCase() !== key) return
+    // Escape, který už spotřebovalo horní okno (Modal, Drawer, nabídka), nezavírá to pod ním.
+    if (key === 'escape' && e.defaultPrevented) return
     if (ctrl !== (e.ctrlKey || e.metaKey)) return
     if (shift !== e.shiftKey) return
     if (alt !== e.altKey) return
+    // V poli zkratka nebere stisk, který píše znak (písmeno bez modifikátoru, Option+znak na Macu).
+    if (!shouldHandleShortcut(e)) return
     handler(e)
   }
 

@@ -10,6 +10,7 @@ use MyInvoice\Service\Accounting\Reports\FinancialStatementService;
 use MyInvoice\Service\Accounting\Reports\ReportException;
 use MyInvoice\Service\Accounting\Reports\SaldoService;
 use MyInvoice\Service\Accounting\Reports\TrialBalanceService;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyTakeover;
 use MyInvoice\Service\Migration\Shared\ReconciliationTolerance;
 use MyInvoice\Service\Migration\Shared\ReconciliationVerdict;
@@ -31,7 +32,7 @@ final class PohodaReconciler
 {
     public const STEP = 'reconciliation';
 
-    private const LABELS = ['purchase_invoices' => 'Přijaté faktury × 321', 'issued_invoices' => 'Vydané faktury × 311'];
+    private const LABELS = ['purchase_invoices' => 'Přijaté faktury × 321', 'issued_invoices' => 'Vydané faktury × 311', 'bank' => 'Banka × 221'];
 
     /**
      * Doklady POHODY, ze kterých vznikly doklady kontroly: agenda exportu, element dokladu,
@@ -55,6 +56,7 @@ final class PohodaReconciler
         private readonly TrialBalanceService $trialBalance,
         private readonly FinancialStatementService $statements,
         private readonly SaldoService $saldo,
+        private readonly PohodaSaldoPairing $pairing,
     ) {}
 
     public function run(PohodaContext $ctx): void
@@ -70,7 +72,7 @@ final class PohodaReconciler
         $pohoda = PohodaJournal::trialBalance($ctx->export, $ctx->skipsDate(...));
         // Úhrady, které převod zaúčtoval u pohybů bez zápisu v deníku POHODY, v deníku POHODY
         // nejsou - předvaha MyÚčta je proti ní má navíc a kontrola je přičítá k POHODĚ.
-        $derived = $this->derivedTurnover($ctx->supplierId);
+        $derived = $this->derivedTurnover($ctx->supplierId, $periodIds);
         foreach ($derived['accounts'] as $syn => $net) {
             $pohoda[$syn] ??= [0.0, 0.0, 0.0];
             $pohoda[$syn][1] = round($pohoda[$syn][1] + $net, 2);
@@ -94,8 +96,10 @@ final class PohodaReconciler
             }
             $checks[] = ['key' => 'documents_' . $d['key'], 'ok' => $d['ok']];
         }
+        $rawBalanceSheet = null;
         try {
-            $balanceSheet = TrialBalanceReconciliation::balanceSheet($this->statements->balanceSheet($ctx->supplierId, $periodId, null, 'full'), $ctx->export->hasNonprofitChart());
+            $rawBalanceSheet = $this->statements->balanceSheet($ctx->supplierId, $periodId, null, 'full');
+            $balanceSheet = TrialBalanceReconciliation::balanceSheet($rawBalanceSheet, $ctx->export->hasNonprofitChart());
         } catch (ReportException $e) {
             if (!$ctx->export->hasNonprofitChart()) {
                 throw $e;
@@ -106,6 +110,10 @@ final class PohodaReconciler
         }
         $unmapped = $balanceSheet['unmapped'];
         $checks[] = $balanceSheet['check'];
+        if (!$balanceSheet['check']['ok'] && $rawBalanceSheet !== null) {
+            $this->warnIncompleteOpening($ctx, $year, (array) ($rawBalanceSheet['checks'] ?? []), $mine, $pohoda);
+        }
+        $this->checkBankBalances($ctx);
 
         $ok = TrialBalanceReconciliation::allOk($checks);
         if ($derived['entries'] > 0) {
@@ -130,6 +138,96 @@ final class PohodaReconciler
             $p->warn(self::STEP, 'negative_net_rows', $warning, ['year' => $year, 'rows' => $balanceSheet['negative_net_rows']]);
         }
         $p->finish(self::STEP);
+    }
+
+    /**
+     * Nevyrovnaná rozvaha (K3), jejíž rozdíl aktiv a pasiv je přesně zůstatek počátečního účtu
+     * rozvažného 701: zdroj nemá počáteční stavy všech účtů (typicky jen bankovní účty bez
+     * vlastního kapitálu a závazků). Jen upozornění, výsledek K3 se nemění.
+     *
+     * @param array<string,mixed> $checks `checks` rozvahy ({@see FinancialStatementService::balanceSheet()})
+     * @param array<string,array{0:float,1:float,2:float}> $mine předvaha MyÚčta po syntetických účtech
+     * @param array<string,array{0:float,1:float,2:float}> $source předvaha zdroje (PS = počáteční stavy z deníku)
+     */
+    private function warnIncompleteOpening(PohodaContext $ctx, int $year, array $checks, array $mine, array $source): void
+    {
+        if (!isset($checks['assets_net'], $checks['liabilities_total'])) {
+            return;
+        }
+        $difference = round((float) $checks['assets_net'] - (float) $checks['liabilities_total'], 2);
+        $balance = round((float) ($mine['701'][2] ?? 0.0), 2);
+        if (abs($balance) < 0.005 || abs($difference + $balance) >= 0.005) {
+            return;
+        }
+        $withOpening = array_keys(array_filter($source, static fn (array $row, string $syn): bool =>
+            abs($row[0]) >= 0.005 && !str_starts_with($syn, '70'), ARRAY_FILTER_USE_BOTH));
+        sort($withOpening, SORT_STRING);
+        $ctx->protocol->warn(self::STEP, 'opening_balances_incomplete', sprintf(
+            'Rok %d: počáteční stavy ve zdroji jsou neúplné: účet 701 má zůstatek %s Kč a o tolik se liší aktiva a pasiva. PS jsou jen u účtů %s. '
+            . 'Doplňte v POHODĚ počáteční stavy ostatních účtů (vlastní kapitál, závazky, pohledávky) a převod opakujte.',
+            $year, number_format($balance, 2, ',', ' '), $withOpening === [] ? '(žádný)' : implode(', ', $withOpening),
+        ), ['year' => $year, 'balance_701' => $balance, 'accounts' => $withOpening]);
+    }
+
+    /**
+     * Konečný stav posledního převedeného výpisu každého bankovního účtu proti zůstatku jeho
+     * analytiky 221 v deníku ke dni výpisu ({@see PohodaContext::$bankBalanceChecks}). Účet
+     * v cizí měně se porovná v měně, nesou-li ji všechny řádky analytiky; jinak se nekontroluje.
+     * Rozdíl je upozornění (pohyb bez zápisu v deníku, předkontace „Nevím", chybějící výpis).
+     * Uzávěrka roku z POHODY (doklad ZAV na 702) se převádí jako ruční zápis a analytiku
+     * k 31. 12. vynuluje, proto se zápisy s řádkem na 702 do zůstatku nepočítají.
+     */
+    private function checkBankBalances(PohodaContext $ctx): void
+    {
+        $periodIds = $ctx->periodIds();
+        if ($ctx->bankBalanceChecks === [] || $periodIds === [] || $ctx->period === null) {
+            return;
+        }
+        $pdo = $this->db->pdo();
+        $statement = $pdo->prepare('SELECT statement_number, statement_date, curr_balance FROM bank_statements WHERE id = ? AND supplier_id = ?');
+        $periodFilter = implode(',', array_fill(0, count($periodIds), '?'));
+        $ledger = $pdo->prepare(
+            "SELECT COALESCE(SUM(CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END), 0) AS czk,
+                    COALESCE(SUM(CASE WHEN l.currency_code = ? THEN (CASE WHEN l.side = 'debit' THEN l.signed_amount_foreign ELSE -l.signed_amount_foreign END) ELSE 0 END), 0) AS foreign_amount,
+                    COALESCE(SUM(CASE WHEN l.currency_code = ? AND l.signed_amount_foreign IS NOT NULL THEN 0 ELSE 1 END), 0) AS without_currency
+               FROM journal_entry_lines l
+               JOIN journal_entries e ON e.id = l.entry_id AND e.supplier_id = l.supplier_id
+              WHERE l.supplier_id = ? AND l.account_id = ? AND e.period_id IN ({$periodFilter})
+                AND e.entry_date <= ? AND e.posted_at IS NOT NULL
+                AND e.source_type NOT IN ('closing', 'fx_revaluation')
+                AND (e.source_type <> 'opening' OR e.period_id = ?)
+                AND NOT EXISTS (
+                    SELECT 1 FROM journal_entry_lines c
+                      JOIN chart_of_accounts ca ON ca.id = c.account_id
+                     WHERE c.entry_id = e.id AND ca.supplier_id = e.supplier_id AND ca.account_code LIKE '702%'
+                )"
+        );
+        $money = static fn (float $v): string => number_format($v, 2, ',', ' ');
+        foreach ($ctx->bankBalanceChecks as $code => $check) {
+            $statement->execute([end($check['statement_ids']), $ctx->supplierId]);
+            $last = $statement->fetch(\PDO::FETCH_ASSOC);
+            if ($last === false || $last['curr_balance'] === null || $last['statement_date'] === null) {
+                continue;
+            }
+            $date = (string) $last['statement_date'];
+            $ledger->execute([$check['currency'], $check['currency'], $ctx->supplierId, $check['account_id'], ...$periodIds, ...[$date, (int) $ctx->period['id']]]);
+            $row = (array) $ledger->fetch(\PDO::FETCH_ASSOC);
+            $foreign = $check['currency'] !== 'CZK';
+            if ($foreign && (int) ($row['without_currency'] ?? 1) > 0) {
+                continue;
+            }
+            $book = round((float) ($foreign ? $row['foreign_amount'] : $row['czk']), 2);
+            $closing = round((float) $last['curr_balance'], 2);
+            if (abs($book - $closing) < 0.005) {
+                continue;
+            }
+            $unit = $foreign ? $check['currency'] : 'Kč';
+            $ctx->protocol->warn(self::STEP, 'bank_balance_mismatch', sprintf(
+                'Bankovní účet %s (analytika %s): konečný stav posledního výpisu %s k %s je %s %s, zůstatek analytiky v deníku ke stejnému dni %s %s, rozdíl %s %s. '
+                . 'Typicky jde o pohyb bez zápisu v deníku POHODY (předkontace „Nevím"), zápis na analytice bez pohybu v bance nebo chybějící výpis.',
+                $code, $check['analytic'], (string) $last['statement_number'], self::saldoDay($date), $money($closing), $unit, $money($book), $unit, $money(round($closing - $book, 2)), $unit,
+            ), ['account' => (string) $code, 'analytic' => $check['analytic'], 'date' => $date, 'statement_balance' => $closing, 'ledger_balance' => $book, 'currency' => $check['currency']]);
+        }
     }
 
     /**
@@ -173,6 +271,7 @@ final class PohodaReconciler
                         'open_items_total' => round((float) $block['open_items_total'], 2),
                         'difference' => round((float) $block['difference'], 2),
                     ];
+                    $difference['by_symbol'] = $this->pairing->breakdown($ctx->supplierId, $difference['account'], $asOf);
                     $row['status'] = 'differences';
                     $row['differences'][] = $difference;
                     $ctx->protocol->warn(self::STEP, 'saldo_difference', self::saldoDifferenceText($row['year'], $asOf, $difference), ['year' => $row['year'], 'as_of' => $asOf] + $difference);
@@ -210,8 +309,9 @@ final class PohodaReconciler
     {
         $money = static fn (float $v): string => number_format($v, 2, ',', ' ');
         return sprintf(
-            'Rok %d, saldokonto k %s, účet %s %s: zůstatek hlavní knihy %s Kč, součet položek %s Kč, rozdíl %s Kč. Může být oprávněný (například přeplatek bez dokladu), zkontrolujte ho.',
+            'Rok %d, saldokonto k %s, účet %s %s: zůstatek hlavní knihy %s Kč, součet položek %s Kč, rozdíl %s Kč. Může být oprávněný (například přeplatek bez dokladu), zkontrolujte ho.%s',
             $year, self::saldoDay($asOf), $d['account'], $d['name'], $money($d['gl_balance']), $money($d['open_items_total']), $money($d['difference']),
+            PohodaSaldoPairing::describe($d['by_symbol'] ?? null),
         );
     }
 
@@ -233,24 +333,28 @@ final class PohodaReconciler
      *
      * @return array{entries:int,accounts:array<string,float>}
      */
-    private function derivedTurnover(int $supplierId): array
+    private function derivedTurnover(int $supplierId, array $periodIds): array
     {
+        $periodFilter = implode(',', array_fill(0, count($periodIds), '?'));
+        $scope = "FROM pohoda_import_map m
+                    JOIN journal_entries e ON e.supplier_id = m.supplier_id AND e.id = m.target_id
+                   WHERE m.supplier_id = ? AND m.kind = ? AND e.period_id IN ({$periodFilter})";
+        $params = [$supplierId, \MyInvoice\Repository\PohodaImportRepository::KIND_DERIVED_ENTRY, ...$periodIds];
         $stmt = $this->db->pdo()->prepare(
-            "SELECT LEFT(a.account_code, 3) AS syn, COUNT(DISTINCT l.entry_id) AS entries,
+            "SELECT LEFT(a.account_code, 3) AS syn,
                     SUM(CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END) AS net
-               FROM pohoda_import_map m
-               JOIN journal_entry_lines l ON l.supplier_id = m.supplier_id AND l.entry_id = m.target_id
+               FROM (SELECT DISTINCT e.id, e.supplier_id {$scope}) e
+               JOIN journal_entry_lines l ON l.supplier_id = e.supplier_id AND l.entry_id = e.id
                JOIN chart_of_accounts a ON a.id = l.account_id AND a.supplier_id = l.supplier_id
-              WHERE m.supplier_id = ? AND m.kind = ?
               GROUP BY LEFT(a.account_code, 3)"
         );
-        $stmt->execute([$supplierId, \MyInvoice\Repository\PohodaImportRepository::KIND_DERIVED_ENTRY]);
+        $stmt->execute($params);
         $accounts = [];
         foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
             $accounts[(string) $r['syn']] = round((float) $r['net'], 2);
         }
-        $count = $this->db->pdo()->prepare('SELECT COUNT(*) FROM pohoda_import_map WHERE supplier_id = ? AND kind = ?');
-        $count->execute([$supplierId, \MyInvoice\Repository\PohodaImportRepository::KIND_DERIVED_ENTRY]);
+        $count = $this->db->pdo()->prepare("SELECT COUNT(DISTINCT e.id) {$scope}");
+        $count->execute($params);
         return ['entries' => (int) $count->fetchColumn(), 'accounts' => $accounts];
     }
 
@@ -292,11 +396,10 @@ final class PohodaReconciler
                               AND " . ($onAccount ? '' : 'NOT ') . $oneSided('k.entry_id', $prefix) . ")
                 AND EXISTS (SELECT 1 FROM pohoda_import_map m WHERE m.supplier_id = d.supplier_id AND m.kind = '{$kind}' AND m.target_id = d.id)";
 
-        // Doklad převzatý v cizí měně se s deníkem v Kč porovná přepočtený kurzem dokladu.
         $total = ForeignCurrencyTakeover::homeAmountSql('d.total_with_vat', 'd.exchange_rate');
         $spec = [
             ['purchase_invoices', 'purchase_invoices', $total, 'purchase_invoice', 'purchase_invoice', '321', "CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END"],
-            ['issued_invoices', 'invoices', $total, 'invoice', 'invoice', '311', "CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END"],
+            ['issued_invoices', 'invoices', IssuedCzkAmounts::grossSql('d', $total), 'invoice', 'invoice', '311', "CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END"],
             ['cash', 'cash_documents', "CASE WHEN d.doc_type = 'in' THEN d.total_amount ELSE -d.total_amount END", 'cash_document', 'cash', '211', "CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END"],
         ];
         $out = [];
@@ -305,9 +408,10 @@ final class PohodaReconciler
             $journal = $scalar($ledger($kind, $docType, $prefix, $sign), [$supplierId]);
             $out[] = TrialBalanceReconciliation::documentRow($key, $documents, $journal, (int) $scalar($docs($table, $expr, $kind, $docType, $prefix, false), [$supplierId]));
         }
+        // Jen korunové výpisy: pohyby účtu v cizí měně jsou v té měně, deník v Kč (stejně jako Money S3).
         $bankDocs = $scalar(
             "SELECT COALESCE(SUM(t.amount), 0) FROM bank_transactions t JOIN bank_statements s ON s.id = t.statement_id
-              WHERE s.supplier_id = ?
+              WHERE s.supplier_id = ? AND COALESCE(s.currency, 'CZK') = 'CZK'
                 AND EXISTS (SELECT 1 FROM journal_entry_document_links k JOIN journal_entries e ON e.id = k.entry_id AND e.supplier_id = k.supplier_id
                              WHERE k.supplier_id = s.supplier_id AND k.doc_type = 'bank' AND k.doc_id = t.id AND e.period_id IN ({$in}))
                 AND EXISTS (SELECT 1 FROM pohoda_import_map m WHERE m.supplier_id = s.supplier_id AND m.kind = 'bank_transaction' AND m.target_id = t.id)",
@@ -321,7 +425,9 @@ final class PohodaReconciler
               WHERE l.supplier_id = ? AND e.period_id IN ({$in}) AND a.account_code LIKE '221%'
                 AND EXISTS (SELECT 1 FROM journal_entry_document_links k
                              JOIN pohoda_import_map m ON m.supplier_id = k.supplier_id AND m.target_id = k.doc_id AND m.kind = 'bank_transaction'
-                            WHERE k.supplier_id = l.supplier_id AND k.entry_id = e.id AND k.doc_type = 'bank')",
+                             JOIN bank_transactions kt ON kt.id = k.doc_id
+                             JOIN bank_statements ks ON ks.id = kt.statement_id AND ks.supplier_id = k.supplier_id
+                            WHERE k.supplier_id = l.supplier_id AND k.entry_id = e.id AND k.doc_type = 'bank' AND COALESCE(ks.currency, 'CZK') = 'CZK')",
             [$supplierId]
         );
         $out[] = TrialBalanceReconciliation::documentRow('bank', $bankDocs, $bankJournal, 0);
@@ -343,6 +449,9 @@ final class PohodaReconciler
      */
     private function explainBySource(PohodaContext $ctx, array $periodIds, array $row): array
     {
+        if ($row['key'] === 'bank') {
+            return $this->explainBank($ctx, $periodIds, $row);
+        }
         $spec = self::SOURCES[$row['key']] ?? null;
         if ($spec === null) {
             return $row;
@@ -371,9 +480,148 @@ final class PohodaReconciler
         return $row;
     }
 
+    /**
+     * Rozdíl banky proti deníku, který je už v POHODĚ: řádky pohybu v deníku POHODY dají na
+     * účet 221 jinou částku, než zní pohyb. Typicky výdaj zaúčtovaný předkontací pro příjem
+     * (MD 221 / D 335): účet 221 se v deníku pohne opačně a rozdíl je dvojnásobek pohybu.
+     * Po číslech dokladu se porovná rozdíl v MyÚčtu (navázané pohyby − jejich zápis na 221)
+     * s rozdílem v POHODĚ (pohyby s řádky − jejich řádky na 221, {@see PohodaBankJournal});
+     * vysvětlené jsou jen tehdy, když jsou na haléř stejné a dají celý rozdíl kontroly.
+     *
+     * @param list<int> $periodIds
+     * @param array{key:string,documents:float,journal:float,ok:bool,other_accounts:int} $row
+     * @return array<string,mixed>
+     */
+    private function explainBank(PohodaContext $ctx, array $periodIds, array $row): array
+    {
+        $mine = $this->bankEntryDifferences($ctx->supplierId, $periodIds);
+        if ($mine === []) {
+            return $row;
+        }
+        $pohoda = self::pohodaBankDifferences($ctx, array_map('strval', array_keys($mine)));
+        $entries = [];
+        foreach ($mine as $docNo => $difference) {
+            $entries[] = ['document_no' => (string) $docNo, 'difference' => $difference];
+        }
+        if (!TrialBalanceReconciliation::explainedBySource($entries, array_map(static fn (array $s): float => $s['difference'], $pohoda), $row['documents'], $row['journal'])) {
+            return $row;
+        }
+        $explained = [];
+        foreach ($entries as $e) {
+            foreach ($pohoda[$e['document_no']]['movements'] as $m) {
+                $explained[] = ['document_no' => $e['document_no']] + $m;
+            }
+        }
+        $row['ok'] = true;
+        $row['source_differences'] = $explained;
+        return $row;
+    }
+
+    /**
+     * Rozdíl navázaných pohybů proti účtu 221 jejich zápisu po číslech dokladu (zápisy, které
+     * kontrola banky porovnává: navázané na převedený pohyb).
+     *
+     * @param list<int> $periodIds
+     * @return array<string,float>
+     */
+    private function bankEntryDifferences(int $supplierId, array $periodIds): array
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT e.document_no,
+                    (SELECT COALESCE(SUM(t.amount), 0)
+                       FROM journal_entry_document_links k JOIN bank_transactions t ON t.id = k.doc_id
+                       JOIN bank_statements ts ON ts.id = t.statement_id AND ts.supplier_id = k.supplier_id
+                      WHERE k.supplier_id = e.supplier_id AND k.entry_id = e.id AND k.doc_type = 'bank' AND COALESCE(ts.currency, 'CZK') = 'CZK'
+                        AND EXISTS (SELECT 1 FROM pohoda_import_map m WHERE m.supplier_id = k.supplier_id AND m.kind = 'bank_transaction' AND m.target_id = t.id)) AS docs,
+                    (SELECT COALESCE(SUM(CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END), 0)
+                       FROM journal_entry_lines l JOIN chart_of_accounts a ON a.id = l.account_id AND a.supplier_id = l.supplier_id
+                      WHERE l.supplier_id = e.supplier_id AND l.entry_id = e.id AND a.account_code LIKE '221%') AS journal
+               FROM journal_entries e
+              WHERE e.supplier_id = ? AND e.period_id IN (" . (implode(',', array_map('intval', $periodIds)) ?: '0') . ")
+                AND EXISTS (SELECT 1 FROM journal_entry_document_links k
+                             JOIN pohoda_import_map m ON m.supplier_id = k.supplier_id AND m.target_id = k.doc_id AND m.kind = 'bank_transaction'
+                             JOIN bank_transactions kt ON kt.id = k.doc_id
+                             JOIN bank_statements ks ON ks.id = kt.statement_id AND ks.supplier_id = k.supplier_id
+                            WHERE k.supplier_id = e.supplier_id AND k.entry_id = e.id AND k.doc_type = 'bank' AND COALESCE(ks.currency, 'CZK') = 'CZK')"
+        );
+        $stmt->execute([$supplierId]);
+        $out = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+            $docNo = trim((string) $r['document_no']);
+            $out[$docNo] = round(($out[$docNo] ?? 0.0) + (float) $r['docs'] - (float) $r['journal'], 2);
+        }
+        return array_filter($out, static fn (float $d): bool => !ReconciliationTolerance::isZeroCent($d));
+    }
+
+    /**
+     * Týž rozdíl v POHODĚ po číslech dokladu: částka pohybu − účinek jeho řádků deníku na 221,
+     * jen u pohybů, které v deníku POHODY řádky mají. Číslo, jehož řádky nejde rozdělit mezi
+     * jeho pohyby ({@see PohodaBankJournal::byMovement()}), se nevysvětluje.
+     *
+     * @param list<string> $docNos
+     * @return array<string,array{difference:float,movements:list<array{date:string,amount:float,difference:float,reason:string}>}>
+     */
+    private static function pohodaBankDifferences(PohodaContext $ctx, array $docNos): array
+    {
+        $rows = PohodaBankJournal::byMovement($ctx);
+        $out = [];
+        foreach ($docNos as $docNo) {
+            $assigned = 0;
+            $total = 0.0;
+            $movements = [];
+            foreach ($ctx->bankTransactions[$docNo] ?? [] as $tx) {
+                $own = $rows[(int) $tx['id']] ?? [];
+                if ($own === []) {
+                    continue;
+                }
+                $assigned += count($own);
+                $amount = (float) $tx['amount'];
+                $net = round(array_sum(array_column($own, 'net')), 2);
+                $difference = round($amount - $net, 2);
+                if (ReconciliationTolerance::isZeroCent($difference)) {
+                    continue;
+                }
+                $total += $difference;
+                $opposite = !ReconciliationTolerance::isZeroCent($amount) && ReconciliationTolerance::sameCent($net, -$amount);
+                $movements[] = ['date' => (string) $tx['date'], 'amount' => $amount, 'difference' => $difference, 'reason' => $opposite ? 'opposite_direction' : 'amount'];
+            }
+            if ($assigned === 0 || $assigned !== count($ctx->bankJournalRows[$docNo] ?? [])) {
+                continue;
+            }
+            $out[$docNo] = ['difference' => round($total, 2), 'movements' => $movements];
+        }
+        return $out;
+    }
+
+    /** @param array{key:string,documents:float,journal:float,source_differences:list<array<string,mixed>>} $row */
+    private static function bankSourceDifferenceText(array $row): string
+    {
+        $money = static fn (float $v): string => number_format($v, 2, ',', ' ');
+        $list = static function (array $rows) use ($money): string {
+            $shown = array_map(static fn (array $s): string => sprintf('%s ze dne %s, pohyb %s Kč (rozdíl %s)',
+                $s['document_no'], self::saldoDay($s['date']), $money($s['amount']), $money($s['difference'])), array_slice($rows, 0, 30));
+            return implode(', ', $shown) . (count($rows) > 30 ? ' a další' : '');
+        };
+        $opposite = array_values(array_filter($row['source_differences'], static fn (array $s): bool => $s['reason'] === 'opposite_direction'));
+        $amount = array_values(array_filter($row['source_differences'], static fn (array $s): bool => $s['reason'] !== 'opposite_direction'));
+        $text = sprintf('%s: rozdíl pohybů proti deníku %s Kč je už v deníku POHODY, převod ho převzal beze změny.',
+            self::LABELS['bank'], $money(round($row['documents'] - $row['journal'], 2)));
+        if ($opposite !== []) {
+            $text .= sprintf(' U %d pohybů je v deníku POHODY předkontace pro opačný směr pohybu (výdaj zaúčtovaný jako příjem nebo naopak), účet 221 se tak pohnul opačně než peníze: %s.',
+                count($opposite), $list($opposite));
+        }
+        if ($amount !== []) {
+            $text .= sprintf(' U %d pohybů se částka pohybu liší od jeho zápisu na účtu 221: %s.', count($amount), $list($amount));
+        }
+        return $text . ' Zaúčtování těchto pohybů zkontrolujte a případně opravte interním dokladem.';
+    }
+
     /** @param array{key:string,documents:float,journal:float,source_differences:list<array{document_no:string,difference:float,reason:string}>} $row */
     private static function sourceDifferenceText(array $row): string
     {
+        if ($row['key'] === 'bank') {
+            return self::bankSourceDifferenceText($row);
+        }
         $money = static fn (float $v): string => number_format($v, 2, ',', ' ');
         $list = static function (array $rows) use ($money): string {
             $shown = array_map(static fn (array $s): string => $s['document_no'] . ' (' . $money($s['difference']) . ')', array_slice($rows, 0, 30));
@@ -404,6 +652,10 @@ final class PohodaReconciler
     private function entryDifferences(int $supplierId, array $periodIds, array $table): array
     {
         [$docTable, $kind, $docType, $prefix, $creditPositive] = $table;
+        $total = ForeignCurrencyTakeover::homeAmountSql('d.total_with_vat', 'd.exchange_rate');
+        if ($docTable === 'invoices') {
+            $total = IssuedCzkAmounts::grossSql('d', $total);
+        }
         $sign = $creditPositive ? "CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END" : "CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END";
         $linked = "FROM journal_entry_document_links k
                      JOIN {$docTable} d ON d.id = k.doc_id AND d.supplier_id = k.supplier_id
@@ -411,7 +663,7 @@ final class PohodaReconciler
                       AND EXISTS (SELECT 1 FROM pohoda_import_map m WHERE m.supplier_id = d.supplier_id AND m.kind = '{$kind}' AND m.target_id = d.id)";
         $stmt = $this->db->pdo()->prepare(
             "SELECT e.document_no,
-                    (SELECT COALESCE(SUM(" . ForeignCurrencyTakeover::homeAmountSql('d.total_with_vat', 'd.exchange_rate') . "), 0) {$linked}) AS docs,
+                    (SELECT COALESCE(SUM({$total}), 0) {$linked}) AS docs,
                     (SELECT COALESCE(SUM({$sign}), 0)
                        FROM journal_entry_lines l JOIN chart_of_accounts a ON a.id = l.account_id AND a.supplier_id = l.supplier_id
                       WHERE l.supplier_id = e.supplier_id AND l.entry_id = e.id AND a.account_code LIKE '{$prefix}%') AS journal

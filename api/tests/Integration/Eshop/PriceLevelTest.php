@@ -306,6 +306,46 @@ final class PriceLevelTest extends StockTestCase
         self::assertSame('0.000', $this->body($zero)['default_discount_pct'], 'Záporná nula se uloží jako 0.');
     }
 
+    public function testPosCampaignValidatesDatesAndPreservesLegacyPriceLevelUpdate(): void
+    {
+        $sid = $this->createSupplier();
+        $action = $this->container->get(PriceLevelAction::class);
+        $base = ['code' => 'AKCE', 'name' => 'Syntetická hladina', 'default_discount_pct' => '12'];
+        foreach ([
+            ['pos_campaign_from' => '2026-02-31'],
+            ['pos_campaign_to' => '0999-01-01'],
+            ['pos_campaign_from' => []],
+            ['pos_campaign_name' => ['x']],
+            ['pos_campaign_name' => str_repeat('ž', 101)],
+            ['pos_campaign_from' => '2026-11-12', 'pos_campaign_to' => '2026-11-11'],
+        ] as $invalid) {
+            self::assertSame(400, $action->create($this->request('POST', $sid, $base + $invalid), new Psr7Response())->getStatusCode());
+        }
+        $created = $action->create($this->request('POST', $sid, $base + [
+            'pos_campaign_name' => ' Víkend ve skladu ', 'pos_campaign_to' => '2026-11-14',
+        ]), new Psr7Response());
+        self::assertSame(201, $created->getStatusCode(), (string) $created->getBody());
+        $entry = $this->body($created);
+        self::assertSame('Víkend ve skladu', $entry['pos_campaign_name']);
+        self::assertNull($entry['pos_campaign_from']);
+        self::assertSame('2026-11-14', $entry['pos_campaign_to']);
+
+        $args = ['id' => $entry['id']];
+        $legacy = $action->update($this->request('PUT', $sid, ['name' => 'Přejmenovaná hladina']), new Psr7Response(), $args);
+        self::assertSame(200, $legacy->getStatusCode(), (string) $legacy->getBody());
+        self::assertSame('2026-11-14', $this->body($legacy)['pos_campaign_to']);
+        self::assertSame('12.000', $this->body($legacy)['default_discount_pct']);
+        self::assertNull($this->priceLevelRepo->activeLevel($sid, $entry['id'], posDate: '2026-11-15'));
+        self::assertNotNull($this->priceLevelRepo->activeLevel($sid, $entry['id']));
+        $clear = $action->update($this->request('PUT', $sid, [
+            'pos_campaign_to' => null, 'pos_campaign_name' => '',
+        ]), new Psr7Response(), $args);
+        self::assertSame(200, $clear->getStatusCode(), (string) $clear->getBody());
+        self::assertNull($this->body($clear)['pos_campaign_to']);
+        self::assertNull($this->body($clear)['pos_campaign_name']);
+        self::assertNotNull($this->priceLevelRepo->activeLevel($sid, $entry['id'], posDate: '2026-11-15'));
+    }
+
     public function testCustomerPriceStillRejectsMarkup(): void
     {
         $sid = $this->createSupplier();
@@ -349,6 +389,48 @@ final class PriceLevelTest extends StockTestCase
             self::fail('Přirážka nad 999,999 % nesmí projít.');
         } catch (StockException $e) {
             self::assertSame('discount_pct', $e->details['field']);
+        }
+    }
+
+    public function testOptionalInvoiceRateOnlyConvertsMissingForeignPrices(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'FX-BASE');
+        $other = $this->pricedItem($sid, 'FX-NATIVE');
+        $level = $this->priceLevel($sid, 'FX', 'FX', '10');
+        $this->rule($sid, $level, 'product', $other, 'fixed', null, '32.00', 'EUR');
+        $quotes = $this->container->get(StockItemQuoteService::class);
+        $body = ['price_level_id' => $level, 'currency' => 'EUR', 'date' => self::TODAY, 'lines' => [
+            ['key' => 'a', 'stock_item_id' => $item, 'quantity' => '2'],
+            ['key' => 'b', 'stock_item_id' => $other, 'quantity' => '1'],
+        ]];
+        self::assertNull($quotes->quote($sid, $body)['lines'][0]['unit_price']);
+        $lines = $quotes->quote($sid, $body + ['convert_from_czk' => true, 'exchange_rate' => 25])['lines'];
+        self::assertSame('36.00', $lines[0]['unit_price']);
+        self::assertSame('36.00', $lines[0]['base_unit_price']);
+        self::assertSame('40.00', $lines[0]['list_unit_price']);
+        self::assertSame('32.00', $lines[1]['unit_price']);
+        $this->expectException(StockException::class);
+        $quotes->quote($sid, $body + ['convert_from_czk' => true, 'exchange_rate' => 0]);
+    }
+
+    public function testForeignQuoteUsesRateForDocumentDate(): void
+    {
+        $sid = $this->createSupplier();
+        $item = $this->pricedItem($sid, 'FX-DATE', '125.00');
+        $pdo = $this->db->pdo();
+        $pdo->beginTransaction();
+        try {
+            $pdo->exec("INSERT INTO exchange_rates (rate_date, currency_code, rate) VALUES ('2095-06-07','EUR',24.5)
+                ON DUPLICATE KEY UPDATE rate = VALUES(rate)");
+            $line = $this->container->get(StockItemQuoteService::class)->quote($sid, [
+                'currency' => 'EUR', 'date' => '2095-06-07', 'convert_from_czk' => true,
+                'lines' => [['stock_item_id' => $item, 'quantity' => '3']],
+            ])['lines'][0];
+            self::assertSame('5.102041', $line['unit_price']);
+            self::assertSame($line['unit_price'], $line['list_unit_price']);
+        } finally {
+            $pdo->rollBack();
         }
     }
 

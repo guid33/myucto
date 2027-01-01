@@ -7,8 +7,11 @@ namespace MyInvoice\Service\Accounting\Closing;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Accounting\AccountRoleResolver;
 use MyInvoice\Service\Accounting\AccountingFrameworkException;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Accounting\FrameworkOperationPolicy;
+use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
+use MyInvoice\Service\Tax\Return\TaxLossService;
 
 /**
  * Odložená daň — ČÚS 003 a § 59 vyhlášky 500/2002 Sb. (účty 481 a 592).
@@ -74,13 +77,14 @@ final class DeferredTaxService
         } catch (AccountingFrameworkException $e) {
             throw new ClosingException($e->errorCode, $e->getMessage(), $e->httpStatus);
         }
-        [$rate, $rateYear, $rateFallback] = $this->rateFor($fiscalYear);
+        $nextYear = FiscalPeriodKey::year((new AccountingPeriodRepository($this->db))->fiscalCalendar($supplierId)->next($fiscalYear));
+        [$rate, $rateYear, $rateFallback] = $this->rateFor($fiscalYear, $nextYear);
         $warnings = [];
         if ($rateFallback) {
             $warnings[] = sprintf(
                 'Pro rok %d nejsou ověřené daňové konstanty — použita sazba roku %d (%s %%). '
                     . 'Podle § 59 odst. 2 vyhlášky se má použít sazba období, ve kterém se rozdíl uplatní.',
-                $fiscalYear + 1,
+                $nextYear,
                 $rateYear,
                 number_format($rate * 100, 2, ',', ' '),
             );
@@ -107,6 +111,13 @@ final class DeferredTaxService
                 'difference' => round(-$loss, 2),
                 'kind'       => 'asset',
             ];
+            if (!$this->returnSettled($supplierId, $fiscalYear)) {
+                $warnings[] = sprintf(
+                    'Přiznání za rok %s není uzamčené, proto částka ještě neobsahuje odečet ztráty v tomto roce ani ztrátu, '
+                        . 'která v něm vznikla. Uzamkněte přiznání a výpočet načtěte znovu, nebo částku upravte.',
+                    FiscalPeriodKey::label($fiscalYear),
+                );
+            }
         }
 
         foreach ($manual as $label => $difference) {
@@ -151,22 +162,22 @@ final class DeferredTaxService
 
     /**
      * Sazba pro odloženou daň — § 59 odst. 2: sazba období, ve kterém se rozdíl uplatní,
-     * tedy NÁSLEDUJÍCÍHO roku. Chybí-li pro něj konstanty, spadne se na běžný rok.
+     * tedy roku, ve kterém začíná NÁSLEDUJÍCÍ období. Chybí-li pro něj konstanty, spadne se na běžný rok.
      *
      * @return array{0:float, 1:int, 2:bool} [sazba, rok sazby, použit fallback]
      */
-    private function rateFor(int $fiscalYear): array
+    private function rateFor(int $fiscalYear, int $nextYear): array
     {
         try {
-            $next = $this->taxConstants->forExactYear($fiscalYear + 1);
+            $next = $this->taxConstants->forExactYear($nextYear);
             if ($next !== [] && isset($next['corporate_tax_rate'])) {
-                return [(float) $next['corporate_tax_rate'], $fiscalYear + 1, false];
+                return [(float) $next['corporate_tax_rate'], $nextYear, false];
             }
         } catch (\Throwable) {
             // Konstanty pro následující rok ještě nejsou — fallback níž.
         }
 
-        return [(float) $this->taxConstants->forYear($fiscalYear)['corporate_tax_rate'], $fiscalYear, true];
+        return [(float) $this->taxConstants->forYear($fiscalYear)['corporate_tax_rate'], FiscalPeriodKey::year($fiscalYear), true];
     }
 
     /**
@@ -180,23 +191,25 @@ final class DeferredTaxService
      */
     private function assetDifference(int $supplierId, int $fiscalYear): float
     {
+        $ordinal = FiscalPeriodKey::sqlOrdinal('fiscal_year');
+        $entryOrdinal = FiscalPeriodKey::sqlOrdinal('de.fiscal_year');
         $sql =
             "SELECT de.kind, SUM(de.residual_value_end) AS residual
                FROM depreciation_entries de
                JOIN (
-                   SELECT asset_id, kind, MAX(fiscal_year) AS last_year
+                   SELECT asset_id, kind, MAX({$ordinal}) AS last_year
                      FROM depreciation_entries
-                    WHERE supplier_id = ? AND fiscal_year <= ?
+                    WHERE supplier_id = ? AND {$ordinal} <= ?
                  GROUP BY asset_id, kind
                ) last
                  ON last.asset_id = de.asset_id
                 AND last.kind = de.kind
-                AND last.last_year = de.fiscal_year
+                AND last.last_year = {$entryOrdinal}
               WHERE de.supplier_id = ?
            GROUP BY de.kind";
 
         $stmt = $this->db->pdo()->prepare($sql);
-        $stmt->execute([$supplierId, $fiscalYear, $supplierId]);
+        $stmt->execute([$supplierId, FiscalPeriodKey::ordinal($fiscalYear), $supplierId]);
 
         $byKind = ['accounting' => 0.0, 'tax' => 0.0];
         foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
@@ -206,19 +219,30 @@ final class DeferredTaxService
         return $byKind['accounting'] - $byKind['tax'];
     }
 
-    /** Neuplatněná daňová ztráta právnické osoby k rozvahovému dni (§ 34 odst. 1 ZDP). */
+    /** Evidence ztrát už obsahuje výsledek roku: přiznání je uzamčené, nebo převzaté jako podané jinde. */
+    private function returnSettled(int $supplierId, int $fiscalYear): bool
+    {
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT 1 FROM income_tax_returns
+              WHERE supplier_id = ? AND year = ? AND taxpayer_type = 'po'
+                AND ((status = 'final' AND computed IS NOT NULL) OR JSON_VALUE(inputs, '$.filed_source.file_sha1') IS NOT NULL)
+              LIMIT 1"
+        );
+        $stmt->execute([$supplierId, $fiscalYear]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * Daňová ztráta právnické osoby, kterou půjde odečíst v obdobích po rozvahovém dni (§ 34 odst. 1 ZDP): bez částí
+     * uplatněných do konce období (i zpětně) a bez ztrát, kterým tímto obdobím končí lhůta pro odečet.
+     */
     private function taxLossCarryforward(int $supplierId, int $fiscalYear): float
     {
         if (!$this->db->hasTable('tax_losses')) {
             return 0.0;
         }
-        $stmt = $this->db->pdo()->prepare(
-            "SELECT COALESCE(SUM(amount), 0)
-               FROM tax_losses
-              WHERE supplier_id = ? AND taxpayer_type = 'po' AND origin_year <= ?"
-        );
-        $stmt->execute([$supplierId, $fiscalYear]);
 
-        return round((float) $stmt->fetchColumn(), 2);
+        return (new TaxLossService($this->db, $this->taxConstants))->carryforwardAfter($supplierId, 'po', $fiscalYear);
     }
 }

@@ -6,6 +6,10 @@
 
 ## 96.1 Kdy to potřebujete
 
+V části **Fakturace** najdete obecná nastavení, **Číslování faktur**, **Číselník řad** a podle oprávnění i **E-mailové šablony**. V úzkém okně vyberte požadovanou část přímo ze seznamu pod nadpisem.
+
+Na záložce **Schvalování dokladů** lze připravit a vyzkoušet [Flow dokladů](127_Flow_dokladu.md) včetně pravidel, zástupů, kontroly nákupu a úhrad.
+
 <!-- cols: 36 38 26 -->
 | Kdy | Co udělat | Postup |
 |---|---|---|
@@ -19,6 +23,7 @@
 | E-mail nedorazil klientovi | Zkontrolovat Odeslané e-maily a SMTP log | [§ 96.14](#9614-krok-za-krokem-diagnostika-odeslanych-e-mailu-a-activity-log) |
 | Často používáte stejný filtr seznamu | Uložit filtr a nastavit sloupce | [§ 96.8](#968-krok-za-krokem-ulozene-filtry-a-zobrazeni-tabulek) |
 | Chcete, aby se faktury účtovaly samy | Zapnout automatické účtování | [§ 96.9](#969-krok-za-krokem-automaticke-uctovani) |
+| Chcete upozornit externí systém na změnu faktury | Nastavit odchozí webhook | [§ 96.16.14](#961614-odchozi-webhooky) |
 | Potřebujete členit náklady a tržby | Spravovat kategorie | [§ 96.10](#9610-krok-za-krokem-kategorie-nakladu-a-trzeb) |
 | Vystavujete pod více značkami | Zapnout brandingové profily | [§ 96.11](#9611-krok-za-krokem-brandingove-profily) |
 | Klienti mají chodit na vlastní doménu | Zapnout vlastní doménu | [§ 96.12](#9612-krok-za-krokem-vlastni-domeny-klientskeho-rozhrani) |
@@ -33,21 +38,21 @@ Podmenu **Systém** v hlavním menu obsahuje sekce pro konfiguraci aplikace. Co 
 - **Uživatelé**, **Role a oprávnění**, **E-maily a certifikáty**, **Log**, **Plánované úlohy**, **Aktualizace** (administrátor),
 - **Kompletní export dat**, **Stažení záloh**, **Diagnostika**, **Podpora** a další.
 
-Exporty faktur nejsou v menu Systém, ale u agend (`Prodej → Export`, `Nákup → Export`), viz [20. Exporty](20_Exporty.md).
+V nabídce **Prodej** i **Nákup** najdete pod **Import a export** záložky **Import faktur**, **Otevřené položky** a **Export faktur** podle svých oprávnění. Bez práva k importu vede položka **Export** přímo na [export faktur](20_Exporty.md).
 
 Nastavení konkrétní firmy je v sekci **Firma**: **Nastavení**, **Externí integrace**, **AI nastavení**, **Branding**,
 **Kategorie**, **Dimenze**, **API tokeny**, **MCP server** a **Chybějící doklady**.
 
 Správa opakovaně používaných fakturačních položek je kvůli návaznosti na vystavování dokladů v menu `Prodej → Ceník`.
 
-Nastavení globálních položek smí měnit jen superadministrátor nebo administrátor; viz [§ 96.4](#964-krok-za-krokem-uzivatele-role-a-pristup-k-firmam).
+Globální administraci spravuje superadministrátor. Provozní nastavení firmy lze delegovat jednotlivými oprávněními; viz [§ 96.4](#964-krok-za-krokem-uzivatele-role-a-pristup-k-firmam).
 
-V **Nastavení / Účetní rámec** lze pro testování zvolit **Nevýdělečné organizace (vyhláška 504)**. Zadejte první den existujícího účetního období a použijte **Uložit účetní rámec samostatně**. Změna vyžaduje příslušné oprávnění a v dotčeném intervalu nesmějí být zaúčtované zápisy. Přímo zde lze rámec 504 zapnout jen firmě bez účetní historie, tedy bez jediného zápisu v deníku a s prázdnou nebo nedotčenou výchozí osnovou. Nedotčená osnova podle vyhlášky 500 (žádný vlastní ani upravený účet a žádné použití v dokladech, předkontacích ani nastavení) se při uložení nahradí osnovou podle vyhlášky 504. Firmě, která už účtuje, aplikace změnu odmítne a nabídne odkaz na **Převod účetního rámce**. Platnost změn je vidět v historii rámce.
+V **Nastavení / Účetní rámec** lze zvolit **Nevýdělečné organizace (vyhláška 504)**. Zadejte první den existujícího účetního období a použijte **Uložit účetní rámec samostatně**. Změna vyžaduje příslušné oprávnění a v dotčeném intervalu nesmějí být zaúčtované zápisy. Přímo zde lze rámec 504 zapnout jen firmě bez účetní historie, tedy bez jediného zápisu v deníku a s prázdnou nebo nedotčenou výchozí osnovou. Nedotčená osnova podle vyhlášky 500 (žádný vlastní ani upravený účet a žádné použití v dokladech, předkontacích ani nastavení) se při uložení nahradí osnovou podle vyhlášky 504. Firmě, která už účtuje, aplikace změnu odmítne a nabídne odkaz na **Převod účetního rámce**. Platnost změn je vidět v historii rámce.
 
 U rozpoznané právní formy spolku, nadace, ústavu nebo SVJ se zobrazí doporučení rámce 504. Tlačítko **Zvolit doporučený rámec** pouze připraví výběr. Nic neukládá a nenahrazuje datum účinnosti ani samostatné potvrzení změny. Právní forma sama nepotvrzuje veřejnou prospěšnost ani osvobození příjmů. Existující účetnictví se převádí řízeně na hranici období přes **Převod účetního rámce**. Pro SVJ tato stránka místo formuláře vysvětlí, že se převádějí doložené počáteční stavy jednotek, a nabídne odkaz na Počáteční stavy SVJ. Nová firma, u které rejstřík uvede právní formu spolku, nadace, ústavu nebo SVJ, dostane rámec 504 i osnovu podle vyhlášky 504 rovnou při založení.
 
-> [!WARNING]
-> Účetní rámec 504 je v testování a zatím není vhodný pro produkční účetnictví. Dostupnost výpočtu, finalizace a podání DPPO závisí na období, doložených podkladech a podporované verzi formuláře; podrobnosti jsou v [Daň z příjmů](43_Dan_z_prijmu.md). V této sekci se při výběru nebo používání rámce 504 zobrazuje žluté upozornění.
+> [!NOTE]
+> Účetní rámec 504 je určen pro produkční účetnictví nevýdělečných organizací. Dostupnost výpočtu, finalizace a podání DPPO závisí na období, doložených podkladech a podporované verzi formuláře; podrobnosti jsou v [Daň z příjmů](43_Dan_z_prijmu.md).
 
 
 Přepnutí rámce nepřevádí upravený ani používaný účtový rozvrh podle vyhlášky 500. Rozvrh podle vyhlášky 504 vznikne, když je rozvrh prázdný nebo je to nedotčená výchozí šablona.
@@ -104,6 +109,8 @@ Stránka `Systém → Uživatelé` je jen pro superadmina.
 4. Ponechte zapnuté **Aktivní** (vypnutý uživatel se nemůže přihlásit).
 5. Uložte.
 
+**Resetovat MFA:** když uživatel ztratí telefon nebo přístupový klíč, otevřete jeho úpravu a v části **Dvoufázové ověření** klikněte na **Resetovat MFA**. Uvedete důvod a reset potvrdíte vlastním dvoufázovým ověřením. Podrobnosti v [§ 101.11.2.4](101_Bezpecnost.md#1011124-obnova-pristupu).
+
 **Přiřadit firmy:** v editaci uživatele vyhledejte firmu podle názvu, IČO nebo ID a přidejte ji. Každý uživatel kromě
 superadmina má přístup pouze k firmám, které mu superadmin výslovně přidá. U přiřazené firmy ponechte **Výchozí roli**,
 nebo vyberte jinou aktivní roli stejného typu.
@@ -112,6 +119,23 @@ Správce instance používá oddělené technické přiřazení popsané níže;
 **Odebrat uživatele:** aktivního uživatele nejdřív **deaktivujte**. U neaktivního se pak zobrazí **Smazat**. Smazání je
 trvalé a aplikace ho odmítne, pokud jsou na uživatele navázaná firemní, účetní nebo auditní data. V takovém případě účet
 ponechte deaktivovaný.
+
+**Aktivní relace:** superadmin otevře přehled všech přihlášení přes `Systém → Uživatelé → Aktivní relace`.
+Podrobnosti a odvolání relace popisuje [§ 101.9.1](101_Bezpecnost.md#10191-aktivni-relace).
+
+**Licence:** záložka `Systém → Uživatelé → Licence` ukazuje, jak aplikace počítá uživatele do licence. Uvidíte počet
+uživatelů, kteří zabírají licenční místo, počet uživatelů jen pro čtení (místo nezabírají), počet mzdových uživatelů
+a aktivních zaměstnanců. Přehled jen zobrazuje stav a nic nemění. Pravidla počítání popisuje
+[§ 104.10.3](104_Licence_a_aktivace.md#104103-zkusebni-obdobi-a-stavy-licence). Hostovaná účetní kancelář má
+v konfiguraci nastaveno `'accounting_office' => true` (nebo `MYINVOICE_ACCOUNTING_OFFICE=true`). Záložka pak uživatele
+s licenčním místem rozdělí na **uživatele jedné firmy** (přiřazené právě k jedné firmě) a **pracovníky kanceláře**
+(přiřazené k více firmám nebo bez přiřazené firmy) a u obou skupin vypíše jméno, e-mail, roli a počet firem. Stejný
+přehled vrací veřejné API `GET /api/v1/license-usage` a nástroj MCP `license_usage`, obojí jen pro superadmina.
+
+**Místa za API tokeny** ukazují, kolik míst se skutečně přičítá k uživatelským účtům.
+Podrobný seznam uvádí i počet jednotlivých tokenů. V účetní kanceláři patří tokeny
+s omezením na konkrétní firmu k uživatelům jedné firmy a tokeny bez omezení na firmu
+k pracovníkům kanceláře. Připojení MCP další místo nezabírá.
 
 **Role a oprávnění:** `Systém → Role a oprávnění`. Superadmin může vytvořit interní roli typu **staff** nebo externí
 roli typu **client** a pro každou nastavit oprávnění po modulech a významných akcích (viz [§ 96.16.4](#96164-role-a-opravneni)).
@@ -126,8 +150,13 @@ její deaktivace nebo odebrání firmy se projeví bez nového přihlášení a 
 
 **Správce instance** zajišťuje technický provoz bez přístupu k firemním agendám. Aktivní účet zabírá uživatelské
 licenční místo, mzdové místo nečerpá. Přihlašuje se běžným účtem, může používat vlastní MFA a po přihlášení otevře samostatnou
-**Správu instance**. Superadmin do ní může vstoupit také z menu Systém. Na spravované instalaci se o provoz stará
-provozovatel a Správa instance tam není dostupná.
+**Správu instance** mimo běžné pracovní panely a firemní menu aplikace. Horní lišta vypadá stejně jako v aplikaci, menu
+ale obsahuje jen **Přehled** a **Profil** a chybí v ní přepínač firem. Téma, jazyk a odhlášení jsou v uživatelském menu
+vpravo nahoře, na mobilu ve vysouvacím menu.
+
+Superadmin otevírá stejnou správu tlačítkem **Správa instance** na stránce **Systém → Diagnostika** jako běžnou stránku
+v pracovním panelu. Přímý odkaz na technickou plochu ho přesměruje do této integrované správy. Na spravované instalaci se
+o provoz stará provozovatel: Správa instance tam není dostupná a tlačítko se nezobrazí.
 
 **Založení a rozsah:**
 
@@ -205,7 +234,7 @@ může být jen stejný nebo kratší. Podrobnosti jsou v [101. Bezpečnost](101
 
 Firemní šablonu může upravit správce s právem zápisu do nastavení firmy. V klientském portálu ji může upravit klient-admin s úrovní **Zápis** u **Nastavení firmy**.
 
-1. Otevřete `Firma → Nastavení` a záložku **E-mailové šablony**. V klientském portálu otevřete `Nastavení firmy` a stejnou záložku.
+1. Otevřete `Firma → Nastavení → Fakturace → E-mailové šablony`. V klientském portálu otevřete `Nastavení firmy → E-mailové šablony`.
 2. Zkontrolujte název firmy v horní části stránky. Seznam ukazuje každou podporovanou šablonu v češtině i angličtině a zdroj právě používaného obsahu.
 3. U vybraného typu zprávy a jazyka klikněte na **Upravit**. Editor předvyplní obsah, který firma skutečně dědí. Rozbalte **Proměnné** pro seznam dostupných proměnných a jejich popis; **Náhled** zobrazí výsledek na syntetických datech.
 4. Upravte předmět, HTML tělo a textové tělo a klikněte na **Uložit**. Uloží se samostatná firemní kopie všech tří částí. Tlačítkem **Používat společnou šablonu** se firemní úprava odstraní a znovu se použije zděděný obsah.
@@ -235,6 +264,136 @@ kopie uložila do zadané IMAP složky.
 Povinná pole jsou ve formuláři označená hvězdičkou. Před uložením i před odesláním testu aplikace zkontroluje aktuálně
 zobrazené povinné položky (Reply-To, DKIM, SMTP autentizace a IMAP podle zapnutých voleb) a bez jejich vyplnění akci
 nespustí. Podrobnosti viz [§ 96.16.6](#96166-odesilaci-profily-podrobnosti).
+
+### 96.7.1 Připojení schránky Microsoft 365 přes IMAP
+
+Postup platí pro příjem bankovních avíz, PDF faktur a výpisů i pro ukládání kopií odeslaných e-mailů. MyÚčto se k Exchange Online přihlašuje jako aplikace pomocí OAuth 2.0 (`client_credentials`). Příjem může běžet z cronu bez přihlášeného uživatele. Odesílací transport se nastavuje samostatně.
+
+Potřebujete existující běžnou nebo sdílenou schránku Exchange Online, správce s právem udělit souhlas v Microsoft Entra a správce s příslušnými právy v Exchange Online PowerShellu. Ze serveru MyÚčta musí být dostupné `login.microsoftonline.com:443` přes HTTPS a `outlook.office365.com:993` přes IMAP s TLS. Adresu IMAP serveru, port a ověření certifikátu nastaví MyÚčto automaticky. [Vytvoření sdílené schránky v Microsoft 365](https://learn.microsoft.com/en-us/microsoft-365/admin/email/create-a-shared-mailbox)
+
+#### 96.7.1.1 Registrace aplikace v Microsoft Entra
+
+1. V [Centru pro správu Microsoft Entra](https://entra.microsoft.com/) přepněte do adresáře, ve kterém je cílová schránka. Otevřete **Entra ID → App registrations → New registration**.
+2. Zadejte název, například `myÚčto IMAP`. V **Supported account types** zvolte **Accounts in this organizational directory only (Single tenant)**. **Redirect URI** ponechte prázdné a klikněte na **Register**.
+3. V **Overview** nové registrace si zkopírujte **Directory (tenant) ID** a **Application (client) ID**.
+4. V registraci otevřete **API permissions → Add a permission → APIs my organization uses → Office 365 Exchange Online**. Na obrazovce **Request API permissions** klikněte na **Application permissions**, zaškrtněte **IMAP.AccessAsApp** a potvrďte **Add permissions**.
+5. Správce tenantu klikne na **Grant admin consent for …** a potvrdí souhlas. U řádku **Office 365 Exchange Online / IMAP.AccessAsApp** zkontrolujte typ **Application** a stav **Granted for …** pro správný tenant.
+6. Otevřete **Certificates & secrets → Client secrets → New client secret**. Zvolte popis a platnost, klikněte na **Add** a hned si bezpečně uložte obsah sloupce **Value**. Entra jej po opuštění stránky už nezobrazí. Do MyÚčta se zadává **Value**. **Secret ID** je identifikátor položky v Entra.
+7. V **Entra ID → Enterprise applications → All applications** vyhledejte aplikaci podle stejného **Application ID**. Otevřete ji a z jejího **Overview** zkopírujte **Object ID**. Tuto hodnotu použijete v PowerShellu. Stránka **App registrations → Overview** má vlastní **Object ID**, které patří objektu registrace.
+
+| Hodnota | Kde ji vzít | Kam ji zadat |
+|---|---|---|
+| **Directory (tenant) ID** | **App registrations → Overview** | **Tenant ID** v MyÚčtu |
+| **Application (client) ID** | **App registrations → Overview** | **Client ID** v MyÚčtu a `-AppId` v Exchange |
+| **Client Secret** | **App registrations → Certificates & secrets → Client secrets**, sloupec **Value** | **Client Secret** v MyÚčtu |
+| **Object ID podnikové aplikace** | **Enterprise applications → Overview** | `-ObjectId` v `New-ServicePrincipal` |
+| **Primární SMTP adresa schránky** | `PrimarySmtpAddress` v Exchange Online | **Adresa schránky** v MyÚčtu a `$mailbox` v příkazech níže |
+
+[Registrace aplikace v Entra](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app) · [Vytvoření Client Secret](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials#add-a-client-secret) · [Aplikační oprávnění pro IMAP](https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth#add-the-pop-imap-or-smtp-permissions-to-your-microsoft-entra-application)
+
+#### 96.7.1.2 Registrace v Exchange Online a přístup ke schránce
+
+Microsoft pro registraci podnikové aplikace v Exchange a přidělení přístupu této identitě používá **Exchange Online PowerShell**. Na počítači správce otevřete nové okno PowerShellu. Pokud modul chybí, nainstalujte ho příkazem `Install-Module ExchangeOnlineManagement -Scope CurrentUser`. V následujících blocích nahraďte příklady vlastními hodnotami a pokračujte ve stejném okně.
+
+```powershell
+$admin = 'spravce@example.com'
+$mailbox = 'doklady@example.com'
+$appId = '<Application (client) ID>'
+$enterpriseObjectId = '<Object ID z Enterprise applications>'
+
+Import-Module ExchangeOnlineManagement
+Connect-ExchangeOnline -UserPrincipalName $admin
+Get-ConnectionInformation | Format-Table UserPrincipalName, TenantID, State
+Get-EXOMailbox -Identity $mailbox -ErrorAction Stop |
+    Format-List PrimarySmtpAddress, RecipientTypeDetails
+Get-CASMailbox -Identity $mailbox -ErrorAction Stop |
+    Format-List ImapEnabled
+```
+
+Přihlaste se účtem správce. `TenantID` musí odpovídat **Directory (tenant) ID** z Entra. Hledejte `RecipientTypeDetails` **UserMailbox** nebo **SharedMailbox** a ve zbytku návodu používejte vrácenou `PrimarySmtpAddress`. Jestliže Exchange schránku nenajde, ověřte tenant, adresu a dokončení vytvoření schránky. U běžné schránky ověřte přiřazení licence zahrnující Exchange Online. Sdílená schránka má vlastní licenční podmínky podle velikosti a použitých funkcí. [Podmínky sdílených schránek](https://learn.microsoft.com/en-us/microsoft-365/admin/email/about-shared-mailboxes?view=o365-worldwide)
+
+Pokud `ImapEnabled` vrátí `False` a pravidla organizace použití IMAP dovolují, povolte ho pro tuto schránku a hodnotu znovu ověřte. [Povolení protokolů u schránky](https://learn.microsoft.com/en-us/troubleshoot/exchange/user-and-shared-mailboxes/pop3-imap-owa-activesync-office-365)
+
+```powershell
+Set-CASMailbox -Identity $mailbox -ImapEnabled $true -ErrorAction Stop
+Get-CASMailbox -Identity $mailbox -ErrorAction Stop | Format-List ImapEnabled
+```
+
+Vyhledejte registraci podle `AppId`. Pro stejnou podnikovou aplikaci ji v Exchange zakládejte pouze jednou.
+
+```powershell
+$sp = @(Get-ServicePrincipal -ErrorAction Stop | Where-Object AppId -eq $appId)
+if ($sp.Count -eq 0) {
+    New-ServicePrincipal -AppId $appId -ObjectId $enterpriseObjectId -DisplayName 'myÚčto IMAP' -ErrorAction Stop
+    $sp = @(Get-ServicePrincipal -ErrorAction Stop | Where-Object AppId -eq $appId)
+}
+$sp | Format-List DisplayName, AppId, ObjectId, Identity
+```
+
+Pokračujte, až příkaz vrátí právě jeden záznam a jeho `AppId` i `ObjectId` souhlasí s hodnotami z Entra. Při nesouladu správce nejdřív prověří existující registraci a její použití. [Registrace aplikační identity v Exchange](https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth#register-service-principals-in-exchange)
+
+Přístup přidělte jen schránce, kterou má MyÚčto používat. Pro parametr `-User` použijte `Identity` z právě ověřeného záznamu Exchange. Nejprve zkontrolujte existující oprávnění.
+
+```powershell
+if ($sp.Count -ne 1 -or $sp[0].ObjectId -ne $enterpriseObjectId -or -not $sp[0].Identity) {
+    throw 'Ověřte registraci podnikové aplikace v Exchange.'
+}
+$exoIdentity = $sp[0].Identity
+Get-MailboxPermission -Identity $mailbox -User $exoIdentity -ErrorAction Stop |
+    Format-Table User, AccessRights, Deny, IsInherited
+```
+
+Pokud pro tuto identitu chybí přímé povolení **FullAccess**, přidejte ho a znovu spusťte kontrolu výše. Očekávaný řádek obsahuje `FullAccess`, `Deny = False` a `IsInherited = False`. Pokud vidíte pro tuto identitu zákaz přístupu, správce musí nejprve prověřit jeho původ.
+
+```powershell
+Add-MailboxPermission -Identity $mailbox -User $exoIdentity -AccessRights FullAccess -ErrorAction Stop
+```
+
+Pro další schválenou schránku zopakujte kontrolu schránky, IMAP a přidělení přístupu s její adresou v `$mailbox`. Při dokončení se odhlaste příkazem `Disconnect-ExchangeOnline -Confirm:$false`. [Připojení k Exchange Online PowerShellu](https://learn.microsoft.com/en-us/powershell/exchange/connect-to-exchange-online-powershell?view=exchange-ps) · [Kontrola oprávnění schránky](https://learn.microsoft.com/en-us/powershell/module/exchange/get-mailboxpermission)
+
+#### 96.7.1.3 Příchozí pošta v MyÚčtu
+
+1. Přepněte do správné firmy. Otevřete **Peníze → Bankovní účty → Bankovní avíza a PDF z e-mailu**. Rozbalte nastavení a v části **Vaše nastavení pro načítání bankovních avíz a PDF z e-mailů** klikněte na **Nový IMAP účet** nebo upravte stávající účet.
+2. Zadejte **Název** a v poli **Přihlášení k IMAP** vyberte **Microsoft 365 (OAuth 2.0)**. Vyplňte **Tenant ID**, **Client ID**, **Client Secret** a **Adresu schránky** podle tabulky výše. U sdílené schránky použijte přímo její adresu.
+3. Klikněte na **Procházet** a vyberte složku, kam zprávy chodí, například `INBOX`. Podle potřeby nastavte **Načítat bankovní avíza**, **Načítat PDF faktury z příloh** a **Načítat PDF výpisy z příloh**. Pro [ověření autenticity e-mailů](30_Bankovni_ucty.md#30119-overeni-autenticity-e-mailu-dkimdmarc) vyplňte skutečné **Důvěryhodný authserv-id** ze zprávy přijaté do schránky. Pro první test bez automatického importu vypněte **Povolit zpracování bankovních avíz z tohoto účtu**.
+4. Klikněte na **Uložit IMAP účet** a v seznamu u uloženého účtu klikněte na **Test**. Hláška „IMAP připojení je funkční“ potvrzuje přihlášení a načtení seznamu složek. **Test** ani **Procházet** neimportují zprávy ani nemění jejich stav.
+5. Až chcete začít zpracovávat zprávy, zapněte **Povolit zpracování bankovních avíz z tohoto účtu**, nastavte **Zpracovat od data** a případné akce po zpracování. U avíz nastavte mapování na bankovní účet. Pro ověření importu použijte zprávu s vhodným testovacím obsahem a klikněte na **Spustit scan**. Scan a cron podle nastavení zakládají záznamy v MyÚčtu a mohou měnit stav zpráv ve schránce. Pro pravidelné načítání ověřte, že je naplánovaný cron.
+
+[Mapování a první scan](30_Bankovni_ucty.md#307-krok-za-krokem-nacitani-bankovnich-aviz-z-e-mailu) · [Nastavení cronu](30_Bankovni_ucty.md#301117-cron-pro-e-mailova-aviza)
+
+#### 96.7.1.4 Kopie odeslané pošty v MyÚčtu
+
+1. Jako superadmin otevřete **Systém → E-maily a certifikáty → Odesílací profily**. Uživatel s právem **Odesílací profily firmy** se zápisem najde firemní profily v **Firma → Nastavení firmy**. Zkontrolujte vybranou firmu a otevřete správný profil.
+2. Zapněte **Ukládat kopii do IMAP složky odeslané pošty**. V poli **Přihlášení k IMAP** vyberte **Microsoft 365 (OAuth 2.0)** a vyplňte **Tenant ID**, **Client ID**, **Client Secret** a **Adresu schránky**.
+3. Klikněte na **Procházet** a z nabídky serveru vyberte **Složku odeslané pošty**. Použijte skutečný název složky v této schránce. **Procházet** pouze načítá seznam složek.
+4. Klikněte na **Otestovat zápis**. Test uloží do vybrané složky zprávu s předmětem `MyInvoice IMAP append test` přímo přes IMAP. Po kontrole ji můžete smazat. Tlačítko **Test** celého profilu naopak odešle testovací e-mail zvoleným transportem.
+5. Uložte profil a ověřte, že jej firma používá pro zprávy, které chcete archivovat. Pro živé ověření celého profilu zkontrolujte doručení testovacího e-mailu i uložení kopie v cílové složce.
+
+#### 96.7.1.5 Diagnostika připojení
+
+Začněte tlačítkem **Procházet** nebo **Test** u příchozího účtu. Pro ověření archivace použijte **Otestovat zápis**. Při chybě opište kód z hranatých závorek.
+
+Při ověřování rozsahu oprávnění můžete v novém testovacím formuláři zkusit **Procházet** také proti druhé schránce ve stejném tenantu, u níž je IMAP povolený a aplikace nemá **FullAccess**. Exchange má přihlášení odmítnout. Testovací konfiguraci poté zavřete.
+
+| Chyba nebo kód | Co zkontrolovat |
+|---|---|
+| `ManagementObjectNotFoundException` v PowerShellu | Zkontrolujte `TenantID`, primární SMTP adresu a dostupnost schránky přes `Get-EXOMailbox`. Pokud byla právě vytvořena nebo licencována, počkejte, až ji Exchange vrátí v obou kontrolních příkazech. |
+| `imap_configuration_invalid`, případně chyba povinného pole | Zkontrolujte režim, obě ID, hodnotu Client Secret a primární adresu schránky. Po změně ID nebo adresy zadejte secret znovu. |
+| `oauth_credentials_rejected` | Entra odmítla přihlašovací údaje aplikace. Porovnejte Tenant ID a Client ID s registrací. Zkontrolujte platnost a použijte **Value** z **Client secrets**. |
+| `oauth_secret_unreadable` | MyÚčto nedokázalo načíst uložený secret. Správce instalace ověří šifrovací klíč, zejména po obnově instance. Podle potřeby zadejte secret znovu. |
+| `oauth_token_failed`, `oauth_endpoint_unreachable`, `oauth_rate_limited` | Podle kódu ověřte registraci a souhlas správce, dostupnost `login.microsoftonline.com:443` ze serveru MyÚčta nebo test zopakujte s odstupem po omezení četnosti. |
+| `imap_connection_failed`, `imap_tls_failed`, `imap_timeout` | Ze serveru MyÚčta ověřte DNS, odchozí spojení na `outlook.office365.com:993`, firewall a důvěryhodnost certifikátu. |
+| `imap_auth_rejected` | MyÚčto získalo token a Exchange odmítl přihlášení ke schránce. Zkontrolujte souhlas pro **IMAP.AccessAsApp**, správné **Object ID** z **Enterprise applications**, `ImapEnabled = True`, primární adresu schránky a přímé **FullAccess** s `Deny = False` pro registrovanou aplikační identitu. Po čerstvé změně oprávnění zopakujte test s odstupem. Samotný kód přesnou příčinu odmítnutí neurčuje. |
+| `imap_list_failed`, `imap_folder_failed` | Přihlášení proběhlo. Ověřte, že složka existuje v cílové schránce a že používáte cestu vrácenou serverem. |
+| `imap_read_failed`, `imap_write_failed`, `imap_update_failed` | Přihlášení proběhlo. Podle operace zkontrolujte zdrojovou či cílovou složku, možnost zápisu, volnou kapacitu schránky nebo cílovou složku pro přesun. |
+
+U odmítnutí Exchange může správce při vlastní diagnostice narazit i na odpověď `User is authenticated but not connected`. V MyÚčtu spadá pod `imap_auth_rejected` a platí stejné kontroly. Po chybě `imap_list_failed` při testu zápisu nejdřív zkontrolujte cílovou složku. Test ukládá zprávu před načtením seznamu složek.
+
+Správce instalace najde v provozním logu aplikace událost `imap_oauth_failure`. Výchozí jméno denního souboru je `log/app-RRRR-MM-DD.log` v datovém adresáři instance. Při vlastní konfiguraci se řiďte hodnotou `logging.path`. Pro dohledání použijte čas, `supplier_id` (firma), `connection_id` (IMAP účet nebo odesílací profil, u nového formuláře může chybět), `purpose` (`incoming` pro příjem, `sent` pro archivaci), `operation`, `stage`, `code` a případný `oauth_http_status`. Úspěšný ruční test nebo načtení složek zaznamenává `imap_oauth_probe_succeeded` s `folder_count` na úrovni `info`. Stav automatického příjmu najdete v **Systém → Plánované úlohy** u `cron-bank-email-notices`. Při předání diagnostiky stačí tyto údaje a text chyby z MyÚčta. Client Secret, token ani obsah příkazu `AUTHENTICATE XOAUTH2` nesdílejte.
+
+#### 96.7.1.6 Výměna Client Secret
+
+Před vypršením vytvořte nový secret ve stejné registraci v **Certificates & secrets → Client secrets → New client secret**. Zadejte jeho **Value** do každého příchozího účtu a odesílacího profilu, který používá tuto aplikaci. Nastavení uložte a ověřte **Test** u příchozích účtů a **Otestovat zápis** u odesílacích profilů. Starý secret odstraňte v Entra, až projdou všechny dotčené konfigurace. V MyÚčtu se uložený secret zobrazuje jen jako informace o uložení. Při běžné úpravě formuláře jej zachováte prázdným polem. Při změně tenantu, aplikace nebo schránky jej zadejte znovu.
 
 ## 96.8 Krok za krokem: uložené filtry a zobrazení tabulek
 
@@ -278,6 +437,47 @@ Všechny tři volby (sloupce, hustota, řazení) se ukládají **automaticky**, 
 > k zaúčtování za tento měsíc". Místo ručního nastavování filtrů pokaždé znovu si pohled uložte jednou a příště jen
 > klikněte na jeho název (nebo si ho nastavte jako výchozí).
 
+Výchozí pracovní zobrazení a vzhled formuláře nebo detailu nastavíte v **Profil → Zobrazení → Vzhled a práce s doklady**. Na stejnou stránku se dostanete přes volbu **Předvolby zobrazení** v nabídce **Zobrazení**. Změny se ukládají do účtu po jednotlivých agendách. Tlačítko **Obnovit vzhled dokladů** vrátí pracovní zobrazení a vzhled na výchozí hodnoty a ponechá nastavení sloupců.
+
+### 96.8.1 Pokročilé podmínky a souhrny dokladů
+
+Pokročilé filtry jsou v seznamech vydaných a přijatých faktur, pokladních a interních dokladů, bankovních pohybů a v účetním deníku.
+Běžné filtry v horní liště můžete používat současně.
+
+1. V liště filtrů najděte **Pokročilé filtry**. Ve sbalené liště nejdřív otevřete **Filtry**. Pokročilou podmínku lze otevřít také ikonou filtru u záhlaví sloupce. Vyberte sloupec, operátor a hodnotu.
+   Pro výběr více hodnot zvolte **je jedna z hodnot** a načtěte nabídku. U dlouhé nabídky nejdřív napište začátek hledané hodnoty.
+   Stav, druh dokladu, způsob úhrady a další pole s pevným výčtem vybíráte z názvů, které znáte ze seznamu.
+2. Přidejte další podmínky a zvolte, jestli se mají splnit všechny (**A**), nebo alespoň jedna (**NEBO**).
+   Přepínač **Porovnat s jiným sloupcem** umožní například vybrat doklady se splatností pozdější než datum vystavení.
+3. Klikněte na **Použít filtr**. Podmínky vidíte nad tabulkou a můžete je postupně odebrat. U buňky s ikonou
+   filtru otevřete nabídku **Filtrovat na tuto hodnotu** nebo **Vyloučit tuto hodnotu**. Filtr z buňky musí platit navíc k podmínkám ze skládače.
+4. **Souhrny** pod tabulkou ukážou počet, součet, průměr, minimum a maximum za celý filtrovaný výsledek
+   včetně dalších stránek. Při zaškrtnutí řádků uvidíte také souhrn výběru. Částky se zobrazují po měnách.
+   V deníku se pokročilá podmínka částky a souhrny počítají ze součtu MD každého zápisu. Při omezení na rozsah
+   účtů ukazuje sloupec **Částka** v tabulce část zápisu připadající na zvolené účty.
+
+Nabídka sloupců obsahuje i údaje, které v tabulce právě nemáte zobrazené. Nejčastější použití:
+
+<!-- cols: 45 55 -->
+| Co hledáte | Podmínka |
+|---|---|
+| Doklady zaúčtované na určitý účet | **Účet MD** nebo **Účet Dal**, operátor **začíná na** a číslo účtu. Hodnota 518 najde i analytické účty, **rovná se** jen přesně zadaný účet. |
+| Doklady, které se na účet neúčtovaly | **Účet MD** nebo **Účet Dal** a operátor **nezačíná na**. Výsledek obsahuje i nezaúčtované doklady. |
+| Nezaúčtované doklady | **Účet MD** a operátor **je prázdné** |
+| Doklady bez dimenze | **Dimenze** a operátor **je prázdné** |
+| Doklady bez střediska, které mají jinou dimenzi | **Dimenze**, operátor **neobsahuje** a název typu s dvojtečkou, například „Středisko:“ |
+| Jen příjmy nebo jen výdaje v bance | **Příjem / výdej** a operátor **rovná se** |
+| Pohyby podle protiúčtu v bance | U příjmu **Účet Dal**, u výdeje **Účet MD** |
+
+Účet MD, účet Dal a dimenze jsou ve všech uvedených seznamech. Účty vycházejí z platného zaúčtování dokladu, stornované zápisy
+se nepočítají. V účetním deníku se hledá v řádcích každého zápisu. Doklad s více účty nebo dimenzemi vyhoví, když podmínku splní
+kterákoliv z nich. Účty se nabízejí v podvojném účetnictví a dimenze firmám, které je mají zapnuté. Obojí vyžaduje právo číst účetnictví.
+
+Často používanou kombinaci si uložte přes **Uložené filtry**.
+
+**Filtr firmy** slouží k výběru dimenze, například střediska. Platí v podporovaných seznamech právě otevřené firmy
+a uloží se pro uživatele v tomto prohlížeči. V interních dokladech a deníku vychází z dimenzí řádků účetního zápisu.
+
 ## 96.9 Krok za krokem: automatické účtování
 
 V sekci **Daňové nastavení** (jen u firem v režimu podvojné účetnictví; u daňové evidence se doklady neúčtují a blok se
@@ -289,10 +489,28 @@ vůbec nezobrazí) jsou dva přepínače. Nová právnická osoba je má od zalo
 | **Automaticky účtovat vydané faktury** | Po vystavení faktury ji aplikace rovnou zaúčtuje do deníku, stejným mechanismem jako ruční tlačítko Zaúčtovat ([Faktura PDF](16_Faktura_PDF.md#16103-zauctovani-do-deniku)). |
 | **Automaticky účtovat přijaté faktury** | Po přechodu přijaté faktury na stav Přijatá ji aplikace rovnou zaúčtuje ([§ 23.11.18](23_Prijate_faktury.md#231118-zauctovani-do-deniku-a-tlacitko-zauctovat)). Na další přechody stavu (uhrazená, stornovaná…) auto-post nereaguje. |
 
+Přepínače jsou totéž nastavení jako řádky **Vystavené faktury** a **Přijaté faktury** v boxu **Automatika účtování**
+([§ 96.16.8](#96168-automaticke-uctovani-podrobnosti)): zaškrtnutý přepínač nastaví řádek na **automaticky**, odškrtnutý
+na **návrh** (řádek nastavený na **vypnuto** odškrtnutí ponechá). Změna řádku nebo presetu v boxu se naopak promítne
+do přepínače, který tak vždy ukazuje, zda se faktury opravdu účtují samy.
+
 Pod přepínači je pole **Účet závazku pro účtenky / paragony**. Zadáte-li závazkový účet třídy 3 z účtové osnovy
 firmy (typicky **325** Ostatní závazky), zaúčtují se přijaté doklady druhu **Účtenka / paragon** na tento účet místo
 závazku z předkontace (321). Ručně zvolená předkontace s jiným závazkem má přednost. Prázdné pole znamená závazek
 z předkontace. Aplikace odmítne účet, který v osnově není nebo není závazkový (například 311 nebo 518).
+
+Vedle něj je pole **Účet závazku pro zahraniční dodavatele**. Zadáte-li závazkový účet třídy 3
+(například analytiku **321.300**), zaúčtují se přijaté doklady dodavatelů z jiné země, než je země
+firmy, na tento účet. Přednost má účet závazku na kartě dodavatele, protiúčet na řádku dokladu
+a ručně zvolená předkontace (viz [§ 23.11.6](23_Prijate_faktury.md#23116-polozky-a-druh-vydaje)).
+Syntetický účet s více analytikami zadat nejde, vyberte analytiku. Prázdné pole znamená závazek
+z předkontace.
+
+Pole **Datum zápisu přijatého dokladu** určuje, ke kterému dni návrh zaúčtování a automatické zaúčtování
+zapíše přijatý doklad. Výchozí **DUZP, jinak datum vystavení** je dosavadní chování. Volba **Datum přijetí**
+zapisuje ke dni přijetí dokladu. Období DPH se tím nemění: odpočet patří dál do období podle DUZP a data
+přijetí jako v evidenci DPH. Když zápis podle data přijetí padne do jiného měsíce než DPH, náhled zaúčtování
+na to upozorní. Datum zápisu jde v náhledu před zaúčtováním vždy ručně změnit.
 
 Úhrady přijatých dokladů z pokladny, banky, platby kartou i zápočty vždy vyrovnávají účet, na kterém závazek dokladu
 skutečně vznikl. Účtenka zaúčtovaná na 325 se tedy uhradí 325/211 nebo 325/221 a saldo zůstane na jednom účtu.
@@ -302,7 +520,7 @@ než ji uhradíte. Nastavení platí pro nově zaúčtované doklady, už zaúč
 **Postup:**
 
 1. Otevřete `Firma → Nastavení`, záložku **Daně a účetnictví**, sekci **Daňové nastavení (EPO výkazy DPH/KH)**.
-2. Zapněte požadované přepínače, případně vyplňte účet závazku pro účtenky.
+2. Zapněte požadované přepínače, případně vyplňte účet závazku pro účtenky a pro zahraniční dodavatele.
 3. V boxu **Automatika účtování** zvolte preset (**Vypnuto**, **Jen návrhy**, **Asistovaná**, **Plná automatika**).
 4. Případně upravte jednotlivé typy operací na vypnuto / návrh / automaticky, nastavte **Denní limit automatiky (Kč)** a zapněte **Ranní přehled e-mailem**.
 5. Uložte nastavení.
@@ -334,7 +552,7 @@ Stránka `Firma → Kategorie` obsahuje číselníky platné jen pro aktuální 
 | Záložka | Použití |
 |---|---|
 | **Kategorie nákladů** | Člení přijaté faktury a další náklady. U kategorie se zadává kód, název, pořadí a druh **fixní / variabilní** pro nákladové přehledy. |
-| **Kategorie tržeb** | Člení tržby z vydaných faktur. Zadává se kód, název a pořadí. Volitelně i **vlastní číselná řada**: faktury s touto kategorií pak dostanou číslo z ní (vlastní řada zákazníka má přednost), viz [§ 95.13.3](95_Multi_supplier.md#95133-ciselne-rady-faktur). |
+| **Kategorie tržeb** | Člení tržby z vydaných faktur. Zadává se kód, název a pořadí. Volitelnou **vlastní číselnou řadu** a její prioritu popisuje [návod k číselným řadám](95_Multi_supplier.md#956-krok-za-krokem-cislovani-faktur). |
 
 1. Otevřete `Firma → Kategorie` a zvolte záložku.
 2. Přidejte kategorii, vyplňte kód, název a pořadí (u nákladů druh fixní / variabilní).
@@ -358,7 +576,7 @@ používají původní údaje a branding dodavatele (viz [§ 95.7](95_Multi_supp
 1. Otevřete `Firma → Branding` a v sekci **Brandingové profily** zapněte **Používat brandingové profily**.
 2. Vytvořte profil pro obchodní značku: logo, zobrazovaný název, slogan, barvu, kontaktní údaje a patičku e-mailu. Přepínač **Používat vlastní branding v e-mailech a PDF** v profilu řídí zobrazení jeho loga a barev v e-mailech i PDF.
 3. Profilu můžete přiřadit **e-mailový profil odesílatele** (SMTP účet, adresa odesílatele, Reply-To, podepisování). Není-li vybrán, použije se výchozí e-mailový profil dodavatele.
-4. Označte jeden profil jako výchozí (není povinný) a/nebo ho přiřaďte zákazníkovi.
+4. Označte jeden profil jako výchozí (není povinný) a/nebo ho přiřaďte zákazníkovi. Zpět se vrátíte tlačítkem **Nastavit jako výchozí** u **Výchozí identity dodavatele**. Už založené koncepty si ponechají profil, který mají vybraný.
 5. Zkontrolujte **Náhled e-mailu** (logo, barva, zobrazovaný název, kontakty, patička; přepínač české a anglické varianty).
 
 **Jak poznáte, že je hotovo:** Nový koncept faktury převezme profil zákazníka a při vystavení se použitá identita uloží do
@@ -495,7 +713,7 @@ měně; pokud máte víc účtů pro stejnou měnu, založte více řádků se s
 | Aktivní | Vypnutou měnu nelze použít pro nové faktury |
 | Default pro kód | Pokud máte víc účtů per měna (například 2× CZK), který je výchozí |
 | Účet (CZK) | Číslo účtu (například `1000000005`), kód banky (`0100`) a název banky |
-| Účet (EUR) | IBAN, BIC a název banky |
+| Účet (EUR) | IBAN, BIC a název banky. IBAN se ověří včetně kontrolních číslic, BIC musí mít 8 nebo 11 znaků (například `GIBACZPX`). Mezery se při uložení odstraní a písmena převedou na velká. |
 
 > [!WARNING]
 > Po změně bankovního účtu se automaticky invaliduje cache PDF všech faktur, které renderují bankovní údaje živě
@@ -528,8 +746,8 @@ zahraniční sazby nabídnou na řádku označeném jako OSS; běžný tuzemský
 v editoru položek a v menu `Daně → OSS přiznání` kvartální přehled a XML export. Zařazení jednotlivých řádků do OSS už řešit
 nemusíte: odvozuje se automaticky ze sazby, země odběratele a číselníku sazeb členských států, a to ve všech kanálech
 včetně importu a API. Sporné případy aplikace do OSS zařadí (nebo nechá v tuzemsku, podle kanálu) a označí je k ručnímu
-posouzení. Aplikace celounijní práh 10 000 EUR sleduje orientačně a upozorní na jeho blížící se překročení, ale režim sama
-nezapne. Podrobnosti (odvození řádku, plnění k ručnímu posouzení, hromadná úprava, účtování, podání a evidence) má
+posouzení. Čerpání celounijního prahu pro aktuální a předchozí rok najdete v `Daně → Práh OSS 10 000 EUR`
+i při vypnutém režimu. Podrobnosti (odvození řádku, plnění k ručnímu posouzení, hromadná úprava, účtování, podání a evidence) má
 vlastní kapitola [Režim OSS (One Stop Shop)](45_OSS.md).
 
 **Sazby států OSS.** `Systém → Sazby a číselníky`, záložka **Sazby států OSS**. Číselník obsahuje sazby DPH členských
@@ -542,7 +760,7 @@ ho aplikace ptá při importu, v editoru i při hromadné úpravě.
 | Sloupec | Význam |
 |---|---|
 | **Stát** | Dvoupísmenný kód členského státu |
-| **Typ sazby** | Základní / Snížená / Druhá snížená / Parkovací |
+| **Typ sazby** | Základní / Snížená / Druhá snížená / Super snížená / Parkovací |
 | **Sazba** | Procento |
 | **Platí od** / **Platí do** | Historie sazby; prázdné „Platí do" znamená, že sazba platí dosud |
 | **Poznámka** | Volný text |
@@ -575,6 +793,9 @@ vstup za dropdown.
 | Default | Která jednotka se předvyplní při přidání nové položky (typicky `h`) |
 | Pořadí | Číslo pro řazení v dropdownu |
 | Desetinná místa množství | Kolik desetinných míst smí mít množství s touto jednotkou: `0` až `3`. Prázdné (v seznamu pomlčka) znamená bez omezení, jako dosud |
+
+Změna popisku se projeví v editoru a detailu faktury. Uložené PDF vystavené faktury má původní popisek.
+Při novém vygenerování použije PDF aktuální popisek v jazyce dokladu.
 
 **Desetinná místa množství.** Volba platí pro řádky faktury a pro ruční skladové doklady (příjemka, výdejka, převodka).
 Na faktuře se řídí jednotkou řádku, na skladovém dokladu jednotkou skladové karty. Jednotka na kartě i na řádku je volný
@@ -675,8 +896,9 @@ externí roli typu **client** a pro každou nastavit oprávnění po modulech a 
 | **Pouze čtení** | Uživatel vidí seznamy, detaily, historii a povolené výstupy, ale nemění data. |
 | **Zápis** | Zahrnuje čtení a dovoluje příslušnou změnu nebo akci. |
 
-Role má po vytvoření neměnný typ. Klientské role nabízejí jen funkce bezpečné pro klientský portál; interní účetnictví,
-banka a globální správa se jim nepovolí. Čtyři předdefinované správcovské role mají pevná práva a nelze je deaktivovat,
+Role má po vytvoření neměnný typ. Klientské role nabízejí jen funkce bezpečné pro klientský portál; interní účetnictví a globální správa se jim nepovolí. Přístup k bance
+lze klientské roli přidělit samostatnými právy ke čtení, importu, párování
+a ignorování pohybů, viz [Klientský portál](09_Klientsky_portal.md#91113-banka-a-uhrady-dokladu). Čtyři předdefinované správcovské role mají pevná práva a nelze je deaktivovat,
 smazat ani upravit jejich matici:
 
 <!-- cols: 22 78 -->
@@ -694,20 +916,25 @@ rolí bez jiných rolí licenční místo nečerpá. Vlastní čtecí role, klie
 i technické účty se do limitu aktivních uživatelů počítají, a to i při přiřazení
 jiné role pouze pro jednu firmu. Podrobnosti jsou v [§ 104.10.3](104_Licence_a_aktivace.md#104103-zkusebni-obdobi-a-stavy-licence).
 
-Provozní nastavení firmy má pět samostatných oprávnění: **Odesílací profily firmy**, **E-mailové šablony firmy**,
-**Branding firmy**, **Platební QR firmy** a klientské **Firemní podpisové profily a PDF podpisy**. Každou oblast lze
+Provozní nastavení firmy má šest samostatných oprávnění: **Odesílací profily firmy**, **E-mailové šablony firmy**,
+**Branding firmy**, **Platební QR firmy**, **Výchozí hodnoty dokladů** a **Firemní podpisové profily a PDF podpisy**. Každou oblast lze
 samostatně zakázat nebo povolit pro zápis. V `Firma → Nastavení firmy` se zobrazí jen povolené záložky; totéž platí
 pro přímý odkaz a pro vlastní klientskou doménu. Samotné **Nastavení firmy** přístup do těchto editorů nezapíná.
 Právo **Měnit nastavení firmy** zůstává interní správě právních, daňových a účetních údajů.
+Oprávnění **Branding firmy** umožňuje upravit také vzhled PDF: kompaktní řádky položek, zobrazení autora dokladu, rozpis slevy a balení, bankovní spojení v patičce, kód položky, skrytí sloupce S DPH u položek a sloupce a kompaktní zobrazení výkazu práce. Interní uživatelé nastavují vzhled v `Firma → Branding` nebo v `Firma → Nastavení`; klienti s tímto oprávněním v `Firma → Nastavení firmy` na záložce **Branding**. Kontaktní údaje brandingových profilů se spravují na stejné záložce. Volby vzhledu nemění účetní ani daňové údaje. Změna vzhledu se projeví u konceptů faktur. Již uložená PDF vystavených dokladů zůstávají zachována; výkazy u vystavených faktur zachovávají původní podobu i po přegenerování PDF.
+
 Interní role mají branding v položce `Firma → Branding`, platební QR a e-mailové šablony v `Firma → Nastavení`
 a superadmin odesílací profily v `Systém → E-maily a certifikáty`. Položka `Firma → Nastavení firmy` se jim proto
-v menu ukáže jen kvůli oblasti, kterou jinde nenajdou: odesílacím profilům, nebo platebnímu QR a e-mailovým šablonám
-u role bez práva **Měnit nastavení firmy**.
+v menu ukáže jen kvůli oblasti, kterou jinde nenajdou: odesílacím profilům, firemním podpisovým profilům, nebo platebnímu QR,
+e-mailovým šablonám a výchozím hodnotám dokladů u role bez práva **Měnit nastavení firmy**.
 
-Klient s právem spravovat firemní podpisové profily může pro firmu nahrát certifikát P12/PFX a nastavit jeho použití
+Oprávnění **Výchozí hodnoty dokladů** (`settings.invoice_defaults`) se zápisem dovolí měnit výchozí splatnost včetně jednotky, hodinovou sazbu a zapnutí a český i anglický text poznámky pod položkami. Interní správce je najde v `Firma → Nastavení`; klient a interní uživatel bez práva měnit celé nastavení firmy v `Firma → Nastavení firmy → Výchozí hodnoty dokladů`. Hodnoty se používají při zakládání nových dokladů; již uložené koncepty a vystavené doklady zůstávají beze změny. Měna, DPH a zaokrouhlování do tohoto oprávnění nepatří. Poznámka může mít nejvýše 5 000 znaků a hodinová sazba šest desetinných míst. Běžná klientská a účetní role toto právo ve výchozím stavu nemá. Odebrání práva platí i pro uživatele s právem **Měnit nastavení firmy**.
+
+Klient nebo interní role s právem spravovat firemní podpisové profily může pro firmu nahrát certifikát P12/PFX a nastavit jeho použití
 pro PDF výstupy. Pro propojení profilu s odesílacím profilem potřebuje také správu odesílacích profilů. Správa se týká
 firemních profilů s nativním backendem a šifrovaným uložením hesla; osobní profily a osobní trezor certifikátů zůstávají
-součástí interní správy. Podrobnosti jsou v [kapitole 99](99_Elektronicke_podpisy.md).
+součástí interní správy (právo **Elektronické podepisování**). Superadmin spravuje podpisy jen v `Systém → E-maily a certifikáty`.
+Podrobnosti jsou v [kapitole 99](99_Elektronicke_podpisy.md).
 Díky přepisu role u konkrétní firmy lze stejnému uživateli povolit například branding ve firmě A a ve firmě B mu jej
 zakázat. Podrobný rozsah popisuje [§ 9.11.2 Delegované nastavení firmy](09_Klientsky_portal.md#9112-delegovane-nastaveni-firmy).
 
@@ -715,8 +942,16 @@ Klientským rolím lze přidělit také existující práva **Zakázky**, **Vytv
 pro **Knihu jízd**, její správu, import a mazání. U skladu lze povolit čtení, správu skladových karet a expedici;
 provozní akce vyžadují i čtení skladu. Tyto oblasti se běžné klientské roli automaticky nezapínají.
 
-Předávání originálů používá záměrně oddělená práva. Klientské **Předávat doklady účetní** dovolí pouze vložit a sledovat
-vlastní podání aktuální firmy. Interní **Příchozí doklady** dovolí účetní frontu číst nebo zpracovávat, včetně nahrání
+Interní roli lze přidělit i rozsah klienta: **Předávat doklady účetní**, **Připravená podání DPH, KH a SH** a
+**Firemní podpisové profily a PDF podpisy**. Hodí se pro roli typu „Fakturace a dokumenty“, která vystavuje faktury
+a doklady účetní jen předává. Výchozí systémové role tato práva nemají, dostane je jen role, které je správce přidělí.
+Interní role bez modulu **Daně a výkazy** pracuje s připravenými podáními stejně jako klient: jen přiznání k DPH,
+kontrolní a souhrnné hlášení, jen z webové aplikace a bez správy nastavení podání, důkazů a mazání. Funkce se zobrazí
+v běžném menu (`Dokumenty → Předat doklady účetní`, `Daně → EPO podání a archív`, `Firma → Nastavení firmy`);
+podrobnosti jsou v [§ 9.11.10](09_Klientsky_portal.md#91110-opravneni-a-izolace-firem).
+
+Předávání originálů používá záměrně oddělená práva. **Předávat doklady účetní** dovolí pouze vložit a sledovat
+vlastní podání aktuální firmy a odpovídat na požadavky účetní. Interní **Příchozí doklady** dovolí účetní frontu číst nebo zpracovávat, včetně nahrání
 dokladu, který přišel mimo portál; pro vznik faktury a případnou AI extrakci jsou navíc potřeba jejich vlastní oprávnění.
 **Trvale vyřadit z příchozí fronty** je samostatné právo a žádná systémová role kromě správce ho nemá. Odmítnutí dokladu
 totiž originál záměrně nemaže (zůstává v Dokumentech i v auditní stopě), takže úklid fronty i s originálem je vědomý zásah.
@@ -761,6 +996,7 @@ nemůže upravit uživatele ani konfiguraci). Roli **readonly** dejte auditorovi
 | `purchase_invoice_approval` | Žádost o schválení přijatého dokladu |
 | `recurring_draft_reminder` | Upozornění na koncept pravidelné faktury |
 | `document_request_reminder` | Připomínka chybějícího dokladu |
+| `membership_reminder` | Upomínka neuhrazeného členského příspěvku (spolek) |
 | `work_report_link` | Odkaz na výkaz práce |
 | `work_report_access_code` | Přístupový kód k výkazu práce |
 
@@ -771,6 +1007,7 @@ Pouze ve společné správě jsou navíc `password_reset` (obnova hesla), `user_
 |---|---|
 | `{{ invoice.varsymbol }}` | Variabilní symbol |
 | `{{ amount_to_pay }}` | Částka k úhradě |
+| `{{ payment_gateway_name }}` | Název platební brány uložený na dokladu, pokud byl vyplněn |
 | `{{ invoice.currency }}` | Měna |
 | `{{ invoice.due_date }}` | Splatnost |
 | `{{ client_name }}` | Klient |
@@ -789,6 +1026,11 @@ Profil obsahuje:
 - volitelnou volbu **Ukládat kopii do IMAP složky odeslané pošty**: po úspěšném odeslání přes SMTP se finální MIME zpráva uloží do zadané IMAP složky; IMAP heslo se ukládá šifrovaně; pole složky umí načíst seznam složek z aktuálně vyplněného IMAP účtu a ověřit připojení i cílovou složku včetně testovacího zápisu bez uložení profilu; lze nastavit timeout, označení uložené kopie jako přečtené a chování při chybě IMAP uložení,
 - přepínače **Výchozí profil** a **Aktivní**.
 
+Uložené SMTP a IMAP heslo (nebo token) aplikace nikdy nezobrazí a použije ho jen pro server, pro který bylo zadané.
+Když v profilu změníte server, port, šifrování, uživatele nebo typ ověření, případně vypnete ověření certifikátu,
+je nutné heslo vyplnit znovu. Platí to pro uložení profilu, test i načtení IMAP složek a formulář chybu ukáže přímo
+u pole hesla. Přepnutí na výchozí globální transport nebo vypnutí ověření heslo nevyžaduje, uložené heslo se tím smaže.
+
 Akce **Test** je ve formuláři profilu i u každého uloženého profilu. Test použije přímo vybraný profil, i když není výchozí,
 takže ověřuje jeho From, Reply-To, DKIM/S/MIME, transport i volitelné uložení do IMAP složky. Po testu formulář zobrazí
 buď chybu vrácenou serverem, nebo informaci, že transport e-mail přijal, včetně poslední SMTP odpovědi, pokud ji aplikace
@@ -797,8 +1039,18 @@ politice chyba IMAP uložení nemění fakt, že transport e-mail přijal. Pokud
 archivace**, chyba uložení do IMAP se zapíše jako chyba archivace po doručení. Aplikace ale e-mail znovu neposílá,
 protože transport ho už přijal a opakování by mohlo vytvořit duplicitu u příjemce.
 
-Když existuje aktivní výchozí profil, používá ho aplikace pro všechny odchozí e-maily daného dodavatele. Pokud žádný
-aktivní výchozí profil není, chování je stejné jako bez profilů: From se bere z globální SMTP konfigurace a jméno
+Při ručním odeslání faktury z webu včetně zkušebního odeslání lze použít osobní adresu.
+Správce instalace v **Odesílacích profilech** založí pro danou firmu aktivní profil,
+nastaví adresu odesílatele shodnou s přihlašovacím e-mailem a zapne volbu **Při ručním odesílání faktur
+použít tento profil…**. Takový profil nemůže být současně výchozí. Výchozí profil firmy na osobní
+přepnout nejde, protože z něj odcházejí upomínky a automatické e-maily: nejdřív otevřete jiný profil,
+zaškrtněte u něj **Výchozí profil** a uložte, teprve potom zapněte osobní odesílání. Osobní adresu
+použije jen uživatel, který je členem dané firmy. Ověřte, že SMTP server smí z adresy odesílat.
+Aktivní odesílací profil značky určený dokladem má přednost.
+
+Pokud osobnímu nastavení neodpovídá právě jeden profil, použije se běžný firemní odesílatel.
+Stejná firemní pravidla nadále platí pro automatické zprávy a volání přes API token.
+Bez vybraného nebo výchozího profilu se From bere z globální SMTP konfigurace a jméno
 odesílatele z dodavatele. Fallback na e-mail dodavatele nebo globální Reply-To z konfigurace se pro Reply-To použije
 jen v tomto režimu bez aktivního profilu. Stejně tak globální DKIM doména a selector z konfigurace platí jen bez
 aktivního profilu; profil s vypnutým DKIM se nepodepisuje. Ukládání do IMAP složky se také používá jen tehdy, když je
@@ -1081,6 +1333,49 @@ Po zrušení převodu lze samostatně vrátit a opravit i původní uzávěrku. 
 zachovává zrušený převod jako samostatnou historii včetně původních částek a identit účetních zápisů.
 Osobní texty v historických podkladech se anonymizují; novější opravy původní historie se s převodem
 nesměšují. Neprůkazný nebo změněný historický podklad klonování zastaví.
+
+### 96.16.14 Odchozí webhooky
+
+Webhook upozorní externí systém na vybrané události vydaných faktur,
+přijatých dokladů, skladových dokladů a prodejních objednávek.
+Vyžaduje platnou placenou licenci. Každý webhook patří právě jedné firmě.
+
+1. Vyberte firmu a otevřete **Firma → Externí integrace → Webhooky**.
+2. Přidejte webhook, zadejte jeho název a veřejnou HTTPS adresu příjemce.
+   Vyberte události, které chcete posílat. Odběr událostí vydaných faktur
+   můžete omezit na jednu šablonu pravidelné fakturace.
+3. Uložte nastavení a podpisový klíč bezpečně uložte na straně příjemce.
+   K ověření požadavků použijte stejný klíč.
+4. Odešlete test a zkontrolujte historii doručení. Test použije samostatnou
+   syntetickou událost bez údajů ze skutečných faktur.
+
+U události úhrady lze volitelně zahrnout i konečné faktury plně kryté
+zálohou. Ve výchozím nastavení se posílá plná úhrada vzniklá skutečnou
+platbou, včetně skutečné platby zálohové faktury.
+
+Když příjemce neodpoví úspěšně, MyÚčto opakuje doručení s odstupem.
+V historii zkontrolujte stav a poslední výsledek. Neúspěšné doručení
+můžete zopakovat ručně. Pozastavení ponechá čekající zprávy ve frontě
+a vypne odběr nových událostí. Změna výběru událostí nebo filtru zruší
+nedokončená doručení podle původního odběru. Pro jinou adresu založte nový webhook.
+
+Nastavení povolených cílů pro celou
+instalaci najdete v [§ 5.9.9](05_Po_instalaci.md#599-odchozi-webhooky-na-vlastnim-serveru).
+Smlouvu zpráv a ověření podpisu popisuje [§ 103.9.27](103_API.md#103927-odchozi-webhooky).
+
+### 96.16.15 AI a pokladna
+
+V `Firma → Nastavení → AI a pokladna` nastavte postup pro aktuální firmu. Výchozí volba **Ponechat přijaté faktury** zachovává dosavadní import. Pro občasnou práci s hotovostí stačí použít `Peníze → AI účtenky` nebo **Uhradit z pokladny** v seznamu přijatých faktur.
+
+- **Navrhovat VPD pro hotovostní účtenky** otevře kontrolu s návrhem samostatných nákupů. Vystavení potvrdíte ručně.
+- **Rozlišovat účtenky a faktury podle platby** umožní navíc zapnout automatické vystavení. Samotná změna režimu nic nezaúčtuje.
+- **Navrhovat úhradu hotovostních faktur z pokladny** je samostatná volba. Úhradu faktury vždy potvrdíte.
+- **Výchozí korunová pokladna** předvyplní pokladnu pro kontrolu. Můžete ji nechat prázdnou a zvolit až při zpracování.
+- **Navrhovat nákladový účet** a **Navrhovat dimenze** využijí údaje dokladu a předchozí nákupy u dodavatele. Při různorodých nákupech u jednoho dodavatele ověřte, zda návrh odpovídá aktuálnímu nákupu.
+
+**Automatické vystavení je ve výchozím stavu vypnuté.** Zapínejte je až po ověření několika ručně potvrzených dávek. Vyžaduje režim rozlišování, výchozí pokladnu a aktivní licenci. Při novém AI importu se může vystavit pouze jednoznačná hotovostní účtenka v Kč s originálem, potvrzením skutečné platby, jistotou způsobu platby alespoň 95 % a platným nákladovým účtem na dokladu. Pouhý návrh účtu z historie dodavatele nestačí. Kontroluje se mimo jiné IČO dodavatele, číslo, datum a částka. Při podezření na duplicitu, schvalování nebo nejasnostech je nutná kontrola. Při vstupu přímo z pokladny, u příchozích dokladů a při opětovném otevření dávky se vždy čeká na potvrzení.
+
+Změny potvrďte tlačítkem **Uložit nastavení pokladny**. Praktický postup popisuje [AI zpracování účtenek](32_Pokladna.md#3291-ai-uctenky-a-hromadna-uhrada-z-pokladny).
 
 ## 96.17 Související kapitoly
 

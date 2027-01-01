@@ -23,6 +23,7 @@ const m = vi.hoisted(() => ({
   canManageOnly: false,
 }))
 
+vi.mock('@/components/submission/ExternalVatFilingDialog.vue', () => ({ default: { name: 'ExternalVatFilingDialog', render: () => null } }))
 vi.mock('@/api/epoSubmissions', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/epoSubmissions')>()
   return {
@@ -34,6 +35,7 @@ vi.mock('@/api/epoSubmissions', async (importOriginal) => {
       submitDirect: m.submitDirect,
       uploadCredential: m.uploadCredential,
       xmlUrl: (id: number) => `/api/reports/submissions/${id}/xml`,
+      pdfUrl: (id: number) => `/api/reports/submissions/${id}/pdf`,
       artifactDownloadUrl: (id: number) => `/api/documents/${id}`,
     },
   }
@@ -246,7 +248,7 @@ describe('TaxSubmissions.vue — dostupnost „Podepsat a podat"', () => {
     expect(wrapper.text()).not.toContain('reports.submissions.certificates')
     expect(wrapper.text()).not.toContain('reports.submissions.upload_title')
     const actions = vm.submissionActions as Array<{ key: string; show?: boolean }>
-    expect(actions.filter(action => action.show !== false).map(action => action.key)).toEqual(['download_xml'])
+    expect(actions.filter(action => action.show !== false).map(action => action.key)).toEqual(['download_pdf', 'download_xml'])
   })
 
   it('client submitter keeps send actions while management and source evidence stay hidden', async () => {
@@ -420,6 +422,14 @@ describe('TaxSubmissions.vue — dostupnost „Podepsat a podat"', () => {
     expect(vm.canDirectSubmit(item)).toBe(false)
     expect(vm.directSubmitDisabledReason(item))
       .toContain('reports.submissions.direct_reason_test_required')
+  })
+
+  it('podané přiznání k dani z příjmů má vlastní důvod s cestou dál, ostatní formuláře obecný', async () => {
+    const { vm, item } = await mountWith([passedProductionTest()])
+    expect(vm.directSubmitDisabledReason({ ...item, form_code: 'dppdp9', status: 'submitted' }))
+      .toBe('reports.submissions.direct_reason_already_submitted_income_tax')
+    expect(vm.directSubmitDisabledReason({ ...item, status: 'submitted' }))
+      .toBe('reports.submissions.direct_reason_already_submitted')
   })
 
   it('(f) asistované podání s dodejkou nabízí obnovu stavu jen jednou a bez přímého pokusu nic dalšího', async () => {

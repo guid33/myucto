@@ -6,6 +6,7 @@ namespace MyInvoice\Tests\Integration\License;
 
 use MyInvoice\Action\License\AnnualSwitchAction;
 use MyInvoice\Action\License\AnnualSwitchQuoteAction;
+use MyInvoice\Action\License\ChangeStatusAction;
 use MyInvoice\Action\License\StorageQuoteAction;
 use MyInvoice\Action\License\StorageUpgradeAction;
 use MyInvoice\Action\License\TierChangeAction;
@@ -22,6 +23,7 @@ use MyInvoice\Service\License\LicenseService;
 use MyInvoice\Service\License\LicenseTokenVerifier;
 use MyInvoice\Service\System\ManagedModeGuard;
 use MyInvoice\Tests\Support\LicenseTokenTrait;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -342,6 +344,28 @@ final class LicenseUpgradeActionTest extends TestCase
         self::assertSame('quote_required', $this->body($response)['error']['code']);
     }
 
+    public function testAnnualCheckoutReturnsPaymentUrlWithoutRenewingLicense(): void
+    {
+        $this->seedActivated();
+        $url = 'https://gate.gopay.cz/gw/v3/test-payment';
+        $this->client->expects($this->once())
+            ->method('annualSwitch')
+            ->with($this->anything(), $this->instanceId, 'period-quote', true)
+            ->willReturn(['ok' => true, 'pending' => true, 'new_period' => 'year', 'order_id' => 42, 'pay_url' => $url]);
+        $this->client->expects($this->never())->method('renew');
+
+        $response = $this->annualSwitch->__invoke(
+            $this->adminRequest(['quote_token' => 'period-quote', 'checkout' => true]),
+            new Psr7Response(),
+        );
+
+        self::assertSame(200, $response->getStatusCode());
+        $body = $this->body($response);
+        self::assertTrue($body['pending']);
+        self::assertSame('42', $body['order_id']);
+        self::assertSame($url, $body['pay_url']);
+    }
+
     public function testPaidAnnualSubscriptionRefusalIsPassedThroughAndNothingIsRenewed(): void
     {
         $this->seedActivated();
@@ -419,6 +443,23 @@ final class LicenseUpgradeActionTest extends TestCase
         self::assertTrue($result['ok']);
         self::assertTrue($result['applied']);
         self::assertSame(6, $result['state_local']->usersLicensed);
+    }
+
+    public function testPayrollRetryKeepsOriginalCheckoutUrl(): void
+    {
+        $this->seedActivated();
+        $retry = ['order_id' => '88', 'pay_url' => 'https://shop.example.test/platba-navrat?t=abcdef'];
+        $this->client->expects($this->once())
+            ->method('changeStatus')
+            ->with($this->anything(), $this->anything(), null)
+            ->willReturn(['ok' => true, 'payroll_retry' => $retry]);
+        $this->client->expects($this->never())->method('renew');
+
+        $response = (new ChangeStatusAction($this->service))($this->adminRequest(['payroll_retry' => true]), new Psr7Response());
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame('no-store', $response->getHeaderLine('Cache-Control'));
+        self::assertSame(['payroll_retry' => $retry], $this->body($response));
     }
 
     public function testSeatDecreaseScheduledResponseDoesNotRenewCurrentPaidPeriod(): void
@@ -543,6 +584,74 @@ final class LicenseUpgradeActionTest extends TestCase
         self::assertSame('https://myucto.cz/platba?t=sto', $this->body($resp)['error']['pay_url']);
     }
 
+    /** @return iterable<string,array{string,string,string}> */
+    public static function changesPaidOnGateway(): iterable
+    {
+        foreach (['upgrade', 'tierChange', 'storageUpgrade'] as $change) {
+            yield $change . ' bez karty' => [$change, 'card_payment_required', 'card_payment_required'];
+            yield $change . ' odmítnutá karta' => [$change, 'charge_failed', 'charge_failed'];
+            yield $change . ' otevřená jiná platba' => [$change, 'upgrade_in_progress', 'previous_payment_open'];
+            yield $change . ' otevřený roční přechod' => [$change, 'annual_checkout_pending', 'previous_payment_open'];
+        }
+    }
+
+    #[DataProvider('changesPaidOnGateway')]
+    public function testPaymentLinkCarriesOrderToFollow(string $change, string $serverError, string $code): void
+    {
+        $this->seedActivated();
+        $this->client->expects($this->once())->method($change)->willReturn([
+            'ok' => false, 'error' => $serverError, 'order_id' => 77, 'pay_url' => 'https://example.test/platba-navrat?t=x',
+        ]);
+        $this->client->expects($this->never())->method('renew');
+
+        [$action, $input] = match ($change) {
+            'upgrade' => [$this->upgrade, ['users' => 5]],
+            'tierChange' => [$this->tierChange, ['tier' => 'multi10']],
+            default => [$this->managedStorageUpgrade(), ['quota_gb' => 22]],
+        };
+        $response = $action->__invoke($this->adminRequest($input + ['quote_token' => 'q']), new Psr7Response());
+
+        self::assertSame(422, $response->getStatusCode());
+        $error = $this->body($response)['error'];
+        self::assertSame($code, $error['code']);
+        self::assertSame('77', $error['order_id']);
+        self::assertSame('https://example.test/platba-navrat?t=x', $error['pay_url']);
+        self::assertNotSame('', $error['message']);
+        self::assertSame(
+            $code === 'previous_payment_open',
+            $error['message'] === UpgradeLicenseAction::PREVIOUS_PAYMENT_OPEN_MESSAGE,
+        );
+    }
+
+    public function testAnnualSwitchOffersPreviousOpenPayment(): void
+    {
+        $this->seedActivated();
+        $this->client->expects($this->once())->method('annualSwitch')->willReturn([
+            'ok' => false, 'error' => 'upgrade_in_progress', 'pay_url' => 'https://example.test/platba-navrat?t=x',
+        ]);
+
+        $response = $this->annualSwitch->__invoke(
+            $this->adminRequest(['quote_token' => 'q', 'checkout' => true]),
+            new Psr7Response(),
+        );
+
+        $error = $this->body($response)['error'];
+        self::assertSame('previous_payment_open', $error['code']);
+        self::assertSame(UpgradeLicenseAction::PREVIOUS_PAYMENT_OPEN_MESSAGE, $error['message']);
+        self::assertSame('https://example.test/platba-navrat?t=x', $error['pay_url']);
+        self::assertArrayNotHasKey('order_id', $error);
+    }
+
+    public function testChangeInProgressWithoutLinkStaysAWaitMessage(): void
+    {
+        $this->seedActivated();
+        $this->client->method('upgrade')->willReturn(['ok' => false, 'error' => 'upgrade_in_progress']);
+
+        $response = $this->upgrade->__invoke($this->adminRequest(['users' => 5, 'quote_token' => 'q']), new Psr7Response());
+
+        self::assertSame('upgrade_in_progress', $this->body($response)['error']['code']);
+    }
+
     public function testTierChangeChargeFailedForwardsPayUrl(): void
     {
         $this->seedActivated();
@@ -579,6 +688,25 @@ final class LicenseUpgradeActionTest extends TestCase
         self::assertSame('card_payment_required', $error['code']);
         self::assertSame('https://myucto.cz/platba-navrat?t=seat', $error['pay_url']);
         self::assertSame(UpgradeLicenseAction::CARD_PAYMENT_REQUIRED_MESSAGE, $error['message']);
+    }
+
+    public function testRecurrenceDailyLimitForwardsCheckoutWithoutRenewing(): void
+    {
+        $payUrl = 'https://myucto.cz/platba-navrat?t=seat';
+        $this->seedActivated();
+        $this->client->expects($this->once())
+            ->method('upgrade')
+            ->willReturn(['ok' => false, 'error' => 'recurrence_daily_limit', 'order_id' => 42, 'pay_url' => $payUrl]);
+        $this->client->expects($this->never())->method('renew');
+
+        $resp = $this->upgrade->__invoke($this->adminRequest(['users' => 5, 'quote_token' => 'quote-1']), new Psr7Response());
+
+        self::assertSame(422, $resp->getStatusCode());
+        $error = $this->body($resp)['error'];
+        self::assertSame('recurrence_daily_limit', $error['code']);
+        self::assertSame('42', $error['order_id']);
+        self::assertSame($payUrl, $error['pay_url']);
+        self::assertStringContainsString('denního limitu', $error['message']);
     }
 
     public function testTierCardPaymentRequiredForwardsPayUrlWithExplanation(): void

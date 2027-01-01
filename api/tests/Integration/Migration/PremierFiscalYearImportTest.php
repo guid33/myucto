@@ -6,6 +6,7 @@ namespace MyInvoice\Tests\Integration\Migration;
 
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Service\Migration\MoneyS3\ImportProtocol;
 use MyInvoice\Service\Migration\Premier\PremierBackup;
 use MyInvoice\Service\Migration\Premier\PremierImporter;
@@ -83,6 +84,7 @@ final class PremierFiscalYearImportTest extends TestCase
     {
         $supplierId = $this->supplier(8);
         $backup = $this->backup();
+        (new AccountingPeriodRepository($this->db))->create($supplierId, FiscalPremierBackup::NEXT + 1, '2026-08-01', '2027-07-31');
 
         $first = $this->importer->run($supplierId, $this->userId, $backup, FiscalPremierBackup::YEAR, false);
         self::assertFalse($first->hasErrors(), $this->explain($first));
@@ -115,6 +117,36 @@ final class PremierFiscalYearImportTest extends TestCase
             array_map(static fn (array $r): array => [(string) $r['entry_date'], (string) $r['code'], round((float) $r['balance'], 2)], $rows), $this->explain($second));
     }
 
+    /** Firma se po převodu vrátila na kalendářní rok: opakovaný převod dál zná její hospodářský rok i přechodné období. */
+    public function testRepeatedImportAfterReturnToCalendarYear(): void
+    {
+        $supplierId = $this->supplier(8);
+        $backup = $this->backup();
+        self::assertFalse($this->importer->run($supplierId, $this->userId, $backup, 2024, false)->hasErrors());
+        $entries = $this->scalar('SELECT COUNT(*) FROM journal_entries WHERE supplier_id = ?', $supplierId);
+        $periods = new AccountingPeriodRepository($this->db);
+        // Další období založila uzávěrka převodu jako hospodářský rok, účetní ho zkrátila na přechodné.
+        self::assertSame(['2025-08-01', '2026-07-31'], $this->bounds($supplierId, 2025));
+        $this->db->pdo()->prepare("UPDATE accounting_periods SET ends_on = '2025-12-31' WHERE supplier_id = ? AND fiscal_year = 2025")->execute([$supplierId]);
+        $periods->create($supplierId, 2026, '2026-01-01', '2026-12-31');
+        self::assertTrue($periods->fiscalCalendar($supplierId)->isCalendar());
+
+        $agendas = $this->importer->companyAgendas($supplierId, PremierBackup::overview($this->tmp . DIRECTORY_SEPARATOR . 'backup'), $backup->ico, static fn (): PremierBackup => $backup);
+        self::assertSame([[2024, 3, '2024-08-01', '2025-07-31'], [2025, 1, '2025-08-01', '2025-12-31'], [2026, 1, '2026-01-01', '2026-12-31']],
+            array_map(static fn (array $a): array => [$a['year'], $a['entries'], $a['period_start'] ?? null, $a['period_end'] ?? null], $agendas));
+
+        $again = $this->importer->run($supplierId, $this->userId, $backup, 2024, false);
+        self::assertFalse($again->hasErrors(), $this->explain($again));
+        self::assertSame($entries, $this->scalar('SELECT COUNT(*) FROM journal_entries WHERE supplier_id = ?', $supplierId));
+        foreach ([2025 => '2025-08-05', 2026 => '2026-02-01'] as $year => $date) {
+            $protocol = $this->importer->run($supplierId, $this->userId, $backup, $year, false);
+            self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+            self::assertSame([$date], $this->entryDates($supplierId, $year));
+        }
+        self::assertSame(['2024-08-01', '2025-07-31'], $this->bounds($supplierId, 2024));
+        self::assertSame(['2025-08-01', '2025-12-31'], $this->bounds($supplierId, 2025));
+    }
+
     public function testCalendarCompanyStopsOnFiscalSource(): void
     {
         $supplierId = $this->supplier(1);
@@ -125,6 +157,20 @@ final class PremierFiscalYearImportTest extends TestCase
         self::assertStringContainsString('srpen', $errors[0]['message']);
         self::assertSame(8, $errors[0]['context']['suggested_start_month']);
         self::assertSame(0, $this->scalar('SELECT COUNT(*) FROM accounting_periods WHERE supplier_id = ?', $supplierId));
+        self::assertSame(0, $this->scalar('SELECT COUNT(*) FROM journal_entries WHERE supplier_id = ?', $supplierId));
+    }
+
+    /** Dvě období v jednom roce (změna účetního roku) převod neumí, zastaví se s postupem pro uživatele a nic nezapíše. */
+    public function testCompanyWithTwoPeriodsInOneYearStops(): void
+    {
+        $supplierId = $this->supplier(8);
+        $periods = new AccountingPeriodRepository($this->db);
+        $periods->create($supplierId, 2025, '2025-01-01', '2025-07-31');
+        $periods->create($supplierId, 20252, '2025-08-01', '2026-07-31');
+        $protocol = $this->importer->run($supplierId, $this->userId, $this->backup(), 20252, false);
+        $errors = array_values(array_filter((array) $protocol->get('preflight'), static fn (array $m): bool => $m['code'] === 'fiscal_year_mismatch'));
+        self::assertCount(1, $errors, $this->explain($protocol));
+        self::assertStringContainsString('v roce 2025 dvě účetní období', $errors[0]['message']);
         self::assertSame(0, $this->scalar('SELECT COUNT(*) FROM journal_entries WHERE supplier_id = ?', $supplierId));
     }
 

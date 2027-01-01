@@ -6,7 +6,6 @@ namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollPaymentAction;
 use MyInvoice\Repository\Payroll\PayrollPaymentExportRepository;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -47,7 +46,7 @@ final class PayrollPaymentApiTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         if ($container === null) {
             throw new \RuntimeException('DI kontejner není dostupný.');
         }
@@ -113,6 +112,7 @@ final class PayrollPaymentApiTest extends TestCase
                 'allocated_minor' => 0,
                 'settled_minor' => 0,
             ],
+            'accident_insurance_pending' => false,
             'limit' => 50,
             'offset' => 0,
         ], $this->json($response));
@@ -218,6 +218,25 @@ final class PayrollPaymentApiTest extends TestCase
             'session_required',
             $this->json($incomingBearer)['error']['code'] ?? null,
         );
+    }
+
+    public function testUnmatchRequiresAReasonAndSession(): void
+    {
+        $invalid = $this->action->unmatchPayment(
+            $this->request('session', 'POST')->withParsedBody(['reason' => '']),
+            new Response(),
+            ['matchId' => '1'],
+        );
+        self::assertSame(422, $invalid->getStatusCode());
+        self::assertSame('validation_failed', $this->json($invalid)['error']['code'] ?? null);
+
+        $bearer = $this->action->unmatchPayment(
+            $this->request('bearer', 'POST')->withParsedBody(['reason' => 'Syntetická účetní oprava']),
+            new Response(),
+            ['matchId' => '1'],
+        );
+        self::assertSame(403, $bearer->getStatusCode());
+        self::assertSame('session_required', $this->json($bearer)['error']['code'] ?? null);
     }
 
     public function testListsPayerOptionsAndEmptyBatchesWithoutSecrets(): void

@@ -12,8 +12,8 @@ import { apiErrorMessage } from '@/api/errors'
 import { useToast } from '@/composables/useToast'
 import Modal from '@/components/ui/Modal.vue'
 import DateInput from '@/components/ui/DateInput.vue'
-import { btnFilled, btnOutline, BTN_DISABLED_NOTE, disabledTitle, ICONS } from '@/components/ui/buttonStyles'
-import { formatDate } from '@/composables/useFormat'
+import { btnFilled, btnOutline, btnOutlineSm, BTN_DISABLED_NOTE, disabledTitle, ICONS } from '@/components/ui/buttonStyles'
+import { formatDate, formatPeriod } from '@/composables/useFormat'
 import { personalNumberLabel } from '@/pages/payroll/employmentLifecycleUi'
 
 /*
@@ -21,9 +21,24 @@ import { personalNumberLabel } from '@/pages/payroll/employmentLifecycleUi'
  * každé ukončení pak jde serverem přes stejný přechod stavu jako na kartě
  * vztahu, takže chyba jedné položky se ukáže u ní a ostatní projdou.
  */
+const props = defineProps<{
+  /**
+   * Mzdové období (`RRRR-MM`), ze kterého se dialog otevřel. Kontrola před
+   * během hlásí dohody se sjednaným koncem PŘED obdobím; dialog pak předvybere
+   * právě je. Dřív období ignoroval a předvybral všechny uplynulé konce
+   * k dnešku, takže tlačítko „(20)" otevřelo 42 zaškrtnutých vztahů.
+   */
+  period?: string | null
+}>()
+
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'applied', result: PayrollBulkClosureResult): void
+  /*
+   * Vztah, který hromadně ukončit nejde (práce nebo mzda po sjednaném konci).
+   * Noční úloha ho nechá aktivní, takže o datu konce rozhoduje člověk na kartě.
+   */
+  (e: 'open-employment', target: { employee_id: number; employment_id: number }): void
 }>()
 
 const { t } = useI18n()
@@ -42,6 +57,25 @@ const applyError = ref('')
 const result = ref<PayrollBulkClosureResult | null>(null)
 const selected = reactive<Record<number, boolean>>({})
 const dates = reactive<Record<number, string>>({})
+
+const runPeriod = computed(() => (props.period && /^\d{4}-(0[1-9]|1[0-2])$/.test(props.period) ? props.period : null))
+
+/** Kolik uplynulých konců je před obdobím běhu a kolik až po jeho začátku. */
+const periodSplit = computed(() => {
+  const expired = (preview.value?.items ?? []).filter(item => item.group === 'expired')
+  const before = expired.filter(item => item.before_period === true).length
+  return { before, later: expired.length - before }
+})
+
+/*
+ * Otevřeno z mzdového běhu: počet skončených dohod je ten, který hlásí jeho
+ * kontrola (konec před obdobím). Dřív dlaždice ukazovala všechny konce
+ * k dnešku a kontrola za únor „20" stála proti dialogu „44".
+ */
+function groupCount(group: PayrollBulkClosureGroup): number {
+  if (group === 'expired' && runPeriod.value) return periodSplit.value.before
+  return preview.value?.summary[group] ?? 0
+}
 
 const itemsByGroup = computed(() => {
   const groups: Record<PayrollBulkClosureGroup, PayrollBulkClosureItem[]> = { expired: [], inactive: [], archive: [] }
@@ -73,14 +107,22 @@ async function loadPreview() {
     preview.value = await payrollApi.bulkClosurePreview({
       inactivity_months: inactivityMonths.value,
       archive_after_months: archiveAfterMonths.value,
+      ...(runPeriod.value ? { period: runPeriod.value } : {}),
     })
     for (const key of Object.keys(selected)) delete selected[Number(key)]
     for (const key of Object.keys(dates)) delete dates[Number(key)]
     let preselected = 0
     for (const item of preview.value.items) {
-      // Položka s prací nebo zúčtovanou mzdou po datu konce se nepředvybírá —
-      // datum konce u ní musí posoudit člověk.
-      const pick = item.blocked_reason === null && preselected < preview.value.max_items
+      // Předvybírá se jen uplynulý sjednaný konec. Nečinnost je jen návrh
+      // (vstupy za nezpracované měsíce ještě nemusí být zadané) a archivace
+      // úklid; obojí vybírá účetní sama. Položka s prací nebo zúčtovanou
+      // mzdou po datu konce se nepředvybírá, datum musí posoudit člověk.
+      // Z mzdového běhu se předvyberou jen konce před jeho obdobím, tedy
+      // přesně ty, které spočítala kontrola; pozdější zůstanou v nabídce.
+      const pick = item.group === 'expired'
+        && item.blocked_reason === null
+        && (!runPeriod.value || item.before_period === true)
+        && preselected < preview.value.max_items
       selected[item.employment_id] = pick
       if (pick) preselected++
       dates[item.employment_id] = item.proposed_on
@@ -207,13 +249,25 @@ onMounted(loadPreview)
         <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <article v-for="group in GROUPS" :key="group" class="rounded-lg bg-neutral-50 p-3">
             <p class="text-xs text-neutral-500">{{ t(`payroll.bulk_closure.groups.${group}.summary`) }}</p>
-            <p class="mt-1 text-lg font-semibold" :data-test="`bulk-closure-count-${group}`">{{ preview.summary[group] }}</p>
+            <p class="mt-1 text-lg font-semibold" :data-test="`bulk-closure-count-${group}`">{{ groupCount(group) }}</p>
           </article>
           <article class="rounded-lg p-3" :class="preview.summary.blocked ? 'bg-warning-50' : 'bg-neutral-50'">
             <p class="text-xs" :class="preview.summary.blocked ? 'text-warning-700' : 'text-neutral-500'">{{ t('payroll.bulk_closure.summary_blocked') }}</p>
             <p class="mt-1 text-lg font-semibold" :class="preview.summary.blocked ? 'text-warning-700' : ''">{{ preview.summary.blocked }}</p>
           </article>
         </div>
+
+        <!-- Otevřeno z mzdového běhu: proč je předvybráno jen tolik, kolik hlásila kontrola. -->
+        <p
+          v-if="runPeriod && (periodSplit.before > 0 || periodSplit.later > 0)"
+          class="rounded-lg border border-primary-500/30 bg-primary-50 p-3 text-sm text-primary-800"
+          data-test="bulk-closure-period-note"
+        >
+          {{ t('payroll.bulk_closure.period_note', { period: formatPeriod(runPeriod), count: periodSplit.before }, periodSplit.before) }}
+          <template v-if="periodSplit.later > 0">
+            {{ t('payroll.bulk_closure.period_later', { count: periodSplit.later }, periodSplit.later) }}
+          </template>
+        </p>
 
         <p v-if="preview.items.length === 0" class="rounded-lg bg-neutral-50 p-3 text-sm text-neutral-600" data-test="bulk-closure-empty">
           {{ t('payroll.bulk_closure.empty') }}
@@ -229,7 +283,7 @@ onMounted(loadPreview)
             <div>
               <h3 class="text-sm font-semibold text-neutral-900">{{ t(`payroll.bulk_closure.groups.${group}.title`) }}</h3>
               <p class="text-xs text-neutral-500">
-                {{ t(`payroll.bulk_closure.groups.${group}.hint`, { months: group === 'archive' ? preview.archive_after_months : preview.inactivity_months }) }}
+                {{ t(`payroll.bulk_closure.groups.${group}.hint`, { months: group === 'archive' ? preview.archive_after_months : preview.inactivity_months, date: formatDate(preview.activity_reference_on) }) }}
               </p>
             </div>
             <label class="flex items-center gap-2 text-xs text-neutral-600">
@@ -264,9 +318,22 @@ onMounted(loadPreview)
                   <span v-if="personalNumberLabel(t, item.employment_code)" class="font-normal text-neutral-500"> · {{ personalNumberLabel(t, item.employment_code) }}</span>
                 </p>
                 <p class="text-xs text-neutral-500">{{ itemDetail(item) }}</p>
-                <p v-if="item.blocked_reason" class="mt-0.5 text-xs text-warning-700" :data-test="`bulk-closure-blocked-${item.employment_id}`">
-                  {{ t(`payroll.bulk_closure.blocked.${item.blocked_reason}`, { period: item.blocked_period ?? '' }) }}
-                </p>
+                <div v-if="item.blocked_reason" class="mt-0.5 flex flex-wrap items-center gap-2">
+                  <p class="text-xs text-warning-700" :data-test="`bulk-closure-blocked-${item.employment_id}`">
+                    {{ t(`payroll.bulk_closure.blocked.${item.blocked_reason}`, { period: item.blocked_period ?? '' }) }}
+                  </p>
+                  <button
+                    type="button"
+                    class="whitespace-nowrap"
+                    :class="btnOutlineSm('warning')"
+                    :disabled="applying"
+                    :data-test="`bulk-closure-open-${item.employment_id}`"
+                    @click="emit('open-employment', { employee_id: item.employee_id, employment_id: item.employment_id })"
+                  >
+                    <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.user" /></svg>
+                    {{ t('payroll.bulk_closure.open_employment') }}
+                  </button>
+                </div>
               </div>
               <label v-if="item.action === 'end'" class="text-xs text-neutral-600">
                 <span class="mb-0.5 block">{{ t('payroll.bulk_closure.end_on') }}</span>

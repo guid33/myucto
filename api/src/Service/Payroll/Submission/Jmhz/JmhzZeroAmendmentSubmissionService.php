@@ -60,6 +60,7 @@ final readonly class JmhzZeroAmendmentSubmissionService
         private PayrollRegistrationIdentityRepository $identities,
         private PayrollAbsenceRepository $employments,
         private PayrollPeopleRepository $people,
+        private JmhzScenario1DocumentService $documents,
         private JmhzZeroAmendmentXmlSerializer $serializer = new JmhzZeroAmendmentXmlSerializer(),
     ) {}
 
@@ -233,14 +234,39 @@ final readonly class JmhzZeroAmendmentSubmissionService
             $schema = $this->validator->validateFrozen($amendment);
             $effective = $this->serializer->effectiveSet($xml, $guids);
             $this->validator->validateFrozen($effective);
-            $report = $this->controls->validate(
+            $obligation = $this->repository->findObligationOfSubmission(
+                $supplierId,
+                $environment,
+                $regularSubmissionId,
+            ) ?? throw new JmhzXmlException(
+                'jmhz_submission_obligation_required',
+                'K původnímu podání chybí evidovaná povinnost, takže se na ně nedá navázat oprava.',
+            );
+            $report = $this->controls->forVersion($identity->specVersion)->validate(
                 $effective,
-                new JmhzControlContext($this->localDate(), null, true),
+                new JmhzControlContext(
+                    $this->localDate(),
+                    schemaValidated: true,
+                    priorSavingsMinor: $this->documents->priorSavingsForFrozenPeople(
+                        $supplierId,
+                        $environment,
+                        $periodStart,
+                        array_column($components, 'person_external_identifier'),
+                    ),
+                    studentBirthDates: str_contains($effective, 'slevaStudent')
+                        ? $this->documents->studentBirthDatesForFrozenPeople(
+                            $supplierId,
+                            $environment,
+                            $periodStart,
+                            (string) $obligation['source_event_reference'],
+                        )
+                        : [],
+                ),
             );
             if (!$report->submittable()) {
                 $findings = array_map(
                     static fn (JmhzControlFinding $finding): string
-                        => "kontrola {$finding->controlId} — {$finding->message}",
+                        => "kontrola {$finding->controlId}: {$finding->message}",
                     [...$report->blocking(), ...$report->coverageGaps()],
                 );
                 throw new JmhzXmlException(
@@ -250,14 +276,6 @@ final readonly class JmhzZeroAmendmentSubmissionService
                 );
             }
 
-            $obligation = $this->repository->findObligationOfSubmission(
-                $supplierId,
-                $environment,
-                $regularSubmissionId,
-            ) ?? throw new JmhzXmlException(
-                'jmhz_submission_obligation_required',
-                'K původnímu podání chybí evidovaná povinnost, takže se na ně nedá navázat oprava.',
-            );
             $lastCorrectionOn = $this->deadlines->lastCorrectionOn((string) $obligation['period_start']);
             $rulesetId = 'jmhz-correction-10y-from-due-year-v2';
             $correctionObligation = $this->obligations->register(
@@ -319,7 +337,7 @@ final readonly class JmhzZeroAmendmentSubmissionService
                 'application/xml',
                 $amendment,
                 $schema['package_key'],
-                JmhzControlSourceCatalog::CATALOG_KEY,
+                $report->catalogKey,
                 self::CHANNEL,
                 $artifactKey,
                 $createdBy,
@@ -522,7 +540,7 @@ final readonly class JmhzZeroAmendmentSubmissionService
         if ($artifact === null || $artifact['submission_id'] !== $submission['id'] || $artifact['part_id'] === null) {
             throw new JmhzXmlException(
                 'jmhz_submission_replay_mismatch',
-                'Zmrazený artefakt nulového opravného hlášení chybí nebo neodpovídá podání.',
+                'Uložený soubor nulového opravného hlášení chybí nebo neodpovídá podání.',
             );
         }
 

@@ -7,9 +7,11 @@ namespace MyInvoice\Service\Payroll\TaxStatement;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollTaxStatementRepository;
 use MyInvoice\Service\Payroll\Deadline\PayrollTaxStatementDeadlinePolicy;
+use MyInvoice\Service\Payroll\Document\AnnualSettlementResultReader;
 use MyInvoice\Service\Payroll\Migration\PayrollTakeoverCoverage;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzExternalCodebookCatalog;
 use MyInvoice\Service\Report\EpoSupplierBlockBuilder;
+use MyInvoice\Service\Tax\Return\TaxRepresentationService;
 
 /**
  * Sestaví roční vyúčtování daně ze závislé činnosti (DPZVD6) a daně vybírané
@@ -27,6 +29,16 @@ final class TaxStatementService
 
     public const FORMS = [self::FORM_DEPENDENT_ACTIVITY, self::FORM_WITHHOLDING_TAX];
 
+    private const MONTH = [
+        1 => 'leden', 'únor', 'březen', 'duben', 'květen', 'červen',
+        'červenec', 'srpen', 'září', 'říjen', 'listopad', 'prosinec',
+    ];
+
+    private const IN_MONTH = [
+        1 => 'v lednu', 'v únoru', 'v březnu', 'v dubnu', 'v květnu', 'v červnu',
+        'v červenci', 'v srpnu', 'v září', 'v říjnu', 'v listopadu', 'v prosinci',
+    ];
+
     public function __construct(
         private readonly Connection $db,
         private readonly PayrollTaxStatementRepository $repository,
@@ -34,33 +46,38 @@ final class TaxStatementService
         private readonly TaxStatementXmlBuilder $xmlBuilder,
         private readonly JmhzExternalCodebookCatalog $codebook,
         private readonly PayrollTakeoverCoverage $takeover,
+        private readonly TaxRepresentationService $representation,
+        private readonly AnnualSettlementResultReader $settlementResults,
     ) {}
 
     /**
      * Podklad obou vyúčtování bez generování XML.
      *
-     * @param array{variant?:string} $meta
-     * @return array{dpzvd6:array<string,mixed>,dpsvd2:array<string,mixed>}
+     * @param array{variant?:string,prior_withholding?:array{month:int,amount_minor:int}} $meta
+     * @return array{dpzvd6:array<string,mixed>|null,dpsvd2:array<string,mixed>}
      */
     public function preview(int $supplierId, int $year, array $meta = []): array
     {
-        $basis = $this->basis($supplierId, $year);
+        $basis = $this->basis($supplierId, $year, $meta['prior_withholding'] ?? null);
         // Kdo převzaté úhrny nemá, se ukazuje jen v náhledu — s proklikem na
         // kartu, kde se doplňují. Do tiskopisu jména nepatří.
         $gaps = ['takeover_gaps' => $basis->takeoverGaps];
 
         return [
             self::FORM_DEPENDENT_ACTIVITY =>
-                $this->calculator->dependentActivity($basis, $meta)->toSummary() + $gaps,
+                PayrollTaxStatementDeadlinePolicy::statementRequiredForYear($year)
+                    ? $this->calculator->dependentActivity($basis, $meta)->toSummary() + $gaps
+                    : null,
             self::FORM_WITHHOLDING_TAX =>
-                $this->calculator->withholdingTax($basis, $meta)->toSummary() + $gaps,
+                $this->calculator->withholdingTax($basis, $meta)->toSummary() + $gaps
+                    + ['prior_withholding' => $basis->priorWithholding],
         ];
     }
 
     /**
      * XML jedné písemnosti.
      *
-     * @param array{variant?:string,verze_sw?:string,verze_pis?:string,d_zjist?:string} $meta
+     * @param array{variant?:string,verze_sw?:string,verze_pis?:string,d_zjist?:string,representation_date?:string,prior_withholding?:array{month:int,amount_minor:int}} $meta
      * @return array{xml:string,summary:array<string,mixed>,warnings:list<string>}
      */
     public function build(
@@ -74,11 +91,17 @@ final class TaxStatementService
                 'Neznámý tiskopis vyúčtování: ' . $formCode,
             );
         }
-        $basis = $this->basis($supplierId, $year);
+        if ($formCode === self::FORM_DEPENDENT_ACTIVITY
+            && !PayrollTaxStatementDeadlinePolicy::statementRequiredForYear($year)
+        ) {
+            throw new \DomainException("Za zdaňovací období {$year} se vyúčtování záloh již nepodává (zákon č. 360/2025 Sb.). Zálohy se vykazují v JMHZ.");
+        }
+        $basis = $this->basis($supplierId, $year, $meta['prior_withholding'] ?? null);
         if ($basis->blockers !== []) {
             throw new \DomainException(implode(' ', $basis->blockers));
         }
         $supplier = EpoSupplierBlockBuilder::loadSupplier($this->db->pdo(), $supplierId);
+        $meta['representation'] = $this->representation->atSubmissionDate($supplierId, $meta);
 
         if ($formCode === self::FORM_DEPENDENT_ACTIVITY) {
             $statement = $this->calculator->dependentActivity($basis, $meta);
@@ -90,25 +113,71 @@ final class TaxStatementService
 
         return [
             'xml' => $built['xml'],
-            'summary' => $statement->toSummary(),
+            'summary' => $statement->toSummary()
+                + ($formCode === self::FORM_WITHHOLDING_TAX && isset($meta['prior_withholding'])
+                    ? ['prior_withholding' => $basis->priorWithholding]
+                    : []),
             'warnings' => $built['warnings'],
         ];
     }
 
-    private function basis(int $supplierId, int $year): TaxStatementBasis
+    /**
+     * Měsíc, do kterého patří srážka ze mzdy vyplacené mimo aplikaci: před
+     * prvním během roku chybí předchozí měsíc, takže daň sražená až při výplatě
+     * jeho mzdy (§ 38d odst. 1 ZDP) v podkladech není. `null` = předchozí měsíc
+     * v aplikaci je a doplňovat není co.
+     */
+    public function priorWithholdingMonth(int $supplierId, int $year): ?int
+    {
+        $yearStart = sprintf('%04d-01-01', $year);
+        $first = $this->repository->firstApprovedPeriod($supplierId, $yearStart);
+        $startsThisYear = $first !== null && $first < sprintf('%04d-01-01', $year + 1);
+        if ($this->takeover->takeoverMonths($supplierId, $year) !== []) {
+            return 1;
+        }
+        if (!$startsThisYear) {
+            return null;
+        }
+        $previous = (new \DateTimeImmutable($first))->modify('-1 month')->format('Y-m-d');
+
+        return $this->repository->firstApprovedPeriod($supplierId, $previous) === $previous
+            ? null
+            : $this->monthOf($first, $year);
+    }
+
+    private function hasRunBefore(int $supplierId, int $year): bool
+    {
+        $first = $this->repository->firstApprovedPeriod($supplierId);
+
+        return $first !== null && $first < sprintf('%04d-01-01', $year);
+    }
+
+    /** @param array{month:int,amount_minor:int}|null $priorWithholding */
+    private function basis(int $supplierId, int $year, ?array $priorWithholding = null): TaxStatementBasis
     {
         if ($year < 2010 || $year > 2199) {
             throw new \InvalidArgumentException(
                 'Vyúčtování lze sestavit za zdaňovací období 2010 až 2199.',
             );
         }
-        if (!PayrollTaxStatementDeadlinePolicy::statementRequiredForYear($year)) {
+        $withheld = $this->repository->monthlyWithholdingTotals($supplierId, $year);
+        $priorMonth = $this->priorWithholdingMonth($supplierId, $year);
+        if ($priorWithholding !== null && $priorMonth === null) {
             throw new \DomainException(
-                "Za zdaňovací období {$year} se vyúčtování daně ze závislé činnosti ani"
-                . ' srážkové daně ze mzdy nepodává: § 38j odst. 4 až 9 ZDP zrušil od'
-                . ' 1. 1. 2027 zákon č. 360/2025 Sb. a zálohy se vykazují v jednotném'
-                . ' měsíčním hlášení zaměstnavatele.',
+                "Srážkovou daň ze mzdy vedené mimo aplikaci nelze za rok {$year} doplnit, "
+                . 'protože předchozí měsíc už je v MyÚčtu zpracovaný.',
             );
+        }
+        if (!PayrollTaxStatementDeadlinePolicy::statementRequiredForYear($year)
+            && !array_filter($withheld, static fn (array $row): bool => (int) $row['withholding_tax_minor'] > 0)
+            && ($priorWithholding['amount_minor'] ?? 0) === 0
+        ) {
+            throw new \DomainException("Za zdaňovací období {$year} se vyúčtování záloh již nepodává (zákon č. 360/2025 Sb.). "
+                . 'V tomto roce nemáte ve schválených mzdách srážkovou daň z dřívějšího období.'
+                . ($priorMonth !== null
+                    ? ' Pokud jste v roce ' . $year . ' vyplatili mzdu za rok ' . ($year - 1)
+                        . ' zpracovanou v jiném programu a srazili z ní daň, doplňte ji zde a vyúčtování sestavte.'
+                    : ''));
         }
 
         $warnings = [];
@@ -136,9 +205,34 @@ final class TaxStatementService
                 $row['monthly_bonus_minor'],
                 'úhrn měsíčních bonusů',
             );
+        }
+        foreach ($withheld as $row) {
+            $month = $this->monthOf((string) $row['period_start'], $year);
             $byMonth[$month]['withholding'] += $this->amount(
                 $row['withholding_tax_minor'],
                 'úhrn srážkové daně',
+            );
+        }
+
+        $withholdingWarnings = [];
+        $priorRemitted = 0;
+        if ($priorWithholding !== null) {
+            $priorRemitted = $priorWithholding['amount_minor'];
+            $byMonth[$priorWithholding['month']]['withholding'] += $priorRemitted;
+            if ($priorRemitted > 0) {
+                $withholdingWarnings[] = sprintf(
+                    'Řádek za měsíc výplaty %s obsahuje ručně doplněnou srážkovou daň ze mzdy vyplacené mimo aplikaci. '
+                    . 'Aplikace ji uvádí jako odvedenou v plné výši, ověřte ji proti osobnímu daňovému účtu.',
+                    self::MONTH[$priorWithholding['month']],
+                );
+            }
+        } elseif ($priorMonth !== null && !$this->hasRunBefore($supplierId, $year)) {
+            $withholdingWarnings[] = sprintf(
+                'Vedení mezd v MyÚčtu začíná v roce %d. Srážková daň patří do měsíce výplaty, takže mzda '
+                . 'za předchozí měsíc vyplacená %s mimo aplikaci v podkladu chybí. Pokud z ní byla '
+                . 'daň sražena, doplňte částku a měsíc v části Srážková daň. Pokud nebyla, doplňte nulu.',
+                $year,
+                self::IN_MONTH[$priorMonth],
             );
         }
 
@@ -175,6 +269,12 @@ final class TaxStatementService
             $warnings,
         );
 
+        if ($priorRemitted > 0) {
+            $month = $priorWithholding['month'];
+            $remitted['withholding_tax'][$month] = ($remitted['withholding_tax'][$month] ?? 0) + $priorRemitted;
+        }
+
+        $linked = $this->settlementResults->linkedTaxByPaymentMonth($supplierId, $year);
         $months = [];
         foreach ($byMonth as $month => $values) {
             $months[] = new TaxStatementMonth(
@@ -189,6 +289,7 @@ final class TaxStatementService
                 max(0, $remitted['withholding_tax'][$month] ?? 0),
                 $values['has_run'],
                 isset($takenOver[$month]),
+                $linked[$month] ?? 0,
             );
         }
 
@@ -201,6 +302,12 @@ final class TaxStatementService
             $blockers,
             $this->takeover->takeoverMonths($supplierId, $year),
             $gaps,
+            $withholdingWarnings,
+            $priorMonth === null ? null : [
+                'suggested_month' => $priorMonth,
+                'month' => $priorWithholding['month'] ?? null,
+                'amount_minor' => $priorWithholding['amount_minor'] ?? null,
+            ],
         );
     }
 
@@ -276,6 +383,9 @@ final class TaxStatementService
             $byMonth[$month]['headcount'] += $headcount;
             $byMonth[$month]['advance'] += $advance;
             $byMonth[$month]['bonus'] += $bonus;
+            if ($withholding > 0) {
+                $warnings[] = "U převzatých mezd za {$month}/{$year} ověřte měsíc srážky a odvod daně. Bez data výplaty se použil měsíc mzdy.";
+            }
             $byMonth[$month]['withholding'] += $withholding;
             $remitted['advance_tax'][$month] = ($remitted['advance_tax'][$month] ?? 0)
                 + max(0, $advance - $bonus);
@@ -387,7 +497,7 @@ final class TaxStatementService
         }
         if (!is_numeric($value)) {
             throw new \DomainException(
-                'Zmrazený mzdový výsledek nenese ' . $label . ' jako číslo.',
+                'Uložený mzdový výsledek nenese ' . $label . ' jako číslo.',
             );
         }
         $amount = (int) $value;

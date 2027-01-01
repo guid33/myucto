@@ -80,6 +80,29 @@ final class PayrollPostingService
         ?int $supplierId = null,
         ?int $employeeId = null,
     ): array {
+        $preview = $this->buildPreview($year, $month, $gross, $taxpayerType, $taxpayerCredit, $childCount, $ytdSocialBase, $supplierId, $employeeId);
+        if ($supplierId === null) {
+            return $preview;
+        }
+        // Náhled ukazuje účty tak, jak je zápis uloží: syntetika s jedinou analytikou
+        // přejde při zaúčtování na analytiku ({@see PostingService::redirectedAccountCode()}).
+        $preview['lines'] = $this->posting->previewLines($supplierId, $preview['lines'], (string) $preview['entry_date']);
+
+        return $preview;
+    }
+
+    /** @return array<string,mixed> */
+    private function buildPreview(
+        int $year,
+        int $month,
+        float $gross,
+        string $taxpayerType,
+        bool $taxpayerCredit,
+        int $childCount,
+        ?float $ytdSocialBase,
+        ?int $supplierId,
+        ?int $employeeId,
+    ): array {
         $this->assertPeriod($year, $month);
         $this->assertType($taxpayerType);
 
@@ -305,7 +328,7 @@ final class PayrollPostingService
             $supplierId,
             'manual',
             $preview['source_id'],
-            $preview['lines'],
+            PayrollCalculator::pairGroups($preview['lines']),
             array_merge($meta, [
                 'entry_date'  => $preview['entry_date'],
                 // Popis se bere z NÁHLEDU, ne ze vstupu: s vybraným zaměstnancem rozhoduje

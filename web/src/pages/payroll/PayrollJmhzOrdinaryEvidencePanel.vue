@@ -13,10 +13,10 @@ import {
 import ExpandableList from '@/components/ui/ExpandableList.vue'
 import DateInput from '@/components/ui/DateInput.vue'
 import { btnFilled, btnOutline, btnOutlineSm, ICONS } from '@/components/ui/buttonStyles'
-import { formatPeriod } from '@/composables/useFormat'
+import { formatPeriod, formatDate } from '@/composables/useFormat'
 import { useAuthStore } from '@/stores/auth'
 
-const props = defineProps<{ runs: PayrollRun[] }>()
+const props = defineProps<{ runs: PayrollRun[], focusRequested?: boolean }>()
 const { t } = useI18n()
 const auth = useAuthStore()
 // Potvrzení výdělku OZP zapisuje (POST jmhz-ordinary-evidence vyžaduje zápis podání).
@@ -54,6 +54,14 @@ interface EvidenceView {
 }
 
 const states = ref<Record<number, EvidenceState>>({})
+const evidenceSection = ref<HTMLElement | null>(null)
+
+watch([evidenceSection, () => props.focusRequested], ([section, requested]) => {
+  if (section !== null && requested === true) {
+    section.focus({ preventScroll: true })
+    section.scrollIntoView({ block: 'start' })
+  }
+}, { flush: 'post' })
 
 function revisionId(run: PayrollRun): number | null {
   return run.revision_id && run.revision_id > 0 ? run.revision_id : null
@@ -80,14 +88,13 @@ function buildView(scopes: PayrollJmhzOrdinaryEvidenceScope[], period: string): 
   for (const scope of scopes) {
     if (scope.resolution === 'automatic_on_preparation') {
       automatic++
-      continue
+      if (!scope.risk_shifts_optional) continue
     }
     if (scope.resolution === 'confirmed') {
       confirmed++
       continue
     }
-    if (scope.resolution !== 'attention_required') continue
-    attention++
+    if (scope.resolution === 'attention_required') attention++
     const guidance = jmhzEvidenceGuidance(scope, period)
     const key = JSON.stringify([
       guidance.problemKey, guidance.fieldKey, guidance.stepKey, guidance.actionKey, guidance.versions,
@@ -132,6 +139,8 @@ function scopeLabel(scope: PayrollJmhzOrdinaryEvidenceScope): string {
         employment: scope.employment_id,
       })
 }
+
+const SERVER_EXPLAINED_FAILURES = ['encryption_key_unavailable']
 
 function loadFailureGuidance(code: string, run: PayrollRun) {
   const guidance = jmhzEvidenceGuidance({
@@ -272,7 +281,8 @@ async function loadRun(run: PayrollRun) {
           error: '',
         }
       }
-      if ((scope.attention_code === 'jmhz_ordinary_evidence_risk_shifts_required'
+      if ((scope.risk_shifts_optional
+        || scope.attention_code === 'jmhz_ordinary_evidence_risk_shifts_required'
         || scope.attention_code === 'jmhz_ordinary_evidence_risk_shifts_invalid')
         && !riskShiftForms.value[key]) {
         riskShiftForms.value[key] = { count: '', saving: false, error: '' }
@@ -280,10 +290,15 @@ async function loadRun(run: PayrollRun) {
     }
   } catch (exception) {
     const code = apiErrorCode(exception)
-    states.value[id].failure = { code, technical: apiErrorMessage(exception) }
-    states.value[id].error = code
-      ? t(loadFailureGuidance(code, run).problemKey)
-      : t('payroll.submissions.overview.jmhz_evidence_load_failed')
+    // Stav instalace (chybějící šifrovací klíč) vysvětluje server sám, kdo ho
+    // opraví; obecný návod k podkladům hlášení by poslal účetní jinam.
+    const serverExplains = SERVER_EXPLAINED_FAILURES.includes(code)
+    states.value[id].failure = { code: serverExplains ? '' : code, technical: apiErrorMessage(exception) }
+    states.value[id].error = serverExplains
+      ? apiErrorMessage(exception, t('payroll.submissions.overview.jmhz_evidence_load_failed'))
+      : code
+        ? t(loadFailureGuidance(code, run).problemKey)
+        : t('payroll.submissions.overview.jmhz_evidence_load_failed')
   } finally {
     states.value[id].loading = false
   }
@@ -312,7 +327,9 @@ watch(
 <template>
   <section
     id="jmhz-ordinary-evidence"
-    class="overflow-hidden rounded-xl border border-neutral-200 bg-surface shadow-sm"
+    ref="evidenceSection"
+    tabindex="-1"
+    class="scroll-mt-4 overflow-hidden rounded-xl border border-neutral-200 bg-surface shadow-sm"
     data-test="jmhz-ordinary-evidence"
   >
     <div class="border-b border-neutral-200 p-4 sm:p-6">
@@ -364,7 +381,7 @@ watch(
             <li v-for="item in state(run)!.ozpWages" :key="item.employment_id">
               {{ t('payroll.submissions.overview.jmhz_ozp_wage.summary', {
                 employment: item.employment_id,
-                date: item.wage.payment_date,
+                date: formatDate(item.wage.payment_date),
                 cash: t(item.wage.cash_paid ? 'payroll.submissions.overview.jmhz_ozp_wage.cash_yes' : 'payroll.submissions.overview.jmhz_ozp_wage.cash_no'),
               }) }}
               <span v-if="!item.wage.employer_deductions_made">{{ t('payroll.submissions.overview.jmhz_ozp_wage.no_deductions') }}</span>
@@ -383,7 +400,8 @@ watch(
           <div
             v-for="(group, groupIndex) in view(run)!.groups"
             :key="group.key"
-            class="mt-3 rounded-lg border border-warning-500/30 bg-warning-50 p-3"
+            class="mt-3 rounded-lg border p-3"
+            :class="group.guidance.optionalShifts ? 'border-neutral-200' : 'border-warning-500/30 bg-warning-50'"
             data-test="jmhz-ordinary-evidence-group"
           >
             <div data-test="jmhz-evidence-guidance">
@@ -398,7 +416,7 @@ watch(
               <p class="mt-2 text-xs font-medium text-neutral-600">
                 {{ t('payroll.submissions.overview.jmhz_evidence_group_affected', group.entries.length) }}
               </p>
-              <div v-if="group.sharedAction" class="mt-3 flex flex-wrap items-center gap-3">
+              <div v-if="group.sharedAction && !group.guidance.optionalShifts" class="mt-3 flex flex-wrap items-center gap-3">
                 <RouterLink :to="group.guidance.path" :class="[btnOutlineSm('warning'), 'whitespace-nowrap']">
                   <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>
                   {{ t(group.guidance.actionKey) }}
@@ -423,7 +441,7 @@ watch(
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <p class="text-sm font-semibold text-neutral-900">{{ scopeLabel(entry.scope) }}</p>
-                    <div v-if="!group.sharedAction" class="flex flex-wrap items-center gap-2">
+                    <div v-if="!group.sharedAction && !group.guidance.optionalShifts" class="flex flex-wrap items-center gap-2">
                       <RouterLink :to="entry.guidance.path" :class="[btnOutlineSm('warning'), 'whitespace-nowrap']">
                         <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.edit" /></svg>
                         {{ t(entry.guidance.actionKey) }}
@@ -534,18 +552,21 @@ watch(
               </template>
             </ExpandableList>
           </div>
-          <p
-            v-if="state(run)?.scopes.length === 0"
-            class="mt-3 text-sm text-neutral-500"
-          >
-            {{ t('payroll.submissions.overview.jmhz_evidence_no_scopes') }}
-          </p>
-          <p
-            v-else-if="view(run)!.attention === 0"
-            class="mt-3 text-sm font-medium text-success-700"
-          >
-            {{ t('payroll.submissions.overview.jmhz_evidence_all_resolved') }}
-          </p>
+          <!-- Selhané načtení není prázdná revize: hlášku ukáže chybový panel níže. -->
+          <template v-if="!state(run)?.error">
+            <p
+              v-if="state(run)?.scopes.length === 0"
+              class="mt-3 text-sm text-neutral-500"
+            >
+              {{ t('payroll.submissions.overview.jmhz_evidence_no_scopes') }}
+            </p>
+            <p
+              v-else-if="view(run)!.attention === 0"
+              class="mt-3 text-sm font-medium text-success-700"
+            >
+              {{ t('payroll.submissions.overview.jmhz_evidence_all_resolved') }}
+            </p>
+          </template>
         </template>
         <!--
           Chyba načtení bez tlačítka byla slepá ulička: karta se načítá sama

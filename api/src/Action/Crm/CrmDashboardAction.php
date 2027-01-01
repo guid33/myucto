@@ -174,7 +174,8 @@ final class CrmDashboardAction
         $userId = isset($user['id']) ? (int) $user['id'] : null;
         return Json::ok($response, $this->crm->actionItems($supplierId, $userId, null,
             RequestAuthorization::allows($request, 'settings.bank_accounts', AccessLevel::WRITE),
-            RequestAuthorization::allows($request, 'bank.match', AccessLevel::WRITE)));
+            RequestAuthorization::allows($request, 'bank.match', AccessLevel::WRITE),
+            \MyInvoice\Service\PurchaseInvoice\Approval\PurchaseApprovalWorkflowAlerts::audience($request)));
     }
 
     /**
@@ -194,7 +195,10 @@ final class CrmDashboardAction
         $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
         $userId = isset($user['id']) ? (int) $user['id'] : null;
 
-        return Json::ok($response, ['item' => $this->crm->taxBalanceDueItem($supplierId, $userId)]);
+        // Zálohy se párují jen v aplikaci; API token jen čte.
+        return Json::ok($response, ['item' => $this->crm->taxBalanceDueItem(
+            $supplierId, $userId, sideEffects: RequestAuthorization::actsAsSession($request),
+        )]);
     }
 
     /**
@@ -266,7 +270,8 @@ final class CrmDashboardAction
         $q = $request->getQueryParams();
         $weeks = max(1, min(12, (int) ($q['weeks'] ?? 4)));
         $currency = isset($q['currency']) ? (string) $q['currency'] : 'CZK';
-        $forecast = $this->crm->cashFlowForecast($supplierId, $weeks, $currency);
+        $includeDrafts = in_array($q['include_drafts'] ?? null, ['1', 'true', 1, true], true);
+        $forecast = $this->crm->cashFlowForecast($supplierId, $weeks, $currency, $includeDrafts);
         $from = date('Y-m-d');
         $to = date('Y-m-d', strtotime('+' . ($weeks * 7) . ' days'));
         $sources = [];
@@ -278,7 +283,9 @@ final class CrmDashboardAction
             array_push($sources, ...$this->obligations->payrollLiabilities($supplierId, $from, $to));
             array_push($sources, ...$this->obligations->payrollForecasts($supplierId, $from, $to));
         }
-        return Json::ok($response, OtherItemForecastService::mergeSourceWeekly($forecast, $sources));
+        return Json::ok($response, \MyInvoice\Service\Crm\DraftCashFlow::withOutlook(
+            OtherItemForecastService::mergeSourceWeekly($forecast, $sources),
+        ));
     }
 
     /** Late payment risk score per klient. */

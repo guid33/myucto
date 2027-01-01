@@ -38,6 +38,8 @@ const DEFAULT_SHORTCUTS: Record<string, string> = {
   'windows.recent': 'alt+shift+w',
   'windows.reload': 'alt+shift+r',
   'windows.favorites': 'alt+shift+f',      // oblíbené stránky (Favorites)
+  'windows.new_tab': 'alt+shift+t',        // nová záložka (Tab); ctrl+t si bere prohlížeč
+  'windows.close_tab': 'alt+shift+x',      // zavřít záložku (×); ctrl+w si bere prohlížeč
   'new:/invoices/new': 'alt+1',
   'new:/purchase-invoices/new': 'alt+2',
   'new:/clients/new': 'alt+3',
@@ -132,6 +134,56 @@ export function shortcutFromEvent(event: KeyboardEvent): string {
     event.shiftKey ? 'shift' : '',
     key,
   ].filter(Boolean).join('+')
+}
+
+/** Pole, do kterého uživatel píše; zkratky v něm nesmí brát běžné znaky. */
+export function isEditableShortcutTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement
+    && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+}
+
+/**
+ * Option+klávesa na Macu píše znak (česká klávesnice: Option+2 = @, Option+V = ...).
+ * Option je přitom `altKey` a AltGraph hlásí false, takže by ho zkratka alt+2
+ * v poli spolkla. Takový stisk v poli zkratkou nikdy není. Dead key (akcent
+ * čekající na další klávesu) je totéž.
+ */
+export function shortcutTypesCharacter(
+  event: Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'metaKey' | 'key'>,
+  apple = isApplePlatform(),
+): boolean {
+  if (!apple || !event.altKey || event.ctrlKey || event.metaKey) return false
+  return event.key === 'Dead' || [...event.key].length === 1
+}
+
+/** Akce, které fungují i s kurzorem v poli: hledání a přepínání oken. */
+export function shortcutAllowedInEditable(actionId: string): boolean {
+  return actionId === 'search.global' || actionId.startsWith('windows.')
+}
+
+export interface ShortcutContext {
+  /** Stisk vznikl v poli (okno v iframe posílá příznak zvlášť, cíl události je pak `window`). */
+  editable?: boolean
+  /** Akce zkratky: v poli platí jen ty, které to dovolují (`shortcutAllowedInEditable`). */
+  actionId?: string
+  apple?: boolean
+}
+
+/**
+ * Sdílené rozhodnutí, zda stisk patří zkratce (AppLayout, WorkspaceHost a jeho panely, useHotkey,
+ * okno v iframe). Mimo pole platí každá zkratka. V poli nikdy nevezme stisk, který píše znak:
+ * Option+písmeno nebo číslice na Macu (ani u přepínání oken), ani obyčejný znak bez modifikátoru.
+ */
+export function shouldHandleShortcut(
+  event: Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'metaKey' | 'key' | 'target' | 'isComposing'>,
+  context: ShortcutContext = {},
+): boolean {
+  if (event.isComposing) return false
+  const editable = context.editable ?? isEditableShortcutTarget(event.target)
+  if (!editable) return true
+  if (shortcutTypesCharacter(event, context.apple ?? isApplePlatform())) return false
+  if (!event.altKey && !event.ctrlKey && !event.metaKey && [...event.key].length === 1) return false
+  return context.actionId === undefined || shortcutAllowedInEditable(context.actionId)
 }
 
 export function formatShortcut(combo: string, apple = isApplePlatform()): string {

@@ -24,7 +24,7 @@ final class PayrollPaymentExportService
      * nemění. Bez vlastní verze by se po úpravě šablony už nikdy nedal
      * získat doklad v novém rozložení.
      *
-     * Zvyš ji vždy, když se změní `payment-order.twig` nebo to, co do něj
+     * Zvyš ji, když se změní běžný doklad v `payment-order.twig` nebo to, co do něj
      * posíláme. Účetní pak stačí klepnout na „Doklad příkazu (PDF)" znovu
      * a vznikne nová revize; ta stará zůstává v archivu jako doklad o tom,
      * co se tisklo dřív.
@@ -33,14 +33,15 @@ final class PayrollPaymentExportService
      * nezakládají prázdné revize s totožným obsahem.
      *
      * v2: symboly VS/KS/SS ve vlastních sloupcích + období v hlavičce.
+     * v3: sloupec Ověření jen u dokladů, které ho plní.
      */
-    private const DOCUMENT_EXPORTER_VERSION = 'payroll-payment-order-pdf.v2';
+    private const DOCUMENT_EXPORTER_VERSION = 'payroll-payment-order-pdf.v3';
 
     /**
      * Formáty, které z jedné dávky vyrobit lze. `abo`/`sepa` je soubor pro
-     * banku, `pdf` je tištěný doklad hromadného příkazu vedle něj.
+     * banku, `pdf` je tištěný doklad hromadného příkazu a `pdf_qr` jeho tuzemská varianta.
      */
-    public const SUPPORTED_FORMATS = ['abo', 'sepa', 'pdf'];
+    public const SUPPORTED_FORMATS = ['abo', 'sepa', 'pdf', 'pdf_qr'];
 
     public function __construct(
         private readonly PayrollPaymentExportRepository $exports,
@@ -57,9 +58,11 @@ final class PayrollPaymentExportService
      */
     private static function exporterVersion(string $format): string
     {
-        return $format === 'pdf'
-            ? self::DOCUMENT_EXPORTER_VERSION
-            : self::EXPORTER_VERSION;
+        return match ($format) {
+            'pdf' => self::DOCUMENT_EXPORTER_VERSION,
+            'pdf_qr' => self::DOCUMENT_EXPORTER_VERSION . '.qr1',
+            default => self::EXPORTER_VERSION,
+        };
     }
 
     /**
@@ -226,8 +229,13 @@ final class PayrollPaymentExportService
                     $batchId,
                     $format,
                 );
+                if ($latest === null && $this->exports->hasAllocationsReducedByCorrection($supplierId, $batchId)) {
+                    throw new \DomainException(
+                        'Opravná revize snížila částku závazku v této dávce. Zahoďte neodeslanou dávku a vytvořte novou na zbývající částku.',
+                    );
+                }
                 $exporterVersion = self::exporterVersion($format);
-                if ($format === 'pdf'
+                if (in_array($format, ['pdf', 'pdf_qr'], true)
                     && $latest !== null
                     && $latest['source_snapshot_hash']
                         === $batch['snapshot_hash']
@@ -450,7 +458,7 @@ final class PayrollPaymentExportService
         $snapshot = $this->canonicalObject(
             $snapshotJson,
             $batch['snapshot_hash'],
-            'snapshot platební dávky',
+            'podklad platební dávky',
         );
         foreach ([
             'schema_reference' =>
@@ -470,7 +478,7 @@ final class PayrollPaymentExportService
         ] as $field => $expected) {
             if (($snapshot[$field] ?? null) !== $expected) {
                 throw new \DomainException(
-                    'Snapshot platební dávky neodpovídá neměnným údajům.',
+                    'Podklad platební dávky neodpovídá uloženým údajům.',
                 );
             }
         }
@@ -481,7 +489,7 @@ final class PayrollPaymentExportService
             || count($batch['items']) !== $batch['declared_item_count']
         ) {
             throw new \DomainException(
-                'Počet položek platební dávky neodpovídá snapshotu.',
+                'Počet položek platební dávky neodpovídá podkladu.',
             );
         }
         $payer = $this->object(
@@ -493,7 +501,7 @@ final class PayrollPaymentExportService
         foreach ($batch['items'] as $index => $storedItem) {
             $snapshotItem = $this->object(
                 $snapshotItems[$index] ?? null,
-                'položku snapshotu platební dávky',
+                'položku podkladu platební dávky',
             );
             foreach ([
                 'item_reference' => $storedItem['item_reference'],
@@ -505,7 +513,7 @@ final class PayrollPaymentExportService
             ] as $field => $expected) {
                 if (($snapshotItem[$field] ?? null) !== $expected) {
                     throw new \DomainException(
-                        'Položka platební dávky neodpovídá snapshotu.',
+                        'Položka platební dávky neodpovídá podkladu.',
                     );
                 }
             }
@@ -541,7 +549,7 @@ final class PayrollPaymentExportService
                 !== ($snapshotItem['liabilities'] ?? null)
             ) {
                 throw new \DomainException(
-                    'Alokace položky neodpovídají snapshotu dávky.',
+                    'Alokace položky neodpovídají podkladu dávky.',
                 );
             }
             if ($storedItem['amount_minor'] <= 0
@@ -564,7 +572,7 @@ final class PayrollPaymentExportService
 
         $filenameBase = 'mzdy-platby-'
             . $batch['planned_payment_date'] . '-' . $batch['id'];
-        if ($format === 'pdf') {
+        if (in_array($format, ['pdf', 'pdf_qr'], true)) {
             return [
                 'bytes' => $this->pdf->render($this->paymentOrderView(
                     $batch,
@@ -575,9 +583,10 @@ final class PayrollPaymentExportService
                         $supplierId,
                         (int) $batch['id'],
                     ),
+                    $format === 'pdf_qr',
                 )),
                 'mime_type' => 'application/pdf',
-                'suggested_filename' => $filenameBase . '-prikaz.pdf',
+                'suggested_filename' => $filenameBase . ($format === 'pdf_qr' ? '-prikaz-qr.pdf' : '-prikaz.pdf'),
             ];
         }
         if ($format === 'abo') {
@@ -642,7 +651,7 @@ final class PayrollPaymentExportService
                 'creation_datetime' => $this->requiredString(
                     $snapshot,
                     'creation_datetime',
-                    'snapshot platební dávky',
+                    'podklad platební dávky',
                 ),
                 'currency' => $batch['currency_code'],
                 'items' => $this->sepaWriterItems($instructions),
@@ -657,12 +666,18 @@ final class PayrollPaymentExportService
      * patří soubor pro banku i tištěný doklad příkazu. Bez explicitní volby
      * zůstává původní chování, tedy formát dávky.
      *
-     * @param array{export_format:string} $batch
+     * @param array{export_format:string,currency_code:string} $batch
      */
     private function resolveFormat(array $batch, ?string $requested): string
     {
         if ($requested === null) {
             return $batch['export_format'];
+        }
+        if ($requested === 'pdf_qr') {
+            if ($batch['export_format'] !== 'abo' || $batch['currency_code'] !== 'CZK') {
+                throw new \DomainException('PDF s QR platbami vyžaduje tuzemský příkaz v Kč.');
+            }
+            return $requested;
         }
         if ($requested !== 'pdf'
             && $requested !== $batch['export_format']
@@ -775,10 +790,11 @@ final class PayrollPaymentExportService
         array $instructions,
         int $totalMinor,
         ?array $periodRange = null,
+        bool $withQr = false,
     ): array {
         $items = [];
         foreach ($instructions as $instruction) {
-            $items[] = [
+            $item = [
                 'payee_name' => $this->requiredString(
                     $instruction,
                     'recipient_name',
@@ -814,9 +830,18 @@ final class PayrollPaymentExportService
                 ),
                 'currency' => $batch['currency_code'],
             ];
+            if ($withQr) {
+                try {
+                    $this->assertVariableSymbol($instruction, $this->isInstitutionalInstruction($instruction));
+                } catch (\DomainException $e) {
+                    $item['qr_error'] = $e->getMessage();
+                }
+            }
+            $items[] = $item;
         }
 
         return [
+            'with_qr' => $withQr,
             'title' => 'Hromadný příkaz k úhradě',
             'note' => 'Mzdové platby a odvody',
             // Období je to podstatné: datum splatnosti bývá až v dalším

@@ -12,9 +12,12 @@ use MyInvoice\Repository\ClientBankAccountRepository;
 use MyInvoice\Repository\ClientRepository;
 use MyInvoice\Security\ProjectAssignmentAccess;
 use MyInvoice\Service\Invoice\OverduePolicy;
+use MyInvoice\Support\Sql\RetentionSql;
+use MyInvoice\Support\Sql\CzkAmountExpr;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use MyInvoice\Support\Sql\AdvanceSettledSql;
+use MyInvoice\Support\Sql\PurchaseCostSql;
 
 final class GetClientAction
 {
@@ -42,6 +45,8 @@ final class GetClientAction
         $client['projects_count'] = $this->repo->projectsCountForClient($id);
         $client['email_contacts'] = $this->emailContacts->listForClient($id, $sid);
         $client['bank_accounts'] = $this->bankAccounts->listForClient($id, $sid);
+        // Formulář karty u člena spolku nevyžaduje adresu (stejné pravidlo jako UpdateClientAction).
+        $client['is_nonprofit_member'] = $this->repo->isNonprofitMember($id, $sid);
         $pdo = $this->db->pdo();
         $stmt = $pdo->prepare('SELECT COUNT(*) FROM invoices WHERE client_id = ?');
         $stmt->execute([$id]);
@@ -62,7 +67,7 @@ final class GetClientAction
         // CZK přepočet: pro klienty s multi-currency obratem chceme graf v jedné měně.
         // i.exchange_rate je CZK / 1 jednotka cizí měny, fixovaná k DUZP (CNB).
         // CZK řádky mají exchange_rate buď NULL nebo 1 → COALESCE(.., 1) ošetří oba případy.
-        $revCzk = "$rev * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)";
+        $revCzk = CzkAmountExpr::issuedRevenue($rev === 'i.total_without_vat');
 
         // Obrat po měsících za posledních 24 měsíců.
         // Zahrnuje invoice + credit_note (dobropis má záporné částky, automaticky odečte).
@@ -146,16 +151,21 @@ final class GetClientAction
 
         // Nezaplaceno (issued/sent + invoice/credit_note) + Po splatnosti per měna.
         // _czk fieldy: stejný přepočet jako revenue_by_*, pro UI agregaci v multi-ccy scénáři.
+        $remainingCzk = CzkAmountExpr::issuedRemaining();
+        // Po splatnosti bez pozastávky, která ještě splatná není ({@see RetentionSql}).
+        $isOverdue = "i.due_date {$overdueOperator} CURDATE() AND " . RetentionSql::overdueGuard('i', $overdueOperator);
+        $overdueAmount = RetentionSql::overdueAmount('i', $overdueOperator);
         $stmtU = $pdo->prepare(
             "SELECT cur.code AS currency,
                     SUM(i.amount_to_pay - i.paid_total) AS unpaid_total,
-                    SUM((i.amount_to_pay - i.paid_total) * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)) AS unpaid_total_czk,
+                    SUM($remainingCzk) AS unpaid_total_czk,
                     COUNT(*) AS unpaid_count,
-                    SUM(CASE WHEN i.due_date {$overdueOperator} CURDATE() THEN i.amount_to_pay - i.paid_total ELSE 0 END) AS overdue_total,
-                    SUM(CASE WHEN i.due_date {$overdueOperator} CURDATE()
-                             THEN (i.amount_to_pay - i.paid_total) * COALESCE(IF(cur.code = 'CZK', 1, i.exchange_rate), 1)
+                    SUM(CASE WHEN {$isOverdue} THEN {$overdueAmount} ELSE 0 END) AS overdue_total,
+                    SUM(CASE WHEN {$isOverdue}
+                             THEN (CASE WHEN i.retention_amount = 0 THEN $remainingCzk
+                                        ELSE $remainingCzk * {$overdueAmount} / NULLIF(i.amount_to_pay - i.paid_total, 0) END)
                              ELSE 0 END) AS overdue_total_czk,
-                    SUM(CASE WHEN i.due_date {$overdueOperator} CURDATE() THEN 1 ELSE 0 END) AS overdue_count
+                    SUM(CASE WHEN {$isOverdue} THEN 1 ELSE 0 END) AS overdue_count
                FROM invoices i
                JOIN currencies cur ON cur.id = i.currency_id
               WHERE i.client_id = ?
@@ -181,9 +191,9 @@ final class GetClientAction
         $stmtCM = $pdo->prepare(
             "SELECT DATE_FORMAT(pi.issue_date, '%Y-%m') AS month,
                     cur.code AS currency,
-                    SUM(pi.total_with_vat) AS total,
-                    SUM(pi.total_with_vat * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1)) AS total_czk
-               FROM purchase_invoices pi
+                    SUM(" . PurchaseCostSql::gross('pi') . ") AS total,
+                    SUM(" . PurchaseCostSql::gross('pi') . " * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1)) AS total_czk
+               FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $sid) . "
                JOIN currencies cur ON cur.id = pi.currency_id
               WHERE pi.vendor_id = ?
                 AND pi.supplier_id = ?
@@ -210,10 +220,10 @@ final class GetClientAction
         $stmtCY = $pdo->prepare(
             "SELECT YEAR(pi.issue_date) AS year,
                     cur.code AS currency,
-                    SUM(pi.total_with_vat) AS total,
-                    SUM(pi.total_with_vat * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1)) AS total_czk,
+                    SUM(" . PurchaseCostSql::gross('pi') . ") AS total,
+                    SUM(" . PurchaseCostSql::gross('pi') . " * COALESCE(IF(cur.code = 'CZK', 1, pi.exchange_rate), 1)) AS total_czk,
                     COUNT(*) AS count
-               FROM purchase_invoices pi
+               FROM purchase_invoices pi" . PurchaseCostSql::deductionJoin('pi', $sid) . "
                JOIN currencies cur ON cur.id = pi.currency_id
               WHERE pi.vendor_id = ?
                 AND pi.supplier_id = ?

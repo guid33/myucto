@@ -6,6 +6,7 @@ namespace MyInvoice\Service\Payroll\Time;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollAbsenceRepository;
+use MyInvoice\Service\Payroll\Absence\PayrollAbsenceDayCapacity;
 use MyInvoice\Service\Payroll\Absence\PayrollWageReplacementTitle;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzControlSourceCatalog;
@@ -16,6 +17,18 @@ use PDO;
 final class PayrollJmhzWorkMonthSummaryBuilder
 {
     public const DERIVATION_VERSION = 'jmhz-work-month.v9';
+    public const MANUAL_SUMMARY_DERIVATION_VERSION = 'jmhz-work-month.v10';
+    public const HOLIDAY_TIME_OFF_DERIVATION_VERSION = 'jmhz-work-month.v11';
+    public const MANUAL_HOLIDAY_TIME_OFF_DERIVATION_VERSION = 'jmhz-work-month.v12';
+
+    /** Placené náhradní volno za svátek (§ 115); staré snímky tento klíč nemají. */
+    public const VERSIONS_WITH_HOLIDAY_TIME_OFF = ['jmhz-work-month.v11', 'jmhz-work-month.v12'];
+
+    /** @return list<string> */
+    public static function holidayTimeOffFields(): array
+    {
+        return ['holiday_time_off_millihours'];
+    }
 
     /**
      * Souhrn měsíce, který bere odpracovanou dobu ze souhrnu importu docházky
@@ -52,7 +65,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
     private const HOLIDAY_FIELDS = ['holiday_millihours'];
 
     /** Verze souhrnu, které nesou {@see HOLIDAY_FIELDS}. */
-    public const VERSIONS_WITH_HOLIDAYS = ['jmhz-work-month.v7', 'jmhz-work-month.v8', 'jmhz-work-month.v9'];
+    public const VERSIONS_WITH_HOLIDAYS = ['jmhz-work-month.v7', 'jmhz-work-month.v8', 'jmhz-work-month.v9', 'jmhz-work-month.v10', 'jmhz-work-month.v11', 'jmhz-work-month.v12'];
 
     /** @return list<string> */
     public static function holidayFields(): array
@@ -74,7 +87,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
     private const UNPAID_HOLIDAY_FIELDS = ['holiday_unpaid_millihours'];
 
     /** Verze souhrnu, které nesou {@see UNPAID_HOLIDAY_FIELDS}. */
-    public const VERSIONS_WITH_UNPAID_HOLIDAYS = ['jmhz-work-month.v9'];
+    public const VERSIONS_WITH_UNPAID_HOLIDAYS = ['jmhz-work-month.v9', 'jmhz-work-month.v11'];
 
     /** @return list<string> */
     public static function unpaidHolidayFields(): array
@@ -98,6 +111,9 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         'jmhz-work-month.v7',
         'jmhz-work-month.v8',
         'jmhz-work-month.v9',
+        'jmhz-work-month.v10',
+        'jmhz-work-month.v11',
+        'jmhz-work-month.v12',
     ];
 
     /** Provenience souhrnu potvrzeného hromadným schválením dávky importu. */
@@ -200,6 +216,9 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         'jmhz-work-month.v7',
         'jmhz-work-month.v8',
         'jmhz-work-month.v9',
+        'jmhz-work-month.v10',
+        'jmhz-work-month.v11',
+        'jmhz-work-month.v12',
     ];
 
     /**
@@ -221,6 +240,9 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         'jmhz-work-month.v7',
         'jmhz-work-month.v8',
         'jmhz-work-month.v9',
+        'jmhz-work-month.v10',
+        'jmhz-work-month.v11',
+        'jmhz-work-month.v12',
     ];
 
     /** @return list<string> */
@@ -262,6 +284,9 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         'jmhz-work-month.v7',
         'jmhz-work-month.v8',
         'jmhz-work-month.v9',
+        'jmhz-work-month.v10',
+        'jmhz-work-month.v11',
+        'jmhz-work-month.v12',
     ];
 
     /** @return list<string> */
@@ -367,16 +392,42 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         return (string) self::minutesSuggestion($minutes);
     }
 
-    /** @return array<string,mixed> */
+    /**
+     * Ruční souhrny stránky jedním průchodem pro {@see preview()}; tvar je
+     * týž jako při čtení po jednom, takže otisk zdroje se nezmění.
+     *
+     * @param list<int> $employmentIds
+     * @return array<int,array<string,mixed>>
+     */
+    public function manualSummaryEvidence(int $supplierId, array $employmentIds, string $periodStart): array
+    {
+        return (new PayrollWorkedTimeEvidence($this->db))->loadMany($supplierId, $employmentIds, $periodStart);
+    }
+
+    /**
+     * @param array<int,array<string,mixed>>|null $manualEvidence předem načtené
+     *        {@see manualSummaryEvidence()}; při zamykání zdrojů se nepoužije
+     * @return array<string,mixed>
+     */
     public function preview(
         int $supplierId,
         int $employmentId,
         string $periodStart,
         bool $lockSources = false,
+        ?array $manualEvidence = null,
     ): array
     {
         $period = self::period($periodStart);
         $importSource = $this->importSource($supplierId, $employmentId, $periodStart, $lockSources);
+        if ($importSource['work_source'] === 'manual_summary') {
+            $evidence = !$lockSources && $manualEvidence !== null && isset($manualEvidence[$employmentId])
+                ? $manualEvidence
+                : (new PayrollWorkedTimeEvidence($this->db))->loadMany($supplierId, [$employmentId], $periodStart, $lockSources);
+            return $this->previewFromImportSummary(
+                $supplierId, $employmentId, $periodStart,
+                $evidence[$employmentId]['manual_summary'] ?? null, $lockSources, true,
+            );
+        }
         if ($importSource['work_source'] === 'import_summary') {
             return $this->previewFromImportSummary(
                 $supplierId,
@@ -385,6 +436,9 @@ final class PayrollJmhzWorkMonthSummaryBuilder
                 $importSource['summary'],
                 $lockSources,
             );
+        }
+        if ($importSource['work_source'] !== 'entries') {
+            throw new \InvalidArgumentException('Pracovní měsíc má nepodporovaný zdroj odpracované doby.');
         }
         $periodEnd = $period->modify('first day of next month');
         $employment = $this->employment(
@@ -434,7 +488,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             $absences,
             $calendars,
         );
-        [$agreedMinutes, $calendarIssues] = match (true) {
+        [$agreedMinutes, $calendarIssues, $agreementFund] = array_pad(match (true) {
             !self::requiresShiftCalendar($employment['relation_type']) => [0, []],
             self::isAgreement($employment['relation_type']) => self::agreementFundMinutes(
                 $employment,
@@ -445,15 +499,20 @@ final class PayrollJmhzWorkMonthSummaryBuilder
                 $derivedAbsences['supported'] ? (int) ($derivedAbsences['minutes']['vacation'] ?? 0) : 0,
             ),
             default => self::agreedFundMinutes($calendars, $evidenceFrom, $evidenceTo),
-        };
+        }, 3, null);
         [$holidayMinutes, $unpaidHolidayMinutes] = !self::requiresShiftCalendar($employment['relation_type'])
             || self::isAgreement($employment['relation_type'])
                 ? [0, 0]
                 : $this->holidayMinutes($calendars, $evidenceFrom, $evidenceTo, $entries, $absences, $periodStart);
+        $withHolidayTimeOff = in_array('holiday_compensatory_time_off', self::absenceTypes($absences), true);
+        $version = $withHolidayTimeOff ? self::HOLIDAY_TIME_OFF_DERIVATION_VERSION : self::DERIVATION_VERSION;
         $employmentIssues = self::employmentIssues($employment);
-        $absenceIssues = self::absenceIssues($absences);
+        $absenceIssues = [
+            ...self::absenceIssues($absences),
+            ...$this->workOnAbsenceDayIssues($supplierId, $employmentId, $periodStart, $entries, $absences),
+        ];
         $source = [
-            'schema_version' => self::DERIVATION_VERSION,
+            'schema_version' => $version,
             'specification' => self::specification(),
             'supplier_id' => $supplierId,
             'employment' => $employment,
@@ -464,24 +523,29 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         ];
         $sourceJson = CanonicalJson::encode($source);
         [$durationFrom, $durationTo] = self::employmentInterval($employment, $period, $periodEnd);
+        $roundedSuggestions = array_keys(array_filter(
+            ['agreed_fund_hours' => $agreedMinutes, 'worked_hours' => $worked['minutes']],
+            static fn (int $minutes): bool => self::minutesToMillihours($minutes) === null,
+        ));
 
         return [
-            'derivation_version' => self::DERIVATION_VERSION,
+            'derivation_version' => $version,
             'work_source' => 'entries',
             'relation_type' => $employment['relation_type'],
+            ...($agreementFund === null ? [] : ['agreement_fund' => $agreementFund]),
             'source_snapshot_json' => $sourceJson,
             'source_snapshot_sha256' => hash('sha256', $sourceJson),
             'suggestions' => [
                 'standard_fund_hours' => $this->standardFundSuggestion($periodStart, $employment['relation_type'], $employment['stated_weekly_hours'], $durationFrom, $durationTo),
-                'agreed_fund_hours' => self::minutesSuggestion($agreedMinutes),
+                'agreed_fund_hours' => self::roundedMinutesSuggestion($agreedMinutes),
                 'weekly_work_hours' => self::weeklyWorkMissingValue($employment['relation_type'])
                     ? self::WEEKLY_WORK_MISSING_VALUE
                     : $employment['stated_weekly_hours'],
                 'evidence_days' => $evidenceDays,
-                'worked_hours' => self::minutesSuggestion($worked['minutes']),
+                'worked_hours' => self::roundedMinutesSuggestion($worked['minutes']),
                 'worked_days' => $worked['days'],
                 'overtime_hours' => self::minutesSuggestion($worked['overtime_minutes']),
-            ] + self::conditionalSuggestions($derivedAbsences),
+            ] + self::conditionalSuggestions($derivedAbsences, $withHolidayTimeOff),
             'issues' => array_merge(
                 $employmentIssues,
                 $calendarIssues,
@@ -495,6 +559,9 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             // Svátek uvnitř nepřítomnosti, za kterou se mzda krátí: do 10275 ano
             // (pokyny k 10275 svátky počítají), do 10276 ne (viz UNPAID_HOLIDAY_FIELDS).
             'holiday_unpaid_millihours' => self::minutesToMillihours($unpaidHolidayMinutes),
+            // Návrhy zaokrouhlené na tisíciny hodiny ({@see roundedMinutesSuggestion()});
+            // potvrzení to zapíše do provenience, aby souhrn netvrdil přesnou hodnotu.
+            'rounded_suggestions' => $roundedSuggestions,
             'requires_unworked_hours_followup' => $absences !== [],
             /*
              * Druhy nepřítomnosti, které v měsíci opravdu jsou.
@@ -526,6 +593,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         string $periodStart,
         ?array $summary,
         bool $lockSources,
+        bool $manual = false,
     ): array {
         $period = self::period($periodStart);
         $periodEnd = $period->modify('first day of next month');
@@ -537,7 +605,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             $periodEnd->format('Y-m-d'),
             $lockSources,
         );
-        $entries = $this->entries($supplierId, $employmentId, $periodStart, $lockSources);
+        $entries = $manual ? [] : $this->entries($supplierId, $employmentId, $periodStart, $lockSources);
         $absences = $this->absences(
             $supplierId,
             $employmentId,
@@ -546,11 +614,22 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             $lockSources,
         );
         [$evidenceFrom, $evidenceTo, $evidenceDays] = self::evidenceInterval($employment, $period, $periodEnd, $absences);
-        $worked = PayrollWorkedTimeSource::fromImportSummary($summary);
-        $workedSuggestion = $worked['worked_millihours'] === null
+        $worked = $manual
+            ? PayrollWorkedTimeSource::fromManualSummary($summary, $periodStart)
+            : PayrollWorkedTimeSource::fromImportSummary($summary);
+        $sourceKind = $manual ? PayrollWorkedTimeSource::KIND_MANUAL_SUMMARY : PayrollWorkedTimeSource::KIND_IMPORT_SUMMARY;
+        $withHolidayTimeOff = $manual && in_array('holiday_compensatory_time_off', self::absenceTypes($absences), true);
+        $version = $manual
+            ? ($withHolidayTimeOff ? self::MANUAL_HOLIDAY_TIME_OFF_DERIVATION_VERSION : self::MANUAL_SUMMARY_DERIVATION_VERSION)
+            : self::IMPORT_SUMMARY_DERIVATION_VERSION;
+        $projectedWorked = $manual && $worked['worked_duration_units'] !== null
+            ? PayrollDuration::roundedMillihours($worked['worked_duration_units']) : $worked['worked_millihours'];
+        $projectedOvertime = $manual && $worked['overtime_duration_units'] !== null
+            ? PayrollDuration::roundedMillihours($worked['overtime_duration_units']) : $worked['overtime_millihours'];
+        $workedSuggestion = $projectedWorked === null
             ? null
-            : self::millihoursSuggestion($worked['worked_millihours']);
-        [$agreedSuggestion, $calendarIssues] = match (true) {
+            : self::millihoursSuggestion($projectedWorked);
+        [$agreedSuggestion, $calendarIssues, $agreementFund] = array_pad(match (true) {
             !self::requiresShiftCalendar($employment['relation_type']) => ['0', []],
             self::isAgreement($employment['relation_type']) => self::importAgreementFund(
                 $employment,
@@ -565,7 +644,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
 
                 return [self::minutesSuggestion($minutes), $issues];
             })(),
-        };
+        }, 3, null);
         $sourceIssues = self::entriesStartInPeriod($entries, $periodStart)
             ? [[
                 'code' => 'work_source_conflict',
@@ -577,24 +656,41 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         $conditional = self::importConditionalSuggestions(
             $values,
             $this->datedAbsenceMinutes($supplierId, $employmentId, $periodStart, $periodEnd->format('Y-m-d'), $absences, $calendars),
+            $withHolidayTimeOff,
         );
+        if ($manual) {
+            // Ruční podklad nese jen odpracovanou dobu. Chybějící druhy
+            // nepřítomnosti neznamenají výslovné potvrzení, že nenastaly.
+            if ($conditional['unworked_hours_occurred'] === false) {
+                $conditional['unworked_hours_occurred'] = null;
+            }
+            if ($conditional['work_obstacles_occurred'] === false) {
+                $conditional['work_obstacles_occurred'] = null;
+            }
+        }
         $source = [
-            'schema_version' => self::IMPORT_SUMMARY_DERIVATION_VERSION,
+            'schema_version' => $version,
             'specification' => self::specification(),
             'supplier_id' => $supplierId,
             'employment' => $employment,
             'period_start' => $periodStart,
             'calendars' => $calendars,
-            PayrollWorkedTimeSource::KIND_IMPORT_SUMMARY => $summary,
+            $sourceKind => $summary,
             'absences' => $absences,
         ];
+        if ($manual) {
+            $source['work_source'] = $sourceKind;
+            $source['duration_units_per_hour'] = PayrollDuration::UNITS_PER_HOUR;
+            $source['export_projection'] = ['unit' => 'millihour', 'rounding' => 'half_up', 'worked_millihours' => $projectedWorked, 'overtime_millihours' => $projectedOvertime];
+        }
         $sourceJson = CanonicalJson::encode($source);
         [$durationFrom, $durationTo] = self::employmentInterval($employment, $period, $periodEnd);
 
         return [
-            'derivation_version' => self::IMPORT_SUMMARY_DERIVATION_VERSION,
-            'work_source' => 'import_summary',
+            'derivation_version' => $version,
+            'work_source' => $sourceKind,
             'relation_type' => $employment['relation_type'],
+            ...($agreementFund === null ? [] : ['agreement_fund' => $agreementFund]),
             'source_snapshot_json' => $sourceJson,
             'source_snapshot_sha256' => hash('sha256', $sourceJson),
             'suggestions' => [
@@ -606,9 +702,9 @@ final class PayrollJmhzWorkMonthSummaryBuilder
                 'evidence_days' => $evidenceDays,
                 'worked_hours' => $workedSuggestion,
                 'worked_days' => $worked['worked_days'],
-                'overtime_hours' => $worked['overtime_millihours'] === null
+                'overtime_hours' => $projectedOvertime === null
                     ? null
-                    : self::millihoursSuggestion($worked['overtime_millihours']),
+                    : self::millihoursSuggestion($projectedOvertime),
             ] + $conditional,
             'issues' => array_merge(
                 self::employmentIssues($employment),
@@ -790,6 +886,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
     ): array {
         $periodStart = $period->format('Y-m-d');
         if ($absences === []
+            || $this->absences->usesCalendarSchedule($supplierId, $employmentId, $periodStart, $periodEnd->modify('-1 day')->format('Y-m-d'))
             || $this->absences->hasPublishedShiftsInMonth(
                 $supplierId,
                 $employmentId,
@@ -841,7 +938,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
      *        nepřítomností; `null` = nejdou spolehlivě odvodit, nenavrhuje se nic
      * @return array<string,string|bool|null>
      */
-    public static function importConditionalSuggestions(array $values, ?array $datedMinutes = []): array
+    public static function importConditionalSuggestions(array $values, ?array $datedMinutes = [], bool $withHolidayTimeOff = false): array
     {
         $buckets = [
             'unworked_total_hours' => 0,
@@ -859,6 +956,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             'unexcused_hours' => 0,
             'compensatory_time_off_hours' => 0,
         ];
+        if ($withHolidayTimeOff) $buckets['holiday_time_off_hours'] = 0;
         if (self::importHoursRequiringDates($values) !== [] || $datedMinutes === null) {
             return array_map(static fn (): null => null, $buckets) + [
                 'unworked_hours_occurred' => null,
@@ -876,14 +974,14 @@ final class PayrollJmhzWorkMonthSummaryBuilder
                 continue;
             }
             if (($minutes * 1000) % 60 !== 0 || !array_key_exists($bucket . '_hours', $buckets)) {
-                return self::importConditionalSuggestions([], null);
+                return self::importConditionalSuggestions([], null, $withHolidayTimeOff);
             }
             $buckets[$bucket . '_hours'] += intdiv($minutes * 1000, 60);
             $dated += intdiv($minutes * 1000, 60);
         }
         $obstacles = $buckets['employee_obstacle_paid_hours'] + $buckets['employer_obstacle_hours'];
         $buckets['unworked_paid_hours'] = $buckets['vacation_hours'] + $obstacles
-            + $buckets['dpn_with_employer_compensation_hours'];
+            + $buckets['dpn_with_employer_compensation_hours'] + ($buckets['holiday_time_off_hours'] ?? 0);
         $buckets['unworked_total_hours'] = $buckets['vacation_hours'] + $obstacles + $dated;
 
         return array_map(
@@ -916,7 +1014,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
      *
      * @param array<string,mixed> $employment
      * @param list<array<string,mixed>> $calendars
-     * @return array{?string,list<array<string,string>>}
+     * @return array{?string,list<array<string,string>>,array<string,mixed>}
      */
     private static function importAgreementFund(
         array $employment,
@@ -930,12 +1028,14 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             ? null
             : self::millihoursSuggestion(self::agreementFallbackFund($workedMillihours, $vacationMillihours));
         [$from, $to] = self::employmentInterval($employment, $period, $periodEnd);
-        if ($from === null || $calendars === []) {
-            return [$fallback, []];
+        if ($from !== null && $calendars !== []) {
+            [$planned, $issues] = self::agreedFundMinutes($calendars, $from, $to);
+            if ($issues === []) {
+                return [self::minutesSuggestion($planned), [], ['source' => 'calendar', 'weekly_estimate_hours' => null]];
+            }
         }
-        [$planned, $issues] = self::agreedFundMinutes($calendars, $from, $to);
 
-        return $issues === [] ? [self::minutesSuggestion($planned), []] : [$fallback, []];
+        return [$fallback, [], self::agreementEstimate($employment, $from, $to, $calendars === [])];
     }
 
     /**
@@ -970,6 +1070,82 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         }
 
         return [];
+    }
+
+    /**
+     * @param list<array<string,mixed>> $entries
+     * @param list<array<string,mixed>> $absences
+     * @return list<array{code:string,message:string}>
+     */
+    private function workOnAbsenceDayIssues(int $supplierId, int $employmentId, string $periodStart, array $entries, array $absences): array
+    {
+        $approved = array_values(array_filter($absences, static fn (array $row): bool => $row['status'] === 'approved'));
+        if ($approved === []) {
+            return [];
+        }
+        $worked = PayrollAbsenceDayCapacity::workedByDay($entries);
+        $periodMonth = substr($periodStart, 0, 7);
+        $partials = $conflicts = $firstWorked = [];
+        $sicknessOnFirstDay = array_values(array_filter(
+            $approved,
+            static fn (array $row): bool => PayrollAbsenceRepository::isSickness($row) && isset($worked[$row['date_from']]),
+        ));
+        if ($sicknessOnFirstDay !== []) {
+            $ids = array_column($sicknessOnFirstDay, 'id');
+            $placeholders = implode(', ', array_fill(0, count($ids), '?'));
+            $stmt = $this->db->pdo()->prepare(
+                "SELECT absence_id FROM payroll_sickness_events
+                  WHERE supplier_id = ? AND absence_id IN ({$placeholders}) AND first_day_fully_worked = 1",
+            );
+            $stmt->execute([$supplierId, ...$ids]);
+            $firstWorked = array_fill_keys($stmt->fetchAll(PDO::FETCH_COLUMN), true);
+        }
+        $holidays = (new CzechHolidayCalendar())->forYear((int) substr($periodStart, 0, 4));
+        foreach ($approved as $absence) {
+            $from = $absence['date_from'];
+            $to = $absence['date_to'];
+            $partialDays = PayrollAbsenceDayCapacity::partialDays($absence);
+            if ($absence['absence_type'] === 'vacation') {
+                $partialDays = array_diff_key($partialDays, $holidays);
+            }
+            if (isset($firstWorked[$absence['id']])) {
+                unset($partialDays[$from]);
+                $from = (new \DateTimeImmutable($from))->modify('+1 day')->format('Y-m-d');
+            }
+            foreach ($partialDays as $date => $minutes) {
+                if (substr($date, 0, 7) === $periodMonth) {
+                    $partials[$date] = ($partials[$date] ?? 0) + $minutes;
+                }
+            }
+            foreach ($worked as $date => $minutes) {
+                if ($date < $from || $date > $to || isset($partialDays[$date]) || $minutes <= 0
+                    || ($absence['absence_type'] === 'vacation' && isset($holidays[$date]))
+                ) {
+                    continue;
+                }
+                $conflicts[$date] = (new \DateTimeImmutable($date))->format('j. n.');
+            }
+        }
+        $fund = (new PayrollAbsenceDayCapacity($this->db))->planned($supplierId, $employmentId, array_keys($partials));
+        foreach ($partials as $date => $absenceMinutes) {
+            $work = $worked[$date] ?? 0;
+            if ((isset($fund[$date]) || $work > 0) && $absenceMinutes + $work > ($fund[$date] ?? 0)) {
+                $conflicts[$date] = (new \DateTimeImmutable($date))->format('j. n.');
+            }
+        }
+        if ($conflicts === []) {
+            return [];
+        }
+        ksort($conflicts);
+
+        return [[
+            'code' => 'work_on_absence_day',
+            'message' => sprintf(
+                'Zapsaná práce a nepřítomnosti se nevejdou do fondu směny (%s). '
+                . 'Opravte zápisy práce nebo rozsah nepřítomností a pak měsíc schvalte.',
+                implode(', ', $conflicts),
+            ),
+        ]];
     }
 
     /** @param list<array<string,mixed>> $entries */
@@ -1041,7 +1217,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
      * @param array{supported:bool,minutes:array<string,int>,total:int,paid:int} $derived
      * @return array<string,string|bool|null>
      */
-    public static function conditionalSuggestions(array $derived): array
+    public static function conditionalSuggestions(array $derived, bool $withHolidayTimeOff = false): array
     {
         $blocks = [
             'unworked_total_hours' => $derived['total'],
@@ -1061,6 +1237,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             'unexcused_hours' => $derived['minutes']['unexcused'],
             'compensatory_time_off_hours' => $derived['minutes']['compensatory_time_off'],
         ];
+        if ($withHolidayTimeOff) $blocks['holiday_time_off_hours'] = $derived['minutes']['holiday_time_off'] ?? 0;
         $suggestions = [];
         $expressible = true;
         foreach ($blocks as $field => $minutes) {
@@ -1098,10 +1275,13 @@ final class PayrollJmhzWorkMonthSummaryBuilder
     public function confirm(array $preview, array $input, ?string $confirmationKind = null): array
     {
         $version = $preview['derivation_version'] ?? self::DERIVATION_VERSION;
-        if (!in_array($version, [self::DERIVATION_VERSION, self::IMPORT_SUMMARY_DERIVATION_VERSION], true)) {
+        if (!in_array($version, [self::DERIVATION_VERSION, self::IMPORT_SUMMARY_DERIVATION_VERSION, self::MANUAL_SUMMARY_DERIVATION_VERSION, ...self::VERSIONS_WITH_HOLIDAY_TIME_OFF], true)) {
             throw new \InvalidArgumentException('Náhled pracovního souhrnu má nepodporovanou verzi.');
         }
+        $manualSource = in_array($version, [self::MANUAL_SUMMARY_DERIVATION_VERSION, self::MANUAL_HOLIDAY_TIME_OFF_DERIVATION_VERSION], true);
+        $withHolidayTimeOff = in_array($version, self::VERSIONS_WITH_HOLIDAY_TIME_OFF, true);
         $importSource = $version === self::IMPORT_SUMMARY_DERIVATION_VERSION;
+        $summarySource = $importSource || $manualSource;
         if ($confirmationKind !== null
             && ($confirmationKind !== self::IMPORT_BULK_CONFIRMATION || !$importSource)
         ) {
@@ -1117,9 +1297,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             throw new PayrollJmhzWorkSummaryConflictException();
         }
         if (($preview['issues'] ?? []) !== []) {
-            throw new \InvalidArgumentException(
-                'Pracovní souhrn obsahuje neúplné nebo nejednoznačné zdroje.',
-            );
+            throw new PayrollJmhzWorkSummaryIncompleteException(array_values((array) $preview['issues']));
         }
         $values = [
             'standard_fund_millihours' => self::scaledDecimal(
@@ -1158,7 +1336,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
              * a jiným přesčasem, než z jakých vznikly hodiny 10268.
              */
             // U souhrnu z importu smí dny zůstat NEUVEDENÉ: podklady je nenesou.
-            'worked_days' => $importSource
+            'worked_days' => $summarySource
                 ? self::nullableNonNegativeInt($preview['suggestions']['worked_days'] ?? null, 'worked_days')
                 : self::nonNegativeInt($preview['suggestions']['worked_days'] ?? null, 'worked_days'),
             /*
@@ -1279,6 +1457,13 @@ final class PayrollJmhzWorkMonthSummaryBuilder
                 'compensatory_time_off_hours',
             ),
         ];
+        if ($withHolidayTimeOff) {
+            $conditionalValues['holiday_time_off_millihours'] = self::nullableScaledDecimal(
+                $input['holiday_time_off_hours'] ?? null, 'holiday_time_off_hours',
+            );
+        } elseif (($input['holiday_time_off_hours'] ?? null) !== null) {
+            throw new \InvalidArgumentException('Pracovní souhrn této verze nepodporuje placené náhradní volno za svátek.');
+        }
         self::validateConditionalValues(
             $unworkedHoursOccurred,
             $workObstaclesOccurred,
@@ -1402,6 +1587,17 @@ final class PayrollJmhzWorkMonthSummaryBuilder
         if (in_array($version, self::VERSIONS_WITH_UNPAID_HOLIDAYS, true)) {
             $provenance['holidays_unpaid'] = $unpaidHoliday > 0 ? 'work_calendar_added_to_10275' : 'none';
         }
+        $roundedSuggestions = $preview['rounded_suggestions'] ?? [];
+        if (!$summarySource && is_array($roundedSuggestions) && $roundedSuggestions !== []) {
+            $provenance['suggestions_rounding'] = [
+                'policy' => 'time_entry_minutes_half_up_to_millihour',
+                'fields' => array_values($roundedSuggestions),
+            ];
+        }
+        if ($withHolidayTimeOff) {
+            $provenance['local_evidence']['holiday_time_off_millihours'] = $unworkedHoursOccurred
+                ? 'explicit_confirmation' : 'not_applicable_by_IN07';
+        }
         if ($importSource) {
             /*
              * Hromadné schválení dávky nepotvrzuje nikdo po jednom poli; hodnoty
@@ -1419,6 +1615,15 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             }
             $provenance['confirmation_kind'] = $confirmationKind ?? 'explicit_confirmation';
             $provenance['work_source'] = 'import_summary';
+        }
+        if ($manualSource) {
+            $provenance['work_source'] = 'manual_summary';
+            $provenance['confirmation_kind'] = 'explicit_confirmation';
+            $provenance['attributes']['10267'] = $values['worked_days'] === null ? 'not_provided_by_manual_summary' : 'manual_summary';
+            $provenance['attributes']['10268'] = 'explicit_confirmation_with_manual_summary_suggestion';
+            $provenance['attributes']['10269'] = $values['overtime_millihours'] === null ? 'not_provided_or_not_expressible_in_millihours' : 'manual_summary';
+            $provenance['duration_units_per_hour'] = PayrollDuration::UNITS_PER_HOUR;
+            $provenance['decimal_policy'] = 'manual_source_preserved_export_half_up_to_millihour';
         }
         $summaryPayload = [
             'derivation_version' => $version,
@@ -1717,7 +1922,7 @@ final class PayrollJmhzWorkMonthSummaryBuilder
      * @param array<string,mixed> $employment
      * @param list<array<string,mixed>> $calendars
      * @param array{minutes:int,days:int,overtime_minutes:int} $worked
-     * @return array{int,list<array<string,string>>}
+     * @return array{int,list<array<string,string>>,array<string,mixed>}
      */
     private static function agreementFundMinutes(
         array $employment,
@@ -1729,12 +1934,50 @@ final class PayrollJmhzWorkMonthSummaryBuilder
     ): array {
         $fallback = self::agreementFallbackFund($worked['minutes'], $vacationMinutes);
         [$from, $to] = self::employmentInterval($employment, $period, $periodEnd);
-        if ($from === null || $calendars === []) {
-            return [$fallback, []];
+        if ($from !== null && $calendars !== []) {
+            [$planned, $issues] = self::agreedFundMinutes($calendars, $from, $to);
+            if ($issues === []) {
+                return [$planned, [], ['source' => 'calendar', 'weekly_estimate_hours' => null]];
+            }
         }
-        [$planned, $issues] = self::agreedFundMinutes($calendars, $from, $to);
 
-        return $issues === [] ? [$planned, []] : [$fallback, []];
+        return [$fallback, [], self::agreementEstimate($employment, $from, $to, $calendars === [])];
+    }
+
+    private static function agreementEstimate(
+        array $employment,
+        ?\DateTimeImmutable $from,
+        ?\DateTimeImmutable $to,
+        bool $withoutCalendar,
+    ): array {
+        $fallback = ['source' => 'worked', 'weekly_estimate_hours' => null];
+        $weekly = $employment['weekly_hours'];
+        if (!$withoutCalendar || $from === null || $to === null || !is_numeric($weekly) || (float) $weekly <= 0) {
+            return $fallback;
+        }
+        $weekdays = 0;
+        for ($date = $from; $date <= $to; $date = $date->modify('+1 day')) {
+            $iso = $date->format('Y-m-d');
+            $terms = array_filter($employment['term_versions'], static fn (array $term): bool =>
+                $term['effective_from'] <= $iso && ($term['effective_to'] === null || $term['effective_to'] >= $iso));
+            if (count($terms) !== 1) {
+                return $fallback;
+            }
+            if ((int) $date->format('N') <= 5) {
+                ++$weekdays;
+            }
+        }
+        if ($weekdays === 0) {
+            return $fallback;
+        }
+        $centihours = (int) round((float) $weekly * 100);
+
+        return [
+            'source' => 'worked',
+            'weekly_hours' => $weekly,
+            'weekdays' => $weekdays,
+            'weekly_estimate_hours' => self::millihoursSuggestion($centihours * 2 * $weekdays),
+        ];
     }
 
     /**
@@ -1878,23 +2121,21 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             $planned = (int) ($matching[0]['week_pattern'][$weekday]
                 ?? $matching[0]['week_pattern'][(int) $weekday]
                 ?? 0);
+            $covered = 0;
             foreach ($absences as $absence) {
                 $type = (string) ($absence['absence_type'] ?? '');
                 if ((string) $absence['date_from'] > $iso || (string) $absence['date_to'] < $iso) {
                     continue;
                 }
-                if (in_array($type, ['dpn', 'quarantine'], true)) {
-                    // Svátek uvnitř nemoci nese hodinový blok nemoci.
-                    continue 2;
-                }
-                if (PayrollWageReplacementTitle::holidayCutsMonthlyWage($type)) {
-                    // Mzda za svátek se neposkytuje: neodpracovaná hodina bez náhrady
-                    // (10275 ano, 10276 ne).
-                    $unpaid += $planned;
-                    continue 2;
+                $absenceMinutes = min($planned, PayrollAbsenceDayCapacity::partialMinutes($absence, $iso) ?? $planned);
+                if (PayrollAbsenceRepository::isSickness($absence) || $type === 'holiday_compensatory_time_off') {
+                    $covered += $absenceMinutes;
+                } elseif (PayrollWageReplacementTitle::holidayCutsMonthlyWage($type)) {
+                    $covered += $absenceMinutes;
+                    $unpaid += $absenceMinutes;
                 }
             }
-            $minutes += $planned;
+            $minutes += max(0, $planned - $covered);
         }
 
         return [$minutes, $unpaid];
@@ -1927,6 +2168,25 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             $start->modify('-1 day')->format('Y-m-d H:i:s'),
             $end->modify('+1 day')->format('Y-m-d H:i:s'),
         ];
+    }
+
+    /**
+     * Návrh odpracovaných hodin (10268) a sjednaného fondu (10260) z minut evidence.
+     *
+     * Oba atributy jsou povinné a uvádějí se „jako desetinné číslo s maximálně
+     * 3 desetinnými místy" (Pokyny MH 1.4.14, kap. 3.2.7 k 10260 a kap. 3.3.3
+     * k 10268; datový slovník 1.4.1.6: desetinné číslo (3)). Doba v minutách,
+     * které nejsou násobkem tří (32 h 25 min = 32,41666… h), proto přesně
+     * vyjádřit nejde. Dřív návrh zůstal prázdný: dohoda s takovou docházkou
+     * nešla schválit hromadně a dialog chtěl po účetní, aby hodiny i fond
+     * zaokrouhlila sama. Hodnota se zaokrouhlí na nejbližší tisícinu hodiny
+     * (polovina nahoru) stejně jako u ručního souhrnu
+     * ({@see PayrollDuration::roundedMillihours()}); odchylka je pod dvě sekundy.
+     * Nepovinný přesčas 10269 zůstává bez zaokrouhlení neuvedený (viz confirm()).
+     */
+    private static function roundedMinutesSuggestion(int $minutes): string
+    {
+        return self::millihoursSuggestion(PayrollDuration::roundedMillihours(PayrollDuration::fromMinutes($minutes)));
     }
 
     private static function minutesSuggestion(int $minutes): ?string
@@ -2080,6 +2340,16 @@ final class PayrollJmhzWorkMonthSummaryBuilder
             self::LOCAL_EVIDENCE_FIELDS,
             self::COMPENSATORY_TIME_OFF_FIELDS,
         );
+        if (array_key_exists('holiday_time_off_millihours', $values)) {
+            $unworkedFields[] = 'holiday_time_off_millihours';
+            $holidayTimeOff = $values['holiday_time_off_millihours'];
+            if ($holidayTimeOff !== null && ($values['unworked_paid_millihours'] === null
+                || $values['unworked_total_millihours'] === null
+                || $values['unworked_paid_millihours'] < $holidayTimeOff
+                || ($values['unworked_total_millihours'] ?? 0) < $holidayTimeOff)) {
+                throw new \InvalidArgumentException('Placené náhradní volno za svátek musí být zahrnuté v úhrnu neodpracovaných i placených hodin.');
+            }
+        }
         if (!$unworkedHoursOccurred) {
             foreach ($unworkedFields as $field) {
                 if ($values[$field] !== null) {

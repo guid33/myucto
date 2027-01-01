@@ -47,7 +47,7 @@ final class DynamicRolesMigrationRuntimeTest extends TestCase
     protected function tearDown(): void
     {
         if ($this->server !== null && $this->database !== '') {
-            $this->server->exec("DROP DATABASE IF EXISTS `{$this->database}`");
+            \MyInvoice\Service\Anonymization\DatabaseCloner::dropDatabase($this->server, $this->database);
         }
     }
 
@@ -65,9 +65,14 @@ final class DynamicRolesMigrationRuntimeTest extends TestCase
         $staffPermissions = array_keys(array_filter(
             (new PermissionCatalog())->all(),
             // Samostatné MCP oprávnění je opt-in; staff zachovává přístup přes profile.tokens.
+            // Rozsah klienta (předání dokladů, připravená podání, firemní podpisy) jde interní
+            // roli přidělit, ale výchozí systémové role ho nedostávají.
             static fn (array $definition): bool => in_array('staff', $definition['role_types'], true)
-                && $definition['key'] !== 'profile.mcp',
+                && !in_array($definition['key'], ['profile.mcp', 'documents.submit', 'reports.submissions', 'settings.signing_profiles'], true),
         ));
+        self::assertSame(0, (int) $db->query("SELECT COUNT(*) FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+            WHERE r.role_type <> 'client' AND rp.permission_key IN ('documents.submit', 'reports.submissions', 'settings.signing_profiles')")->fetchColumn(),
+            'Migrace nesmí rozsah klienta přidělit žádné interní roli.');
         self::assertSame(0, (int) $db->query("SELECT COUNT(*) FROM role_permissions WHERE permission_key='profile.mcp'")->fetchColumn(),
             'Migrace nesmí nové MCP oprávnění automaticky přidělit žádné roli.');
         sort($staffPermissions);
@@ -78,6 +83,24 @@ final class DynamicRolesMigrationRuntimeTest extends TestCase
             $stmt->execute([(int) $roles[$systemKey]]);
             self::assertSame($staffPermissions, $stmt->fetchAll(PDO::FETCH_COLUMN), $systemKey);
         }
+        $accountantPos = $db->query("SELECT rp.permission_key FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+            WHERE r.system_key = 'accountant' AND rp.permission_key LIKE 'pos.%'")->fetchAll(PDO::FETCH_COLUMN);
+        self::assertSame(['pos.gastro'], $accountantPos);
+        $db->prepare("DELETE FROM role_permissions WHERE role_id = ? AND permission_key = 'pos.kitchen'")->execute([(int) $roles['admin']]);
+        $db->exec("DELETE FROM migrations WHERE filename = '2456_pos_role_defaults.sql'");
+        $this->runMigrator(['2456_pos_role_defaults.sql']);
+        $rolePermission = $db->prepare("SELECT COUNT(*) FROM role_permissions WHERE role_id = ? AND permission_key = 'pos.kitchen'");
+        $rolePermission->execute([(int) $roles['admin']]);
+        self::assertSame(0, (int) $rolePermission->fetchColumn());
+        $messageGrants = $db->query("SELECT r.system_key, rp.access_level FROM roles r
+            JOIN role_permissions rp ON r.id = rp.role_id
+            WHERE rp.permission_key = 'documents.messages' ORDER BY r.system_key")->fetchAll(PDO::FETCH_KEY_PAIR);
+        self::assertSame(['accountant' => 2, 'admin' => 2, 'admin_plus' => 2, 'client' => 2, 'readonly' => 1], array_map('intval', $messageGrants));
+        $messageDeleteGrants = $db->query("SELECT r.system_key, rp.access_level FROM roles r
+            JOIN role_permissions rp ON r.id = rp.role_id
+            WHERE rp.permission_key = 'documents.messages.delete' ORDER BY r.system_key")->fetchAll(PDO::FETCH_KEY_PAIR);
+        self::assertSame(['admin' => 2, 'admin_plus' => 2], array_map('intval', $messageDeleteGrants));
+
         $propertyPermissions = $db->query("SELECT r.system_key,rp.permission_key,rp.access_level FROM roles r JOIN role_permissions rp ON rp.role_id=r.id WHERE rp.permission_key LIKE 'property%' ORDER BY r.system_key,rp.permission_key")->fetchAll(PDO::FETCH_ASSOC);
         $expectedProperty = [];
         foreach (['accountant', 'admin', 'admin_plus', 'readonly'] as $systemKey) {
@@ -205,6 +228,38 @@ final class DynamicRolesMigrationRuntimeTest extends TestCase
         self::assertSame('1', $db->query("SELECT v FROM app_meta WHERE k='rbac_tax_submission_defaults_initialized'")->fetchColumn());
     }
 
+    public function testInvoiceDefaultsBackfillPreservesExplicitDenyAndLaterRevocation(): void
+    {
+        $db = $this->databasePdo();
+        $db->exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES'");
+        $db->exec('CREATE TABLE roles (id INT UNSIGNED PRIMARY KEY, system_key VARCHAR(32) NULL, role_type VARCHAR(20) NOT NULL) ENGINE=InnoDB');
+        $db->exec('CREATE TABLE role_permissions (role_id INT UNSIGNED NOT NULL, permission_key VARCHAR(120) NOT NULL, access_level TINYINT UNSIGNED NOT NULL, PRIMARY KEY (role_id, permission_key)) ENGINE=InnoDB');
+        $db->exec('CREATE TABLE app_meta (k VARCHAR(64) PRIMARY KEY, v MEDIUMTEXT NOT NULL) ENGINE=InnoDB');
+        $db->exec("INSERT INTO roles VALUES (1, 'admin', 'staff'), (2, 'admin_plus', 'staff'), (3, 'accountant', 'staff'),
+            (4, 'readonly', 'staff'), (5, 'client', 'client'), (6, NULL, 'staff'), (7, NULL, 'staff'), (8, NULL, 'staff')");
+        $db->exec("INSERT INTO role_permissions VALUES
+            (1, 'settings.company.write', 2), (2, 'settings.company.write', 2),
+            (2, 'settings.invoice_defaults', 0), (3, 'settings.company', 1),
+            (4, 'settings.company.write', 1), (5, 'settings.company.write', 2), (5, 'settings.company', 2),
+            (6, 'settings.company.write', 2), (7, 'settings.company.write', 2), (7, 'settings.invoice_defaults', 1),
+            (8, 'settings.company.write', 0)");
+        $migration = ['2236_invoice_defaults_role_permission.sql'];
+        $this->runMigrator($migration);
+        $read = static fn (): array => array_map('intval', $db->query(
+            "SELECT role_id, access_level FROM role_permissions WHERE permission_key='settings.invoice_defaults' ORDER BY role_id"
+        )->fetchAll(PDO::FETCH_KEY_PAIR));
+        self::assertSame([1 => 2, 2 => 0, 6 => 2, 7 => 1], $read(), 'Nový grant dostanou jen interní role se zápisem firmy; výslovný zákaz i READ zůstanou.');
+
+        $db->exec("DELETE FROM role_permissions WHERE role_id=1 AND permission_key='settings.invoice_defaults'");
+        $db->exec("UPDATE role_permissions SET access_level=0 WHERE role_id=6 AND permission_key='settings.invoice_defaults'");
+        $db->exec("INSERT INTO roles VALUES (9, NULL, 'staff')");
+        $db->exec("INSERT INTO role_permissions VALUES (9, 'settings.company.write', 2)");
+        $db->exec("DELETE FROM migrations WHERE filename='2236_invoice_defaults_role_permission.sql'");
+        $this->runMigrator($migration);
+        self::assertSame([2 => 0, 6 => 0, 7 => 1], $read(), 'Marker chrání odebrané granty a nepřiděluje právo později založeným rolím.');
+        self::assertSame('1', $db->query("SELECT v FROM app_meta WHERE k='rbac_invoice_defaults_initialized'")->fetchColumn());
+    }
+
     private function createLegacyParentTables(PDO $db): void
     {
         $tables = [
@@ -243,7 +298,9 @@ final class DynamicRolesMigrationRuntimeTest extends TestCase
             'cash_documents' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY',
             'journal_entry_lines' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY',
             'accounting_periods' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, supplier_id INT UNSIGNED NOT NULL, UNIQUE KEY uq_period_tenant (supplier_id,id)',
-            'purchase_invoices' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, supplier_id INT UNSIGNED NOT NULL',
+            'purchase_invoices' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, supplier_id INT UNSIGNED NOT NULL, vendor_id BIGINT UNSIGNED, currency_id INT UNSIGNED, document_kind VARCHAR(24), issue_date DATE',
+            'purchase_orders' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, supplier_id INT UNSIGNED NOT NULL, order_date DATE NOT NULL',
+            'purchase_invoice_items' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY',
             'document_requests' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, purchase_invoice_id BIGINT UNSIGNED NULL',
             'warehouses' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, is_active TINYINT(1) NOT NULL DEFAULT 1',
             'stock_documents' => 'id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY',
@@ -381,6 +438,19 @@ final class DynamicRolesMigrationRuntimeTest extends TestCase
                 '2118_property_service_unwind_permission.sql',
                 '2183_eet_role_permissions.sql',
                 '2196_client_tax_submission_permissions.sql',
+                '2236_invoice_defaults_role_permission.sql',
+                '2272_accounting_period_lock_permission.sql',
+                '2306_membership_erasure_permission.sql',
+                '2311_journal_bulk_repost_permission.sql',
+                '2316_bulk_changes_permission.sql',
+                '2327_sales_quote_permissions.sql',
+                '2332_accrual_agenda_permissions.sql',
+                '2371_company_messages.sql',
+                '2372_company_message_archives.sql',
+                '2426_portfolio_agendas.sql',
+                '2456_pos_role_defaults.sql',
+                '2520_purchase_procurement_review.sql',
+                '2527_purchase_recurring_contracts.sql',
             ]),
         ];
         $env = getenv();

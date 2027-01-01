@@ -13,6 +13,10 @@ import { paneForBeside, paneForCtrlClick, rightPanePlan } from './panelLinks'
 import { getWindowManager, setWindowManager } from './windowRegistry'
 import { manualSwitchDestination } from '@/composables/useSupplierSwitch'
 import { changedAreas, isWindowAffected } from './dataDependencies'
+import { NEW_TAB_PATH } from './windowTabs'
+import { forgetSharedResource, sharedSeedFor } from '@/api/sharedSeed'
+import { hasUnsavedChanges } from './unsavedChanges'
+import { confirmUnsavedWindows } from '@/composables/useConfirmDialog'
 export { getWindowManager } from './windowRegistry'
 
 interface WindowRuntime {
@@ -30,6 +34,8 @@ interface WindowRuntime {
   customTitle: string | null
   /** Změna dat čekající na doručení. Skryté okno ji dostane až při zobrazení. */
   staleChange: { resource: string, self: boolean } | null
+  /** Historie uvnitř okna; obyčejné odkazy navigují v okně, ne do nového. */
+  frameHistory: { back: boolean, forward: boolean }
 }
 
 interface WindowManagerOptions {
@@ -37,6 +43,7 @@ interface WindowManagerOptions {
   createRouter: () => Router
   authorize: (router: Router, state?: WorkspaceWindowState) => Promise<boolean>
   onError: (error: unknown) => void
+  onMutation?: (supplierId: number, path: string) => void
   frames?: boolean
   currentSupplier?: () => { id: number, name: string }
   switchSupplier?: (id: number) => Promise<boolean>
@@ -44,17 +51,34 @@ interface WindowManagerOptions {
   keyboard?: (event: FrameKeyboardEvent) => void
   globalNavigate?: (to: RouteLocationRaw, mode?: 'assign' | 'replace') => void
   frameContainer?: () => HTMLElement | null
+  /** Agenda stránky (položka hlavního menu); okna jedné agendy sdílejí záložku. */
+  agendaFor?: (fullPath: string) => string
+  /** Potvrzení zahození neuložených změn v zavíraných nebo obnovovaných oknech; `true` = zahodit. */
+  confirmDiscard?: (titles: string[], action: 'close' | 'reload') => Promise<boolean>
+  /** Limit oken je plný a všechna skrytá okna drží neuložené změny, nové okno se neotevře. */
+  onWindowLimit?: () => void
 }
+
+/** Záložky otevřené uživatelem; ostatní záložky odpovídají agendě a firmě. */
+const USER_TAB_PREFIX = 'tab-'
 
 /** Uložení často posílá víc požadavků za sebou, viditelné okno se má načíst jednou. */
 const VISIBLE_REFRESH_DEBOUNCE_MS = 250
 
 export interface WorkspaceWindowManager {
   open: (to: RouteLocationRaw, paneId: PaneId, options?: { fresh?: boolean }) => Promise<void>
+  openPurchaseCapture: (file: File, supplierId: number, paneId: PaneId) => Promise<void>
+  /** Nová prázdná záložka; první stránka otevřená z ní v ní zůstane. S oknem záložku duplikuje. */
+  openTab: (duplicateWindowId?: string) => Promise<void>
   openRight: (to: RouteLocationRaw, sourcePaneId: PaneId) => Promise<void>
+  /** Otevře odkaz jako novou záložku v daném panelu (Shift+klik). */
+  openInTab: (to: RouteLocationRaw, paneId: PaneId) => Promise<void>
   select: (id: string) => Promise<void>
+  restoreLocation: (id: string, fullPath: string) => Promise<string | undefined>
   /** Zavře okno a zahodí jeho rozpracovaný obsah; viditelné okno v panelu nahradí poslední zaparkované okno téže firmy. */
   closeWindow: (id: string) => Promise<void>
+  /** Zavře všechna okna záložky; viditelná až nakonec, aby je nenahradilo okno téže záložky. */
+  closeWindows: (ids: string[]) => Promise<void>
   /** Znovu načte okno panelu na stejné adrese s výchozími daty, ostatní okna nechá beze změny. */
   reloadPane: (paneId: PaneId) => Promise<void>
   previous: () => Promise<void>
@@ -70,7 +94,7 @@ export interface WorkspaceWindowManager {
   reauthorize: () => Promise<void>
   switchCompany: (id: number, to?: RouteLocationRaw) => Promise<void>
   focusPane: (id: PaneId) => void
-  updateFrames: () => void
+  updateFrames: (refreshAuth?: boolean) => void
 }
 
 export function createWindowManager(options: WindowManagerOptions): WorkspaceWindowManager {
@@ -148,16 +172,22 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
       park(runtime)
       workspace.updatePane(paneId, { fullPath: null, title: null, canGoBack: false, canGoForward: false })
     }
+    let switched = false
     try {
-      if (await options.switchSupplier(id)) return true
-      for (const { runtime, paneId } of assigned) {
-        if (runtimes.get(runtime.state.id) !== runtime) continue
-        runtime.state.paneId = paneId
-        if (!runtime.surface) targets.get(paneId)?.append(runtime.root)
-        syncPane(runtime)
+      switched = await options.switchSupplier(id)
+      return switched
+    } finally {
+      workspace.companySwitching = false
+      if (!switched) {
+        for (const { runtime, paneId } of assigned) {
+          if (runtimes.get(runtime.state.id) !== runtime) continue
+          runtime.state.paneId = paneId
+          if (!runtime.surface) targets.get(paneId)?.append(runtime.root)
+          syncPane(runtime)
+        }
+        positionSurfaces()
       }
-      return false
-    } finally { workspace.companySwitching = false }
+    }
   }
 
   function syncPane(runtime: WindowRuntime): void {
@@ -168,8 +198,8 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
       fullPath: runtime.state.fullPath,
       title: runtime.state.title,
       loading: false,
-      canGoBack: visitIndex > 0,
-      canGoForward: visitIndex < visits.length - 1,
+      canGoBack: visitIndex > 0 || runtime.frameHistory.back,
+      canGoForward: visitIndex < visits.length - 1 || runtime.frameHistory.forward,
     })
   }
 
@@ -249,12 +279,35 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
     visitIndex = currentVisit ? visits.lastIndexOf(currentVisit) : -1
   }
 
-  async function open(to: RouteLocationRaw, paneId: PaneId, fresh = false, reuseVisibleElsewhere = true): Promise<void> {
+  function forwardGlobalNavigation(to: RouteLocationRaw, resolver: Router): boolean {
+    // Samostatné plochy nepatří do panelu; autorizaci provede hlavní router.
+    const missingName = typeof to === 'object' && 'name' in to && to.name != null && !resolver.hasRoute(to.name)
+    if (!missingName && resolver.resolve(to).matched.length) return false
+    options.globalNavigate?.(to)
+    return true
+  }
+
+  function tabFor(fullPath: string, supplierId: number, source: WindowRuntime | undefined): string {
+    const agenda = options.agendaFor?.(fullPath) ?? ''
+    if (!source?.state.tab || (source.state.supplierId ?? 0) !== supplierId) return `${supplierId}:${agenda}`
+    const sourceAgenda = options.agendaFor?.(source.state.fullPath) ?? ''
+    if (sourceAgenda === agenda) return source.state.tab
+    // Prázdná záložka převezme agendu, kterou v ní otevřete jako první.
+    const blankTab = source.state.fullPath.split(/[?#]/)[0] === NEW_TAB_PATH
+    return blankTab ? source.state.tab : `${supplierId}:${agenda}`
+  }
+
+  async function open(to: RouteLocationRaw, paneId: PaneId, fresh = false, reuseVisibleElsewhere = true,
+    placement: { source?: WindowRuntime, tab?: string, purchaseCapture?: { file: File, supplierId: number } } = {}): Promise<void> {
     if (!workspace.panes.some(pane => pane.id === paneId)) return
+    const source = placement.source ?? windowFor(paneId)
     const resolver = options.createRouter()
+    if (forwardGlobalNavigation(to, resolver)) return
     const resolved = resolver.resolve(to)
     const fullPath = resolved.fullPath
     const supplier = options.currentSupplier?.() ?? { id: 0, name: '' }
+    const capture = placement.purchaseCapture
+    if (capture && (supplier.id <= 0 || supplier.id !== capture.supplierId)) return
     const useFrame = options.frames && supplier.id > 0
     const existing = !fresh && [...runtimes.values()].find(runtime => runtime.state.fullPath === fullPath
       && (runtime.state.supplierId ?? 0) === supplier.id
@@ -263,9 +316,14 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
       if (await authorized(existing)) await display(existing, paneId)
       return
     }
-    const oldest = [...workspace.windows].reverse().find(window => !window.paneId)
-    if (runtimes.size >= MAX_WORKSPACE_WINDOWS && !oldest) return
     const currentGeneration = generation
+    // Nejstarší skryté okno se při plném limitu zavře, ale ne okno s rozepsanou prací.
+    const oldest = runtimes.size >= MAX_WORKSPACE_WINDOWS ? await oldestDisposableWindow() : undefined
+    if (destroyed || currentGeneration !== generation) return
+    if (runtimes.size >= MAX_WORKSPACE_WINDOWS && !oldest) {
+      if ([...workspace.windows].some(window => !window.paneId)) options.onWindowLimit?.()
+      return
+    }
     if (useFrame) {
       if (!resolved.matched.length || !await options.authorize(resolver, { id: '', fullPath, title: fullPath, paneId: null, supplierId: supplier.id })) return
     } else {
@@ -274,9 +332,12 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
       if (!resolver.currentRoute.value.matched.length) return
     }
     if (destroyed || currentGeneration !== generation) return
-    if (oldest && runtimes.size >= MAX_WORKSPACE_WINDOWS) remove(runtimes.get(oldest.id)!)
+    if (capture && (options.currentSupplier?.().id !== capture.supplierId || !useFrame && resolver.currentRoute.value.name !== 'purchase-invoice-ai-import')) return
+    if (oldest && runtimes.size >= MAX_WORKSPACE_WINDOWS && runtimes.get(oldest.state.id) === oldest && oldest.state.paneId === null) remove(oldest)
     const state: WorkspaceWindowState = {
       id: `window-${++sequence}`,
+      order: sequence,
+      tab: placement.tab ?? tabFor(useFrame ? fullPath : resolver.currentRoute.value.fullPath, supplier.id, source),
       fullPath: useFrame ? fullPath : resolver.currentRoute.value.fullPath,
       title: useFrame ? fullPath : resolver.currentRoute.value.fullPath,
       paneId: null,
@@ -287,7 +348,7 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
     workspace.windows.unshift(state)
     const storedState = workspace.windows[0]!
     const root = document.createElement('div')
-    root.className = 'h-full min-h-0'
+    root.className = 'workspace-inline-window h-full min-h-0'
     const portal = document.createElement('div')
     portal.dataset.workspaceWindow = state.id
     portal.hidden = true
@@ -303,7 +364,7 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
     const runtime: WindowRuntime = {
       state: storedState, router: resolver, app: null, root, portal,
       observer: null, removeAfterEach: () => {}, scrollTop: 0, scrollLeft: 0, focus: null,
-      surface: null, customTitle: null, staleChange: null,
+      surface: null, customTitle: null, staleChange: null, frameHistory: { back: false, forward: false },
     }
     root.addEventListener('focusin', event => {
       if (event.target instanceof HTMLElement) runtime.focus = event.target
@@ -335,15 +396,21 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
           theme: 'light', locale: 'cs', globalShortcuts: [], ...options.appearance?.(runtime.state.fullPath), paneId: runtime.state.paneId,
           canOpenRight: runtime.state.paneId ? paneForCtrlClick(runtime.state.paneId, workspace.panes) !== null : false,
           canOpenRightWithSplit: runtime.state.paneId ? rightPanePlan(runtime.state.paneId, workspace.panes, workspace.maximumPaneCount) !== null : false }),
-        route: (fullPath, title, subtitle) => {
+        route: (fullPath, title, subtitle, history) => {
           if (!runtimes.has(state.id)) return
           runtime.state.fullPath = fullPath
           runtime.state.title = title
           runtime.state.subtitle = subtitle
+          if (history) runtime.frameHistory = history
           syncPane(runtime)
           runtime.surface?.update()
         },
         navigate: (to, newPane, placement) => {
+          if (placement === 'tab') {
+            const paneId = runtime.state.paneId
+            if (paneId) void enqueue(() => open(to, paneId, true, true, { tab: newUserTab() }))
+            return
+          }
           if (placement === 'right') {
             const sourcePane = runtime.state.paneId
             if (sourcePane) void enqueue(() => openRight(to, sourcePane, runtime))
@@ -361,19 +428,35 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
               // Změna firmy parkuje panely; zdrojový report musí zůstat vedle detailu.
               if (runtime.state.paneId === null) await display(runtime, sourcePane, false)
               if (destroyed || sourceGeneration !== generation || runtimes.get(runtime.state.id) !== runtime) return
-              await open(to, targetPane)
+              // Okno v cílovém panelu (při jednom panelu zdrojové okno) přejde na cíl samo.
+              // Nové okno je celá aplikace v iframe, takže proklik ze seznamu ho nezakládá.
+              const target = targetPane === sourcePane ? runtime : windowFor(targetPane)
+              if (target?.surface && (target.state.supplierId ?? 0) === (options.currentSupplier?.().id ?? 0)) {
+                const resolver = options.createRouter()
+                if (forwardGlobalNavigation(to, resolver)) return
+                const resolved = resolver.resolve(to)
+                if (resolved.matched.length && target.surface.navigate(resolved.fullPath)) return
+              }
+              await open(to, targetPane, false, true, { source: runtime })
             })
             return
           }
           const paneId = newPane && runtime.state.paneId ? paneForCtrlClick(runtime.state.paneId, workspace.panes) : runtime.state.paneId
-          if (paneId && (runtime.state.supplierId ?? 0) === (options.currentSupplier?.().id ?? 0)) void manager.open(to, paneId)
+          if (paneId && (runtime.state.supplierId ?? 0) === (options.currentSupplier?.().id ?? 0)) void enqueue(() => open(to, paneId, false, true, { source: runtime }))
         },
         activate: () => { if (runtime.state.paneId) workspace.activatePane(runtime.state.paneId) },
+        selectWindow: windowId => {
+          void enqueue(async () => {
+            if (!runtimes.has(windowId) || windowId === runtime.state.id) return
+            await select(windowId)
+            // Jako „přepnout na kartu" v prohlížeči: prázdná nová záložka po výběru zmizí.
+            if (runtimes.get(state.id) === runtime && runtime.state.paneId === null
+              && runtime.state.fullPath.split(/[?#]/)[0] === NEW_TAB_PATH) remove(runtime)
+          })
+        },
+        // Okno už prošlo vlastní historii, pokračuje se předchozím oknem.
         history: direction => {
-          if (runtime.state.paneId && workspace.activePaneId === runtime.state.paneId) {
-            if (direction < 0) void manager.previous()
-            else void manager.next()
-          }
+          if (runtime.state.paneId && workspace.activePaneId === runtime.state.paneId) void enqueue(() => traverse(direction))
         },
         keyboard: event => {
           if (runtime.state.paneId && workspace.activePaneId === runtime.state.paneId) options.keyboard?.(event)
@@ -381,6 +464,7 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
         globalNavigate: (to, mode) => options.globalNavigate?.(to, mode),
         switchCompany: (id, to) => { void manager.switchCompany(id, to) },
         mutation: ({ resource, path }) => dataChanged(runtime.state.supplierId ?? 0, resource, path, runtime),
+        seed: () => sharedSeedFor(supplier.id),
         error: error => { options.onError(error) },
         accessRevoked: () => {
           const paneId = runtime.state.paneId
@@ -388,7 +472,7 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
           if (paneId) workspace.updatePane(paneId, { fullPath: null, title: null })
           options.onError(new Error('Window access revoked.'))
         },
-      })
+      }, capture?.file)
       await display(runtime, paneId)
       return
     }
@@ -401,9 +485,21 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
     app.directive('math', vMath)
     app.directive('select-on-focus', vSelectOnFocus)
     app.directive('column-labels', vColumnLabels)
+    let purchaseCapture = capture?.file
     app.provide(windowContextKey, {
       paneId: computed(() => runtime.state.paneId), active, root, portal,
+      takePurchaseCapture: () => {
+        const file = purchaseCapture
+        purchaseCapture = undefined
+        return file
+      },
       navigate: to => runtime.state.paneId ? enqueue(() => open(to, runtime.state.paneId!)) : Promise.resolve(),
+      openRight: to => {
+        const sourcePane = runtime.state.paneId
+        if (!sourcePane || !rightPanePlan(sourcePane, workspace.panes, workspace.maximumPaneCount)) return false
+        void enqueue(() => openRight(to, sourcePane, runtime))
+        return true
+      },
       setTitle: (title, subtitle) => {
         if (!runtimes.has(state.id)) return
         runtime.customTitle = title
@@ -420,6 +516,7 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
   }
 
   async function openRight(to: RouteLocationRaw, sourcePaneId: PaneId, source = windowFor(sourcePaneId)): Promise<void> {
+    if (forwardGlobalNavigation(to, options.createRouter())) return
     const sourceGeneration = generation
     if (!rightPanePlan(sourcePaneId, workspace.panes, workspace.maximumPaneCount)) return
     if (source && !await authorized(source)) return
@@ -436,7 +533,7 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
       await nextTick()
     }
     if (destroyed || sourceGeneration !== generation) return
-    await open(to, plan.paneId, false, false)
+    await open(to, plan.paneId, false, false, { source })
   }
 
   async function select(id: string, visit = true): Promise<void> {
@@ -444,7 +541,37 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
     if (runtime && await authorized(runtime)) await display(runtime, workspace.activePaneId, visit)
   }
 
+  /** Drží okno neuložené změny? Okno v iframe se zeptá zprávou (krátký timeout, bez odpovědi = ano). */
+  async function unsaved(runtime: WindowRuntime): Promise<boolean> {
+    if (runtime.surface) return await runtime.surface.unsaved()
+    return hasUnsavedChanges(runtime.root)
+  }
+
+  async function oldestDisposableWindow(): Promise<WindowRuntime | undefined> {
+    for (const window of [...workspace.windows].reverse()) {
+      const runtime = window.paneId ? undefined : runtimes.get(window.id)
+      if (runtime && !await unsaved(runtime) && runtimes.get(window.id) === runtime && runtime.state.paneId === null) return runtime
+    }
+    return undefined
+  }
+
+  /** Okna, jejichž neuložené změny uživatel nechce zahodit; prázdné = lze pokračovat. */
+  async function keptUnsaved(candidates: WindowRuntime[], action: 'close' | 'reload'): Promise<Set<WindowRuntime>> {
+    const flags = await Promise.all(candidates.map(runtime => unsaved(runtime)))
+    const dirty = candidates.filter((runtime, index) => flags[index] && runtimes.get(runtime.state.id) === runtime)
+    if (!dirty.length) return new Set()
+    const confirm = options.confirmDiscard ?? confirmUnsavedWindows
+    const discard = await confirm(dirty.map(runtime => runtime.state.title), action)
+    return discard ? new Set() : new Set(dirty)
+  }
+
   async function closeWindow(id: string): Promise<void> {
+    const runtime = runtimes.get(id)
+    if (!runtime || (await keptUnsaved([runtime], 'close')).size) return
+    await closeWindowNow(id)
+  }
+
+  async function closeWindowNow(id: string): Promise<void> {
     const runtime = runtimes.get(id)
     if (!runtime) return
     const paneId = runtime.state.paneId
@@ -458,10 +585,36 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
 
   async function reloadPane(paneId: PaneId): Promise<void> {
     const runtime = windowFor(paneId)
-    if (!runtime) return
+    if (!runtime || (await keptUnsaved([runtime], 'reload')).size || windowFor(paneId) !== runtime) return
     const fullPath = runtime.state.fullPath
+    const { order, tab } = runtime.state
     remove(runtime)
-    await open(fullPath, paneId, true)
+    await open(fullPath, paneId, true, true, { tab })
+    const reloaded = windowFor(paneId)
+    if (reloaded && order !== undefined) reloaded.state.order = order
+  }
+
+  function newUserTab(): string {
+    return `${USER_TAB_PREFIX}${sequence + 1}`
+  }
+
+  async function openTab(duplicateWindowId?: string): Promise<void> {
+    const tab = newUserTab()
+    if (duplicateWindowId === undefined) {
+      await open(NEW_TAB_PATH, workspace.activePaneId, true, true, { tab })
+      return
+    }
+    const original = runtimes.get(duplicateWindowId)
+    if (!original || !await authorized(original)) return
+    await open(original.state.fullPath, workspace.activePaneId, true, true, { tab })
+  }
+
+  async function closeWindows(ids: string[]): Promise<void> {
+    const ordered = ids.map(id => runtimes.get(id)).filter((runtime): runtime is WindowRuntime => !!runtime)
+      .sort((a, b) => Number(a.state.paneId !== null) - Number(b.state.paneId !== null))
+    // Okna s neuloženými změnami, které uživatel nechce zahodit, zůstanou; ostatní se zavřou.
+    const kept = await keptUnsaved(ordered, 'close')
+    for (const runtime of ordered) if (!kept.has(runtime)) await closeWindowNow(runtime.state.id)
   }
 
   async function traverse(direction: number): Promise<void> {
@@ -479,6 +632,16 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
     }
   }
 
+  /** Zpět/Vpřed: nejdřív historie okna v panelu, po jejím konci předchozí okno. */
+  async function step(direction: -1 | 1): Promise<void> {
+    const active = windowFor(workspace.activePaneId)
+    if (active?.surface && (direction < 0 ? active.frameHistory.back : active.frameHistory.forward)) {
+      active.surface.history(direction)
+      return
+    }
+    await traverse(direction)
+  }
+
   const stopActivity = watch(() => [workspace.activePaneId, workspace.windows.map(window => `${window.id}:${window.paneId}`).join(',')], () => {
     for (const runtime of runtimes.values()) {
       const active = runtime.state.paneId !== null && workspace.activePaneId === runtime.state.paneId
@@ -492,6 +655,8 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
   }, { flush: 'sync' })
 
   function dataChanged(supplierId: number, resource: string, path: string, origin: WindowRuntime | null): void {
+    forgetSharedResource(resource)
+    options.onMutation?.(supplierId, path)
     const areas = changedAreas(path)
     let visibleChange = false
     for (const runtime of runtimes.values()) {
@@ -553,12 +718,23 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
 
   const manager: WorkspaceWindowManager = {
     open: (to, paneId, options) => enqueue(() => open(to, paneId, options?.fresh)),
+    openPurchaseCapture: (file, supplierId, paneId) => enqueue(() => open('/purchase-invoices/ai-import', paneId, true, true, { purchaseCapture: { file, supplierId } })),
     openRight: (to, sourcePaneId) => enqueue(() => openRight(to, sourcePaneId)),
+    openInTab: (to, paneId) => enqueue(() => open(to, paneId, true, true, { tab: newUserTab() })),
     select: id => enqueue(() => select(id)),
+    restoreLocation: async (id, fullPath) => {
+      const runtime = runtimes.get(id)
+      if (!runtime || runtime.state.paneId !== 'primary') return undefined
+      if (runtime.surface) return runtime.surface.restore(fullPath)
+      await runtime.router.replace(fullPath)
+      return runtime.router.currentRoute.value.fullPath
+    },
     closeWindow: id => enqueue(() => closeWindow(id)),
+    closeWindows: ids => enqueue(() => closeWindows(ids)),
+    openTab: duplicateWindowId => enqueue(() => openTab(duplicateWindowId)),
     reloadPane: paneId => enqueue(() => reloadPane(paneId)),
-    previous: () => enqueue(() => traverse(-1)),
-    next: () => enqueue(() => traverse(1)),
+    previous: () => enqueue(() => step(-1)),
+    next: () => enqueue(() => step(1)),
     toggleRecent: () => enqueue(async () => {
       const active = windowFor(workspace.activePaneId)
       const recent = workspace.windows.find(window => window.id !== active?.state.id)
@@ -629,7 +805,10 @@ export function createWindowManager(options: WindowManagerOptions): WorkspaceWin
       }
     }),
     focusPane: id => windowFor(id)?.surface?.focus(),
-    updateFrames: () => { for (const runtime of runtimes.values()) runtime.surface?.update(); positionSurfaces() },
+    updateFrames: (refreshAuth = false) => {
+      for (const runtime of runtimes.values()) runtime.surface?.update(refreshAuth && runtime.state.paneId !== null)
+      positionSurfaces()
+    },
     destroy: () => {
       destroyed = true
       clearTimeout(staleTimer)

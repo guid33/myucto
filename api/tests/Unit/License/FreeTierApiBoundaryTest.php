@@ -48,6 +48,8 @@ final class FreeTierApiBoundaryTest extends TestCase
         yield 'OSS přiznání'        => ['/api/reports/oss'];
         yield 'OSS — hromadné zařazení' => ['/api/invoices/bulk-oss'];
         yield 'deník'               => ['/api/accounting/journal'];
+        // Účetní doklad pokladního dokladu: pokladna je zdarma, ale strana nese předkontaci.
+        yield 'účetní doklad pokladny' => ['/api/accounting/journal/for-document/cash-documents/12/accounting-document.pdf'];
         yield 'zaúčtování faktury'  => ['/api/invoices/12/book'];
         yield 'výdejka k faktuře'   => ['/api/invoices/12/stock-documents'];
         yield 'zaúčtování banky'    => ['/api/bank-transactions/5/post'];
@@ -60,6 +62,9 @@ final class FreeTierApiBoundaryTest extends TestCase
         yield 'daňová evidence'     => ['/api/tax-evidence/cash-journal'];
         yield 'aktivace účetnictví' => ['/api/settings/accounting-activation'];
         yield 'oprava odpočtu §74b' => ['/api/reports/s74b'];
+        yield 'SVJ — registr'       => ['/api/property/objects'];
+        yield 'SVJ — převzetí stavů' => ['/api/property/openings/confirm'];
+        yield 'SVJ — fondy'         => ['/api/property/funds/balances'];
     }
 
     #[DataProvider('freePaths')]

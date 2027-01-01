@@ -36,19 +36,65 @@ final class DocumentPostingGroup
      * se jako dřív počítá i nezaúčtovaný koncept. Obě větve jdou po indexu
      * idx_je_supplier_source a uq_jdp_doc_entry.
      *
+     * Vydanou fakturu navázanou na ostatní pohledávku (migrace 2246) účtuje živý zápis
+     * pohledávky; bez $otherItemCover se počítá jen vlastní zápis faktury. Větev jde po
+     * primárních klíčích faktury, pohledávky a zápisu. S ní se každý argument v SQL
+     * objeví dvakrát, volající s pozičními parametry ji proto vypíná.
+     *
      * Argumenty jsou SQL výrazy volajícího (sloupec vnějšího dotazu nebo literál),
      * nikdy uživatelský vstup.
      */
-    public static function activePostingExistsSql(string $docTypeSql, string $docIdSql, string $supplierIdSql, bool $postedOnly = true): string
+    public static function activePostingExistsSql(string $docTypeSql, string $docIdSql, string $supplierIdSql, bool $postedOnly = true, bool $otherItemCover = true): string
     {
         $posted = static fn (string $alias): string => $postedOnly ? " AND {$alias}.posted_at IS NOT NULL" : '';
+        $cover = $otherItemCover
+            ? "
+             OR ({$docTypeSql} = 'invoice' AND EXISTS (SELECT 1 FROM invoices dpg_inv
+                  JOIN other_items dpg_oi ON dpg_oi.supplier_id = dpg_inv.supplier_id AND dpg_oi.id = dpg_inv.other_item_id
+                  JOIN journal_entries dpg_oie ON dpg_oie.supplier_id = dpg_oi.supplier_id AND dpg_oie.id = dpg_oi.journal_entry_id
+                  WHERE dpg_inv.supplier_id = {$supplierIdSql} AND dpg_inv.id = {$docIdSql}
+                    AND dpg_oie.reversed_by IS NULL{$posted('dpg_oie')}))"
+            : '';
         return "(EXISTS (SELECT 1 FROM journal_entries dpg_direct FORCE INDEX (idx_je_supplier_source)
                   WHERE dpg_direct.supplier_id = {$supplierIdSql} AND dpg_direct.source_type = {$docTypeSql}
                     AND dpg_direct.source_id = {$docIdSql} AND dpg_direct.reversed_by IS NULL{$posted('dpg_direct')})
              OR EXISTS (SELECT 1 FROM journal_document_postings dpg_jdp FORCE INDEX (uq_jdp_doc_entry)
                   JOIN journal_entries dpg_owned ON dpg_owned.supplier_id = dpg_jdp.supplier_id AND dpg_owned.id = dpg_jdp.entry_id
                   WHERE dpg_jdp.supplier_id = {$supplierIdSql} AND dpg_jdp.doc_type = {$docTypeSql}
-                    AND dpg_jdp.doc_id = {$docIdSql} AND dpg_owned.reversed_by IS NULL{$posted('dpg_owned')}))";
+                    AND dpg_jdp.doc_id = {$docIdSql} AND dpg_owned.reversed_by IS NULL{$posted('dpg_owned')}){$cover})";
+    }
+
+    /**
+     * SQL podmínka „doklad má zaúčtovaný nestornovaný zápis skupiny zaúčtování, který splňuje
+     * `$condition`": přímý zápis se zdrojem dokladu, nebo zápis, který doklad vlastní ve
+     * skupině zaúčtování. Výběr zápisů je shodný s {@see activeMany()}; informativní vazby
+     * „Souvisí" zaúčtováním nejsou. Nativní doklad skupinu nemá, výsledek je u něj totožný
+     * s dotazem jen na přímý zápis.
+     *
+     * `$condition` je SQL nad aliasem zápisu `$alias` (začíná `AND`) a v dotazu se objeví
+     * dvakrát, jednou za větev: poziční parametry v ní volající váže dvakrát po sobě. Větve
+     * jdou po idx_je_supplier_source a uq_jdp_doc_entry. Argumenty jsou SQL výrazy
+     * volajícího, nikdy uživatelský vstup.
+     *
+     * @param 'invoice'|'purchase_invoice' $docType
+     */
+    public static function postedEntryExistsSql(string $docType, string $docIdSql, string $supplierIdSql, string $alias, string $condition = ''): string
+    {
+        if (!in_array($docType, ['invoice', 'purchase_invoice'], true)) {
+            throw new \InvalidArgumentException('Nepodporovaný doklad skupiny zaúčtování.');
+        }
+        if (preg_match('/^[a-zA-Z_][a-zA-Z0-9_]*$/D', $alias) !== 1) {
+            throw new \InvalidArgumentException('Neplatný alias účetního zápisu.');
+        }
+        return "(EXISTS (SELECT 1 FROM journal_entries {$alias} FORCE INDEX (idx_je_supplier_source)
+                  WHERE {$alias}.supplier_id = {$supplierIdSql} AND {$alias}.source_type = '{$docType}'
+                    AND {$alias}.source_id = {$docIdSql}
+                    AND {$alias}.posted_at IS NOT NULL AND {$alias}.reversed_by IS NULL {$condition})
+             OR EXISTS (SELECT 1 FROM journal_document_postings {$alias}_jdp FORCE INDEX (uq_jdp_doc_entry)
+                  JOIN journal_entries {$alias} ON {$alias}.supplier_id = {$alias}_jdp.supplier_id AND {$alias}.id = {$alias}_jdp.entry_id
+                  WHERE {$alias}_jdp.supplier_id = {$supplierIdSql} AND {$alias}_jdp.doc_type = '{$docType}'
+                    AND {$alias}_jdp.doc_id = {$docIdSql}
+                    AND {$alias}.posted_at IS NOT NULL AND {$alias}.reversed_by IS NULL {$condition}))";
     }
 
     /**
@@ -119,6 +165,23 @@ final class DocumentPostingGroup
                   FROM journal_document_postings dpo FORCE INDEX (uq_jdp_doc_entry)
                   JOIN journal_entries dpm ON dpm.supplier_id = dpo.supplier_id AND dpm.id = dpo.entry_id
                  WHERE dpo.supplier_id = {$supplierId} AND dpo.doc_type = '{$docType}' AND dpm.source_id IS NULL{$lock})";
+    }
+
+    /**
+     * Zápisy zdroje jakéhokoli typu: `entry_id`, `doc_id`. Faktury včetně vlastněných zápisů
+     * skupiny ({@see entriesSql()}), ostatní zdroje (banka, pokladna, majetek…) skupinu nemají.
+     */
+    public static function sourceEntriesSql(string $sourceType, int $supplierId): string
+    {
+        if (in_array($sourceType, ['invoice', 'purchase_invoice'], true)) {
+            return self::entriesSql($sourceType, $supplierId);
+        }
+        if (preg_match('/^[a-z_]+$/D', $sourceType) !== 1) {
+            throw new \InvalidArgumentException('Neplatný zdroj účetního zápisu.');
+        }
+        return "SELECT dpe.id AS entry_id, dpe.source_id AS doc_id
+                  FROM journal_entries dpe FORCE INDEX (idx_je_supplier_source)
+                 WHERE dpe.supplier_id = {$supplierId} AND dpe.source_type = '{$sourceType}' AND dpe.source_id IS NOT NULL";
     }
 
     private static function directDocumentKeySql(string $alias): string
@@ -251,6 +314,40 @@ final class DocumentPostingGroup
         $owned->execute([$supplierId, $docType, ...$docIds]);
         foreach ($owned->fetchAll(PDO::FETCH_ASSOC) as $entry) $result[(int) $entry['posting_doc_id']][(int) $entry['id']] = $entry;
         return array_map(array_values(...), $result);
+    }
+
+    /**
+     * Zápisy jednoho zdroje podle id, včetně stornovaných originálů a konceptů: přímý zápis
+     * a u faktur i zápisy, které doklad vlastní ve skupině zaúčtování. Jediné místo, odkud se
+     * dimenze a zámky ptají „které zápisy patří dokladu". Zápis má jediného vlastníka
+     * (uq_jdp_entry), takže dokladu patří všechny jeho řádky.
+     *
+     * `owned` = zápis bez vlastního zdroje, drží ho jen vazba skupiny. `taken_over` = zápis má vazbu
+     * převzatého zaúčtování (i přímý člen): řádky si nesou dimenze z původního programu.
+     *
+     * @return array<int,array{owned:bool, taken_over:bool}>
+     */
+    public function sourceEntries(int $supplierId, string $sourceType, int $sourceId, bool $lock = false, bool $liveOnly = false): array
+    {
+        $pdo = $this->db->pdo();
+        if ($lock && !$pdo->inTransaction()) throw new \LogicException('Zamčení zápisů dokladu vyžaduje transakci.');
+        $suffix = $lock ? ' FOR UPDATE' : '';
+        $live = $liveOnly ? ' AND e.reversed_by IS NULL' : '';
+        $direct = $pdo->prepare("SELECT e.id FROM journal_entries e FORCE INDEX (idx_je_supplier_source)
+            WHERE e.supplier_id = ? AND e.source_type = ? AND e.source_id = ?{$live}{$suffix}");
+        $direct->execute([$supplierId, $sourceType, $sourceId]);
+        $out = array_fill_keys(array_map('intval', $direct->fetchAll(PDO::FETCH_COLUMN)), ['owned' => false, 'taken_over' => false]);
+        if (in_array($sourceType, ['invoice', 'purchase_invoice'], true)) {
+            $owned = $pdo->prepare("SELECT e.id FROM journal_document_postings jdp FORCE INDEX (uq_jdp_doc_entry)
+                JOIN journal_entries e ON e.supplier_id = jdp.supplier_id AND e.id = jdp.entry_id
+                WHERE jdp.supplier_id = ? AND jdp.doc_type = ? AND jdp.doc_id = ?{$live}{$suffix}");
+            $owned->execute([$supplierId, $sourceType, $sourceId]);
+            foreach (array_map('intval', $owned->fetchAll(PDO::FETCH_COLUMN)) as $id) {
+                $out[$id] = ['owned' => !isset($out[$id]), 'taken_over' => true];
+            }
+        }
+        ksort($out);
+        return $out;
     }
 
     /**

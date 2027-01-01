@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollEmployerPolicyRepository;
 use MyInvoice\Repository\Payroll\PayrollRiskySavingsRepository;
@@ -44,7 +43,7 @@ final class PayrollRunSnapshotBatchLoadTest extends TestCase
         if (!is_file(dirname(__DIR__, 4) . '/cfg.php')) {
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         $builder = $container->get(PayrollRunSnapshotBuilder::class);
         $policies = $container->get(PayrollEmployerPolicyRepository::class);
@@ -171,6 +170,7 @@ final class PayrollRunSnapshotBatchLoadTest extends TestCase
         );
         // Horní mez: dávka má 1 000 ID, takže ani 500 osob s více vztahy
         // nepřidá další dotaz.
+        // Samostatný podklad pracovní doby se měsíčních vztahů netýká.
         // Číslo je vědomě těsné — má spadnout, když někdo přidá dotaz navíc.
         // Doložené záměry OZUSPOJ mají vlastní množinovou dávku; risky savings
         // evidence se veze v kořenovém dotazu pracovních vztahů.
@@ -218,12 +218,63 @@ final class PayrollRunSnapshotBatchLoadTest extends TestCase
         // prepare + execute): snímek bere jen schválené, takže bez ní běh
         // s hodinovou mzdou neschválenou DPN tiše vynechal. Jeden dotaz na běh.
         //
+        // Hodinové podmínky se načítají jednou množinovou dávkou za celé období,
+        // aby neunikla změna sazby či způsobu odměňování uprostřed měsíce.
+        // Prepare + execute přidávají dva round-tripy bez ohledu na počet osob.
+        // Další dávka ověřuje historické nevyčerpané nároky i po změně režimu.
+        //
+        // 11/2026 přibyl dotaz na nezrušené vstupy vztahů, které do běhu
+        // nevstoupí (`inputs_on_unstarted_employment`, prepare + execute).
+        // Začíná vstupy období, jeden dotaz na běh.
+        // Kontrola pracovní doby mladistvých (PayrollJuvenileWorkTimeService)
+        // čte záznamy mladistvých za období jednou dávkou (prepare + execute).
+        // 11/2026 přibyla dávka pravidelných základních mezd proti podmínkám
+        // vztahu (PayrollRunSnapshotBatchLoader::recurringBaseWageTerms,
+        // prepare + execute). Jeden dotaz na běh.
         // Číslo je vědomě těsné — má spadnout, když někdo přidá dotaz navíc.
         self::assertLessThanOrEqual(
-            88,
+            98,
             $counts[500],
-            'Snapshot pěti set osob se musí vejít do 88 round-tripů.',
+            'Snapshot pěti set osob se musí vejít do 98 round-tripů.',
         );
+    }
+
+    public function testHourlyEvidenceLoadHasConstantQueryCountAndStaysOutOfMonthlySnapshots(): void
+    {
+        $pdo = $this->db->pdo();
+        $counts = [];
+        foreach ([1, 24] as $headcount) {
+            if ($headcount > 1) {
+                $this->newTenant();
+            }
+            $this->seed($headcount);
+            $pdo->prepare('UPDATE payroll_employment_terms SET remuneration_type = "hourly", monthly_gross_minor = NULL,
+                hourly_rate_minor = 20000, remuneration_basis_kind = "contract", remuneration_basis = "Syntetická smlouva"
+                WHERE supplier_id = ?')->execute([$this->supplierId]);
+            $pdo->prepare('INSERT INTO payroll_time_months (supplier_id, employment_id, period_start)
+                SELECT supplier_id, id, ? FROM payroll_employments WHERE supplier_id = ?
+                ON DUPLICATE KEY UPDATE period_start = VALUES(period_start)')
+                ->execute([PayrollRunScaleFixture::PERIOD_START, $this->supplierId]);
+            $before = PayrollRunScaleFixture::statementRoundTrips($pdo);
+            $snapshot = $this->build();
+            $counts[$headcount] = PayrollRunScaleFixture::statementRoundTrips($pdo) - $before;
+            self::assertCount($headcount, $snapshot->data['people']);
+            foreach ($snapshot->data['people'] as $person) {
+                foreach ($person['employments'] as $employment) {
+                    self::assertArrayHasKey('worked_time_evidence', $employment);
+                    self::assertSame('entries', $employment['worked_time_evidence']['work_source']);
+                }
+            }
+        }
+        // Podklady politiky, pravidel, rozvrhu a nároků se čtou po dávkách.
+        // Jeden dotaz navíc načte claim ledger a jeden firemní zaokrouhlení.
+        // První načtení sdílené cache public_holidays může přidat jeden dotaz.
+        // Dotaz na vstupy vztahů mimo běh (`inputs_on_unstarted_employment`)
+        // stojí dva round-tripy (příprava a provedení), nezávisle na počtu osob.
+        // Stejně tak dávka kontroly pracovní doby mladistvých a dávka
+        // pravidelných základních mezd proti podmínkám vztahu.
+        self::assertLessThanOrEqual(2, abs($counts[24] - $counts[1]));
+        self::assertLessThanOrEqual(126, $counts[24]);
     }
 
     /** Dvakrát postavený snapshot téhož vstupu musí být bajtově týž. */
@@ -241,6 +292,31 @@ final class PayrollRunSnapshotBatchLoadTest extends TestCase
             $first->hash,
             'Otisk snapshotu musí odpovídat jeho kanonickému JSONu.',
         );
+    }
+
+    public function testLegacyAndExplicitMonthlyTermsPreserveSnapshotHashAndCalculation(): void
+    {
+        $this->seed(24);
+        $this->seedLegacyImportSource();
+        $this->db->pdo()->prepare('UPDATE payroll_employment_terms SET remuneration_type = NULL WHERE supplier_id = ?')
+            ->execute([$this->supplierId]);
+        $legacy = $this->build();
+        foreach ($legacy->data['people'] as $person) {
+            foreach ($person['employments'] as $employment) {
+                self::assertArrayNotHasKey('hourly_remuneration_terms', $employment);
+                self::assertArrayNotHasKey('worked_time_evidence', $employment);
+                foreach (['remuneration_type', 'hourly_rate_minor', 'remuneration_basis_kind', 'remuneration_basis'] as $key) {
+                    self::assertArrayNotHasKey($key, $employment['term']);
+                }
+            }
+        }
+        $this->db->pdo()->prepare('UPDATE payroll_employment_terms SET remuneration_type = "monthly" WHERE supplier_id = ?')
+            ->execute([$this->supplierId]);
+        $explicitMonthly = $this->build();
+        self::assertSame($legacy->json, $explicitMonthly->json);
+        self::assertSame($legacy->hash, $explicitMonthly->hash);
+        $calculator = new \MyInvoice\Service\Payroll\Run\PayrollRunCalculator(new \MyInvoice\Service\Payroll\Component\PayrollComponentDefinitionFactory());
+        self::assertSame($calculator->calculate($legacy->data), $calculator->calculate($explicitMonthly->data));
     }
 
     public function testSnapshotUsesSalaryEffectiveForThePayrollPeriod(): void
@@ -614,6 +690,30 @@ final class PayrollRunSnapshotBatchLoadTest extends TestCase
         self::assertTrue($term['tax_declaration_signed']);
     }
 
+    public function testDimensionAssignedOnMidMonthStartIsFrozen(): void
+    {
+        $this->seed(1);
+        $employmentId = $this->ids(
+            'SELECT id FROM payroll_employments WHERE supplier_id = ? ORDER BY id',
+            [$this->supplierId],
+        )[0];
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_employments SET start_date = ?, actual_start_date = ? WHERE supplier_id = ? AND id = ?',
+        )->execute(['2026-06-15', '2026-06-15', $this->supplierId, $employmentId]);
+        $dimensionId = $this->seedDimension('activity', 'HOSPODARSKA', '521.200');
+        $this->assignDimension($employmentId, $dimensionId, '2026-06-15');
+
+        $employment = $this->build()->data['people'][0]['employments'][0];
+
+        self::assertSame($employmentId, $employment['employment']['id']);
+        self::assertSame([[
+            'type' => 'activity',
+            'code' => 'HOSPODARSKA',
+            'name' => 'HOSPODARSKA',
+            'default_account_code' => '521.200',
+        ]], $employment['dimensions']);
+    }
+
     public function testDimensionEffectiveAfterThePeriodIsNotFrozenIn(): void
     {
         $this->seed(1);
@@ -903,6 +1003,15 @@ final class PayrollRunSnapshotBatchLoadTest extends TestCase
             $this->actorId,
             $this->actorId,
         ]);
+    }
+
+    private function seedLegacyImportSource(): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_input_imports (supplier_id, period_start, source_kind, source_name, content_hash, status) VALUES (?, ?, "csv", "synthetic-monthly-regression.csv", UNHEX(SHA2("synthetic-monthly-regression", 256)), "accepted")')
+            ->execute([$this->supplierId, PayrollRunScaleFixture::PERIOD_START]);
+        $importId = (int) $this->db->pdo()->lastInsertId();
+        $this->db->pdo()->prepare('UPDATE payroll_inputs SET source_kind = "import", import_id = ?, external_id = "synthetic:monthly-regression" WHERE supplier_id = ? ORDER BY id LIMIT 1')
+            ->execute([$importId, $this->supplierId]);
     }
 
     private function seed(int $headcount): void

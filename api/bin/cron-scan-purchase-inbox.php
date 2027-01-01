@@ -8,7 +8,7 @@ declare(strict_types=1);
  * Konfigurace v cfg.php:
  *   'purchase_invoice' => [
  *     'inbox_dir' => 'C:/Users/.../Faktury/Inbox',  // adresář kam dodavatelé posílají PDF
- *     'allowed_exts' => ['pdf', 'isdoc', 'xml'],
+ *     'allowed_exts' => ['pdf', 'isdoc', 'isdocx', 'xml', 'jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'gif', 'bmp'],
  *   ]
  *
  * Skenuje rekurzivně inbox_dir, hledá podporované soubory a seskupuje je do zásilek
@@ -103,7 +103,7 @@ $container = Bootstrap::buildContainer();
 $scanner   = $container->get(PurchaseInvoiceInboxScanner::class);
 
 $started      = microtime(true);
-$totalSummary = ['suppliers' => 0, 'created' => 0, 'skipped' => 0, 'failed' => 0, 'details' => []];
+$totalSummary = ['suppliers' => 0, 'already_running' => 0, 'moved' => 0, 'created' => 0, 'queued' => 0, 'skipped' => 0, 'failed' => 0, 'details' => []];
 // Selhání celého skenu (výjimka) je chyba úlohy. Jednotlivý vadný soubor ne: zůstane
 // v přehledu non_imported, jinak by jedna rozbitá PDF shazovala každý běh cronu.
 $scanErrors = 0;
@@ -149,14 +149,18 @@ foreach ($supplierIds as $sid) {
         continue;
     }
     $totalSummary['suppliers']++;
+    $totalSummary['already_running'] += (int) $result['already_running'];
+    $totalSummary['moved'] += $result['moved'];
     $totalSummary['created'] += (int) ($result['created'] ?? 0);
+    $totalSummary['queued']  += (int) ($result['queued'] ?? 0);
     $totalSummary['skipped'] += (int) ($result['skipped'] ?? 0);
     $totalSummary['failed']  += (int) ($result['failed']  ?? 0);
     // Jen failed/skipped do logu (úspěšné importy jsou očekávaný šum) — plus doklady,
     // které vznikly, ale nesou varování ke spárovanému PDF (ty chce člověk vidět).
     foreach ($result['details'] ?? [] as $d) {
         $status = (string) ($d['status'] ?? '');
-        if (($status !== 'imported' && $status !== 'created') || !empty($d['warning'])) {
+        if ($status === 'failed' && empty($d['file'])) $scanErrors++;
+        if (!in_array($status, ['imported', 'created', 'queued'], true) || !empty($d['warning'])) {
             $totalSummary['details'][] = ['supplier_id' => $sid] + $d;
         }
     }
@@ -166,7 +170,10 @@ $ms = (int) ((microtime(true) - $started) * 1000);
 echo "[" . date('Y-m-d H:i:s') . "] scan-purchase-inbox ({$ms} ms): "
     . json_encode([
         'suppliers' => $totalSummary['suppliers'],
+        'already_running' => $totalSummary['already_running'],
+        'moved' => $totalSummary['moved'],
         'created'   => $totalSummary['created'],
+        'queued'    => $totalSummary['queued'],
         'skipped'   => $totalSummary['skipped'],
         'failed'    => $totalSummary['failed'],
     ], JSON_UNESCAPED_UNICODE) . "\n";
@@ -186,6 +193,10 @@ if (!empty($totalSummary['details'])) {
 // Normalize details: relative path (skrýt absolute system path), limit na ~50 items pro JSON velikost
 $inboxDirCfg = (string) $config->get('purchase_invoice.inbox_dir', '');
 $inboxReal   = $inboxDirCfg !== '' ? realpath($inboxDirCfg) : false;
+$reportItems = $totalSummary['details'];
+usort($reportItems, static fn (array $a, array $b): int =>
+    in_array($b['status'] ?? '', ['failed', 'rejected'], true) <=> in_array($a['status'] ?? '', ['failed', 'rejected'], true)
+);
 $detailsForReport = array_slice(array_map(static function (array $d) use ($inboxReal): array {
     $file = (string) ($d['file'] ?? '');
     if ($inboxReal !== false && $file !== '' && str_starts_with($file, $inboxReal)) {
@@ -200,11 +211,14 @@ $detailsForReport = array_slice(array_map(static function (array $d) use ($inbox
         'reason'      => (string) ($d['reason'] ?? ''),
         'warning'     => (string) ($d['warning'] ?? ''),
     ];
-}, $totalSummary['details']), 0, 50);
+}, $reportItems), 0, 50);
 
 $run->finish($scanErrors > 0 ? 'error' : 'ok', [
     'suppliers'           => $totalSummary['suppliers'],
+    'already_running'     => $totalSummary['already_running'],
+    'moved'               => $totalSummary['moved'],
     'created'             => $totalSummary['created'],
+    'queued'              => $totalSummary['queued'],
     'skipped'             => $totalSummary['skipped'],
     'failed'              => $totalSummary['failed'],
     'duration_ms'         => $ms,

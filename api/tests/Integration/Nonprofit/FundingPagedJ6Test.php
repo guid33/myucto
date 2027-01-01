@@ -65,6 +65,81 @@ final class FundingPagedJ6Test extends TestCase
         }
     }
 
+    /** #402 krok 2, A14: připnutí nové revize právního profilu nepovolí změnu potvrzené volby osvobození daru. */
+    public function testPinningNewLegalProfileRevisionKeepsGiftElectionLocked(): void
+    {
+        $this->fundingSource(false);
+        $legal = new \MyInvoice\Service\Tax\Nonprofit\NonprofitLegalProfileService($this->db);
+        $profile = ['kind' => 'narrow_vpp', 'entity_type' => 'association', 'main_activity_nonbusiness' => true, 'legal_basis' => 'zdp_17a', 'evidence' => self::PRIVATE_SENTINEL];
+        $legal->confirm($this->supplier, $this->period, ['expected_revision' => 0, 'idempotency_key' => 'gift-legal-1', 'reason' => 'Synthetic', 'profile' => $profile], $this->actor);
+        $assessment = $this->pagedFundingAssessment(0);
+        $legal->confirm($this->supplier, $this->period, ['expected_revision' => 1, 'idempotency_key' => 'gift-legal-2', 'reason' => 'Synthetic',
+            'profile' => ['evidence' => 'Synthetic amended statutes'] + $profile], $this->actor);
+
+        $drafts = $this->container->get(J6AssessmentDraftService::class);
+        $draft = $drafts->openCurrent($this->supplier, $this->period, null, null, $this->actor);
+        self::assertSame(1, $draft['header']['legal_profile']['revision_no']);
+        $draft = $drafts->pinLegalProfile($this->supplier, $this->period, $draft['id'], $draft['revision_no'], $this->actor);
+        self::assertSame(2, $draft['header']['legal_profile']['revision_no']);
+        $draft = $drafts->patchDecisions($this->supplier, $this->period, $draft['id'], $draft['revision_no'], [['source_id' => 'line:' . $this->income,
+            'payload' => ['title' => 'gift', 'evidence' => self::PRIVATE_SENTINEL, 'facts' => ['claim_exemption' => false,
+                'income_treatment' => 'nonbusiness_activity', 'income_attribution_evidence' => self::PRIVATE_SENTINEL]]]], [], $this->actor);
+        $context = new J6DraftContext($this->supplier, $this->period, $draft['id'], $draft['revision_no'], $this->actor, $draft['source_input_hash']);
+        try {
+            $this->container->get(J6AssessmentConfirmationService::class)->confirm($context, 'gift-changed-after-pin', self::PRIVATE_SENTINEL, $assessment);
+            self::fail('A pinned legal profile revision must not unlock the confirmed gift election.');
+        } catch (NonprofitTaxAssessmentException $failure) {
+            self::assertSame('nonprofit_tax_gift_election_locked', $failure->errorCode);
+        }
+    }
+
+    /**
+     * Potvrzený účelový zdroj, jehož výnos nemá vlastníka účetního toku (rozpuštění časového rozlišení): nové stránkované
+     * potvrzení bez čerpání projde, čerpání zdroje odmítne touž chybou jako potvrzení krytí.
+     */
+    public function testConfirmedSourceWithoutEntryOwnerKeepsAssessmentWithoutDrawdown(): void
+    {
+        $this->accrualFundingSource();
+        self::assertGreaterThan(0, $this->pagedFundingAssessment(0));
+    }
+
+    public function testConfirmedSourceWithoutEntryOwnerRejectsDrawdown(): void
+    {
+        $this->accrualFundingSource();
+        try {
+            $this->pagedFundingAssessment(60000);
+            self::fail('Drawdown of a source without an entry owner was accepted.');
+        } catch (NonprofitTaxAssessmentException $failure) {
+            self::assertSame(['accounting_cost_coverage_source_invalid', 409], [$failure->errorCode, $failure->httpStatus]);
+        }
+    }
+
+    /**
+     * Pravidlo zdroje financování podle původu zápisu platí ve výpočtu a nabídce J6, ne v modulu účelových zdrojů:
+     * modul výnos rozpouštěný z časového rozlišení dál nabízí a revizi jeho politiky potvrdí.
+     */
+    public function testFundingModuleKeepsSourceWithoutEntryOwnerInChoicesAndRevision(): void
+    {
+        $this->accrualFundingSource();
+        $this->pagedFundingAssessment(0);
+        $service = $this->container->get(FundingService::class);
+
+        self::assertSame(['line:' . $this->income], array_column($service->choices($this->supplier, $this->period)['sources'], 'anchor'));
+        $policy = $this->fundingPolicy;
+        $policy['budget_cents'] = 75000;
+        $preview = $service->preview($this->supplier, $this->period, 'PRIVATE-SOURCE-KEY', $policy);
+        $revision = $service->confirm($this->supplier, $this->period, 'PRIVATE-SOURCE-KEY', $policy, $preview['input_hash'],
+            $preview['expected_revision'], self::PRIVATE_SENTINEL, 'accrual-budget', $this->actor);
+        self::assertSame(2, $revision['revision_no']);
+    }
+
+    private function accrualFundingSource(): void
+    {
+        $this->fundingSource(false);
+        $this->db->pdo()->prepare("UPDATE journal_entries e JOIN journal_entry_lines l ON l.supplier_id=e.supplier_id AND l.entry_id=e.id
+            SET e.source_type='accrual_release' WHERE l.supplier_id=? AND l.id=?")->execute([$this->supplier, $this->income]);
+    }
+
     public function testChoicesOfferGiftFromPagedAssessment(): void
     {
         $this->fundingSource(false);

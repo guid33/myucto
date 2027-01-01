@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Bank\AuthoritativeTransactionReconciler;
+use MyInvoice\Service\Bank\Connector\BankSyncNotice;
 use PDO;
 use PDOException;
 
@@ -20,6 +22,7 @@ final class BankConnectionRepository
                     (bc.token_ciphertext IS NOT NULL) AS has_token,
                     bc.validated_at, bc.sync_watermark_date, bc.last_sync_at,
                     bc.last_sync_status, bc.last_sync_error_code,
+                    bc.last_sync_notice_code, bc.last_sync_notice_detail, bc.data_received_at,
                     bc.created_at, bc.updated_at,
                     c.code AS account_code, c.label AS account_label,
                     c.account_number, c.bank_code, c.iban
@@ -64,6 +67,29 @@ final class BankConnectionRepository
         );
 
         return array_map([$this, 'castInternal'], $stmt !== false ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : []);
+    }
+
+    /**
+     * Poslední den, do kterého má účet pohyby převzaté z jiného programu (výpisy
+     * `source = 'import'`), hledaný jen od `$since`. Účet se porovnává stejným klíčem,
+     * jakým párování pohybů hledá uložené kandidáty.
+     */
+    public function takenOverThrough(int $supplierId, string $currency, string $accountNumber, string $bankCode, string $since): ?string
+    {
+        $key = AuthoritativeTransactionReconciler::account($accountNumber, $bankCode);
+        if ($key === null || $currency === '') return null;
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT account_number, bank_code, statement_date FROM bank_statements
+              WHERE supplier_id = ? AND statement_date >= ? AND source = 'import' AND currency = ?"
+        );
+        $stmt->execute([$supplierId, $since, $currency]);
+        $through = null;
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            if (AuthoritativeTransactionReconciler::account((string) $row['account_number'], (string) $row['bank_code']) !== $key) continue;
+            $date = substr((string) $row['statement_date'], 0, 10);
+            if ($through === null || $date > $through) $through = $date;
+        }
+        return $through;
     }
 
     public function ensure(int $supplierId, int $currencyId, string $provider): int
@@ -111,7 +137,7 @@ final class BankConnectionRepository
                 SET provider = ?, token_ciphertext = ?, enabled = ?,
                     verified_account_number = ?, verified_bank_code = ?, verified_currency = ?,
                     validated_at = CURRENT_TIMESTAMP, disconnected_at = NULL,
-                    last_sync_error_code = NULL
+                    last_sync_error_code = NULL, last_sync_notice_code = NULL, last_sync_notice_detail = NULL
               WHERE id = ? AND supplier_id = ?'
         );
         $stmt->execute([
@@ -152,14 +178,23 @@ final class BankConnectionRepository
         )->execute([$enabled ? 1 : 0, $supplierId, $connectionId]);
     }
 
-    public function recordSyncSuccess(int $supplierId, int $connectionId, ?string $watermarkTo): void
+    /**
+     * @param array{code:string,detail:?string}|null $notice upozornění z načtení ({@see \MyInvoice\Service\Bank\Connector\BankSyncNoticeProvider}); null ho smaže
+     * @param bool $dataReceived banka dodala aspoň jeden výpis nebo avízo (první dodání se zapíše do data_received_at)
+     */
+    public function recordSyncSuccess(int $supplierId, int $connectionId, ?string $watermarkTo, ?array $notice = null,
+        bool $dataReceived = false): void
     {
+        $noticeCode = $notice !== null ? mb_substr($notice['code'], 0, 80) : null;
+        $noticeDetail = $notice !== null && ($notice['detail'] ?? null) !== null ? mb_substr((string) $notice['detail'], 0, 255) : null;
+        $common = "last_sync_at = CURRENT_TIMESTAMP, last_sync_status = 'success', last_sync_error_code = NULL,
+                    last_sync_notice_code = ?, last_sync_notice_detail = ?,
+                    data_received_at = CASE WHEN ? = 1 AND data_received_at IS NULL THEN CURRENT_TIMESTAMP ELSE data_received_at END";
+        $params = [$noticeCode, $noticeDetail, $dataReceived ? 1 : 0];
         if ($watermarkTo === null) {
             $this->db->pdo()->prepare(
-                "UPDATE bank_connections
-                    SET last_sync_at = CURRENT_TIMESTAMP, last_sync_status = 'success', last_sync_error_code = NULL
-                  WHERE supplier_id = ? AND id = ?"
-            )->execute([$supplierId, $connectionId]);
+                "UPDATE bank_connections SET $common WHERE supplier_id = ? AND id = ?"
+            )->execute([...$params, $supplierId, $connectionId]);
             return;
         }
         $this->db->pdo()->prepare(
@@ -167,9 +202,9 @@ final class BankConnectionRepository
                 SET sync_watermark_date = CASE
                         WHEN sync_watermark_date IS NULL OR sync_watermark_date < ? THEN ?
                         ELSE sync_watermark_date END,
-                    last_sync_at = CURRENT_TIMESTAMP, last_sync_status = 'success', last_sync_error_code = NULL
+                    $common
               WHERE supplier_id = ? AND id = ?"
-        )->execute([$watermarkTo, $watermarkTo, $supplierId, $connectionId]);
+        )->execute([$watermarkTo, $watermarkTo, ...$params, $supplierId, $connectionId]);
     }
 
     public function recordSyncError(int $supplierId, int $connectionId, string $errorCode): void
@@ -199,6 +234,7 @@ final class BankConnectionRepository
                        bc.verified_account_number, bc.verified_bank_code, bc.verified_currency,
                        bc.validated_at, bc.sync_watermark_date, bc.last_sync_at,
                        bc.last_sync_status, bc.last_sync_error_code,
+                       bc.last_sync_notice_code, bc.last_sync_notice_detail, bc.data_received_at,
                        CURRENT_TIMESTAMP AS db_now,
                        bc.created_at, bc.updated_at,
                        c.code AS account_code, c.label AS account_label, c.is_active,
@@ -238,6 +274,7 @@ final class BankConnectionRepository
             'last_sync_at' => $row['last_sync_at'] ?: null,
             'last_sync_status' => $row['last_sync_status'] ?: null,
             'last_sync_error_code' => $row['last_sync_error_code'] ?: null,
+            'sync_notice' => BankSyncNotice::resolve($row, new \DateTimeImmutable('today', new \DateTimeZone('Europe/Prague'))),
             'next_sync_from' => $watermark !== ''
                 ? (new \DateTimeImmutable($watermark))->modify('-3 days')->format('Y-m-d')
                 : null,

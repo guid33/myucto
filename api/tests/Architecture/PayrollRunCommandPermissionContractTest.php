@@ -35,6 +35,7 @@ final class PayrollRunCommandPermissionContractTest extends TestCase
             ['calculate', 'payroll.calculate'],
             ['refresh_inputs', 'payroll.calculate'],
             ['review', 'payroll.review'],
+            ['discard_correction', 'payroll.review'],
         ] as [$command, $permission]) {
             $matched = $map->match(
                 'POST',
@@ -43,6 +44,24 @@ final class PayrollRunCommandPermissionContractTest extends TestCase
             self::assertNotNull($matched, $command);
             self::assertSame($permission, $matched->key, $command);
             self::assertSame(AccessLevel::WRITE, $matched->minimum, $command);
+        }
+    }
+
+    public function testEmploymentRepairAndMealOperationsUseTheirSpecificPermissions(): void
+    {
+        $map = new RoutePermissionMap();
+        foreach ([
+            ['GET', '/api/payroll/runs/7/employment-repair', 'payroll.reopen'],
+            ['POST', '/api/payroll/runs/7/employment-repair/release', 'payroll.reopen'],
+            ['POST', '/api/payroll/runs/7/employment-repair/recalculate', 'payroll.reopen'],
+            ['POST', '/api/payroll/runs/7/employment-repair/discard', 'payroll.reopen'],
+            ['POST', '/api/payroll/inputs/reverse-meal-batch', 'payroll.approve'],
+            ['POST', '/api/payroll/time/months/2026-07/unpublish-shifts', 'payroll.time.write'],
+        ] as [$method, $path, $permission]) {
+            $matched = $map->match($method, $path);
+            self::assertNotNull($matched, $path);
+            self::assertSame($permission, $matched->key, $path);
+            self::assertSame(AccessLevel::WRITE, $matched->minimum, $path);
         }
     }
 

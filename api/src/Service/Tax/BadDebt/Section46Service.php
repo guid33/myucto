@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Section46CorrectionRepository;
 use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Report\VatLedgerService;
 
 /**
  * § 46 až § 46g ZDPH — oprava základu daně u nedobytné pohledávky (VĚŘITEL).
@@ -30,7 +31,7 @@ use MyInvoice\Service\ActivityLogger;
  *   - doklad je tuzemské zdanitelné plnění s daní na výstupu (reverse-charge vyloučen —
  *     věřitel tam žádnou daň neodvedl, takže nemá co opravovat),
  *   - pohledávka je skutečně neuhrazená a oprava nepřesáhne její neuhrazenou část,
- *   - u malé nedobytné pohledávky (§ 46 odst. 1 písm. f) i výše, lhůta a roční strop
+ *   - u malé nedobytné pohledávky (§ 46 odst. 1 písm. i) i výše, lhůta a roční strop
  *     na dlužníka — tam jsou podmínky čistě početní a systém je ověřit umí.
  *
  * ── Obnova po úhradě (§ 46e) UŽ automatická je ──────────────────────────────────────
@@ -69,11 +70,14 @@ final class Section46Service
      */
     public const SMALL_RECEIVABLE_LIMIT = 10000.0;
 
-    /** § 46 odst. 1 písm. f) — roční strop souhrnu malých pohledávek za týmž dlužníkem. */
+    /** § 46 odst. 1 písm. i) — roční strop souhrnu malých pohledávek za týmž dlužníkem. */
     public const SMALL_RECEIVABLE_DEBTOR_YEAR_LIMIT = 20000.0;
 
-    /** § 46 odst. 1 písm. f) — minimální doba po splatnosti (měsíce). */
+    /** § 46 odst. 1 písm. i) — minimální doba po splatnosti (měsíce). */
     public const SMALL_RECEIVABLE_MONTHS = 6;
+
+    /** Od roku 2027 už drobná pohledávka nečeká na poslední období roku (zrušený § 46 odst. 9). */
+    public const SMALL_RECEIVABLE_ANY_PERIOD_FROM_YEAR = 2027;
 
     /** Právní důvody podle § 46 odst. 1. */
     public const LEGAL_GROUNDS = ['insolvency', 'execution', 'death', 'liquidation', 'small_receivable'];
@@ -176,8 +180,7 @@ final class Section46Service
             ));
         }
 
-        $year = (int) $delivered->format('Y');
-        $month = (int) $delivered->format('n');
+        [$year, $month] = self::correctionPeriod($legalGround, $delivered);
 
         $movementId = $this->ledger->recordMovement(
             $supplierId, $invoiceId, $year, $month, 'correction',
@@ -209,6 +212,7 @@ final class Section46Service
     {
         $periodEnd = self::monthEnd($year, $month);
         $corrected = $this->ledger->correctedInvoices($supplierId);
+        $ratios = $this->ledger->lastUnpaidRatios($supplierId, array_keys($corrected));
 
         $rows = [];
         $total = 0.0;
@@ -219,7 +223,14 @@ final class Section46Service
             }
             $outputVat = round((float) $c['total_vat'], 2);
             $unpaidRatio = self::unpaidRatio($c);
-            $target = round($outputVat * $unpaidRatio, 2);
+            // Obnova je poměrná úhradám přijatým po posledním pohybu: opravená daň se snižuje
+            // v poměru, v jakém klesla neuhrazená část. Pro opravu spočtenou tímto modulem
+            // (daň × neuhrazený podíl) to dává totéž co daň × dnešní podíl; u opravy převzaté
+            // z jiného systému v jiné výši nevznikne „obnova" jen z rozdílu výpočtu.
+            $ratioAtMovement = $ratios[$invoiceId] ?? 0.0;
+            $target = $ratioAtMovement > 0.000001
+                ? round($netCorrected * min(1.0, $unpaidRatio / $ratioAtMovement), 2)
+                : round($outputVat * $unpaidRatio, 2);
             $delta = round($target - $netCorrected, 2);
 
             // Jen obnovy: navýšení opravy je vědomý úkon přes registerCorrection()
@@ -323,9 +334,14 @@ final class Section46Service
 
             $b21 = 0.0; $v21 = 0.0; $b12 = 0.0; $v12 = 0.0;
             foreach ($bucketCache[$invoiceId] as $bk) {
+                // Položky 0 % na ř. 1/2 ani 40/41 nebyly, opravu nenesou.
+                $kind = VatLedgerService::rateBucket((float) $bk['rate'], $bucket);
+                if ($kind === null) {
+                    continue;
+                }
                 $baseCorr = round($bk['base'] * $fraction, 2);
                 $vatCorr  = round($bk['vat'] * $fraction, 2);
-                if ($bk['rate'] >= $bucket) {
+                if ($kind === VatLedgerService::RATE_BASIC) {
                     $b21 += $baseCorr; $v21 += $vatCorr;
                 } else {
                     $b12 += $baseCorr; $v12 += $vatCorr;
@@ -338,19 +354,27 @@ final class Section46Service
             $reduced['vat']  += $sign * $v12;
             $oprVerit += (-$sign) * ($v21 + $v12);
 
-            if (!isset($byInvoice[$invoiceId])) {
-                $byInvoice[$invoiceId] = [
+            // Každý opravný daňový doklad je samostatné zdanitelné plnění (§ 46f), proto má
+            // vlastní řádek A.4 ({@see khDocument()}); obnovy bez dokladu zůstávají u dokladu.
+            $docNumber = trim((string) ($m['corrective_doc_number'] ?? ''));
+            $deliveredOn = $m['delivered_on'] !== null && $m['delivered_on'] !== '' ? substr((string) $m['delivered_on'], 0, 10) : null;
+            $key = $invoiceId . '|' . $docNumber . '|' . ($deliveredOn ?? '');
+            if (!isset($byInvoice[$key])) {
+                $byInvoice[$key] = [
                     'invoice_id' => $invoiceId,
                     'client_dic' => $m['client_dic'] !== null ? (string) $m['client_dic'] : null,
                     'varsymbol'  => (string) ($m['varsymbol'] ?? ''),
                     'tax_date'   => $m['tax_date'] !== null ? (string) $m['tax_date'] : null,
+                    'corrective_doc_number' => $docNumber !== '' ? $docNumber : null,
+                    'delivered_on' => $deliveredOn,
+                    'legal_ground' => $m['legal_ground'] !== null ? (string) $m['legal_ground'] : null,
                     'base21' => 0.0, 'vat21' => 0.0, 'base12' => 0.0, 'vat12' => 0.0,
                 ];
             }
-            $byInvoice[$invoiceId]['base21'] += $sign * $b21;
-            $byInvoice[$invoiceId]['vat21']  += $sign * $v21;
-            $byInvoice[$invoiceId]['base12'] += $sign * $b12;
-            $byInvoice[$invoiceId]['vat12']  += $sign * $v12;
+            $byInvoice[$key]['base21'] += $sign * $b21;
+            $byInvoice[$key]['vat21']  += $sign * $v21;
+            $byInvoice[$key]['base12'] += $sign * $b12;
+            $byInvoice[$key]['vat12']  += $sign * $v12;
         }
 
         $invoices = [];
@@ -364,6 +388,11 @@ final class Section46Service
                 'client_dic' => $row['client_dic'],
                 'varsymbol'  => $row['varsymbol'],
                 'tax_date'   => $row['tax_date'],
+                'corrective_doc_number' => $row['corrective_doc_number'],
+                'delivered_on' => $row['delivered_on'],
+                // Důvod opravy (i u obnovy po úhradě důvod původní opravy): KH od 1/2027
+                // značí drobnou pohledávku § 46 odst. 1 písm. i) vlastním příznakem S.
+                'legal_ground' => $row['legal_ground'],
                 'base21' => round($row['base21'], 2),
                 'vat21'  => round($row['vat21'], 2),
                 'base12' => round($row['base12'], 2),
@@ -381,7 +410,53 @@ final class Section46Service
     }
 
     /**
-     * Podmínky malé nedobytné pohledávky (§ 46 odst. 1 písm. f) — jediný důvod, jehož
+     * Evidenční číslo dokladu a DPPD, pod kterými věřitel opravu § 46 vykáže v KH A.4 (a Kniha
+     * DPH). Oprava je samostatné zdanitelné plnění (§ 46f), proto nenese číslo a DUZP původní
+     * faktury. GFŘ, Metodická informace k vyplnění kontrolního hlášení DPH ke dni 1. 1. 2024,
+     * kap. „K § 46 a násl. (resp. i § 74a)": DPPD věřitele v A.4 je „den doručení daňového
+     * dokladu (§ 46e) dlužníkovi v případě, že je opravou snižován základ daně a daň", u zvýšení
+     * „den uvedený na opravném daňovém dokladu". Evidenční číslo je podle pokynů k položce
+     * „uvedené na dokladu poskytovatelem plnění" a obě strany uvádějí shodné údaje (kap. 1.6);
+     * dlužník v B.2 podle téže informace uvádí „číslo opravného daňového dokladu a datum
+     * z tohoto dokladu". Bez evidovaného opravného dokladu (obnova po úhradě, starší záznam)
+     * zůstává číslo a DUZP původního dokladu.
+     *
+     * @param array<string,mixed> $row řádek {@see periodCorrectionLines()}['invoices']
+     * @return array{number:string, date:?string, original_number:?string}
+     */
+    public static function khDocument(array $row): array
+    {
+        $corrective = trim((string) ($row['corrective_doc_number'] ?? ''));
+        $delivered = (string) ($row['delivered_on'] ?? '');
+        $original = (string) ($row['varsymbol'] ?? '');
+
+        return [
+            'number' => $corrective !== '' ? $corrective : $original,
+            'date' => $delivered !== '' ? $delivered : (isset($row['tax_date']) ? (string) $row['tax_date'] : null),
+            'original_number' => $corrective !== '' && $corrective !== $original ? $original : null,
+        ];
+    }
+
+    /**
+     * Zdaňovací období opravy: měsíc doručení opravného dokladu (§ 46f). Drobnou pohledávku
+     * (§ 46 odst. 1 písm. i)) věřitel ve znění do 31. 12. 2026 opraví až v POSLEDNÍM období
+     * kalendářního roku, ve kterém podmínky splnil (§ 46 odst. 9). Zákon č. 180/2026 Sb.
+     * odstavec 9 od 1. 1. 2027 zrušil, oprava pak patří do období doručení. Prosinec je
+     * posledním obdobím měsíčního i čtvrtletního plátce (čtvrtletí se skládá z měsíců).
+     *
+     * @return array{0:int, 1:int}
+     */
+    public static function correctionPeriod(string $legalGround, \DateTimeImmutable $delivered): array
+    {
+        $year = (int) $delivered->format('Y');
+        if ($legalGround === 'small_receivable' && $year < self::SMALL_RECEIVABLE_ANY_PERIOD_FROM_YEAR) {
+            return [$year, 12];
+        }
+        return [$year, (int) $delivered->format('n')];
+    }
+
+    /**
+     * Podmínky malé nedobytné pohledávky (§ 46 odst. 1 písm. i) — jediný důvod, jehož
      * splnění je čistě početní, a systém ho tedy ověřit umí. Dvě písemné výzvy k zaplacení
      * jsou hmotněprávní podmínkou, kterou z dat doložit nelze; zůstává na uživateli.
      *
@@ -398,7 +473,7 @@ final class Section46Service
         $totalWithVat = round((float) $c['total_with_vat'], 2);
         if ($totalWithVat > $limit) {
             throw new \RuntimeException(sprintf(
-                'Malá nedobytná pohledávka je podle § 46 odst. 1 písm. f) nejvýše %s Kč včetně daně; doklad má %s Kč.',
+                'Malá nedobytná pohledávka je podle § 46 odst. 1 písm. i) nejvýše %s Kč včetně daně; doklad má %s Kč.',
                 number_format($limit, 0, ',', ' '),
                 number_format($totalWithVat, 2, ',', ' '),
             ));
@@ -540,13 +615,17 @@ final class Section46Service
             "SELECT c.invoice_id, c.movement,
                     SUM(c.vat_amount) AS vat_amount,
                     MAX(c.output_vat) AS output_vat,
-                    i.varsymbol, i.tax_date, {$dicExpr} AS client_dic
+                    i.varsymbol, i.tax_date, {$dicExpr} AS client_dic,
+                    c.corrective_doc_number, c.delivered_on,
+                    (SELECT MAX(lg.legal_ground) FROM vat_s46_corrections lg
+                      WHERE lg.supplier_id = c.supplier_id AND lg.invoice_id = c.invoice_id
+                        AND lg.movement = 'correction') AS legal_ground
                FROM vat_s46_corrections c
                JOIN invoices i ON i.id = c.invoice_id
                JOIN clients cl ON cl.id = i.client_id
               WHERE c.supplier_id = ? AND c.period_year = ? AND c.period_month IN ({$ph})
-           GROUP BY c.invoice_id, c.movement, i.varsymbol, i.tax_date, {$dicExpr}
-           ORDER BY c.invoice_id";
+           GROUP BY c.invoice_id, c.movement, c.corrective_doc_number, c.delivered_on, i.varsymbol, i.tax_date, {$dicExpr}
+           ORDER BY c.invoice_id, c.delivered_on";
         $stmt = $this->db->pdo()->prepare($sql);
         $stmt->execute(array_merge([$supplierId, $year], $months));
 

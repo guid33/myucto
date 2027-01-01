@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ClientItems from './ClientItems.vue'
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick, useId } from 'vue'
-import { useRoute, useRouter, RouterLink, onBeforeRouteLeave } from 'vue-router'
+import { useRoute, useRouter, RouterLink } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
   stockApi,
@@ -13,6 +13,7 @@ import {
   type StockCustomerPriceType,
   type StockItemPriceLevelRow,
   type StockItemPriceLevelPayload,
+  type StockItemEshopFields,
 } from '@/api/stock'
 import {
   eshopApi,
@@ -38,6 +39,8 @@ import {
   type EshopLocale,
   type EshopCurrency,
   type PackagingUnit,
+  type FeeType,
+  type ProductFeeRow,
 } from '@/api/eshop'
 import { clientsApi, type Client } from '@/api/clients'
 import { codebooksApi, type Country, type VatRate, type Unit } from '@/api/codebooks'
@@ -47,14 +50,19 @@ import { apiErrorMessage } from '@/api/errors'
 import { ICONS, btnFilled, btnOutline } from '@/components/ui/buttonStyles'
 import SearchableSelect from '@/components/ui/SearchableSelect.vue'
 import ClientSearchSelect from '@/components/ui/ClientSearchSelect.vue'
-import { formatMoney } from '@/composables/useFormat'
+import { formatUnitPrice } from '@/composables/useFormat'
+import { roundDerivedPrice, unitPriceText } from '@/utils/unitPrice'
+import { grossFromNet, netFromGross } from '@/utils/stockSalePrice'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DateInput from '@/components/ui/DateInput.vue'
+import DensityToggle from '@/components/ui/DensityToggle.vue'
+import { useDocumentDensity } from '@/composables/useDocumentDensity'
 import MarkdownEditor from '@/components/ui/MarkdownEditor.vue'
 import ProductRelationsPanel from '@/components/stock/ProductRelationsPanel.vue'
 import ProductVariantInheritance from '@/components/stock/ProductVariantInheritance.vue'
 import ProductPostingDefaults from '@/components/stock/ProductPostingDefaults.vue'
 import { useSupplierStore } from '@/stores/supplier'
+import { useTrackingLots } from '@/composables/useTrackingLots'
 import {
   ALL_CURRENCIES,
   cloneRuleSet,
@@ -67,6 +75,7 @@ import {
 } from './itemPriceLevelRules'
 import { formatAdjustment, invalidAdjustment, joinAdjustment, splitAdjustment, type AdjustmentKind } from '@/pages/eshop/priceAdjustment'
 import type { ProductVariantContext, ProductWithMasterContext } from '@/api/productMasters'
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 
 const { t, locale } = useI18n()
 const route = useRoute()
@@ -75,6 +84,7 @@ const toast = useToast()
 const auth = useAuthStore()
 const supplierStore = useSupplierStore()
 const pageId = useId()
+const { control: densityControl, density: documentDensity, compact } = useDocumentDensity('stock-item')
 const tabList = ref<HTMLElement | null>(null)
 
 const isEdit = computed(() => route.params.id !== undefined && route.params.id !== 'new')
@@ -136,6 +146,25 @@ function onTabKey(event: KeyboardEvent, current: Tab) {
 // ── Číselníky ───────────────────────────────────────────────────────────
 const vatRates = ref<VatRate[]>([])
 const currencies = ref<EshopCurrency[]>([])
+// Poplatky karty (stock_item_fees): typ z číselníku, sazba a měna. Recyklační příspěvek
+// se z nich propisuje na vydanou fakturu (§ 73 z. 542/2020 Sb.).
+const feeTypes = ref<FeeType[]>([])
+const feeRows = ref<ProductFeeRow[]>([])
+const feesLoaded = ref(false)
+const activeFeeTypes = computed(() => feeTypes.value.filter(f => !f.archived || feeRows.value.some(r => r.fee_type_id === f.id)))
+function feeTypeOf(row: ProductFeeRow): FeeType | undefined {
+  return feeTypes.value.find(f => f.id === row.fee_type_id)
+}
+function addFeeRow() {
+  const used = new Set(feeRows.value.map(r => r.fee_type_id))
+  const next = activeFeeTypes.value.find(f => !f.archived && !used.has(f.id))
+  feeRows.value.push({ fee_type_id: next?.id ?? 0, amount: '', currency_code: 'CZK', vat_included: false })
+}
+function removeFeeRow(index: number) {
+  feeRows.value.splice(index, 1)
+}
+const feeKgWithoutWeight = computed(() => feeRows.value.some(r => feeTypeOf(r)?.rate_basis === 'kg')
+  && !(Number(eshop.value.weight_g) > 0))
 const units = ref<Unit[]>([])
 const countries = ref<Country[]>([])
 const locales = ref<EshopLocale[]>([])
@@ -165,6 +194,7 @@ const form = ref<StockItemPayload>({
   ean: null,
   vat_rate_id: null,
   sale_price_without_vat: null,
+  sale_price_with_vat: null,
   min_qty: null,
   intrastat_cn8_code: null,
   intrastat_country_of_origin: null,
@@ -173,6 +203,51 @@ const form = ref<StockItemPayload>({
   intrastat_supplementary_unit_coefficient: null,
   is_active: true,
   note: null,
+})
+
+// ── Prodejní cena s DPH a bez DPH ───────────────────────────────────────
+// Obě pole jdou upravit a dopočítávají se podle sazby karty. Zdrojem pravdy je ta cena,
+// kterou uživatel zadal naposledy: zadaná cena s DPH se ukládá přesně (sale_price_with_vat)
+// a server z ní dopočte cenu bez DPH, aby doklad s cenami včetně DPH dostal právě ji.
+// U ceny bez DPH se posílá sale_price_with_vat = null (dosavadní chování karty).
+const salePriceSource = ref<'net' | 'gross'>('net')
+const showGrossSalePrice = computed(() => supplierStore.currentSupplier?.is_vat_payer ?? true)
+const grossSalePriceFirst = computed(() => showGrossSalePrice.value && !!supplierStore.currentSupplier?.default_prices_include_vat)
+const salePriceFields = computed<('net' | 'gross')[]>(() => !showGrossSalePrice.value ? ['net'] : grossSalePriceFirst.value ? ['gross', 'net'] : ['net', 'gross'])
+const cardVatRatePercent = computed(() => Number(vatRates.value.find(r => r.id === form.value.vat_rate_id)?.rate_percent ?? 0))
+function priceNumber(value: unknown): number | null {
+  const text = normalizeDecimal(value as string | number | null | undefined)
+  if (text === '') return null
+  const number = Number(text)
+  return Number.isFinite(number) ? number : null
+}
+const grossSalePriceValue = computed(() => {
+  if (salePriceSource.value === 'gross') return form.value.sale_price_with_vat ?? ''
+  const net = priceNumber(form.value.sale_price_without_vat)
+  return net === null ? '' : unitPriceText(grossFromNet(net, cardVatRatePercent.value))
+})
+function onNetSalePriceInput() {
+  salePriceSource.value = 'net'
+  form.value.sale_price_with_vat = null
+}
+function onGrossSalePriceInput(event: Event) {
+  const raw = (event.target as HTMLInputElement).value
+  salePriceSource.value = 'gross'
+  form.value.sale_price_with_vat = raw === '' ? null : raw
+  syncNetFromGross()
+}
+/** Cena bez DPH z ceny s DPH; mění pole jen při jiné hodnotě, ať načtená karta nevypadá upravená. */
+function syncNetFromGross() {
+  const gross = priceNumber(form.value.sale_price_with_vat)
+  if (gross === null) {
+    form.value.sale_price_without_vat = null
+    return
+  }
+  const net = netFromGross(gross, cardVatRatePercent.value)
+  if (priceNumber(form.value.sale_price_without_vat) !== net) form.value.sale_price_without_vat = unitPriceText(net)
+}
+watch(cardVatRatePercent, () => {
+  if (salePriceSource.value === 'gross') syncNetFromGross()
 })
 
 // ── E-shopová pole (agregát) ────────────────────────────────────────────
@@ -311,9 +386,9 @@ function priceRowFrom(p: ProductPrice): PriceRow {
     currency_code: p.currency_code,
     price_mode: p.price_mode,
     markup_pct: p.markup_pct,
-    fixed_price: p.fixed_price,
+    fixed_price: unitPriceText(p.fixed_price),
     rounding: p.rounding,
-    computed_price: p.computed_price,
+    computed_price: unitPriceText(p.computed_price),
     computed_base: p.computed_base,
     computed_rate: p.computed_rate,
     computed_at: p.computed_at,
@@ -428,7 +503,7 @@ function promoRowFrom(p: ProductPromoPrice): PromoRow {
   return {
     id: p.id,
     currency_code: p.currency_code,
-    promo_price: p.promo_price,
+    promo_price: unitPriceText(p.promo_price),
     label: p.label,
     valid_from: p.valid_from,
     valid_to: p.valid_to,
@@ -505,7 +580,7 @@ function vendorRowFrom(v: ProductVendor): VendorRow {
     id: v.id,
     client_id: v.client_id,
     vendor_sku: v.vendor_sku,
-    purchase_price: v.purchase_price,
+    purchase_price: unitPriceText(v.purchase_price),
     currency_code: v.currency_code,
     delivery_days: v.delivery_days,
     stock_qty: v.stock_qty,
@@ -654,7 +729,7 @@ function customerPriceRowFrom(p: StockItemCustomerPrice): CustomerPriceRow {
     client_name: p.client_name,
     currency_code: p.currency_code,
     price_type: p.price_type,
-    fixed_price: p.fixed_price,
+    fixed_price: unitPriceText(p.fixed_price),
     discount_pct: p.discount_pct,
     valid_from: p.valid_from,
     valid_to: p.valid_to,
@@ -719,7 +794,7 @@ function customerPricePreview(r: CustomerPriceRow): number | null {
   const pct = normalizeDecimal(r.discount_pct)
   const standard = standardPriceFor(r.currency_code)
   if (standard === null || pct === '' || !Number.isFinite(Number(pct))) return null
-  return Math.round(standard * (1 - Number(pct) / 100) * 100) / 100
+  return roundDerivedPrice(standard * (1 - Number(pct) / 100))
 }
 function validateCustomerPrices(): string | null {
   const seen = new Set<string>()
@@ -915,7 +990,7 @@ function priceLevelInheritedPrice(r: StockItemPriceLevelRow): number | null | un
 function discountedPrice(standard: string | null, pctRaw: string): number | null {
   const pct = normalizeDecimal(pctRaw)
   if (standard === null || pct === '' || !Number.isFinite(Number(pct))) return null
-  return Math.round(Number(standard) * (1 - Number(pct) / 100) * 100 + Number.EPSILON) / 100
+  return roundDerivedPrice(Number(standard) * (1 - Number(pct) / 100))
 }
 /**
  * Náhled výsledné ceny: výjimka měny → sleva pro produkt → zděděná cena.
@@ -945,12 +1020,23 @@ function validatePriceLevels(): string | null {
   return null
 }
 
+const trackingLots = useTrackingLots(() => itemId.value ?? 0)
+const lotUid = useId()
+const lotSearch = ref('')
+let lotSearchTimer: ReturnType<typeof setTimeout> | undefined
+/** Hledání v kódech šarží se spouští po chvíli od posledního písmena; změněné šarže zůstávají v paměti. */
+function onLotSearch() {
+  clearTimeout(lotSearchTimer)
+  lotSearchTimer = setTimeout(() => { void trackingLots.load(lotSearch.value) }, 300)
+}
+
 /**
  * Balení a zákaznické ceny mají vlastní endpointy. Když se nenačtou, editor
  * zůstane použitelný, ale tyto sekce se neukládají. Prázdná sada by jinak
  * při uložení smazala data, která uživatel vůbec neviděl.
  */
 async function loadItemExtras(id: number) {
+  if (form.value.tracking_mode === 'lot') void trackingLots.load()
   const [codebook, packaging, customer, levels] = await Promise.all([
     Promise.resolve().then(() => eshopApi.listPackagingUnits()).catch(() => [] as PackagingUnit[]),
     Promise.resolve().then(() => stockApi.getItemPackaging(id)).catch(() => null),
@@ -1028,6 +1114,15 @@ async function saveItemExtras(id: number): Promise<boolean> {
       return false
     }
   }
+  if (trackingLots.dirty.value) {
+    // Karta i ostatní části jsou uložené; šarže, kterou server odmítne, zůstane změněná s hláškou u pole.
+    const message = await trackingLots.save()
+    if (message !== null) {
+      error.value = message
+      tab.value = 'general'
+      return false
+    }
+  }
   return true
 }
 
@@ -1086,6 +1181,7 @@ async function loadCodebooks() {
   ])
   vatRates.value = vr
   currencies.value = cur
+  feeTypes.value = await eshopApi.listFeeTypes().catch(() => [] as FeeType[])
   units.value = un
   countries.value = countriesList
   locales.value = loc
@@ -1122,7 +1218,8 @@ async function loadProduct(id: number) {
     tracking_mode: p.tracking_mode ?? 'none',
     ean: p.ean,
     vat_rate_id: p.vat_rate_id,
-    sale_price_without_vat: p.sale_price_without_vat,
+    sale_price_without_vat: unitPriceText(p.sale_price_without_vat),
+    sale_price_with_vat: unitPriceText(p.sale_price_with_vat ?? null),
     min_qty: p.min_qty,
     intrastat_cn8_code: p.intrastat_cn8_code,
     intrastat_country_of_origin: p.intrastat_country_of_origin,
@@ -1132,6 +1229,7 @@ async function loadProduct(id: number) {
     is_active: p.is_active,
     note: p.note,
   }
+  salePriceSource.value = p.sale_price_with_vat != null && p.sale_price_with_vat !== '' ? 'gross' : 'net'
   skuTouched.value = true
   // e-shopová pole
   eshop.value = {
@@ -1170,6 +1268,9 @@ async function loadProduct(id: number) {
     if (row.value_num != null) st.value_num = row.value_num
     if (row.value_bool != null) st.value_bool = row.value_bool
   }
+  // poplatky
+  feeRows.value = (p.fees ?? []).map(f => ({ ...f, amount: String(f.amount ?? '') }))
+  feesLoaded.value = true
   // média
   media.value = [...(p.media ?? [])].sort((a, b) => a.display_order - b.display_order)
   // ceny + akční ceny + dodavatelé (samostatné endpointy)
@@ -1209,6 +1310,18 @@ onMounted(async () => {
 })
 
 // ── Sestavení payloadů ──────────────────────────────────────────────────
+/** E-shop parametry ze sekce Obecné; editor je ukládá s produktem, založení rovnou s kartou. */
+function eshopFieldsPayload(): StockItemEshopFields {
+  return {
+    manufacturer_id: eshop.value.manufacturer_id,
+    warranty_months: numOrNull(eshop.value.warranty_months),
+    delivery_days: numOrNull(eshop.value.delivery_days),
+    export_eshop: eshop.value.export_eshop,
+    weight_g: numOrNull(eshop.value.weight_g),
+    pricing_base: eshop.value.pricing_base,
+  }
+}
+
 function buildProductPayload(): Omit<ProductUpdatePayload, 'row_version'> {
   const attrRows: ProductAttributeRow[] = []
   for (const a of attributes.value) {
@@ -1230,13 +1343,8 @@ function buildProductPayload(): Omit<ProductUpdatePayload, 'row_version'> {
     }
   }
   return {
-    manufacturer_id: eshop.value.manufacturer_id,
-    warranty_months: numOrNull(eshop.value.warranty_months),
-    delivery_days: numOrNull(eshop.value.delivery_days),
-    export_eshop: eshop.value.export_eshop,
+    ...eshopFieldsPayload(),
     is_stocked: eshop.value.is_stocked,
-    weight_g: numOrNull(eshop.value.weight_g),
-    pricing_base: eshop.value.pricing_base,
     i18n: meaningfulI18nRows(),
     categories: selectedCategoryIds.value.map((id, idx) => ({
       category_id: id,
@@ -1245,6 +1353,12 @@ function buildProductPayload(): Omit<ProductUpdatePayload, 'row_version'> {
     })),
     tag_ids: selectedTagIds.value,
     attributes: attrRows,
+    // Poplatky jen po načtení karty: prázdné pole by na serveru poplatky smazalo.
+    ...(feesLoaded.value ? {
+      fees: feeRows.value
+        .filter(r => r.fee_type_id > 0 && String(r.amount).trim() !== '')
+        .map(r => ({ fee_type_id: r.fee_type_id, amount: String(r.amount).trim().replace(',', '.'), currency_code: (r.currency_code || 'CZK').toUpperCase(), vat_included: !!r.vat_included })),
+    } : {}),
   }
 }
 
@@ -1279,24 +1393,16 @@ function markSaved(snapshotValue = snapshot()) {
 }
 const isDirty = computed(() => savedSnapshot.value !== ''
   && (snapshot() !== savedSnapshot.value || packagingDirty.value || customerPricesDirty.value || priceLevelsDirty.value
-    || !!postingDefaults.value?.dirty))
-function confirmDiscard(): boolean {
-  return !isDirty.value || window.confirm(t('stock.items.editor_ux.discard_changes'))
-}
-function onBeforeUnload(event: BeforeUnloadEvent) {
-  if (!isDirty.value) return
-  event.preventDefault()
-  event.returnValue = ''
-}
-onBeforeRouteLeave(() => auth.isClientRole || confirmDiscard())
+    || !!postingDefaults.value?.dirty || trackingLots.dirty.value))
+// Odchod, zavření karty prohlížeče i zavření okna pracovní plochy hlídá sdílený guard.
+useUnsavedGuard(() => !auth.isClientRole && isDirty.value, { message: () => t('stock.items.editor_ux.discard_changes') })
 onMounted(() => {
   if (auth.isClientRole) return
-  window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('resize', showActiveTab)
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('resize', showActiveTab)
+  clearTimeout(lotSearchTimer)
 })
 
 /**
@@ -1324,6 +1430,11 @@ function validateBeforeSubmit(): boolean {
   const packagingError = packagingLoaded.value ? validatePackaging() : null
   if (packagingError) {
     error.value = packagingError
+    tab.value = 'general'
+    return false
+  }
+  if (!trackingLots.validate()) {
+    error.value = t('stock.tracking.lot_code_required')
     tab.value = 'general'
     return false
   }
@@ -1370,11 +1481,22 @@ async function submit() {
       }
     } else {
       const submittedSnapshot = snapshot()
-      const created = await stockApi.createItem(buildItemPayload())
+      const created = await stockApi.createItem({
+        ...buildItemPayload(),
+        is_stocked: eshop.value.is_stocked,
+        // E-shop parametry server přijme jen s právem e-shopu, stejně jako v editoru.
+        ...(canWriteEshop.value ? eshopFieldsPayload() : {}),
+      })
       // Po založení přejdi na editaci, kde jsou dostupné e-shopové taby.
       if (snapshot() === submittedSnapshot) {
         markSaved(submittedSnapshot)
-        router.push(`/stock/items/${created.id}/edit`)
+        // Editace je tatáž komponenta, která se po změně trasy znovu nepřipojí: kartu načteme jako při otevření.
+        if (!await router.push(`/stock/items/${created.id}/edit`)) {
+          await loadProduct(created.id)
+          await loadItemExtras(created.id)
+          prepareEditorRows()
+          markSaved()
+        }
       } else {
         markSaved(submittedSnapshot)
       }
@@ -1470,16 +1592,19 @@ function onImgError(e: Event) {
 
 <template>
   <ClientItems v-if="auth.isClientRole" mode="editor" />
-  <div v-else class="max-w-7xl">
-    <div class="flex items-center justify-between mb-4">
+  <div v-else class="max-w-7xl" :data-document-density="documentDensity">
+    <div class="mb-4 flex items-center justify-between" :class="{ 'flex-wrap gap-2': compact }">
       <h1 class="text-2xl font-semibold">{{ isEdit ? t('stock.items.edit_title') : t('stock.items.new_title') }}</h1>
-      <RouterLink to="/stock/items" class="text-sm text-neutral-600 hover:text-neutral-900">{{ t('stock.item_detail.back_to_list') }}</RouterLink>
+      <div class="flex flex-wrap items-center gap-2">
+        <DensityToggle :ctrl="densityControl" document-appearance data-test="document-density-toggle" />
+        <RouterLink to="/stock/items" class="text-sm text-neutral-600 hover:text-neutral-900">{{ t('stock.item_detail.back_to_list') }}</RouterLink>
+      </div>
     </div>
 
     <form @submit.prevent="submit" autocomplete="off">
       <fieldset :disabled="submitting" class="min-w-0 m-0 border-0 p-0">
     <!-- Tab strip (e-shopové taby jen v editaci) -->
-    <div v-if="isEdit" ref="tabList" role="tablist" :aria-label="t('stock.items.editor_ux.tabs_label')" class="border-b border-neutral-200 mb-4 flex gap-1 overflow-x-auto">
+    <div v-if="isEdit" ref="tabList" role="tablist" :aria-label="t('stock.items.editor_ux.tabs_label')" class="border-b border-neutral-200 mb-4 flex gap-1 overflow-x-auto overflow-y-hidden">
       <button v-for="tt in tabs" :key="tt"
         type="button" role="tab" :id="`${pageId}-tab-${tt}`" :aria-controls="`${pageId}-panel-${tt}`" :tabindex="tab === tt ? 0 : -1" :aria-selected="tab === tt"
         @click="tab = tt" @keydown="onTabKey($event, tt)"
@@ -1504,25 +1629,25 @@ function onImgError(e: Event) {
 
       <!-- ═══════════ TAB: OBECNÉ ═══════════ -->
       <div v-show="tab === 'general'" role="tabpanel" :id="`${pageId}-panel-general`" :aria-labelledby="`${pageId}-tab-general`" class="bg-surface border border-neutral-200 rounded-lg shadow-sm">
-        <div class="p-5 space-y-4">
-          <div>
-            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_name') }} *</label>
-            <input v-model="form.name" @input="onNameInput" required
+        <div class="p-5" :class="compact ? 'flex flex-col' : 'space-y-4'" data-density-card data-density-flow>
+          <div data-density-field>
+            <label :for="`${pageId}-stock-name`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_name') }} *</label>
+            <input :id="`${pageId}-stock-name`" v-model="form.name" @input="onNameInput" required
               class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
             <p v-if="errors.name" class="text-xs text-danger-500 mt-1">{{ errors.name[0] }}</p>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_sku') }}</label>
-              <input v-model="form.sku" @input="onSkuInput" maxlength="50"
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3" data-density-grid>
+            <div data-density-field>
+              <label :for="`${pageId}-stock-sku`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_sku') }}</label>
+              <input :id="`${pageId}-stock-sku`" v-model="form.sku" @input="onSkuInput" maxlength="50"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
               <p class="text-xs text-neutral-500 mt-1">{{ t('stock.items.field_sku_hint') }}</p>
               <p v-if="errors.sku" class="text-xs text-danger-500 mt-1">{{ errors.sku[0] }}</p>
             </div>
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_type') }}</label>
-              <select v-model="form.item_type" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
+            <div data-density-field>
+              <label :for="`${pageId}-stock-type`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_type') }}</label>
+              <select :id="`${pageId}-stock-type`" v-model="form.item_type" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
                 <option value="material">{{ t('stock.item_type.material') }}</option>
                 <option value="goods">{{ t('stock.item_type.goods') }}</option>
                 <option value="product">{{ t('stock.item_type.product') }}</option>
@@ -1532,9 +1657,9 @@ function onImgError(e: Event) {
             </div>
           </div>
 
-          <div>
-            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.eet_kind.label') }}</label>
-            <select v-model="form.eet_item_kind" data-test="stock-eet-kind" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
+          <div data-density-field>
+            <label :for="`${pageId}-stock-eet-kind`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.eet_kind.label') }}</label>
+            <select :id="`${pageId}-stock-eet-kind`" v-model="form.eet_item_kind" data-test="stock-eet-kind" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
               <option value="standard">{{ t('stock.items.eet_kind.standard') }}</option>
               <option value="specific_voucher">{{ t('stock.items.eet_kind.specific_voucher') }}</option>
               <option value="stored_value">{{ t('stock.items.eet_kind.stored_value') }}</option>
@@ -1543,38 +1668,78 @@ function onImgError(e: Event) {
               : form.eet_item_kind === 'specific_voucher' ? t('stock.items.eet_kind.hint_specific_voucher') : t('stock.items.eet_kind.hint_standard') }}</p>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_unit') }}</label>
-              <input v-model="form.unit" maxlength="20" :list="`${pageId}-stock-item-units`"
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3" data-density-grid>
+            <div data-density-field>
+              <label :for="`${pageId}-stock-unit`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_unit') }}</label>
+              <input :id="`${pageId}-stock-unit`" v-model="form.unit" maxlength="20" :list="`${pageId}-stock-item-units`"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
               <datalist :id="`${pageId}-stock-item-units`">
                 <option v-for="u in units" :key="u.id" :value="u.code" />
               </datalist>
             </div>
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_ean') }}</label>
-              <input v-model="form.ean" maxlength="20" class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+            <div data-density-field>
+              <label :for="`${pageId}-stock-ean`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_ean') }}</label>
+              <input :id="`${pageId}-stock-ean`" v-model="form.ean" maxlength="20" class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
             </div>
-            <div v-if="form.item_type !== 'service'">
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.tracking.mode') }}</label>
-              <select v-model="form.tracking_mode" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
+            <div v-if="form.item_type !== 'service'" data-density-field>
+              <label :for="`${pageId}-stock-tracking`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.tracking.mode') }}</label>
+              <select :id="`${pageId}-stock-tracking`" v-model="form.tracking_mode" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
                 <option value="none">{{ t('stock.tracking.mode_none') }}</option>
                 <option value="lot">{{ t('stock.tracking.mode_lot') }}</option>
                 <option value="serial">{{ t('stock.tracking.mode_serial') }}</option>
               </select>
             </div>
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_vat_rate') }}</label>
-              <select v-model="form.vat_rate_id" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
+            <div data-density-field>
+              <label :for="`${pageId}-stock-vat`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_vat_rate') }}</label>
+              <select :id="`${pageId}-stock-vat`" v-model="form.vat_rate_id" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
                 <option :value="null">—</option>
                 <option v-for="r in vatRates" :key="r.id" :value="r.id">{{ r.rate_percent }} %</option>
               </select>
             </div>
           </div>
 
+          <!-- Šarže karty: kód a datum spotřeby se přepisují v poli, ukládá společné Uložit -->
+          <div v-if="isEdit && form.tracking_mode === 'lot' && (trackingLots.loaded.value || trackingLots.loadError.value !== '')" data-test="lots-section" class="rounded-md border border-neutral-200 p-4" :class="compact ? 'flex flex-col' : 'space-y-3'" data-density-card data-density-flow>
+            <div>
+              <h3 class="text-sm font-semibold text-neutral-800">{{ t('stock.tracking.lots_title') }}</h3>
+              <p class="text-xs text-neutral-500 mt-0.5">{{ t('stock.tracking.lots_hint') }}</p>
+            </div>
+            <div v-if="trackingLots.loadError.value !== ''" class="flex flex-wrap items-center gap-2 text-sm text-danger-600" role="alert" data-test="lots-load-error">
+              <span>{{ t('stock.tracking.lots_load_error', { message: trackingLots.loadError.value }) }}</span>
+              <button type="button" data-test="lots-retry" class="h-8 px-3 text-sm border border-neutral-300 rounded-md text-neutral-700 hover:bg-neutral-50"
+                @click="trackingLots.load(lotSearch)">{{ t('stock.tracking.lots_retry') }}</button>
+            </div>
+            <input v-if="trackingLots.total.value > 10 || lotSearch !== ''" v-model="lotSearch" type="search" maxlength="100" data-test="lot-search"
+              :placeholder="t('stock.tracking.lots_search')" :aria-label="t('stock.tracking.lots_search')"
+              class="w-full sm:w-72 h-10 px-3 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"
+              @input="onLotSearch" />
+            <p v-if="trackingLots.loaded.value && trackingLots.rows.value.length === 0" class="text-xs text-neutral-500">{{ lotSearch !== '' ? t('stock.tracking.lots_none_found') : t('stock.tracking.lots_empty') }}</p>
+            <div v-for="row in trackingLots.rows.value" :key="`lot-${row.id}`" data-test="lot-row">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3" data-density-grid>
+                <div data-density-field>
+                  <label :for="`${lotUid}-code-${row.id}`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.tracking.lot_code') }}</label>
+                  <input :id="`${lotUid}-code-${row.id}`" v-model="row.lot_code" maxlength="100" data-test="lot-code"
+                    :aria-invalid="row.error ? 'true' : undefined" :aria-describedby="row.error ? `${lotUid}-error-${row.id}` : undefined"
+                    class="w-full h-10 px-3 border rounded-md font-mono focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"
+                    :class="row.error ? 'border-danger-500' : 'border-neutral-300'" />
+                </div>
+                <div data-density-field>
+                  <label :for="`${lotUid}-expires-${row.id}`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.tracking.expires_on') }}</label>
+                  <DateInput v-model="row.expires_on" :input-id="`${lotUid}-expires-${row.id}`" :invalid="row.error !== ''" data-test="lot-expires" data-density-control
+                    :aria-describedby="row.error ? `${lotUid}-error-${row.id}` : undefined"
+                    class="w-full h-10 px-3 border border-neutral-300 rounded-md" />
+                </div>
+              </div>
+              <p v-if="row.error" :id="`${lotUid}-error-${row.id}`" class="text-xs text-danger-600 mt-1" role="alert" data-test="lot-error">{{ row.error }}</p>
+            </div>
+            <button v-if="trackingLots.hasMore.value" type="button" data-test="lots-more"
+              class="h-9 px-3 text-sm border border-neutral-300 rounded-md hover:bg-neutral-50" @click="trackingLots.loadMore()">
+              {{ t('stock.tracking.lots_more', { shown: trackingLots.rows.value.length, total: trackingLots.total.value }) }}
+            </button>
+          </div>
+
           <!-- Balení (nadřazené jednotky) u základní jednotky, ukládá se společným Uložit -->
-          <div v-if="isEdit" data-test="packaging-section" class="rounded-md border border-neutral-200 p-4 space-y-3">
+          <div v-if="isEdit" data-test="packaging-section" class="rounded-md border border-neutral-200 p-4" :class="compact ? 'flex flex-col' : 'space-y-3'" data-density-card data-density-flow>
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="min-w-0">
                 <h3 class="text-sm font-semibold text-neutral-800">{{ t('stock.packaging.title') }}</h3>
@@ -1598,13 +1763,13 @@ function onImgError(e: Event) {
             </p>
 
             <div v-for="(row, idx) in packagingRows" :key="`packaging-${idx}`" data-test="packaging-row"
-              class="grid grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[minmax(9rem,1fr)_auto_7rem_auto_minmax(9rem,1fr)_auto] items-center gap-2">
+              class="stock-item-packaging-row grid grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[minmax(9rem,1fr)_auto_7rem_auto_minmax(9rem,1fr)_auto] items-center gap-2">
               <select v-model="row.unit_code" :disabled="row.in_use" :aria-label="t('stock.packaging.field_code')"
                 class="col-span-2 sm:col-span-1 h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface disabled:bg-neutral-100 disabled:text-neutral-500">
                 <option value="">{{ t('stock.packaging.select_code') }}</option>
                 <option v-for="o in packagingOptions(row.unit_code)" :key="o.code" :value="o.code">{{ o.code }} · {{ o.name }}{{ o.known ? '' : ' ⚠' }}</option>
               </select>
-              <div class="col-span-2 sm:contents flex items-center gap-2">
+              <div class="stock-item-packaging-conversion col-span-2 sm:contents flex items-center gap-2">
                 <span class="text-sm text-neutral-500 whitespace-nowrap">{{ t('stock.packaging.factor_prefix', { code: row.unit_code || '?' }) }}</span>
                 <input v-model="row.factor" :disabled="row.in_use" type="text" inputmode="decimal" :aria-label="t('stock.packaging.field_factor')"
                   class="w-28 sm:w-full h-9 px-2 border border-neutral-300 rounded-md text-sm font-mono text-right disabled:bg-neutral-100 disabled:text-neutral-500" />
@@ -1620,9 +1785,9 @@ function onImgError(e: Event) {
             </div>
             <p v-if="packagingRows.some(r => r.in_use)" class="text-xs text-neutral-500">{{ t('stock.packaging.in_use_hint') }}</p>
 
-            <div v-if="packagingRows.some(r => r.unit_code)" class="max-w-sm">
-              <label class="block text-xs font-medium text-neutral-500 mb-1">{{ t('stock.packaging.default_sale_unit') }}</label>
-              <select v-model="defaultSaleUnit" data-test="packaging-default-unit" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface">
+            <div v-if="packagingRows.some(r => r.unit_code)" class="max-w-sm" data-density-field>
+              <label :for="`${pageId}-stock-sale-unit`" class="block text-xs font-medium text-neutral-500 mb-1">{{ t('stock.packaging.default_sale_unit') }}</label>
+              <select :id="`${pageId}-stock-sale-unit`" v-model="defaultSaleUnit" data-test="packaging-default-unit" class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface">
                 <option :value="null">{{ t('stock.packaging.default_base', { unit: form.unit || '—' }) }}</option>
                 <option v-for="r in packagingRows.filter(r => r.unit_code)" :key="r.unit_code" :value="r.unit_code">{{ r.unit_code }}</option>
               </select>
@@ -1630,23 +1795,33 @@ function onImgError(e: Event) {
             </div>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_sale_price') }}</label>
-              <input v-model="form.sale_price_without_vat" type="number" step="0.01" min="0"
-                class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
-            </div>
-            <div v-if="form.item_type !== 'service'">
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_min_qty') }}</label>
-              <input v-model="form.min_qty" type="number" step="0.001" min="0"
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3" data-density-grid>
+            <template v-for="field in salePriceFields" :key="field">
+              <div v-if="field === 'net'" data-density-field data-test="sale-price-net-field">
+                <label :for="`${pageId}-stock-price`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_sale_price') }}</label>
+                <input :id="`${pageId}-stock-price`" v-model="form.sale_price_without_vat" type="number" step="any" min="0" data-test="sale-price-net"
+                  class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"
+                  @input="onNetSalePriceInput" />
+              </div>
+              <div v-else data-density-field data-test="sale-price-gross-field">
+                <label :for="`${pageId}-stock-price-gross`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_sale_price_with_vat') }}</label>
+                <input :id="`${pageId}-stock-price-gross`" :value="grossSalePriceValue" type="number" step="any" min="0" data-test="sale-price-gross"
+                  class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"
+                  @input="onGrossSalePriceInput" />
+              </div>
+            </template>
+            <p v-if="showGrossSalePrice" class="sm:col-span-2 -mt-1 text-xs text-neutral-500" data-test="sale-price-hint">{{ t('stock.items.field_sale_price_pair_hint') }}</p>
+            <div v-if="form.item_type !== 'service'" data-density-field>
+              <label :for="`${pageId}-stock-min-qty`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_min_qty') }}</label>
+              <input :id="`${pageId}-stock-min-qty`" v-model="form.min_qty" type="number" step="0.001" min="0"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
               <p class="text-xs text-neutral-500 mt-1">{{ t('stock.items.field_min_qty_hint') }}</p>
             </div>
           </div>
 
-          <div>
-            <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_note') }}</label>
-            <textarea v-model="form.note" rows="2" class="w-full px-3 py-2 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"></textarea>
+          <div data-density-field>
+            <label :for="`${pageId}-stock-note`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.field_note') }}</label>
+            <textarea :id="`${pageId}-stock-note`" v-model="form.note" rows="2" class="w-full px-3 py-2 border border-neutral-300 rounded-md focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none"></textarea>
           </div>
 
           <label class="inline-flex items-center gap-2 text-sm cursor-pointer">
@@ -1657,36 +1832,36 @@ function onImgError(e: Event) {
           <!-- E-shop parametry -->
           <div class="mt-2 pt-4 border-t border-neutral-200">
             <h3 class="text-sm font-semibold text-neutral-700 mb-3">{{ t('eshop.item.section_eshop') }}</h3>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_manufacturer') }}</label>
-                <select v-model="eshop.manufacturer_id" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3" data-density-grid>
+              <div data-density-field>
+                <label :for="`${pageId}-stock-manufacturer`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_manufacturer') }}</label>
+                <select :id="`${pageId}-stock-manufacturer`" v-model="eshop.manufacturer_id" :disabled="!canWriteEshop" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none disabled:opacity-50">
                   <option :value="null">{{ t('eshop.item.none') }}</option>
                   <option v-for="m in manufacturers" :key="m.id" :value="m.id">{{ m.name }}</option>
                 </select>
               </div>
-              <div>
-                <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_pricing_base') }}</label>
-                <select v-model="eshop.pricing_base" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
+              <div data-density-field>
+                <label :for="`${pageId}-stock-pricing-base`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_pricing_base') }}</label>
+                <select :id="`${pageId}-stock-pricing-base`" v-model="eshop.pricing_base" :disabled="!canWriteEshop" class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none disabled:opacity-50">
                   <option value="weighted_avg">{{ t('eshop.item.pricing_weighted_avg') }}</option>
                   <option value="last_purchase">{{ t('eshop.item.pricing_last_purchase') }}</option>
                   <option value="manual">{{ t('eshop.item.pricing_manual') }}</option>
                 </select>
               </div>
-              <div>
-                <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_weight_g') }}</label>
-                <input v-model="eshop.weight_g" type="number" min="0" step="1"
-                  class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+              <div data-density-field>
+                <label :for="`${pageId}-stock-weight`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_weight_g') }}</label>
+                <input :id="`${pageId}-stock-weight`" v-model="eshop.weight_g" type="number" min="0" max="4294967295" step="1" :disabled="!canWriteEshop"
+                  class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none disabled:opacity-50" />
               </div>
-              <div>
-                <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_warranty_months') }}</label>
-                <input v-model="eshop.warranty_months" type="number" min="0" step="1"
-                  class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+              <div data-density-field>
+                <label :for="`${pageId}-stock-warranty`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_warranty_months') }}</label>
+                <input :id="`${pageId}-stock-warranty`" v-model="eshop.warranty_months" type="number" min="0" max="65535" step="1" :disabled="!canWriteEshop"
+                  class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none disabled:opacity-50" />
               </div>
-              <div>
-                <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_delivery_days') }}</label>
-                <input v-model="eshop.delivery_days" type="number" min="0" step="1"
-                  class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
+              <div data-density-field>
+                <label :for="`${pageId}-stock-delivery-days`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('eshop.item.field_delivery_days') }}</label>
+                <input :id="`${pageId}-stock-delivery-days`" v-model="eshop.delivery_days" type="number" min="0" max="65535" step="1" :disabled="!canWriteEshop"
+                  class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none disabled:opacity-50" />
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-5 mt-3">
@@ -1695,9 +1870,54 @@ function onImgError(e: Event) {
                 {{ t('eshop.item.field_is_stocked') }}
               </label>
               <label class="inline-flex items-center gap-2 text-sm cursor-pointer">
-                <input v-model="eshop.export_eshop" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
+                <input v-model="eshop.export_eshop" type="checkbox" :disabled="!canWriteEshop" class="rounded border-neutral-300 text-primary-600 disabled:opacity-50" />
                 {{ t('eshop.item.field_export') }}
               </label>
+            </div>
+            <p v-if="form.item_type !== 'service' && !eshop.is_stocked" data-test="not-stocked-hint" class="mt-2 text-xs text-neutral-500">{{ t('eshop.item.not_stocked_hint') }}</p>
+            <!-- Poplatky karty (recyklační příspěvek aj.) -->
+            <div v-if="isEdit && feesLoaded && (activeFeeTypes.length > 0 || feeRows.length > 0)" data-test="item-fees"
+              class="mt-4 pt-4 border-t border-neutral-200 space-y-2">
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <h3 class="text-sm font-semibold text-neutral-700">{{ t('eshop.item.section_fees') }}</h3>
+                  <p class="text-xs text-neutral-500 mt-0.5">{{ t('eshop.item.fees_hint') }}</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <RouterLink to="/eshop?tab=fees" :class="btnOutline('neutral')" class="whitespace-nowrap">
+                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.edit" /></svg>
+                    {{ t('eshop.item.fees_manage') }}
+                  </RouterLink>
+                  <button type="button" @click="addFeeRow" :disabled="!canWriteEshop" :class="btnOutline('primary')" class="whitespace-nowrap" data-test="item-fee-add">
+                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.plus" /></svg>
+                    {{ t('eshop.item.fee_add') }}
+                  </button>
+                </div>
+              </div>
+              <div v-for="(row, idx) in feeRows" :key="`fee-${idx}`" data-test="item-fee-row"
+                class="stock-item-fee-row grid grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[minmax(10rem,1fr)_8rem_5rem_auto_auto] items-center gap-2">
+                <select v-model.number="row.fee_type_id" :disabled="!canWriteEshop" :aria-label="t('eshop.item.fee_type')"
+                  class="col-span-2 sm:col-span-1 h-9 px-2 border border-neutral-300 rounded-md text-sm bg-surface disabled:opacity-50">
+                  <option :value="0">{{ t('eshop.item.fee_select_type') }}</option>
+                  <option v-for="ft in activeFeeTypes" :key="ft.id" :value="ft.id">{{ ft.code }} · {{ ft.name }}</option>
+                </select>
+                <div class="flex items-center gap-1.5">
+                  <input v-model="row.amount" :disabled="!canWriteEshop" type="text" inputmode="decimal" :aria-label="t('eshop.item.fee_amount')"
+                    class="w-full h-9 px-2 border border-neutral-300 rounded-md text-sm font-mono text-right disabled:opacity-50" />
+                  <span class="text-xs text-neutral-500 whitespace-nowrap">/{{ feeTypeOf(row)?.rate_basis === 'kg' ? 'kg' : t('eshop.item.fee_per_piece') }}</span>
+                </div>
+                <input v-model="row.currency_code" :disabled="!canWriteEshop" maxlength="3" :aria-label="t('eshop.item.fee_currency')"
+                  class="h-9 px-2 border border-neutral-300 rounded-md text-sm font-mono uppercase disabled:opacity-50" />
+                <label class="inline-flex items-center gap-1.5 text-xs text-neutral-600 whitespace-nowrap">
+                  <input v-model="row.vat_included" :disabled="!canWriteEshop" type="checkbox" class="rounded border-neutral-300 text-primary-600" />
+                  {{ t('eshop.item.fee_vat_included') }}
+                </label>
+                <button type="button" @click="removeFeeRow(idx)" :disabled="!canWriteEshop" :title="t('common.delete')"
+                  class="cursor-pointer text-neutral-400 hover:text-danger-500 px-1 disabled:cursor-not-allowed disabled:opacity-40">
+                  <svg class="w-4 h-4 inline" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
+                </button>
+              </div>
+              <p v-if="feeKgWithoutWeight" data-test="item-fee-weight-missing" class="text-xs text-warning-600">{{ t('eshop.item.fee_weight_missing') }}</p>
             </div>
             <div v-if="isEdit && itemId && !eshop.is_stocked" class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary-500/20 bg-primary-50/50 px-3 py-2 text-sm dark:bg-primary-950/20">
               <p class="text-neutral-700">{{ t('eshop.sets.editor_hint') }}</p>
@@ -1712,21 +1932,21 @@ function onImgError(e: Event) {
 
       <!-- ═══════════ TAB: INTRASTAT ═══════════ -->
       <div v-if="isEdit" v-show="tab === 'intrastat'" role="tabpanel" :id="`${pageId}-panel-intrastat`" :aria-labelledby="`${pageId}-tab-intrastat`" class="bg-surface border border-neutral-200 rounded-lg shadow-sm">
-        <div class="p-5 space-y-5">
+        <div class="p-5" :class="compact ? 'flex flex-col' : 'space-y-5'" data-density-card data-density-flow>
           <div>
             <h2 class="text-base font-semibold text-neutral-900">{{ t('stock.items.intrastat.title') }}</h2>
             <p class="mt-1 text-sm text-neutral-500">{{ t('stock.items.intrastat.hint') }}</p>
           </div>
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.cn8_code') }}</label>
-              <input v-model.trim="form.intrastat_cn8_code" data-test="intrastat-cn8" inputmode="numeric" maxlength="8" pattern="[0-9]{8}"
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2" data-density-grid>
+            <div data-density-field>
+              <label :for="`${pageId}-stock-cn8`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.cn8_code') }}</label>
+              <input :id="`${pageId}-stock-cn8`" v-model.trim="form.intrastat_cn8_code" data-test="intrastat-cn8" inputmode="numeric" maxlength="8" pattern="[0-9]{8}"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
               <p class="mt-1 text-xs text-neutral-500">{{ t('stock.items.intrastat.cn8_hint') }}</p>
             </div>
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.country_of_origin') }}</label>
-              <select v-model="form.intrastat_country_of_origin" data-test="intrastat-country"
+            <div data-density-field>
+              <label :for="`${pageId}-stock-intrastat-origin`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.country_of_origin') }}</label>
+              <select :id="`${pageId}-stock-intrastat-origin`" v-model="form.intrastat_country_of_origin" data-test="intrastat-country"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
                 <option :value="null">{{ t('stock.items.intrastat.country_none') }}</option>
                 <option value="QU">QU - {{ t('stock.items.intrastat.country_unknown') }}</option>
@@ -1735,24 +1955,24 @@ function onImgError(e: Event) {
               </select>
               <p class="mt-1 text-xs text-neutral-500">{{ t('stock.items.intrastat.country_hint') }}</p>
             </div>
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.net_mass_kg') }}</label>
-              <input v-model="form.intrastat_net_mass_kg" data-test="intrastat-net-mass" type="number" min="0" step="0.001" inputmode="decimal"
+            <div data-density-field>
+              <label :for="`${pageId}-stock-net-mass`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.net_mass_kg') }}</label>
+              <input :id="`${pageId}-stock-net-mass`" v-model="form.intrastat_net_mass_kg" data-test="intrastat-net-mass" type="number" min="0" step="0.001" inputmode="decimal"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
               <p class="mt-1 text-xs text-neutral-500">{{ t('stock.items.intrastat.net_mass_hint') }}</p>
             </div>
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.supplementary_unit') }}</label>
-              <select v-model="form.intrastat_supplementary_unit" data-test="intrastat-unit"
+            <div data-density-field>
+              <label :for="`${pageId}-stock-intrastat-unit`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.supplementary_unit') }}</label>
+              <select :id="`${pageId}-stock-intrastat-unit`" v-model="form.intrastat_supplementary_unit" data-test="intrastat-unit"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md bg-surface font-mono focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none">
                 <option :value="null">{{ t('stock.items.intrastat.supplementary_unit_none') }}</option>
                 <option v-for="code in ['CTM', 'NEL', 'CCT', 'GRM', 'GFI', 'KHO', 'KPO', 'KPH', 'KMA', 'KNI', 'KSH', 'KNE', 'KPP', 'KSD', 'KUR', 'MWH', 'LTR', 'LPA', 'MTR', 'MTK', 'MTQ', 'MQM', 'NPR', 'PCE', 'CEN', 'MIL', 'TJO', 'ZZZ']" :key="code" :value="code">{{ code }}</option>
               </select>
               <p class="mt-1 text-xs text-neutral-500">{{ t('stock.items.intrastat.supplementary_unit_hint') }}</p>
             </div>
-            <div>
-              <label class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.coefficient') }}</label>
-              <input v-model="form.intrastat_supplementary_unit_coefficient" data-test="intrastat-coefficient" type="number" min="0" step="0.000001" inputmode="decimal"
+            <div data-density-field>
+              <label :for="`${pageId}-stock-intrastat-coefficient`" class="block text-sm font-medium text-neutral-700 mb-1">{{ t('stock.items.intrastat.coefficient') }}</label>
+              <input :id="`${pageId}-stock-intrastat-coefficient`" v-model="form.intrastat_supplementary_unit_coefficient" data-test="intrastat-coefficient" type="number" min="0" step="0.000001" inputmode="decimal"
                 :disabled="nullableCode(form.intrastat_supplementary_unit, true) === 'ZZZ'"
                 class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono text-right disabled:bg-neutral-100 disabled:text-neutral-500 focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 outline-none" />
               <p class="mt-1 text-xs text-neutral-500">{{ t('stock.items.intrastat.coefficient_hint', { unit: form.unit }) }}</p>
@@ -1768,7 +1988,7 @@ function onImgError(e: Event) {
 
       <!-- ═══════════ TAB: JAZYKY ═══════════ -->
       <div v-if="isEdit" v-show="tab === 'languages'" role="tabpanel" :id="`${pageId}-panel-languages`" :aria-labelledby="`${pageId}-tab-languages`" class="bg-surface border border-neutral-200 rounded-lg shadow-sm">
-        <div class="p-5 space-y-4">
+        <div class="p-5" :class="compact ? 'flex flex-col' : 'space-y-4'" data-density-card data-density-flow>
           <div class="flex flex-wrap items-end justify-between gap-3">
             <div>
               <label :for="`${pageId}-new-locale`" class="block text-xs font-medium text-neutral-500 mb-1">{{ t('eshop.languages.select_locale') }}</label>
@@ -1889,7 +2109,7 @@ function onImgError(e: Event) {
 
       <!-- ═══════════ TAB: PARAMETRY ═══════════ -->
       <div v-if="isEdit" v-show="tab === 'parameters'" role="tabpanel" :id="`${pageId}-panel-parameters`" :aria-labelledby="`${pageId}-tab-parameters`" class="bg-surface border border-neutral-200 rounded-lg shadow-sm">
-        <div class="p-5 space-y-4">
+        <div class="p-5" :class="compact ? 'flex flex-col' : 'space-y-4'" data-density-card data-density-flow>
           <EmptyState v-if="attributes.filter(a => !a.archived).length === 0" dense accent="neutral" icon="tag"
             :title="t('eshop.parameters.empty')" />
           <div v-for="a in attributes.filter(a => !a.archived)" :key="a.id" class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
@@ -1934,7 +2154,7 @@ function onImgError(e: Event) {
 
       <!-- ═══════════ TAB: CENY ═══════════ -->
       <div v-if="isEdit" v-show="tab === 'prices'" role="tabpanel" :id="`${pageId}-panel-prices`" :aria-labelledby="`${pageId}-tab-prices`" class="bg-surface border border-neutral-200 rounded-lg shadow-sm">
-        <div class="p-5 space-y-4">
+        <div class="p-5" :class="compact ? 'flex flex-col' : 'space-y-4'" data-density-card data-density-flow>
           <div class="flex flex-wrap items-center gap-2">
             <button type="button" @click="recomputePrices" :disabled="recomputing || meaningfulPriceRows().length === 0 || !editorLoaded || !canWriteEshop" :class="btnOutline('neutral')">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.cycle" /></svg>
@@ -1946,7 +2166,7 @@ function onImgError(e: Event) {
             :title="t('eshop.prices.empty')" />
 
           <div v-else class="overflow-x-auto scrollbar-slim">
-            <table class="w-full text-sm border-collapse">
+            <table class="w-full text-sm border-collapse" data-density-table>
               <thead>
                 <tr class="text-left text-xs text-neutral-500 border-b border-neutral-200">
                   <th class="py-2 pr-3 font-medium">{{ t('eshop.prices.col_currency') }}</th>
@@ -2172,7 +2392,7 @@ function onImgError(e: Event) {
                     <span class="block text-xs font-medium text-neutral-500 mb-1">{{ t('stock.customer_prices.preview', { unit: form.unit || '—' }) }}</span>
                     <div class="h-9 flex items-center justify-end gap-2 rounded-md bg-neutral-50 px-2 font-mono text-sm text-neutral-800">
                       <span v-if="!c.id" class="mr-auto font-sans text-xs text-neutral-400">{{ t('stock.customer_prices.unsaved') }}</span>
-                      {{ customerPricePreview(c) === null ? '—' : formatMoney(customerPricePreview(c), c.currency_code || 'CZK') }}
+                      {{ customerPricePreview(c) === null ? '—' : formatUnitPrice(customerPricePreview(c), c.currency_code || 'CZK') }}
                     </div>
                   </div>
                 </div>
@@ -2232,7 +2452,7 @@ function onImgError(e: Event) {
                   <p class="flex-1 min-w-[12rem] text-xs text-neutral-500">{{ t('stock.price_levels.discount_field_hint') }}</p>
                 </div>
                 <div class="overflow-x-auto scrollbar-slim">
-                  <table class="w-full text-sm">
+                  <table class="w-full text-sm" data-density-table>
                     <thead>
                       <tr class="text-left text-xs text-neutral-500 border-b border-neutral-100">
                         <th class="py-2 px-3 font-medium">{{ t('stock.price_levels.col_currency') }}</th>
@@ -2245,10 +2465,10 @@ function onImgError(e: Event) {
                     <tbody>
                       <tr v-for="r in g.rows" :key="`${r.price_level_id}-${r.currency_code}`" class="border-b border-neutral-100 last:border-0 align-top">
                         <td class="py-2 px-3"><div class="h-9 flex items-center font-mono font-semibold text-neutral-800">{{ r.currency_code }}</div></td>
-                        <td class="py-2 px-3"><div class="h-9 flex items-center justify-end font-mono text-neutral-600 whitespace-nowrap">{{ r.standard_price === null ? '—' : formatMoney(Number(r.standard_price), r.currency_code) }}</div></td>
+                        <td class="py-2 px-3"><div class="h-9 flex items-center justify-end font-mono text-neutral-600 whitespace-nowrap">{{ r.standard_price === null ? '—' : formatUnitPrice(Number(r.standard_price), r.currency_code) }}</div></td>
                         <td class="py-2 px-3">
                           <div class="min-h-9 flex flex-wrap items-center gap-x-2 text-xs text-neutral-600">
-                            <span v-if="priceLevelInheritedPrice(r) != null" class="font-mono text-sm text-neutral-800 whitespace-nowrap">{{ formatMoney(priceLevelInheritedPrice(r)!, r.currency_code) }}</span>
+                            <span v-if="priceLevelInheritedPrice(r) != null" class="font-mono text-sm text-neutral-800 whitespace-nowrap">{{ formatUnitPrice(priceLevelInheritedPrice(r)!, r.currency_code) }}</span>
                             <span>{{ priceLevelSourceText(r) }}</span>
                           </div>
                         </td>
@@ -2271,7 +2491,7 @@ function onImgError(e: Event) {
                         <td class="py-2 px-3">
                           <div class="h-9 flex items-center justify-end font-mono text-neutral-800 whitespace-nowrap">
                             <span v-if="priceLevelPreview(g.o, r).pending" class="font-sans text-xs text-neutral-400">{{ t('stock.price_levels.after_save') }}</span>
-                            <template v-else>{{ priceLevelPreview(g.o, r).value === null ? '—' : formatMoney(priceLevelPreview(g.o, r).value, r.currency_code) }}</template>
+                            <template v-else>{{ priceLevelPreview(g.o, r).value === null ? '—' : formatUnitPrice(priceLevelPreview(g.o, r).value, r.currency_code) }}</template>
                           </div>
                         </td>
                       </tr>
@@ -2287,7 +2507,7 @@ function onImgError(e: Event) {
 
       <!-- ═══════════ TAB: DODAVATELÉ ═══════════ -->
       <div v-if="isEdit" v-show="tab === 'vendors'" role="tabpanel" :id="`${pageId}-panel-vendors`" :aria-labelledby="`${pageId}-tab-vendors`" class="bg-surface border border-neutral-200 rounded-lg shadow-sm">
-        <div class="p-5 space-y-4">
+        <div class="p-5" :class="compact ? 'flex flex-col' : 'space-y-4'" data-density-card data-density-flow>
           <button type="button" @click="addVendorRow" :class="btnOutline('primary')">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.plus" /></svg>
             {{ t('eshop.vendors.add') }}
@@ -2354,7 +2574,7 @@ function onImgError(e: Event) {
 
       <!-- ═══════════ TAB: PŘÍLOHY ═══════════ -->
       <div v-if="isEdit" v-show="tab === 'attachments'" role="tabpanel" :id="`${pageId}-panel-attachments`" :aria-labelledby="`${pageId}-tab-attachments`" class="bg-surface border border-neutral-200 rounded-lg shadow-sm">
-        <div class="p-5 space-y-4">
+        <div class="p-5" :class="compact ? 'flex flex-col' : 'space-y-4'" data-density-card data-density-flow>
           <div v-if="canWriteEshop" class="flex flex-wrap items-center gap-3">
             <input ref="fileInput" type="file" multiple class="hidden" @change="onFilesPicked" />
             <button type="button" @click="triggerUpload" :disabled="uploading" :class="btnFilled('primary')">
@@ -2433,3 +2653,43 @@ function onImgError(e: Event) {
     </form>
   </div>
 </template>
+
+<style scoped>
+[data-document-density="compact"] :is(.stock-item-packaging-row, .stock-item-fee-row) :is(input, select) {
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--document-control-height);
+}
+
+[data-document-density="compact"] .stock-item-packaging-conversion > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@container workspace (width < 43rem) {
+  [data-document-density="compact"] .stock-item-packaging-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  [data-document-density="compact"] .stock-item-packaging-row > :is(select, .stock-item-packaging-conversion) {
+    grid-column: 1 / -1;
+  }
+
+  [data-document-density="compact"] .stock-item-packaging-conversion {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  [data-document-density="compact"] .stock-item-packaging-conversion > input {
+    width: 7rem;
+  }
+
+  [data-document-density="compact"] .stock-item-fee-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  }
+
+  [data-document-density="compact"] .stock-item-fee-row > select {
+    grid-column: 1 / -1;
+  }
+}
+</style>

@@ -1,18 +1,28 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, useId } from 'vue'
+import { computed, nextTick, onMounted, ref, useId } from 'vue'
+import { promptDialog } from '@/composables/useConfirmDialog'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import { advanceCanonicalDomainLoginSession, canonicalDomainLoginSessionCsrf } from '@/security/domainLogin'
-import { authApi, type PasskeyCredential } from '@/api/auth'
+import { authApi, type PasskeyCredential, type RecoveryCodeStatus } from '@/api/auth'
 import { createCredential, getCredential, isWebAuthnAvailable, webAuthnErrorKey } from '@/security/webauthn'
 import { isPasskeyTestable, testRegisteredPasskey, type PasskeyTestOutcome } from '@/security/passkeyTest'
 import { useAuthStore } from '@/stores/auth'
 import { useSessionSecurityStore } from '@/stores/sessionSecurity'
 import RecoveryCodes from '@/components/security/RecoveryCodes.vue'
+import SsoStepUpOption from '@/components/security/SsoStepUpOption.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import { useSsoStepUp } from '@/composables/useSsoStepUp'
+import { useSsoEnforcement } from '@/composables/useSsoEnforcement'
+import { hasStrongProvider, takeSsoStepUpProof } from '@/security/oidc'
 
 const { t } = useI18n()
+const route = useRoute()
 const emit = defineEmits<{ registered: [] }>()
 const auth = useAuthStore()
+// Volba ověření přes Microsoft jen tam, kde je silný poskytovatel zapnutý.
+const ssoStrongEnabled = computed(() => hasStrongProvider(auth.setupStatus?.sso_providers, 'entra'))
+const { passwordAllowed } = useSsoEnforcement()
 const sessionSecurity = useSessionSecurityStore()
 const pageId = useId()
 const list = ref<PasskeyCredential[]>([])
@@ -20,12 +30,20 @@ const label = ref('')
 const currentPassword = ref('')
 const totpCode = ref('')
 const recoveryCode = ref('')
-const useRecovery = ref(false)
+// Session ze záložního kódu: nefunkční klíč by systémový dialog jen zamítl,
+// takže se rovnou nabídne potvrzení dalším záložním kódem.
+const useRecovery = ref(auth.recoveryLoginPending === true)
 const recoveryRemaining = ref(0)
+const recoveryStatus = ref<RecoveryCodeStatus | null>(null)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
 const passkeySupported = isWebAuthnAvailable()
+// Ověření přes Microsoft: proof k registraci čeká na další „Přidat", odebrání
+// klíče se po návratu dokončí samo. Nabízí se hlavně tomu, kdo klíč nemá po ruce.
+const ssoAvailable = useSsoStepUp('passkey.register').available
+const ssoRegisterProof = ref('')
+const ssoRevokeId = ref<number | null>(null)
 
 // Politika MFA ze serveru: `allowed_mfa_methods` říká, ČÍM se smí ověřovat, a
 // `require_mfa`, jestli je silný faktor povinný. Stránka to dřív ignorovala,
@@ -69,9 +87,29 @@ const recoveryCodeFilled = computed(() => useRecovery.value && recoveryCode.valu
 
 async function load() {
   list.value = await authApi.passkeys()
-  recoveryRemaining.value = list.value.length > 0 || auth.user?.totp_enabled
-    ? await authApi.recoveryCodeStatus().then(s => s.remaining).catch(() => 0)
-    : 0
+  recoveryStatus.value = list.value.length > 0 || auth.user?.totp_enabled
+    ? await authApi.recoveryCodeStatus().catch(() => null)
+    : null
+  recoveryRemaining.value = recoveryStatus.value?.remaining ?? 0
+  if (recoveryRemaining.value === 0) useRecovery.value = false
+}
+
+// Klíč, který se dlouho nepoužil, zatímco se uživatel přihlašuje záložními
+// kódy, zřejmě nefunguje (typicky zůstal v jiném prohlížeči nebo počítači).
+const loggingInWithRecovery = computed(() =>
+  auth.user?.auth_method === 'recovery'
+  || (recoveryStatus.value?.recent_recovery_logins?.count ?? 0) > 0
+)
+const staleDays = computed(() => recoveryStatus.value?.stale_passkey_days ?? 14)
+
+function staleSince(item: PasskeyCredential): string | null {
+  if (!loggingInWithRecovery.value) return null
+  const reference = item.last_used_at ?? item.created_at
+  if (!reference) return null
+  const at = new Date(`${reference.replace(' ', 'T').replace(/Z$/, '')}Z`).getTime()
+  if (Number.isNaN(at) || Date.now() - at < staleDays.value * 86_400_000) return null
+  // Stejný tvar jako datum vytvoření a použití v řádku klíče.
+  return reference.replace('T', ' ').slice(0, 10)
 }
 
 /** Výsledek zkušebního ověření převede na hlášku; `false` = klíč byl odvolán. */
@@ -104,6 +142,11 @@ async function runTest(item: PasskeyCredential) {
 }
 
 async function stepUp(operation: string): Promise<string> {
+  if (operation === 'passkey.register' && ssoRegisterProof.value) {
+    const proof = ssoRegisterProof.value
+    ssoRegisterProof.value = ''
+    return proof
+  }
   if (recoveryCodeFilled.value) {
     const proof = await authApi.recoveryStepUp(operation, recoveryCode.value.trim())
     recoveryRemaining.value = proof.remaining
@@ -129,7 +172,7 @@ async function stepUp(operation: string): Promise<string> {
 
 async function add() {
   if (!label.value.trim() || !passkeySupported) return
-  if (totpRequired.value && !totpCodeValid.value && !recoveryCodeFilled.value) {
+  if (totpRequired.value && !totpCodeValid.value && !recoveryCodeFilled.value && !ssoRegisterProof.value) {
     error.value = t('passkeys.totp_required_error')
     return
   }
@@ -139,7 +182,8 @@ async function add() {
   let registrationCompleted = false
   try {
     const authorization: { current_password?: string; step_up_token?: string } = {}
-    if (list.value.length > 0 || auth.user?.totp_enabled) {
+    // Účet bez faktoru se prokazuje heslem, nebo ověřením přes Microsoft (bez hesla).
+    if (list.value.length > 0 || auth.user?.totp_enabled || ssoRegisterProof.value) {
       authorization.step_up_token = await stepUp('passkey.register')
     } else {
       authorization.current_password = currentPassword.value
@@ -171,6 +215,8 @@ async function add() {
       ? t('auth.recovery_hint')
       : e?.message === 'totp_code_required' || code === 'passkey_unavailable'
       ? t('passkeys.totp_required_error')
+      : code === 'passkey_confirmation_insufficient'
+      ? t('passkeys.confirmation_insufficient')
       : ceremonyError !== null
         ? t(ceremonyError)
         : e?.response?.data?.error?.message || t('passkeys.operation_failed')
@@ -181,7 +227,13 @@ async function add() {
 }
 
 async function rename(item: PasskeyCredential) {
-  const next = window.prompt(t('passkeys.rename_prompt'), item.label)?.trim()
+  const next = await promptDialog({
+    title: t('passkeys.rename'),
+    message: t('passkeys.rename_prompt'),
+    inputLabel: t('passkeys.credential_label'),
+    inputValue: item.label,
+    confirmLabel: t('common.save'),
+  })
   if (!next || next === item.label) return
   try {
     await authApi.passkeyRename(item.id, next)
@@ -191,13 +243,18 @@ async function rename(item: PasskeyCredential) {
   }
 }
 
-async function revoke(item: PasskeyCredential) {
-  if (revokeBlocked.value || stepUpMethods.value.length === 0) return
+async function revoke(item: PasskeyCredential, ssoProof = '') {
+  if (revokeBlocked.value) return
+  if (!ssoProof && stepUpMethods.value.length === 0) {
+    if (ssoAvailable.value) ssoRevokeId.value = item.id
+    return
+  }
   if (!window.confirm(t('passkeys.revoke_confirm', { label: item.label }))) return
   busy.value = true
   error.value = ''
+  ssoRevokeId.value = null
   try {
-    const proof = await stepUp(`passkey.revoke:${item.id}`)
+    const proof = ssoProof || await stepUp(`passkey.revoke:${item.id}`)
     await authApi.passkeyRevoke(item.id, proof)
     totpCode.value = ''
     await auth.refresh()
@@ -219,13 +276,42 @@ async function revoke(item: PasskeyCredential) {
     } else {
       error.value = e?.response?.data?.error?.message || t('passkeys.operation_failed')
     }
+    if (ssoAvailable.value && !ssoProof) ssoRevokeId.value = item.id
   } finally {
     busy.value = false
   }
 }
 
+/** Návrat z ověření přes Microsoft: proof k registraci podrží, odebrání dokončí. */
+async function resumeSsoStepUp() {
+  const registerProof = takeSsoStepUpProof('passkey.register')
+  if (registerProof) {
+    ssoRegisterProof.value = registerProof
+    notice.value = t('sso.step_up_done')
+  }
+  for (const item of list.value) {
+    const proof = takeSsoStepUpProof(`passkey.revoke:${item.id}`)
+    if (proof) {
+      await revoke(item, proof)
+      return
+    }
+  }
+}
+
+/** Ověření přes účet organizace v okně: dokončí rozběhnuté odebrání. */
+async function revokeWithSsoProof(proof: string) {
+  const item = list.value.find(candidate => candidate.id === ssoRevokeId.value)
+  if (item) await revoke(item, proof)
+}
+
 onMounted(() => {
-  void load()
+  void load().then(resumeSsoStepUp).then(async () => {
+    // Odkaz „Vygenerovat nové záložní kódy" z banneru míří na sadu dole.
+    if (route?.hash === '#recovery-codes') {
+      await nextTick()
+      document.getElementById('recovery-codes')?.scrollIntoView({ block: 'start' })
+    }
+  })
   // Politika chodí z /me — po tvrdém reloadu stránky nemusí být ve storu ještě
   // načtená a stránka by se rozhodovala podle prázdného seznamu metod.
   if (auth.allowedMfaMethods.length === 0) void auth.refresh()
@@ -234,7 +320,13 @@ onMounted(() => {
 
 <template>
   <div>
-    <p class="text-sm text-neutral-500 mb-5">{{ t('passkeys.subtitle') }}</p>
+    <p class="text-sm text-neutral-500 mb-3">{{ t('passkeys.subtitle') }}</p>
+    <!-- Klíč žije jen tam, kde vznikl. Sdílený účet z více počítačů je přesně
+         situace, kdy „můj klíč nefunguje" a uživatel se přihlašuje záložními kódy. -->
+    <div class="mb-5 rounded-md border border-primary-200 bg-primary-50 px-3 py-2 text-sm text-primary-800" data-test="passkey-device-hint">
+      <p>{{ t('passkeys.device_bound_hint') }}</p>
+      <p class="mt-1">{{ t('passkeys.shared_account_hint') }}</p>
+    </div>
     <p v-if="!passkeySupported"
        class="mb-5 rounded-md bg-warning-50 border border-warning-300 px-3 py-2 text-sm text-warning-700">
       {{ t('passkeys.unsupported') }}
@@ -254,7 +346,11 @@ onMounted(() => {
                autocomplete="off" required :placeholder="t('passkeys.label_placeholder')"
                class="w-full h-10 px-3 border border-neutral-300 rounded-md" />
       </div>
-      <div v-if="list.length === 0 && !auth.user?.totp_enabled">
+      <p v-if="!passwordAllowed && list.length === 0 && !auth.user?.totp_enabled && !ssoRegisterProof"
+         class="text-sm text-warning-700" data-test="passkey-needs-factor">
+        {{ t('sso.local_factor_setup_unavailable') }}
+      </p>
+      <div v-else-if="list.length === 0 && !auth.user?.totp_enabled && !ssoRegisterProof">
         <label :for="`${pageId}-passkey-current-password`" class="block text-sm font-medium text-neutral-700 mb-1">
           {{ t('auth.current_password') }} *
         </label>
@@ -275,8 +371,12 @@ onMounted(() => {
           {{ t('passkeys.totp_required_hint') }}
         </p>
       </div>
+      <SsoStepUpOption v-if="ssoStrongEnabled" operation="passkey.register"
+                       :verified="ssoRegisterProof !== ''" :disabled="busy"
+                       @verified="(proof: string) => { ssoRegisterProof = proof }" />
       <button type="button" @click="add"
-              :disabled="busy || !label.trim() || !passkeySupported || (totpRequired && !totpCodeValid && !recoveryCodeFilled)"
+              :disabled="busy || !label.trim() || !passkeySupported || (totpRequired && !totpCodeValid && !recoveryCodeFilled && !ssoRegisterProof)
+                || (!passwordAllowed && list.length === 0 && !auth.user?.totp_enabled && !ssoRegisterProof)"
               class="h-10 px-4 bg-primary-600 hover:bg-primary-700 disabled:bg-neutral-300 text-white rounded-md font-medium">
         {{ t('passkeys.add') }}
       </button>
@@ -293,8 +393,11 @@ onMounted(() => {
           <div class="font-medium">{{ item.label }}</div>
           <div class="text-xs text-neutral-500 mt-1">
             {{ t('passkeys.created') }} {{ item.created_at?.replace('T', ' ').slice(0, 16) || '—' }}
-            · {{ t('passkeys.last_used') }} {{ item.last_used_at?.replace('T', ' ').slice(0, 16) || '—' }}
+            · {{ t('passkeys.last_used') }} {{ item.last_used_at?.replace('T', ' ').slice(0, 16) || t('passkeys.never_used') }}
           </div>
+          <p v-if="staleSince(item)" class="text-xs text-warning-700 mt-1" data-test="passkey-stale">
+            {{ t('passkeys.stale_hint', { date: staleSince(item) }) }}
+          </p>
         </div>
         <div class="flex gap-3 text-sm shrink-0">
           <button v-if="isPasskeyTestable(item)" @click="runTest(item)" :disabled="busy"
@@ -304,13 +407,17 @@ onMounted(() => {
           </button>
           <button @click="rename(item)" class="text-primary-600 hover:underline">{{ t('passkeys.rename') }}</button>
           <button @click="revoke(item)"
-                  :disabled="busy || revokeBlocked || stepUpMethods.length === 0"
+                  :disabled="busy || revokeBlocked || (stepUpMethods.length === 0 && !ssoAvailable)"
                   :title="revokeBlocked ? t('passkeys.revoke_last_factor') : undefined"
                   class="text-danger-500 hover:underline disabled:text-neutral-400 disabled:no-underline">
             {{ t('passkeys.revoke') }}
           </button>
         </div>
       </div>
+
+      <SsoStepUpOption v-if="ssoRevokeId !== null" :key="ssoRevokeId"
+                       :operation="`passkey.revoke:${ssoRevokeId}`" :disabled="busy"
+                       @verified="(proof: string) => revokeWithSsoProof(proof)" />
 
       <!-- Čím se odebrání potvrzuje. Bez tohohle uživatel netušil, že po něm
            aplikace bude chtít step-up, ani že TOTP kód z pole nahoře je plnohodnotná
@@ -337,6 +444,9 @@ onMounted(() => {
                autocomplete="one-time-code" data-test="passkey-recovery-code"
                class="w-full h-10 px-3 border border-neutral-300 rounded-md font-mono" />
         <p class="text-xs text-neutral-500 mt-1">{{ t('passkeys.recovery_step_up_hint') }}</p>
+        <p v-if="auth.user?.auth_method === 'recovery'" class="text-xs text-neutral-500 mt-1" data-test="passkey-recovery-login-code-used">
+          {{ t('passkeys.recovery_login_code_used', { remaining: recoveryRemaining }) }}
+        </p>
       </div>
 
       <EmptyState v-if="list.length === 0" icon="lock" :title="t('passkeys.empty')"/>
@@ -344,6 +454,6 @@ onMounted(() => {
 
     <!-- Poslední cesta zpátky, když faktor zmizí i s telefonem. Patří sem, ne do
          zvláštní záložky: kdo řeší klíče, řeší i to, co dělat po jejich ztrátě. -->
-    <RecoveryCodes class="mt-5" />
+    <RecoveryCodes id="recovery-codes" class="mt-5 scroll-mt-4" />
   </div>
 </template>

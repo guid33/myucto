@@ -3,6 +3,11 @@
 *.ps1 text eol=crlf
 .githooks/* text eol=lf
 
+# Kontrola MCP manifestu porovnává deterministický výstup generátoru bajt po bajtu.
+MCP/src/tool-api.generated.json text eol=lf
+MCP/src/tool-routes.generated.json text eol=lf
+api/tests/Fixtures/Mcp/*.json text eol=lf
+
 # PHP zdroják musí mít stejné konce řádků na Windows i na Linuxu — golden
 # heredocy v testech se jinak porovnávají proti CRLF verzi sebe sama.
 *.php text eol=lf
@@ -16,6 +21,7 @@
 # Git je nesmí nijak konvertovat, jinak manifest sedí jen na jedné platformě.
 *.xsd -text
 api/xsd/cssz/**/*.xsd -text -diff
+api/xsd/zp/vzp-*/*.xsd -text -diff
 *.xlsx -text
 api/resources/payroll/jmhz/**/*.csv -text -diff
 api/resources/ciselniky/kody_bank_CR.csv -text
@@ -31,6 +37,12 @@ api/resources/payroll/jmhz/**/*.json text eol=lf
 # spadne na koncích řádků místo na obsahu.
 api/resources/payroll/cz-isco/SHA256SUMS text eol=lf
 api/resources/payroll/cz-isco/**/*.json text eol=lf
+api/resources/payroll/cz-isco/**/*.csv -text -diff
+
+# Klasifikace NKPZ (ČSÚ 80145) stejně: export ČSÚ se pinuje bajt po bajtu.
+api/resources/payroll/nkpz/SHA256SUMS text eol=lf
+api/resources/payroll/nkpz/**/*.json text eol=lf
+api/resources/payroll/nkpz/**/*.csv -text -diff
 
 # Otevřená data ČSSZ (sazby pojistného) se pinují otiskem staženého souboru —
 # ten má CRLF. Bez -text je git při commitu normalizoval na LF, takže otisk
@@ -56,4 +68,13 @@ api/resources/epo/*.pem -text -diff
 api/resources/eet/*.wsdl -text
 api/resources/eet/trust/*.pem -text -diff
 api/tests/Fixtures/eet/*.xml -text
+
+# Výstup šablon výkazu práce se porovnává bajt po bajtu. Twig při načtení šablony
+# sjednotí konce řádků na LF, fixtury proto musí zůstat v LF i na Windows checkoutu.
+api/tests/Fixtures/WorkReport/default-output/* text eol=lf
 api/resources/eet/ca/*.pem -text -diff
+
+# Číselníky Intrastatu (KN, ZJEDVYK) generované z oficiálních zdrojů drží LF,
+# aby roční aktualizace dávala čitelný diff na Windows i Linuxu.
+api/resources/ciselniky/*.tsv text eol=lf
+api/resources/payroll/taxpayer-declarations/*.pdf -text -diff

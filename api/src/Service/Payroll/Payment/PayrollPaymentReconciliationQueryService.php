@@ -5,10 +5,22 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Payment;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Repository\Payroll\PayrollLiabilityBalance;
 use PDO;
 
 final class PayrollPaymentReconciliationQueryService
 {
+    /** Jméno zaměstnance, u odvodů a srážek název instituce z jejího účtu. */
+    private const RECIPIENT_NAME = 'COALESCE(employee.full_name, (
+        SELECT institution_account.institution_name
+          FROM payroll_institution_accounts institution_account
+         WHERE institution_account.supplier_id = liability.supplier_id
+           AND liability.recipient_reference LIKE "institution:%:account:%"
+           AND institution_account.id = CAST(SUBSTRING_INDEX(
+                 liability.recipient_reference, ":", -1
+               ) AS UNSIGNED)
+    ))';
+
     public const LIST_DEFAULT_LIMIT = 25;
     public const LIST_MAX_LIMIT = 200;
 
@@ -145,8 +157,7 @@ final class PayrollPaymentReconciliationQueryService
     }
 
     /**
-     * Úplný, nestránkovaný součet reconciliation po směru. Příchozí vratka
-     * zůstává samostatnou osou a nikdy nesnižuje otevřenou odchozí úhradu.
+     * Úplný součet párování po směru po vyrovnání neuhrazených rozdílů revizí.
      *
      * @return array{
      *   outgoing:array{liability_count:int,required_minor:int,settled_minor:int,remaining_minor:int},
@@ -162,30 +173,16 @@ final class PayrollPaymentReconciliationQueryService
         }
         [$from, $to] = $this->periodRange($period);
         $statement = $this->db->pdo()->prepare(
-            'SELECT liability.direction, COUNT(*) AS liability_count,
-                    SUM(liability.amount_minor) AS required_minor,
-                    SUM(COALESCE(settlement.settled_minor, 0)) AS settled_minor
-               FROM payroll_payment_liabilities liability
-               JOIN payroll_run_revisions revision
-                 ON revision.supplier_id = liability.supplier_id
-                AND revision.id = liability.revision_id
-               JOIN payroll_runs run
-                 ON run.supplier_id = revision.supplier_id
-                AND run.id = revision.run_id
-          LEFT JOIN (
-                    SELECT supplier_id, liability_id,
-                           SUM(amount_minor) AS settled_minor
-                      FROM payroll_payment_matches
-                     WHERE supplier_id = ? AND liability_id IS NOT NULL
-                     GROUP BY supplier_id, liability_id
-               ) settlement
-                 ON settlement.supplier_id = liability.supplier_id
-                AND settlement.liability_id = liability.id
-              WHERE liability.supplier_id = ?
-                AND run.period_start >= ? AND run.period_start < ?
-              GROUP BY liability.direction',
+            PayrollLiabilityBalance::withBalances(
+                PayrollLiabilityBalance::scope('run.period_start >= ? AND run.period_start < ?'),
+            ) . ' SELECT direction, COUNT(*) AS liability_count,
+                         SUM(settled_minor + uncovered_minor) AS required_minor,
+                         SUM(settled_minor) AS settled_minor
+                    FROM balances
+                   WHERE settled_minor + uncovered_minor > 0
+                   GROUP BY direction',
         );
-        $statement->execute([$supplierId, $supplierId, $from, $to]);
+        $statement->execute([$supplierId, $from, $to]);
         $result = [
             'outgoing' => [
                 'liability_count' => 0,
@@ -366,7 +363,7 @@ final class PayrollPaymentReconciliationQueryService
         $search = trim((string) ($filters['search'] ?? ''));
         $searchClause = $search === ''
             ? ''
-            : ' AND (employee.full_name LIKE ?
+            : ' AND (' . self::RECIPIENT_NAME . ' LIKE ?
                      OR payment_item.item_reference LIKE ?
                      OR payment_batch.batch_reference LIKE ?
                      OR liability.liability_kind LIKE ?)';
@@ -382,6 +379,7 @@ final class PayrollPaymentReconciliationQueryService
                     liability.direction,
                     liability.currency_code,
                     employee.full_name AS employee_name,
+                    ' . self::RECIPIENT_NAME . ' AS recipient_name,
                     allocation.amount_minor,
                     COALESCE(SUM(payment_match.amount_minor), 0)
                       AS settled_minor
@@ -419,6 +417,7 @@ final class PayrollPaymentReconciliationQueryService
                        payment_batch.planned_payment_date,
                        liability.id, liability.liability_kind,
                        liability.direction, liability.currency_code,
+                       liability.supplier_id, liability.recipient_reference,
                        employee.full_name, allocation.amount_minor
               HAVING allocation.amount_minor
                      - COALESCE(SUM(payment_match.amount_minor), 0) > 0
@@ -487,6 +486,10 @@ final class PayrollPaymentReconciliationQueryService
                     $row,
                     'employee_name',
                 ),
+                'recipient_name' => self::nullableText(
+                    $row,
+                    'recipient_name',
+                ),
                 'amount_minor' => $amount,
                 'settled_minor' => $settled,
                 'remaining_minor' => $amount - $settled,
@@ -511,48 +514,27 @@ final class PayrollPaymentReconciliationQueryService
         $currency = trim((string) ($filters['currency'] ?? ''));
         $searchClause = $search === ''
             ? ''
-            : ' AND (employee.full_name LIKE ?
+            : ' AND (' . self::RECIPIENT_NAME . ' LIKE ?
                      OR liability.liability_reference LIKE ?
                      OR liability.liability_kind LIKE ?)';
         $currencyClause = $currency === ''
             ? ''
             : ' AND liability.currency_code = ?';
         $statement = $this->db->pdo()->prepare(
-            'SELECT liability.id, liability.liability_reference,
-                    liability.liability_kind, liability.direction,
-                    liability.due_on, liability.currency_code,
-                    liability.amount_minor,
-                    employee.full_name AS employee_name,
-                    COALESCE(SUM(payment_match.amount_minor), 0)
-                      AS settled_minor
-               FROM payroll_payment_liabilities liability
-               JOIN payroll_run_revisions revision
-                 ON revision.supplier_id = liability.supplier_id
-                AND revision.id = liability.revision_id
-               JOIN payroll_runs run
-                 ON run.supplier_id = revision.supplier_id
-                AND run.id = revision.run_id
-          LEFT JOIN payroll_employees employee
-                 ON employee.supplier_id = liability.supplier_id
-                AND employee.id = liability.employee_id
-          LEFT JOIN payroll_payment_matches payment_match
-                 ON payment_match.supplier_id = liability.supplier_id
-                AND payment_match.liability_id = liability.id
-                AND payment_match.allocation_id IS NULL
-              WHERE liability.supplier_id = ?
-                AND liability.direction = "incoming"
-                AND run.period_start >= ?
-                AND run.period_start < ?'
+            PayrollLiabilityBalance::withBalances(
+                PayrollLiabilityBalance::scope('run.period_start >= ? AND run.period_start < ?'),
+            ) . ' SELECT liability.id, liability.liability_reference,
+                         liability.liability_kind, liability.direction, liability.due_on,
+                         liability.currency_code, employee.full_name AS employee_name,
+                         ' . self::RECIPIENT_NAME . ' AS recipient_name,
+                         liability.settled_minor, liability.settled_minor + liability.uncovered_minor AS amount_minor
+                    FROM balances liability
+               LEFT JOIN payroll_employees employee
+                      ON employee.supplier_id = liability.supplier_id AND employee.id = liability.employee_id
+                   WHERE liability.direction = "incoming" AND liability.uncovered_minor > 0'
             . $currencyClause
             . $searchClause
-            . ' GROUP BY liability.id, liability.liability_reference,
-                       liability.liability_kind, liability.direction,
-                       liability.due_on, liability.currency_code,
-                       liability.amount_minor, employee.full_name
-              HAVING liability.amount_minor
-                     - COALESCE(SUM(payment_match.amount_minor), 0) > 0
-              ORDER BY liability.due_on, employee.full_name, liability.id
-              LIMIT ?',
+            . ' ORDER BY liability.due_on, employee.full_name, liability.id LIMIT ?',
         );
         $position = 0;
         $statement->bindValue(++$position, $supplierId, PDO::PARAM_INT);
@@ -600,6 +582,10 @@ final class PayrollPaymentReconciliationQueryService
                 'employee_name' => self::nullableText(
                     $row,
                     'employee_name',
+                ),
+                'recipient_name' => self::nullableText(
+                    $row,
+                    'recipient_name',
                 ),
                 'amount_minor' => $amount,
                 'settled_minor' => $settled,
@@ -664,6 +650,7 @@ final class PayrollPaymentReconciliationQueryService
                     liability.direction AS allocation_direction,
                     liability.currency_code AS allocation_currency_code,
                     employee.full_name AS employee_name,
+                    ' . self::RECIPIENT_NAME . ' AS recipient_name,
                     posting.posting_status,
                     posting.posting_skipped_reason,
                     posting.journal_entry_id,
@@ -837,6 +824,10 @@ final class PayrollPaymentReconciliationQueryService
                     $row,
                     'employee_name',
                 ),
+                'recipient_name' => self::nullableText(
+                    $row,
+                    'recipient_name',
+                ),
                 'reversible_minor' => $reversible,
                 'created_at' => self::text($row, 'created_at'),
             ];
@@ -924,6 +915,10 @@ final class PayrollPaymentReconciliationQueryService
                 -- výpis (viz PayrollPaymentReconciliationService::assertEvidence()).
                 -- Že odvod odešel, hlásí do té doby provizorní signál.
                 AND bank_transaction.source = "statement"
+                AND NOT EXISTS (
+                  SELECT 1 FROM other_item_allocations other_allocation
+                   WHERE other_allocation.bank_transaction_id = bank_transaction.id
+                )
                 AND NOT EXISTS (
                   SELECT 1 FROM invoice_payments invoice_payment
                    WHERE invoice_payment.bank_transaction_id =
@@ -1023,18 +1018,20 @@ final class PayrollPaymentReconciliationQueryService
         $documentId = isset($filters['cash_document_id'])
             ? (int) $filters['cash_document_id']
             : 0;
+        $sourceCashId = (int) ($filters['source_cash_document_id'] ?? 0);
         $where = '';
         $having = '';
+        $directionFilter = match ($direction) {
+            'outgoing' => ' AND cash_document.doc_type = "out"',
+            'incoming' => ' AND cash_document.doc_type = "in"',
+            default => '',
+        };
         if ($currency !== '') {
             $where .= ' AND cash_document.currency_code = ?';
         }
-        if ($direction === 'outgoing') {
-            $where .= ' AND cash_document.doc_type = "out"';
-        } elseif ($direction === 'incoming') {
-            $where .= ' AND cash_document.doc_type <> "out"';
+        if ($usage !== 'reversal') {
+            $where .= $directionFilter;
         }
-        // Storno pokladního dokladu se váže na TENTÝŽ doklad, ne na jiný se
-        // stejnou částkou — proto přesný filtr, ne hledání podle textu.
         if ($documentId > 0) {
             $where .= ' AND cash_document.id = ?';
         }
@@ -1045,13 +1042,13 @@ final class PayrollPaymentReconciliationQueryService
         if ($usage === 'match') {
             $where .= ' AND cash_document.status = "posted"';
             $having = ' HAVING CAST(ROUND(ABS(cash_document.total_amount) * 100) AS SIGNED)
-                        - COALESCE(SUM(CASE WHEN payroll_match.event_kind = "matched"
-                                            THEN ABS(payroll_match.amount_minor)
-                                            ELSE 0 END), 0) > 0';
+                        - COALESCE(SUM(ABS(payroll_match.amount_minor)), 0) > 0';
         } elseif ($usage === 'reversal') {
-            $where .= ' AND cash_document.status = "reversed"';
+            $where .= ' AND ((cash_document.status = "posted"' . $directionFilter . ')'
+                . ($sourceCashId > 0 ? ' OR (cash_document.status = "reversed" AND cash_document.id = ?)' : '')
+                . ')';
             $having = ' HAVING CAST(ROUND(ABS(cash_document.total_amount) * 100) AS SIGNED)
-                        - COALESCE(SUM(CASE WHEN payroll_match.event_kind = "reversed"
+                        - COALESCE(SUM(CASE WHEN cash_document.status = "posted" OR payroll_match.event_kind = "reversed"
                                             THEN ABS(payroll_match.amount_minor)
                                             ELSE 0 END), 0) > 0';
         }
@@ -1082,10 +1079,14 @@ final class PayrollPaymentReconciliationQueryService
                 AND cash_document.issue_date < ?
                 AND cash_document.total_amount <> 0
                 AND cash_document.status IN ("posted", "reversed")
-                AND cash_document.purpose = "other"
+                AND cash_document.purpose IN ("other", "payroll")
                 AND cash_document.invoice_id IS NULL
                 AND cash_document.purchase_invoice_id IS NULL
-                AND cash_document.invoice_payment_id IS NULL'
+                AND cash_document.invoice_payment_id IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM other_item_allocations other_allocation
+                   WHERE other_allocation.cash_document_id = cash_document.id
+                )'
             . $where
             . ' GROUP BY cash_document.id, cash_document.issue_date,
                        cash_document.total_amount,
@@ -1112,6 +1113,9 @@ final class PayrollPaymentReconciliationQueryService
             $term = self::likeTerm($search);
             $statement->bindValue(++$position, $term, PDO::PARAM_STR);
             $statement->bindValue(++$position, $term, PDO::PARAM_STR);
+        }
+        if ($usage === 'reversal' && $sourceCashId > 0) {
+            $statement->bindValue(++$position, $sourceCashId, PDO::PARAM_INT);
         }
         $statement->bindValue(++$position, $limit, PDO::PARAM_INT);
         $statement->execute();
@@ -1160,8 +1164,8 @@ final class PayrollPaymentReconciliationQueryService
                     $row,
                     'description',
                 ),
-                'available_match_minor' => $amount - $matched,
-                'available_reversal_minor' => $amount - $reversed,
+                'available_match_minor' => $row['status'] === 'posted' ? $amount - $matched - $reversed : 0,
+                'available_reversal_minor' => $amount - $reversed - ($row['status'] === 'posted' ? $matched : 0),
             ];
         }
 

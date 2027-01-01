@@ -9,14 +9,17 @@ use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\Accounting\InvoiceSettlementService;
 use MyInvoice\Service\Accounting\SettlementException;
 use MyInvoice\Service\Accounting\VoucherLiabilityAccount;
+use MyInvoice\Service\Bank\AccountNumberNormalizer;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Invoice\InvoicePaymentService;
 use MyInvoice\Service\Pdf\InvoicePdfRenderer;
 use MyInvoice\Service\Qr\QrPaymentGenerator;
 use MyInvoice\Service\Stats\StatsRecomputer;
 use MyInvoice\Support\PaymentMethods;
+use MyInvoice\Service\Pos\PosDeviceProfile;
 use PDO;
 use Psr\Clock\ClockInterface;
+use Rikudou\CzQrPayment\Exception\InvalidValueException;
 
 /**
  * Přijetí platby s rozhodnutím o evidenci tržby (společný příkaz pro web i mobil).
@@ -58,6 +61,7 @@ final class EetPaymentCommand
     public const DEFAULT_METHOD_BY_CHANNEL = [
         'cash' => 'cash',
         'card_terminal' => 'card',
+        // Kanál už online platbu odlišuje, `card` proto zůstává i po zavedení formy `card_online`.
         'card_online' => 'card',
         'qr_in_person' => 'bank_transfer',
         'bank_transfer' => 'bank_transfer',
@@ -242,6 +246,7 @@ final class EetPaymentCommand
             $created = TransactionFailure::retrying($pdo, function () use ($pdo, $supplierId, $userId, $key, $hash, $in, $receivedAt, $now, $settings, $decision, $invoicePaymentSource, $fx): array {
                 $pdo->beginTransaction();
                 try {
+                    $this->assertSellingDevice($supplierId, $in['device_id'] ?? ($decision->createsRecord() ? $settings['default_device_id'] : null));
                     $created = $this->persistAccepted($supplierId, $userId, $key, $hash, $in, $receivedAt, $now, $settings, $decision, $invoicePaymentSource, $fx);
                     $pdo->commit();
                     return $created;
@@ -282,6 +287,31 @@ final class EetPaymentCommand
      */
     public function acceptWithinTransaction(int $supplierId, int $userId, string $internalKey, array $input): array
     {
+        return $this->acceptCzkWithinTransaction($supplierId, $userId, $internalKey, $input, true);
+    }
+
+    /**
+     * @param array<string,mixed> $input
+     * @param list<array{stock_item_id:?int, quantity:string, unit_price:string, vat_rate:float}> $items
+     * @return array{event_id:int, record_id:?int, decision:EetPolicyDecision, warnings:list<array<string,mixed>>}
+     */
+    public function acceptReceiptWithoutDocumentWithinTransaction(int $supplierId, int $userId, string $internalKey,
+        array $input, array $items = [], bool $pricesIncludeVat = false, ?int $existingInvoiceId = null): array
+    {
+        $amountCents = EetValues::toCents(EetValues::amount($input['amount'] ?? null));
+        $topupCents = $existingInvoiceId === null
+            ? $this->storedValue->forReceiptItems($supplierId, $items, $pricesIncludeVat, $amountCents)
+            : $this->storedValue->forInvoicePayment($supplierId, $existingInvoiceId, 0, $amountCents, $amountCents);
+        return $this->acceptCzkWithinTransaction($supplierId, $userId, $internalKey, $input, false, $topupCents);
+    }
+
+    /**
+     * @param array<string,mixed> $input
+     * @return array{event_id:int, record_id:?int, decision:EetPolicyDecision, warnings:list<array<string,mixed>>}
+     */
+    private function acceptCzkWithinTransaction(int $supplierId, int $userId, string $internalKey, array $input,
+        bool $withInvoice, ?int $receiptTopupCents = null): array
+    {
         $pdo = $this->db->pdo();
         if (!$pdo->inTransaction()) {
             throw new \LogicException('acceptWithinTransaction() běží jen v transakci volajícího.');
@@ -290,12 +320,12 @@ final class EetPaymentCommand
             throw new \LogicException('acceptWithinTransaction() přijímá jen interní klíč.');
         }
         $in = $this->normalizePayment($input, requireChannel: true);
-        if ($in['invoice_id'] === null) {
-            throw new \LogicException('acceptWithinTransaction() je jen pro úhradu faktury.');
+        if (($in['invoice_id'] !== null) !== $withInvoice) {
+            throw new \LogicException('Platební příkaz má neplatnou vazbu na doklad.');
         }
         $hash = PaymentEventService::requestHash('payments.accept', $in + ['received_at' => $input['received_at'] ?? null]);
         $now = $this->now();
-        $receivedAt = EetValues::clientTime($input['received_at'] ?? null, $now, 'received_at');
+        $receivedAt = EetValues::clientTime($input['received_at'] ?? null, $now, 'received_at', allowLate: isset($input['received_at']));
         $settings = $this->settings->get($supplierId);
         $decision = $this->evaluate($supplierId, $in, $receivedAt, 'payment', $settings);
         self::assertAcceptable($decision);
@@ -304,11 +334,28 @@ final class EetPaymentCommand
             throw new \LogicException('acceptWithinTransaction() přijímá jen platby v Kč.');
         }
         $fx = $this->fx->forPayment($supplierId, $in['currency'], $in['amount'], $receivedAt);
-        $created = $this->persistAccepted($supplierId, $userId, $internalKey, $hash, $in, $receivedAt, $now, $settings, $decision, 'manual', $fx);
+        $created = $this->persistAccepted($supplierId, $userId, $internalKey, $hash, $in, $receivedAt, $now, $settings, $decision, 'manual', $fx, $receiptTopupCents);
         if ($created['record_id'] !== null) {
             $this->dispatch->dispatchAfterCommit($created['record_id']);
         }
         return ['event_id' => $created['event_id'], 'record_id' => $created['record_id'], 'decision' => $decision, 'warnings' => $created['warnings']];
+    }
+
+    public function attachReceiptPaymentWithinTransaction(int $supplierId, int $userId, int $invoiceId, int $eventId, string $amount): void
+    {
+        if (!$this->db->pdo()->inTransaction()) {
+            throw new \LogicException('Připojení platby k doplněnému dokladu vyžaduje otevřenou transakci.');
+        }
+        $event = $this->events->find($supplierId, $eventId);
+        if ($event === null) {
+            throw EetCommandException::stateConflict('Původní přijatá platba nebyla nalezena.');
+        }
+        $this->events->lockQuickReceiptPayment($supplierId, $eventId, (string) $event['channel'], $amount);
+        $invoice = $this->invoice($supplierId, $invoiceId, true);
+        $this->assertInvoiceAccepts($supplierId, $invoice, $amount, 'CZK');
+        $paymentId = $this->recordInvoicePayment($supplierId, $invoiceId, (string) $event['channel'], (float) $amount,
+            (string) $event['paid_on'], 'manual', 'Doplnění dokladu k přijaté platbě', $userId);
+        $this->events->attachQuickReceiptPayment($supplierId, $eventId, (string) $event['channel'], $amount, $invoiceId, $paymentId);
     }
 
     /**
@@ -331,6 +378,7 @@ final class EetPaymentCommand
         EetPolicyDecision $decision,
         string $invoicePaymentSource,
         array $fx,
+        ?int $receiptTopupCents = null,
     ): array {
         $pdo = $this->db->pdo();
         $cashLike = in_array($in['channel'], self::SETTLED_CHANNELS, true);
@@ -368,6 +416,9 @@ final class EetPaymentCommand
         $warnings = $this->voucherWarnings($supplierId, $in['channel'], $fx['amount']);
         $invoiceId = null;
         $credit = $this->creditAmounts($supplierId, $in, $fx['amount'], null);
+        if ($receiptTopupCents > 0) {
+            $credit['credit_topup_amount'] = EetValues::fromCents($receiptTopupCents);
+        }
         if ($in['invoice_id'] !== null) {
             $invoice = $this->invoice($supplierId, $in['invoice_id'], true);
             $this->assertInvoiceAccepts($supplierId, $invoice, $in['amount'], $in['currency']);
@@ -440,64 +491,8 @@ final class EetPaymentCommand
             $eventId = TransactionFailure::retrying($pdo, function () use ($pdo, $supplierId, $userId, $invoiceId, $deviceId, $context, $note, $requestedAmount, $key, $hash, $now, $settings): int {
                 $pdo->beginTransaction();
                 try {
-                    $invoice = $this->invoice($supplierId, (int) $invoiceId, true);
-                    // QR na místě je česká QR platba (SPAYD v CZK). Potvrzený příkaz blokuje dluh faktury
-                    // a vypořádá ho bankovní párování korunového pohybu; cizoměnový QR příkaz (SEPA)
-                    // tímhle tokem nejde. Fakturu v cizí měně lze přijmout hotově nebo kartou na terminálu.
-                    if ((string) $invoice['currency'] !== 'CZK') {
-                        throw EetCommandException::unsupported(
-                            'QR platba na místě je podporovaná jen u faktur v Kč. Fakturu v ' . (string) $invoice['currency']
-                            . ' přijměte v hotovosti nebo kartou na terminálu.',
-                            'qr_foreign_currency',
-                        );
-                    }
-                    // Nový QR nahrazuje dřívější nepotvrzené záměry téže faktury: obsluha mění
-                    // částku nebo zařízení a zákazník skenuje jen poslední QR. Nepotvrzený záměr
-                    // nemá účetní ani EET účinek; potvrzené (operator_confirmed) se nemění nikdy.
-                    // Zrušení je ve stejné transakci pod zámkem faktury, takže při chybě níže
-                    // zůstanou dřívější záměry beze změny.
-                    $pdo->prepare(
-                        "UPDATE payment_events SET payment_order_status = 'cancelled', accounting_settlement_status = 'not_applicable'
-                          WHERE supplier_id = ? AND invoice_id = ? AND origin = 'payment_intent' AND payment_order_status = 'initiated'"
-                    )->execute([$supplierId, (int) $invoice['id']]);
-
-                    $remaining = $this->remainingCents($supplierId, $invoice, true);
-                    $amount = $requestedAmount ?? EetValues::fromCents(max(0, $remaining));
-                    if (EetValues::toCents($amount) <= 0) {
-                        throw EetCommandException::validation('Faktura nemá nic k úhradě.', 'invoice_id',
-                            ['remaining' => EetValues::fromCents(max(0, $remaining))]);
-                    }
-                    $this->assertInvoiceAccepts($supplierId, $invoice, $amount, 'CZK', true);
-                    if ($this->qrPayload($invoice, $amount) === null) {
-                        throw EetCommandException::validation('Faktura nemá bankovní účet, ze kterého by šel sestavit QR kód.', 'invoice_id');
-                    }
-                    $decision = $this->policy->evaluate(new EetPolicyInput($settings, $now, 'qr_in_person', $context, 'sale', 'CZK', $amount, 'payment_intent', 'intent'));
-                    self::assertAcceptable($decision);
-
-                    $id = $this->events->insert([
-                        'supplier_id' => $supplierId,
-                        'idempotency_key' => $key,
-                        'request_hash' => $key !== null ? $hash : null,
-                        'kind' => 'intent',
-                        'origin' => 'payment_intent',
-                        'payment_method' => 'bank_transfer',
-                        'channel' => 'qr_in_person',
-                        'contact_context' => $context,
-                        'business_purpose' => 'sale',
-                        'amount' => $amount,
-                        'currency' => 'CZK',
-                        'recorded_at' => EetValues::dbTime($now),
-                        'payment_order_status' => 'initiated',
-                        'bank_verification_status' => 'not_applicable',
-                        'accounting_settlement_status' => 'pending',
-                        'invoice_id' => (int) $invoice['id'],
-                        'device_id' => $deviceId,
-                        'eet_decision' => $decision->decision,
-                        'eet_reason_code' => $decision->reasonCode,
-                        'policy_version' => EetRecordingPolicy::VERSION,
-                        'note' => $note,
-                        'created_by' => $userId > 0 ? $userId : null,
-                    ]);
+                    $this->assertSellingDevice($supplierId, $deviceId ?? $settings['default_device_id']);
+                    $id = $this->persistIntent($supplierId, $userId, $invoiceId, $deviceId, $context, $note, $requestedAmount, $key, $hash, $now, $settings);
                     $pdo->commit();
                     return $id;
                 } catch (\Throwable $e) {
@@ -515,6 +510,118 @@ final class EetPaymentCommand
             return $this->intentResult($supplierId, $this->replayAfterRace($e, $supplierId, $key, $hash), true);
         }
         return $this->intentResult($supplierId, (array) $this->events->find($supplierId, $eventId), false);
+    }
+
+    public function createReceiptIntentWithinTransaction(int $supplierId, int $userId, int $invoiceId, ?int $deviceId, string $context, ?string $note): int
+    {
+        if (!$this->db->pdo()->inTransaction()) {
+            throw new \LogicException('QR záměr účtenky vyžaduje otevřenou transakci.');
+        }
+        if ($deviceId !== null) {
+            $this->assertDeviceOwned($supplierId, $deviceId);
+        }
+
+        return $this->persistIntent($supplierId, $userId, $invoiceId, $deviceId, $context, $note, null, null, null,
+            $this->now(), $this->settings->get($supplierId), quickReceipt: true);
+    }
+
+    public function canBuildReceiptQr(int $currencyId): bool
+    {
+        return $this->receiptQrPayload(['currency_id' => $currencyId], '1.00') !== null;
+    }
+
+    /** @return array<string,mixed> */
+    public function receiptIntent(int $supplierId, int $eventId): array
+    {
+        $event = $this->events->find($supplierId, $eventId);
+        if ($event === null || $event['origin'] !== 'payment_intent') {
+            throw EetCommandException::notFound('Platební záměr účtenky nebyl nalezen.');
+        }
+
+        return $this->intentResult($supplierId, $event, false) + [
+            'public_id' => (string) $event['public_id'],
+            'status' => (string) $event['payment_order_status'],
+        ];
+    }
+
+    /** @param array<string,mixed> $settings */
+    private function persistIntent(
+        int $supplierId,
+        int $userId,
+        int $invoiceId,
+        ?int $deviceId,
+        string $context,
+        ?string $note,
+        ?string $requestedAmount,
+        ?string $key,
+        ?string $hash,
+        \DateTimeImmutable $now,
+        array $settings,
+        bool $quickReceipt = false,
+    ): int {
+        $pdo = $this->db->pdo();
+        $invoice = $this->invoice($supplierId, (int) $invoiceId, true);
+        // QR na místě je česká QR platba (SPAYD v CZK). Potvrzený příkaz blokuje dluh faktury
+        // a vypořádá ho bankovní párování korunového pohybu; cizoměnový QR příkaz (SEPA)
+        // tímhle tokem nejde. Fakturu v cizí měně lze přijmout hotově nebo kartou na terminálu.
+        if ((string) $invoice['currency'] !== 'CZK') {
+            throw EetCommandException::unsupported(
+                'QR platba na místě je podporovaná jen u faktur v Kč. Fakturu v ' . (string) $invoice['currency']
+                . ' přijměte v hotovosti nebo kartou na terminálu.',
+                'qr_foreign_currency',
+            );
+        }
+        // Nový QR nahrazuje dřívější nepotvrzené záměry téže faktury: obsluha mění
+        // částku nebo zařízení a zákazník skenuje jen poslední QR. Nepotvrzený záměr
+        // nemá účetní ani EET účinek; potvrzené (operator_confirmed) se nemění nikdy.
+        // Zrušení je ve stejné transakci pod zámkem faktury, takže při chybě níže
+        // zůstanou dřívější záměry beze změny.
+        $pdo->prepare(
+            "UPDATE payment_events SET payment_order_status = 'cancelled', accounting_settlement_status = 'not_applicable'
+              WHERE supplier_id = ? AND invoice_id = ? AND origin = 'payment_intent' AND payment_order_status = 'initiated'"
+        )->execute([$supplierId, (int) $invoice['id']]);
+
+        $remaining = $this->remainingCents($supplierId, $invoice, true);
+        $amount = $requestedAmount ?? EetValues::fromCents(max(0, $remaining));
+        if (EetValues::toCents($amount) <= 0) {
+            throw EetCommandException::validation('Faktura nemá nic k úhradě.', 'invoice_id',
+                ['remaining' => EetValues::fromCents(max(0, $remaining))]);
+        }
+        $this->assertInvoiceAccepts($supplierId, $invoice, $amount, 'CZK', true);
+        $qr = $quickReceipt ? $this->receiptQrPayload($invoice, $amount) : $this->qrPayload($invoice, $amount);
+        if ($qr === null) {
+            if ($quickReceipt) {
+                throw EetCommandException::qrBankAccountMissing();
+            }
+            throw EetCommandException::validation('Faktura nemá bankovní účet, ze kterého by šel sestavit QR kód.', 'invoice_id');
+        }
+        $decision = $this->policy->evaluate(new EetPolicyInput($settings, $now, 'qr_in_person', $context, 'sale', 'CZK', $amount, 'payment_intent', 'intent'));
+        self::assertAcceptable($decision);
+
+        return $this->events->insert([
+            'supplier_id' => $supplierId,
+            'idempotency_key' => $key,
+            'request_hash' => $key !== null ? $hash : null,
+            'kind' => 'intent',
+            'origin' => 'payment_intent',
+            'payment_method' => 'bank_transfer',
+            'channel' => 'qr_in_person',
+            'contact_context' => $context,
+            'business_purpose' => 'sale',
+            'amount' => $amount,
+            'currency' => 'CZK',
+            'recorded_at' => EetValues::dbTime($now),
+            'payment_order_status' => 'initiated',
+            'bank_verification_status' => 'not_applicable',
+            'accounting_settlement_status' => 'pending',
+            'invoice_id' => (int) $invoice['id'],
+            'device_id' => $deviceId,
+            'eet_decision' => $decision->decision,
+            'eet_reason_code' => $decision->reasonCode,
+            'policy_version' => EetRecordingPolicy::VERSION,
+            'note' => $note,
+            'created_by' => $userId > 0 ? $userId : null,
+        ]);
     }
 
     /**
@@ -556,18 +663,26 @@ final class EetPaymentCommand
                             ['payment_order_status' => $status],
                         );
                     }
+                    $deviceId = $intent['device_id'] !== null ? (int) $intent['device_id'] : null;
                     $invoice = null;
+                    $bankProof = null;
                     if ($intent['invoice_id'] !== null) {
                         // Pod zámkem faktury znovu ověřit dluh: mezitím mohl být potvrzen jiný
                         // záměr nebo přijata hotovost a dvě tržby na jedny peníze nesmí vzniknout.
                         $invoice = $this->invoice($supplierId, (int) $intent['invoice_id'], true);
-                        $this->assertInvoiceAccepts($supplierId, $invoice, (string) $intent['amount'], (string) $intent['currency']);
+                        $bankProof = $this->matchingPosBankTransfer($supplierId, $invoice, $intent, $orderedAt->format('Y-m-d'));
+                        if ($bankProof === null) {
+                            $this->assertInvoiceAccepts($supplierId, $invoice, (string) $intent['amount'], (string) $intent['currency']);
+                        }
+                    }
+                    if ($bankProof === null) {
+                        $this->assertSellingDevice($supplierId, $deviceId ?? $settings['default_device_id']);
                     }
                     // Kredit z úhrad před potvrzením (zaplaceno + jiné potvrzené QR příkazy).
                     $credit = $this->creditAmounts($supplierId, [
                         'amount' => EetValues::amount((string) $intent['amount']), 'channel' => 'qr_in_person', 'business_purpose' => 'sale',
                     ], EetValues::amount((string) $intent['amount']), $invoice);
-                    $delegation = $this->deviceDelegation($supplierId, $intent['device_id'] !== null ? (int) $intent['device_id'] : null, $settings);
+                    $delegation = $this->deviceDelegation($supplierId, $deviceId, $settings);
                     $decision = $this->policy->evaluate(new EetPolicyInput(
                         $settings, $orderedAt, 'qr_in_person', (string) $intent['contact_context'], 'sale',
                         (string) $intent['currency'], (string) $intent['amount'], 'payment_intent', 'payment',
@@ -577,26 +692,30 @@ final class EetPaymentCommand
 
                     $pdo->prepare(
                         "UPDATE payment_events
-                            SET kind = 'payment', payment_order_status = 'operator_confirmed', ordered_at = ?,
-                                bank_verification_status = 'pending', accounting_settlement_status = 'pending',
+                            SET kind = 'payment', payment_order_status = ?, ordered_at = ?,
+                                bank_verification_status = ?, accounting_settlement_status = ?,
                                 eet_decision = ?, eet_reason_code = ?, policy_version = ?,
                                 confirm_idempotency_key = ?, confirm_request_hash = ?, note = COALESCE(?, note)
                           WHERE id = ? AND supplier_id = ?"
                     )->execute([
-                        EetValues::dbTime($orderedAt), $decision->decision, $decision->reasonCode, EetRecordingPolicy::VERSION,
+                        $bankProof === null ? 'operator_confirmed' : 'settled', EetValues::dbTime($orderedAt),
+                        $bankProof === null ? 'pending' : 'verified', $bankProof === null ? 'pending' : 'settled',
+                        $decision->decision, $decision->reasonCode, EetRecordingPolicy::VERSION,
                         $key, $hash, $normalized['note'], (int) $intent['id'], $supplierId,
                     ]);
                     if ($intent['invoice_id'] !== null) {
                         // Zamýšlená alokace bez účetní úhrady; úhradu doplní bankovní párování.
                         $this->events->allocate($supplierId, (int) $intent['id'], (string) $intent['amount'], [
                             'invoice_id' => (int) $intent['invoice_id'],
+                            'invoice_payment_id' => $bankProof === null ? null : (int) $bankProof['invoice_payment_id'],
+                            'bank_transaction_id' => $bankProof === null ? null : (int) $bankProof['bank_transaction_id'],
                         ]);
                     }
 
                     $recordId = null;
                     if ($decision->createsRecord()) {
                         $record = $this->records->create($supplierId, (int) $intent['id'], $settings, [
-                            'device_id' => $intent['device_id'] !== null ? (int) $intent['device_id'] : null,
+                            'device_id' => $deviceId,
                             'sale_at' => $orderedAt,
                             'total_amount' => (string) $intent['amount'],
                             'credit_topup_amount' => $credit['credit_topup_amount'],
@@ -1067,6 +1186,9 @@ final class EetPaymentCommand
         $out = $this->result($supplierId, $event, $replayed);
         if ((string) $event['payment_order_status'] === 'initiated' && $event['invoice_id'] !== null) {
             $invoice = $this->invoice($supplierId, (int) $event['invoice_id'], false);
+            $out['bank_credit_found'] = $this->matchingPosBankTransfer(
+                $supplierId, $invoice, $event, $this->now()->format('Y-m-d'),
+            ) !== null;
             $payload = $this->qrPayload($invoice, (string) $event['amount']);
             $bank = $this->bankSnapshot($invoice);
             $out['qr'] = $payload === null ? null : [
@@ -1076,6 +1198,45 @@ final class EetPaymentCommand
             ] + self::manualTransferDetails($bank, (string) ($invoice['varsymbol'] ?? ''), (string) $event['amount']);
         }
         return $out;
+    }
+
+    /** @return ?array{invoice_payment_id:int, bank_transaction_id:int} */
+    private function matchingPosBankTransfer(int $supplierId, array $invoice, array $event, string $date): ?array
+    {
+        if (($invoice['status'] ?? '') !== 'paid' || ($event['currency'] ?? '') !== 'CZK'
+            || EetValues::amount((string) $invoice['paid_total']) !== EetValues::amount((string) $event['amount'])
+            || EetValues::amount((string) $invoice['amount_to_pay']) !== EetValues::amount((string) $event['amount'])) {
+            return null;
+        }
+        $bank = $this->bankSnapshot($invoice);
+        $expected = self::manualTransferDetails($bank, (string) $invoice['varsymbol'], (string) $event['amount']);
+        if ($expected['account_number'] === null || $expected['bank_code'] === null || $expected['variable_symbol'] === null) {
+            return null;
+        }
+        $pdo = $this->db->pdo();
+        $proof = $pdo->prepare(
+            "SELECT p.id AS invoice_payment_id, b.id AS bank_transaction_id,
+                    s.account_number, s.bank_code, b.variable_symbol
+               FROM quick_receipts q
+               JOIN invoice_payments p ON p.invoice_id = q.invoice_id AND p.supplier_id = q.supplier_id
+               JOIN bank_transactions b ON b.id = p.bank_transaction_id
+               JOIN bank_statements s ON s.id = b.statement_id AND s.supplier_id = q.supplier_id
+              WHERE q.supplier_id = ? AND q.invoice_id = ? AND q.payment_event_id = ?
+                AND p.source = 'bank' AND p.currency = 'CZK' AND p.amount = ?
+                AND b.posted_at = ? AND b.amount = p.amount AND COALESCE(b.currency, s.currency) = 'CZK'
+                AND NOT EXISTS (SELECT 1 FROM payment_event_allocations a
+                                 WHERE a.supplier_id = q.supplier_id AND a.invoice_payment_id = p.id)
+              LIMIT 2" . ($pdo->inTransaction() ? ' FOR UPDATE' : '')
+        );
+        $proof->execute([$supplierId, (int) $invoice['id'], (int) $event['id'], $event['amount'], $date]);
+        $rows = $proof->fetchAll(PDO::FETCH_ASSOC);
+        $match = $rows[0] ?? null;
+        if (count($rows) !== 1 || $match['bank_code'] !== $expected['bank_code']
+            || VariableSymbolNormalizer::forPayment((string) $match['variable_symbol']) !== $expected['variable_symbol']
+            || !AccountNumberNormalizer::equalsCzech((string) $match['account_number'], $expected['account_number'])) {
+            return null;
+        }
+        return ['invoice_payment_id' => (int) $match['invoice_payment_id'], 'bank_transaction_id' => (int) $match['bank_transaction_id']];
     }
 
     /**
@@ -1106,6 +1267,16 @@ final class EetPaymentCommand
     {
         return $this->qr->buildPayload('CZK', (float) $amount, (string) ($invoice['varsymbol'] ?? ''), $this->bankSnapshot($invoice),
             '', null, 'Faktura ' . (string) ($invoice['varsymbol'] ?? ''));
+    }
+
+    /** @param array<string,mixed> $invoice */
+    private function receiptQrPayload(array $invoice, string $amount): ?string
+    {
+        try {
+            return $this->qrPayload($invoice, $amount);
+        } catch (InvalidValueException | \InvalidArgumentException) {
+            return null;
+        }
     }
 
     /** @param array<string,mixed> $invoice @return array<string,mixed> */
@@ -1351,6 +1522,18 @@ final class EetPaymentCommand
         return EetValues::toCents(EetValues::amount((string) ($invoice['amount_to_pay'] ?? '0')))
             - EetValues::toCents(EetValues::amount((string) $invoice['paid_total']))
             - $pending;
+    }
+
+    private function assertSellingDevice(int $supplierId, ?int $deviceId): void
+    {
+        if ($deviceId === null) {
+            return;
+        }
+        $stmt = $this->db->pdo()->prepare('SELECT pos_profile FROM eet_devices WHERE id = ? AND supplier_id = ? FOR UPDATE');
+        $stmt->execute([$deviceId, $supplierId]);
+        if ($stmt->fetchColumn() === PosDeviceProfile::Kitchen->value) {
+            throw EetCommandException::validation('Kuchyňské zařízení nepřijímá platby.', 'device_id');
+        }
     }
 
     private function assertDeviceOwned(int $supplierId, int $deviceId): void

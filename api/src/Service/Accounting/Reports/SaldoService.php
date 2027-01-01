@@ -158,7 +158,7 @@ final class SaldoService
             throw new ReportException('period_not_found', 'Účetní období #' . $periodId . ' neexistuje.', 404);
         }
         if ($asOf === null || $asOf === '') {
-            $asOf = min((string) $period['ends_on'], date('Y-m-d'));
+            $asOf = StatementDate::defaultFor($period);
         }
 
         // Saldokonto k libovolnému datu napříč obdobími (task #3, D6/2): asOf smí
@@ -259,12 +259,13 @@ final class SaldoService
 
         // O jeden řádek víc, než smí projít — přetečení se pozná, aniž by se celý
         // (potenciálně milionový) seznam musel načíst do paměti.
-        $rawItems = $this->saldo->openItems($supplierId, $acc['id'], $asOf, $acc['code'], max(1, $budget) + 1, $partnerId);
+        $rawItems = $this->saldo->openItems($supplierId, $acc['id'], $asOf, $acc['code'], max(1, $budget) + 1, $partnerId, withOverdrawnAdvances: true);
 
         /** @var array<int, array{partner_id:int, partner_name:string, total_remaining:float, items:list<array<string,mixed>>}> $byPartner */
         $byPartner = [];
         $openTotalCents = 0;
         $openCount = 0;
+        $otherNumbers = $this->otherPurchaseNumbers($supplierId, $rawItems);
         foreach ($rawItems as $it) {
             if ($partnerId !== null && $it['partner_id'] !== $partnerId) {
                 continue; // pojistka — filtr partnera už provedlo SQL
@@ -278,7 +279,11 @@ final class SaldoService
             // (H2 fix) — vynásobením zachová znaménko bookedNative automaticky.
             $bookedNative = $normalSide === 'debit' ? $it['booked_signed'] : -$it['booked_signed'];
             $foreignNative = $normalSide === 'debit' ? $it['foreign_signed'] : -$it['foreign_signed'];
-            $settlement = SaldoRepository::settlementAmounts($bookedNative, (float) $it['paid_ratio']);
+            $orientation = $normalSide === 'debit' ? 1 : -1;
+            $fxBooked = $orientation * ($it['fx_booked'] ?? 0.0);
+            $settlement = SaldoRepository::settlementAmounts(
+                $bookedNative, (float) $it['paid_ratio'], $orientation * ($it['fx_remaining'] ?? 0.0), $fxBooked,
+            );
             $paidNative = $settlement['paid'];
             $remaining = $settlement['remaining'];
 
@@ -309,11 +314,13 @@ final class SaldoService
                 'doc_type'      => $it['doc_type'],
                 'doc_id'        => $it['doc_id'],
                 'doc_no'        => $it['doc_no'],
+                'other_doc_no'  => $it['doc_type'] === 'purchase_invoice' ? ($otherNumbers[$it['doc_id']] ?? null) : null,
                 'issue_date'    => $it['issue_date'],
                 'due_date'      => $it['due_date'],
                 'currency_code' => $it['currency_code'],
                 'amount_foreign' => $it['currency_code'] !== 'CZK' ? $foreignNative : 0.0,
-                'booked_czk'    => $bookedNative,
+                ...isset($it['remaining_foreign_signed']) ? ['remaining_foreign' => $orientation * $it['remaining_foreign_signed']] : [],
+                'booked_czk'    => round($bookedNative + $fxBooked, 2),
                 'paid_czk'      => $paidNative,
                 'remaining_czk' => $remaining,
                 'days_overdue'  => $daysOverdue,
@@ -361,6 +368,38 @@ final class SaldoService
                 ? ['advance_deduction_issues' => $this->advances->deductionIssues($supplierId, $acc['code'])]
                 : []),
         ];
+    }
+
+    /**
+     * @param list<array<string,mixed>> $items položky z {@see SaldoRepository::openItems()}
+     * @return array<int,string> druhé číslo přijaté faktury vedle `doc_no` podle id dokladu
+     */
+    private function otherPurchaseNumbers(int $supplierId, array $items): array
+    {
+        $docNos = [];
+        foreach ($items as $it) {
+            if ($it['doc_type'] === 'purchase_invoice') {
+                $docNos[(int) $it['doc_id']] = (string) $it['doc_no'];
+            }
+        }
+        $out = [];
+        foreach (array_chunk(array_keys($docNos), 1000) as $ids) {
+            $stmt = $this->db->pdo()->prepare(
+                'SELECT id, varsymbol, vendor_invoice_number FROM purchase_invoices
+                  WHERE supplier_id = ? AND id IN (' . implode(',', $ids) . ')'
+            );
+            $stmt->execute([$supplierId]);
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                foreach ([$r['varsymbol'], $r['vendor_invoice_number']] as $number) {
+                    $number = trim((string) $number);
+                    if ($number !== '' && $number !== $docNos[(int) $r['id']]) {
+                        $out[(int) $r['id']] = $number;
+                        break;
+                    }
+                }
+            }
+        }
+        return $out;
     }
 
     /**

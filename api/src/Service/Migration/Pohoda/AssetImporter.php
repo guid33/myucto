@@ -7,6 +7,7 @@ namespace MyInvoice\Service\Migration\Pohoda;
 use MyInvoice\Repository\PohodaImportRepository;
 use MyInvoice\Service\Accounting\Assets\AssetException;
 use MyInvoice\Service\Accounting\Assets\AssetService;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Migration\MoneyS3\AccountCode;
 use MyInvoice\Service\Migration\Shared\MigratedDisposal;
 
@@ -19,9 +20,17 @@ use MyInvoice\Service\Migration\Shared\MigratedDisposal;
  * Počáteční stavy odpisů počítá {@see PohodaAssetPlan} tak, aby další odpis v MyÚčtu
  * připadl na první měsíc, který POHODA ještě nezaúčtovala.
  *
+ * Technická zhodnocení z pohybů karty (`IMpohyb`) se převedou na kartu se svým datem, karta
+ * se vede od ceny zařazení. Zaúčtování zhodnocení nese převedený deník.
+ *
  * Účty karta v POHODĚ nenese, bere je převod z deníku: oprávky z odpisových zápisů karty
  * (zdroj „Dlouhodobý majetek", číslo karty), majetkový účet z počátečního stavu účtu
- * 01x-03x ve výši vstupní ceny (při shodě více účtů podle analytiky oprávek).
+ * 01x-03x ve výši vstupní ceny (při shodě více účtů podle analytiky oprávek, u účtu více
+ * karet podle analytiky oprávek karty). Karta bez odpisů v roce (plně odepsaná) dostane účet,
+ * na kterém po ostatních kartách zbyl počáteční stav právě v součtu jejích cen.
+ *
+ * Po založení se zůstatky karty ke konci roku agendy porovnají s POHODOU; rozdíl je
+ * varování v protokolu a karta zůstane koncept ke kontrole.
  */
 final class AssetImporter
 {
@@ -50,6 +59,7 @@ final class AssetImporter
         $movements = self::byCard($ctx->export->records('assets', 'IMpohyb'));
         $journal = $this->journalFacts($ctx);
         $existing = $this->map->all($ctx->supplierId, PohodaImportRepository::KIND_ASSET);
+        $byRemainder = $this->remainderAccounts($ctx, $journal, $taxRows, $ownPlan, $spreadPlan, $movements, $defaultLastBooked);
 
         foreach ($ctx->export->records('assets', 'IM') as $row) {
             $id = PohodaXml::text($row, 'ID');
@@ -63,6 +73,10 @@ final class AssetImporter
                 $p->count(self::STEP, 'existing');
                 continue;
             }
+            if ($ctx->skipsDate(PohodaXml::date($row, 'DatZar') ?? PohodaXml::date($row, 'Datum'))) {
+                $p->count(self::STEP, 'later_year_skipped');
+                continue;
+            }
             $disposal = PohodaXml::date($row, 'DatLikv');
             if ($disposal !== null && $disposal < $periodStart) {
                 $p->count(self::STEP, 'disposed_before');
@@ -72,9 +86,22 @@ final class AssetImporter
             // Daňové odpisy (`IModpis.Rok`) čísluje POHODA roky svých agend - zdaňovací období
             // právnické osoby s hospodářským rokem je ten hospodářský rok - proto rok agendy
             // z exportu, ne label období firmy.
-            $plan = PohodaAssetPlan::build($row, $taxRows[$id] ?? [], $ownPlan[$id] ?? $spreadPlan[$id] ?? [], $ctx->export->year, $booked['last'] ?? $defaultLastBooked, $movements[$id] ?? []);
+            $monthRows = $ownPlan[$id] ?? $spreadPlan[$id] ?? [];
+            $plan = PohodaAssetPlan::build($row, $taxRows[$id] ?? [], $monthRows, $ctx->export->year, $booked['last'] ?? $defaultLastBooked, $movements[$id] ?? []);
             $card = $plan['card'];
             $review = $plan['review'];
+            $improvements = $plan['improvements'];
+            if (array_any($improvements, static fn (array $improvement): bool => $ctx->skipsDate($improvement['completed_on']))) {
+                $p->warn(self::STEP, 'asset_improvement_outside_selection', "Karta majetku {$number} obsahuje technické zhodnocení mimo vybrané roky. Ověřte ji samostatně.", ['document_no' => $number]);
+                continue;
+            }
+            // Počáteční stav majetkového účtu obsahuje zhodnocení dokončená před obdobím agendy.
+            $openingPrice = (float) $card['input_price'];
+            foreach ($improvements as $imp) {
+                if ($imp['completed_on'] < $periodStart) {
+                    $openingPrice += $imp['amount'];
+                }
+            }
             // Vyřazení v převáděných letech zaúčtoval převedený deník: karta se vyřadí bez
             // zaúčtování (MigratedDisposal). Ke kontrole zůstává jen vyřazení mimo ně.
             $disposedInJournal = $disposal !== null && $disposal <= ($ctx->lastPeriodEnd() ?? $disposal) && !$ctx->skipsDate($disposal);
@@ -84,9 +111,13 @@ final class AssetImporter
             }
 
             $accumulated = $journal['accumulated'][$number] ?? null;
-            $assetAccount = $this->assetAccount($journal['opening'], (float) $card['input_price'], $accumulated);
+            $assetAccount = PohodaAssetAccountResolver::resolve($journal['opening'], round($openingPrice, 2), $accumulated);
+            if ($assetAccount === null && isset($byRemainder[$number])) {
+                $assetAccount = $byRemainder[$number];
+                $p->count(self::STEP, 'account_by_remainder');
+            }
             if ($assetAccount === null) {
-                $review[] = 'majetkový účet se z počátečních stavů nepodařilo určit';
+                $review[] = PohodaAssetAccountResolver::UNDETERMINED_NOTE;
                 $card['status'] = 'draft';
             } else {
                 $card['asset_account_code'] = AccountCode::fromMoney($assetAccount);
@@ -107,22 +138,133 @@ final class AssetImporter
             if ($review !== [] && $disposedInJournal) {
                 $review[] = 'majetek je v POHODĚ vyřazený ' . $disposal . ' a vyřazení je v převedeném deníku: po kontrole kartu zařaďte a vyřaďte bez zaúčtování';
             }
-            $card['description'] = $review === [] ? null : 'Převod z POHODY - ke kontrole: ' . implode('; ', $review) . '.';
+            $card['description'] = $review === [] ? null : PohodaAssetAccountResolver::REVIEW_PREFIX . implode('; ', $review) . '.';
 
             try {
-                $created = $this->assets->create($ctx->supplierId, $card, ['user_id' => $ctx->userOrNull()]);
+                $created = $this->assets->createWithImprovements($ctx->supplierId, $card, $improvements, ['user_id' => $ctx->userOrNull()]);
             } catch (AssetException $e) {
                 $p->warn(self::STEP, 'asset_rejected', "Karta majetku {$number} nepřevzata: " . $e->getMessage(), ['document_no' => $number]);
                 continue;
             }
-            $this->map->put($ctx->supplierId, PohodaImportRepository::KIND_ASSET, $key, (int) $created['asset']['id'], $ctx->runId);
+            $assetId = (int) $created['asset']['id'];
+            $this->map->put($ctx->supplierId, PohodaImportRepository::KIND_ASSET, $key, $assetId, $ctx->runId);
+            if ($improvements !== []) {
+                $p->count(self::STEP, 'improvements', count($improvements));
+            }
+
+            // Kontrola zůstatků proti POHODĚ ke konci roku agendy. Vyřazenou kartu POHODA
+            // dopočítává k vyřazení, porovnání by nesedělo.
+            $mismatch = [];
+            if ($disposal === null) {
+                $mismatch = $this->balanceMismatch($ctx, $assetId, PohodaAssetPlan::balances($row, $monthRows, isset($ownPlan[$id]), $ctx->periodEnd()));
+                $p->count(self::STEP, $mismatch === [] ? 'balances_match' : 'balances_differ');
+            }
+            if ($mismatch !== []) {
+                $note = 'zůstatky k ' . $ctx->periodEnd() . ' nesedí s POHODOU: ' . implode(', ', $mismatch);
+                $p->warn(self::STEP, 'asset_balance_mismatch', "Karta majetku {$number}: {$note}.", ['document_no' => $number]);
+                if ($review === []) {
+                    $this->disposals->toReview($ctx->supplierId, $assetId, PohodaAssetAccountResolver::REVIEW_PREFIX . $note . '.');
+                    $card['status'] = 'draft';
+                } else {
+                    // Koncept z jiného důvodu nese i rozdíl zůstatků: když se ten důvod vyřeší
+                    // (doplněný účet, {@see PohodaAssetAccountRepair}), karta nesmí jít do užívání
+                    // s nesouhlasícími zůstatky jen proto, že poznámka o nich na kartě chyběla.
+                    $review[] = $note;
+                    $this->disposals->toReview($ctx->supplierId, $assetId, PohodaAssetAccountResolver::REVIEW_PREFIX . implode('; ', $review) . '.');
+                }
+            }
             $p->count(self::STEP, $card['status'] === 'draft' ? 'drafts' : 'created');
             if ($review !== []) {
                 $p->warn(self::STEP, 'asset_review', "Karta majetku {$number} převzata jako koncept ke kontrole: " . implode('; ', $review) . '.', ['document_no' => $number]);
             } elseif ($disposedInJournal) {
-                $this->disposeMigrated($ctx, (int) $created['asset']['id'], (string) $disposal, $number);
+                $this->disposeMigrated($ctx, $assetId, (string) $disposal, $number);
             }
         }
+    }
+
+    /**
+     * Majetkový účet karet, které počáteční stavy neurčí přímo, ze zbytku počátečních stavů
+     * po kartách s určeným účtem ({@see PohodaAssetAccountResolver::resolveByRemainder()}).
+     * Počítá se přes všechny karty zařazené před obdobím agendy, i ty z dřívějšího převodu,
+     * protože počáteční stav účtu nese všechny.
+     *
+     * @param array{booked:array<string,array{last:string,amount:float}>, accumulated:array<string,string>, opening:array<string,float>} $journal
+     * @param array<string,list<array<string,mixed>>> $taxRows
+     * @param array<string,list<array<string,mixed>>> $ownPlan
+     * @param array<string,list<array<string,mixed>>> $spreadPlan
+     * @param array<string,list<array<string,mixed>>> $movements
+     * @return array<string,string> číslo karty => majetkový účet
+     */
+    private function remainderAccounts(PohodaContext $ctx, array $journal, array $taxRows, array $ownPlan, array $spreadPlan, array $movements, string $defaultLastBooked): array
+    {
+        $periodStart = $ctx->periodStart();
+        $cards = [];
+        foreach ($ctx->export->records('assets', 'IM') as $row) {
+            $id = PohodaXml::text($row, 'ID');
+            $number = PohodaXml::text($row, 'Cislo');
+            $inUse = PohodaXml::date($row, 'DatZar') ?? PohodaXml::date($row, 'Datum');
+            $disposal = PohodaXml::date($row, 'DatLikv');
+            if ($number === '' || $inUse === null || $inUse >= $periodStart || ($disposal !== null && $disposal < $periodStart)) {
+                continue;
+            }
+            $plan = PohodaAssetPlan::build($row, $taxRows[$id] ?? [], $ownPlan[$id] ?? $spreadPlan[$id] ?? [], $ctx->export->year,
+                $journal['booked'][$number]['last'] ?? $defaultLastBooked, $movements[$id] ?? []);
+            $price = (float) $plan['card']['input_price'];
+            foreach ($plan['improvements'] as $imp) {
+                if ($imp['completed_on'] < $periodStart) {
+                    $price += $imp['amount'];
+                }
+            }
+            $price = round($price, 2);
+            $cards[] = [
+                'number' => $number,
+                'kind' => PohodaAssetPlan::KINDS[(int) PohodaXml::text($row, 'RelTpIM')] ?? null,
+                'price' => $price,
+                'account' => PohodaAssetAccountResolver::resolve($journal['opening'], $price, $journal['accumulated'][$number] ?? null),
+            ];
+        }
+        return PohodaAssetAccountResolver::resolveByRemainder($journal['opening'], $cards);
+    }
+
+    /**
+     * Vstupní cena, daňová a účetní zůstatková cena karty v MyÚčtu ke konci roku agendy
+     * (počáteční stavy + plán odpisů) proti hodnotám karty v POHODĚ.
+     *
+     * @param array{input_price:float, tax_residual:?float, acc_residual:?float} $pohoda
+     * @return list<string> popis rozdílů, prázdný = sedí
+     */
+    private function balanceMismatch(PohodaContext $ctx, int $assetId, array $pohoda): array
+    {
+        $plan = $this->assets->plan($ctx->supplierId, $assetId);
+        $summary = $plan['asset_summary'];
+        $asset = $this->assets->get($ctx->supplierId, $assetId) ?? [];
+        $increased = (float) $summary['increased_input_price'];
+        $tax = $increased - (float) ($asset['opening_tax_amount'] ?? 0);
+        foreach ($plan['tax'] as $row) {
+            if (FiscalPeriodKey::compare((int) $row['fiscal_year'], $ctx->year()) <= 0) {
+                $tax -= (float) $row['full_amount'];
+            }
+        }
+        $endMonth = substr($ctx->periodEnd(), 0, 7);
+        $acc = $increased - (float) ($asset['opening_acc_amount'] ?? 0);
+        foreach ($plan['accounting'] as $row) {
+            foreach ((array) ($row['months'] ?? []) as $month) {
+                if ((string) $month['month'] <= $endMonth) {
+                    $acc -= (float) $month['amount'];
+                }
+            }
+        }
+        $out = [];
+        foreach ([
+            'vstupní cena' => [$increased, $pohoda['input_price']],
+            'daňová zůstatková cena' => [$tax, $pohoda['tax_residual']],
+            'účetní zůstatková cena' => [$acc, $pohoda['acc_residual']],
+        ] as $label => [$myucto, $source]) {
+            if ($source !== null && abs($myucto - $source) >= 1.0) {
+                $out[] = $label . ' MyÚčto ' . number_format($myucto, 2, ',', ' ') . ' Kč, POHODA ' . number_format($source, 2, ',', ' ') . ' Kč';
+            }
+        }
+        return $out;
     }
 
     /**
@@ -184,31 +326,6 @@ final class AssetImporter
             ];
         }
         return ['booked' => $booked, 'accumulated' => $accumulated, 'opening' => $opening];
-    }
-
-    /**
-     * Majetkový účet: počáteční stav 01x-03x ve výši vstupní ceny. Shoduje-li se víc účtů,
-     * rozhodne analytika shodná s účtem oprávek (022007 ↔ 082007).
-     *
-     * @param array<string,float> $opening
-     */
-    private function assetAccount(array $opening, float $inputPrice, ?string $accumulated): ?string
-    {
-        // Nejdřív přesná shoda; karta v POHODĚ může mít vstupní cenu zaokrouhlenou na koruny
-        // proti haléřovému zůstatku účtu, proto pak shoda do 1 Kč - vždy jen jednoznačná.
-        foreach ([0.005, 1.0] as $tolerance) {
-            $candidates = array_keys(array_filter($opening, static fn (float $amount): bool => abs($amount - $inputPrice) < $tolerance));
-            if (count($candidates) > 1 && $accumulated !== null) {
-                $candidates = array_values(array_filter($candidates, static fn (string $code): bool => substr($code, 3) === substr($accumulated, 3)));
-            }
-            if (count($candidates) === 1) {
-                return (string) $candidates[0];
-            }
-            if ($candidates !== []) {
-                return null;
-            }
-        }
-        return null;
     }
 
     /** Účet oprávek se stejnou analytikou jako majetkový účet (`022007` → `082007`), existuje-li. */

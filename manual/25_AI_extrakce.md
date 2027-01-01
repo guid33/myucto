@@ -6,6 +6,8 @@
 
 ## 25.1 Kdy to potřebujete
 
+Ve firmě s řízeným oběhem nastavíte [zdroje a měsíční limit pokusů v podatelně](127_Flow_dokladu.md#1276-podatelna-originaly-a-ai).
+
 - Máte hromadu PDF faktur od dodavatelů a nechcete je přepisovat ručně.
 - Nahráváte vydané faktury z jiného systému jako PDF a potřebujete z nich koncepty.
 - Po importu vidíte na faktuře žlutou hlášku **Ke kontrole** a nevíte, co s ní.
@@ -39,7 +41,7 @@ přihlašovací údaje nastavíte podle [§ 25.3](#253-krok-za-krokem-nastavit-p
 
 ## 25.3 Krok za krokem: nastavit poskytovatele AI
 
-1. Otevřete `Firma → AI nastavení`. Pokud AI ještě není nastavená, je sekce **Nastavení AI extrakční brány** rozbalená.
+1. Otevřete **Administrace → Integrace → AI extrakce**. Pokud AI ještě není nastavená, je sekce **Nastavení AI extrakční brány** rozbalená.
 2. Vyberte poskytovatele v přepínači s pěti tlačítky: Anthropic, Azure OpenAI, OpenAI, Gemini nebo Ollama. Kliknutí jen přepne,
    jaké přihlašovací údaje se dole upravují, **neuloží** to ještě aktivní volbu.
 3. Ve formuláři **Přihlašovací údaje** vyplňte **API klíč** a volitelně **Model**. U Azure OpenAI vyplňte navíc
@@ -50,6 +52,17 @@ přihlašovací údaje nastavíte podle [§ 25.3](#253-krok-za-krokem-nastavit-p
 
 **Jak poznáte, že je hotovo:** u poskytovatele je štítek **aktivní** a nahoře zůstane zelená značka s jeho jménem
 (případně štítek **EU data residency**). Zvolený poskytovatel bez klíče má místo toho štítek **bez klíče** a extrakce zatím neběží.
+
+U **Anthropic Claude**, **OpenAI** a **Google Gemini** klikněte vedle pole **Model** na **Načíst modely**.
+Aplikace použije právě zadaný klíč. Pokud pole necháte prázdné, použije uložený klíč. Načtení ověří přístup ke katalogu
+a nabídne dostupné modely pro vytěžování dokladů. Když katalog neodpoví nebo neobsahuje vhodný model, zobrazí se záložní
+nabídka. Při částečném načtení se zobrazí získané modely a upozornění. Odmítnutý klíč má vlastní hlášku.
+Výběr potvrdíte tlačítkem **Uložit**. Při zadání nového klíče se tlačítko změní
+na **Uložit a otestovat**. Dostupnost modelu pro uložený klíč ověříte přes **Načíst modely** nebo **Test připojení**.
+
+Při vytěžování MyÚčto nahrazuje uložené modely, které byly vyřazeny nebo vypnuty.
+Náhradu vybírá u stejného poskytovatele ze stejné nebo levnější třídy.
+V nastavení integrace uvidíte původní i používaný model. Náhradu můžete uložit nebo vybrat jiný model.
 
 > [!TIP]
 > Nejste si jistí, kterého poskytovatele zvolit? Anthropic Claude je výchozí a nejodladěnější volba (nativní čtení PDF, nejlepší
@@ -76,8 +89,8 @@ Volitelné kroky:
   [§ 25.9.13](#25913-poskytovatele-ai-a-jejich-nastaveni).
 - **Ladění extrakce.** Pod formulářem nastavíte **Míru uvažování AI** a **Poznámky k extrakci**, uložíte tlačítkem
   **Uložit ladění** (viz [§ 25.9.16](#25916-ladeni-extrakce-poznamky-a-mira-uvazovani)).
-- **Model pro dotaz účetnímu asistentovi.** V `Účetnictví → AI asistent` vyberete u vstupu dotazu **Model** aktivního
-  poskytovatele, například `gpt-5.5` místo `gpt-5.4-mini`. Volba platí pro další odesílané dotazy na této stránce a nemění
+- **Model pro dotaz účetnímu asistentovi.** V `Účetnictví → AI asistent` ([kapitola 123](123_AI_asistent.md)) vyberete u vstupu dotazu **Model** aktivního
+  poskytovatele, například `gpt-6.2-astra` pro složitý dotaz. Volba platí pro další odesílané dotazy na této stránce a nemění
   výchozí model firmy. U každé odpovědi je uveden použitý model, také při otevření uložené konverzace.
   Navrhne-li asistent v odpovědi ostatní pohledávku nebo závazek, nabídne tlačítko **Založit v Ostatních pohledávkách
   a závazcích**. Po potvrzení vznikne pouze koncept, který po kontrole zaúčtujete sami. K založení potřebujete právo
@@ -100,8 +113,10 @@ Volitelné kroky:
 ## 25.4 Krok za krokem: importovat přijaté faktury z PDF
 
 1. Otevřete `Nákup → AI import`.
-2. Vyberte nebo přetáhněte jeden nebo více souborů (PDF, obrázek), nebo na telefonu a tabletu klikněte na **Vyfotit**: doklad se vyfotí, zmenší a po potvrzení náhledu se použije jako vybraný soubor. Při více souborech vznikne dávka, která se zpracuje
+2. Vyberte nebo přetáhněte jeden nebo více souborů (PDF, obrázek), nebo klikněte na **Vyfotit**: doklad se vyfotí, zmenší a po potvrzení náhledu se použije jako vybraný soubor. Na telefonu a tabletu se otevře fotoaparát. Na počítači je tlačítko vidět, jen když je připojená kamera; otevře živý náhled z webkamery (při více kamerách s výběrem kamery), doklad podržte před kamerou a klikněte na **Vyfotit**. Prohlížeč se napoprvé zeptá na povolení kamery; když ho odmítnete nebo kameru používá jiná aplikace, dialog to oznámí a doklad můžete nahrát ze souboru. U vybrané nebo přetažené fotky se otevře stejná obrazovka s návrhem ořezu jako u **Vyfotit**; ořez v ní jde vypnout. U více fotek najednou nabídne **Přeskočit ořez u ostatních**, které zbývající fotky nahraje beze změny. Na počítači se při výběru více než tří fotek ořez nenabízí. Při více souborech vznikne dávka, která se zpracuje
    postupně po jednom.
+   Nahrané obrázky se pro vytěžení a archivaci převedou do PDF se zachovaným poměrem stran, bez deformace či ořezu.
+   Když u dokladů nepotřebujete rozpis položek, zaškrtněte před spuštěním **Načíst bez položek** (viz níže).
 3. Počkejte na zpracování. U každého souboru uvidíte stav, dodavatele, částku a **typ dokladu**.
 4. Případně změňte **Typ dokladu** přímo v tabulce (například účtenku placenou kartou, kterou AI zařadila jako
    *Účtenka / paragon*, chcete vést jako *Faktura*).
@@ -115,32 +130,67 @@ Po importu se otevře okno kontroly (viz [§ 25.5](#255-krok-za-krokem-zkontrolo
 **Potvrdit a označit jako uhrazenou** doklad přijme a uhradí k datu vystavení. Výjimkou je účtenka zaplacená kartou, když má firma
 zapnuté vypořádání plateb kartou: při importu pracovníkem se hned uhradí, spáruje s pohybem karty a zaúčtuje.
 
+**Kontrola odběratele.** MyÚčto u přijaté faktury porovná vytěženého odběratele s aktivní firmou. Pokud se liší obě známá IČO,
+doklad v této firmě nezaloží. Když nesouhlasí DIČ nebo při chybějících identifikátorech název, zobrazí varování. U čitelného PDF
+kontroluje také přímo označené údaje v textové vrstvě. Kontrola nepokrývá všechna rozložení hlaviček ani skeny bez textu.
+Při nesrovnalosti nebo opravě prohozených stran zůstane i kartová účtenka konceptem ke kontrole.
+Samotná absence odběratele na účtence není důvodem k varování.
+
 **Klientský import** vytváří nové doklady vždy jako koncepty v právě vybrané firmě, i u zaplacených účtenek.
 Klient zkontroluje údaje a na detailu použije **Označit jako přijaté**, stejně jako u ručního zadání. Vyžaduje-li firma
 schválení, doklad nejprve projde schvalováním. Koncept se do souhrnu nákladů nezapočítává; přijatý doklad se zahrne podle
 stejných pravidel jako ručně zadaná faktura. Doklad jiné firmy se při klientském importu automaticky nepřesouvá.
+
+**Více dokladů v jednom PDF.** Pro balík nezávislých faktur nebo účtenek použijte samostatný panel na stránce AI importu. MyÚčto nabídne rozsahy stránek. U skenu si můžete výslovně vyžádat AI návrh od poskytovatele nastaveného pro danou firmu, nebo rozsahy nastavit sami. Zkontrolujte je v náhledu a potvrďte vytěžení. Fakturu a její soupis tankování či jinou přílohu ponechte ve stejném rozsahu. Každý potvrzený rozsah vytvoří vlastní koncept ke kontrole ve zvolené firmě. Při opakování stejné dávky se úspěšné části znovu nevytěžují.
+
+**Přílohy e-mailů.** Při vytěžení z Příchozích dokladů dostane AI přílohu jako přijatou fakturu.
+Předmět a text zprávy se do zadání nepřidávají. Pokud jednoznačně označené údaje odběratele v PDF odporují
+navržené firmě, rozdělování pošty nechá přílohu u původní schránky.
+
+Stejná volba **Rozdělit PDF** je při zpracování předaných a e-mailových příloh v příchozích dokladech. Původní PDF zůstane u předání. Jednotlivé doklady pracují se svými vybranými stránkami.
+
+**Načíst bez položek.** Zaškrtávátko platí jen pro právě spouštěné vytěžení (jeden soubor i celou dávku), není to
+nastavení firmy ani dodavatele. Koncept dostane místo rozpisu položek **jeden řádek na každou sazbu DPH**: řádky téže sazby
+se sečtou včetně slev, takže základ daně, DPH i celková částka odpovídají dokladu. Popis řádku nese názvy sloučených plnění.
+Odpočet zálohy zůstává jako bez volby: nedaňová záloha se jen naváže jako odpočet a odpočet zálohy s DPH zůstane
+samostatným záporným řádkem. Stejná volba je u příchozích dokladů vedle **Vytěžit a vytvořit** i **Vytěžit označené**
+(viz [§ 23](23_Prijate_faktury.md)). Doklad se strukturovaným ISDOC se zakládá vždy z vlastních položek.
 
 Pokud brána ještě není vůbec nakonfigurovaná a pokusíte se o AI import v [Import přijatých](21_Importy.md#21914-import-prijatych-faktur-pravidla-a-scan-inbox),
 zobrazí se upozornění s odkazem na **AI nastavení**.
 
 ## 25.5 Krok za krokem: zkontrolovat vytěžené doklady
 
-Po AI importu se otevře okno **Kontrola vytěžených dokladů**. Prochází doklady jeden po druhém a ukáže jen ty, které kontrolu
+Pro účtenky otevřete `Peníze → AI účtenky`. Po vytěžení se otevře [kontrola pro pokladnu](32_Pokladna.md#3291-ai-uctenky-a-hromadna-uhrada-z-pokladny). Vystavení vždy potvrdíte ručně.
+
+Při běžném AI importu přijatých faktur se pokladna ve výchozím nastavení nenabízí. Pokud firma v `Firma → Nastavení → AI a pokladna` zapne návrhy VPD nebo úhrad, v poli **Zpracovat v této dávce** si můžete vybrat **Faktury a hotovostní doklady** nebo **Pouze přijaté faktury**. Volba platí pro aktuální import. V příchozích dokladech slouží ke stejnému účelu volba **Po vytěžení zkontrolovat účtenky a úhrady z pokladny**.
+
+Doklady vytěžíte jednou. U hotovostních účtenek můžete vytvořit VPD i se skenem, u faktur potvrdit úhradu. Platební údaje z dokladu mají přednost před pouhou předvolbou dodavatele. Není-li platba doložená, ověřte ji před dalším krokem. I při firemní automatizaci lze pro konkrétní import vypnout automatické vystavení.
+
+Při běžném importu bez kontroly pro pokladnu se otevře okno **Kontrola vytěžených dokladů**. Prochází doklady jeden po druhém a ukáže jen ty, které kontrolu
 potřebují: mají hlášení z vytěžení, nebo jim chybí dimenze povinná podle
 [pravidel dimenzí](114_Dimenze.md#1141110-pravidla-dimenzi-podle-uctu) (bez ní by doklad nešel zaúčtovat). Když takový doklad není,
 okno jen oznámí, že není co kontrolovat.
 
 Vedle formuláře (na užší obrazovce pod ním) okno ukazuje **Náhled originálu** právě kontrolovaného dokladu, takže vytěžené údaje
-porovnáte s PDF bez přepínání; tlačítkem **Skrýt PDF** / **Zobrazit PDF** v patičce ho schováte nebo znovu zobrazíte.
+porovnáte s PDF bez přepínání; tlačítkem **Skrýt PDF** / **Zobrazit PDF** v patičce ho schováte nebo znovu zobrazíte. V hlavičce
+náhledu přepnete umístění vpravo nebo pod formulář a šířku změníte tažením rozhraní nebo šipkami na klávesnici. Volbu si aplikace
+pamatuje.
 
-1. Nahoře zkontrolujte dodavatele, číslo dokladu, datum, stav a částku. Odkaz **Otevřít doklad** otevře editor.
+1. Nahoře zkontrolujte dodavatele, číslo dokladu, datum, stav a částku. Odkaz **Otevřít doklad** otevře editor; druh nákladu,
+   účet a dimenze, které jste v okně už zvolili, se před otevřením uloží (body hlášení zůstanou ke kontrole).
 2. Projděte ostatní části hlášení (reverse charge, nesouhlasící součty apod.). U každé, kterou jste ověřili, klikněte na **Vyřešeno**.
 3. U **druhu nákladu po položkách** zkontrolujte položky orámované červeně (AI navrhuje druh, ale zatím není zvolený). Návrh
    převezmete tlačítkem **Použít**, všechny najednou tlačítkem **Použít návrhy AI**.
 4. Má-li firma zapnuté [dimenze](114_Dimenze.md), zkontrolujte sekci **Dimenze dokladu** nad položkami. Chybí-li povinná dimenze,
    je sekce orámovaná červeně a řekne, na kterém účtu ji pravidlo vyžaduje. Jinou dimenzi pro jednotlivou položku nastavíte
    štítkem u řádku.
-5. Klikněte na **Uložit a další** (u posledního dokladu **Uložit a dokončit**). Tlačítko **Přeskočit** nechá doklad beze změny.
+5. Klikněte na **Uložit a další** (u posledního dokladu **Uložit a dokončit**). Tlačítko **Přeskočit** nechá doklad beze změny;
+   máte-li v okně neuložené volby, aplikace se před jejich zahozením zeptá (stejně u **Zpět** a zavření okna).
+   U konceptu máte vedle toho **Uložit a přijmout**: uloží kontrolu a doklad hned překlopí z konceptu na **přijato**. To se
+   vyplatí u dokladu, který jste právě zkontrolovali a víte, že je v pořádku. Dokud zůstane konceptem, **nespáruje se s platbou
+   z banky** (párování pracuje až se stavy přijato, zaúčtováno a uhrazeno); po přijetí se navíc automaticky dohledá už odeslaná
+   platba. Doklad, který je podle dokumentu zaplacený, má místo toho v hlášení **Potvrdit a označit jako uhrazenou**.
 
 **Jak poznáte, že je hotovo:** upozornění z detailu dokladu zmizelo a doklad přestal být „ke kontrole".
 
@@ -162,13 +212,17 @@ V editoru faktury jsou tytéž položky orámované červeně a návrh AI je u v
 ## 25.6 Krok za krokem: importovat vydané faktury z PDF
 
 1. Otevřete `Prodej → AI import`. Položku vidí uživatel, který smí vytvářet vydané faktury.
-2. Přetáhněte PDF, obrázek, ISDOC nebo ISDOCX. Při přetažení více souborů vznikne dávka, zpracuje se postupně po jednom.
+2. Vyberte nebo přetáhněte PDF, obrázek, ISDOC nebo ISDOCX, nebo klikněte na **Vyfotit** (fotoaparát telefonu nebo tabletu, na počítači připojená webkamera, viz 25.4). Při více souborech vznikne dávka, zpracuje se postupně po jednom.
    Pro jednotlivý import i dávku lze dočasně vybrat jiný model z whitelistu aktivního poskytovatele.
 3. Po úspěchu klikněte na odkaz do editoru.
 4. Ověřte odběratele, typ dokladu, DUZP, splatnost, režim cen s/bez DPH, sazby a text položek.
+5. Odečítá-li doklad zálohu, ke které je vystavený daňový doklad k přijaté platbě, klikněte
+   v konceptu na **Odečíst zálohu** a teprve pak fakturu vystavte. Postup a kontrola jsou
+   v [§ 15.4.3](15_Faktura_editor.md#1543-konecna-faktura-k-zaloze-s-danovym-dokladem-jak-nezdvojit-dph).
 
 **Jak poznáte, že je hotovo:** u každého souboru je výsledek a odkaz na vytvořený **koncept** vydané faktury. Import sám fakturu
-nevystaví, neodešle a nezaúčtuje.
+nevystaví, neodešle a nezaúčtuje. Upozornění ke konceptu (odpočet zálohy, nesedící součet, sporné místo plnění OSS) se ukáže
+pod výsledkem, v dávce jako štítek **upozornění** u souboru s výpisem textů.
 
 Podrobnosti o chování importu jsou v [§ 25.9.19](#25919-ai-import-vydanych-faktur-podrobnosti).
 
@@ -193,7 +247,7 @@ Tento postup je pro správce. Místo cloudového poskytovatele může vytěžov�
 
 5. Klikněte na **Načíst modely** a vyberte model. Štítek *čte obrázky* označuje modely, které vytěží i skeny a fotky, model bez
    něj zpracuje jen PDF s textovou vrstvou.
-6. Uložte nastavení. Po uložení proběhne test spojení.
+6. Uložte nastavení. Spojení ověřte tlačítkem **Test připojení**. Pokud zadáváte nový klíč, použijte **Uložit a otestovat**.
 
 Název hostu s podtržítkem (`gpu_server.lan`) adresa nepřijme, zadejte IP adresu nebo název bez znaku `_`. API klíč vyplňte,
 jen pokud je Ollama za reverse proxy s autentizací. Při změně adresy se uložený klíč smaže.
@@ -228,6 +282,9 @@ Při AI extrakci z PDF se po importu automaticky spustí **sanity check**: sečt
 daně, který AI přečetla z PDF „K úhradě". Pokud se hodnoty liší o víc než 2 %, faktura získá příznak **Ke kontrole** a uživatel
 by měl řádky před zaúčtováním ověřit.
 
+Hlášení dostanete také při podezřelém roku data přijatého dokladu. Aplikace rok opraví, pokud jiné čitelné datum v dokladu
+nebo v názvu souboru jednoznačně potvrzuje správný rok při stejném dni a měsíci.
+
 Indikátory v aplikaci:
 
 - **Žluté zvýraznění řádku** a ikona varování vedle čísla faktury v seznamu přijatých faktur.
@@ -249,6 +306,9 @@ Indikátory v aplikaci:
 Pokud levnější model (Haiku 4.5) vrátí slabý výsledek (dodavatel se shoduje s vaší firmou, nebo se součet řádků výrazně liší
 od celku), extraktor automaticky zkusí znovu se silnějším modelem (Sonnet 4.6, zhruba 4krát dražší za extrakci). Pokud máte
 Sonnet jako výchozí, opakování se přeskočí.
+
+Popisný řádek mezi položkami bez množství a částky se ukládá jako **textový řádek**.
+Je vidět v editoru dokladu a AI k němu nenavrhuje druh výdaje ani kontaci.
 
 ### 25.9.4 Katastrofální mismatch (placeholder)
 
@@ -305,6 +365,8 @@ doplňte řádky ručně. Doklady s uvedenými jednotkovými cenami se přebíra
   Datum objednávky, expedice, tisku nebo přijetí objednávky za něj nezamění.
 - **Chybějící splatnost se neodhaduje.** Pokud na dokladu datum splatnosti není, výsledek ho nechá neurčené a doplníte ho při
   kontrole v editoru. Stejně tak se extraktor nesnaží „opravovat" DUZP jen proto, že předchází datu vystavení.
+- **Doklad s jediným datem dostane DUZP z data vystavení.** Typicky účtenka nebo doklad zaplacený kartou. Prázdné DUZP zůstane
+  u zálohy, dobropisu, dokladu s datem dodání a u pořízení zboží z EU, kde chybí datum dodání.
 - **Datum přijetí se bere z dokladu, ne ze dne vytěžení.** Do pole **Datum přijetí** se doplní **datum vystavení** dokladu,
   a když ho doklad nenese, DUZP. Datum v budoucnosti se nepoužije nikdy. Nemá-li doklad čitelné vůbec žádné datum, zůstane
   den importu a doklad na to upozorní žlutou hláškou. Chcete-li jako datum přijetí den importu, přepněte v
@@ -314,6 +376,12 @@ doplňte řádky ručně. Doklady s uvedenými jednotkovými cenami se přebíra
   dokud datum přijetí nezadáte ručně (viz [Kniha DPH](42_Kniha_DPH.md)).
 - **IČO s vedoucí nulou zůstává osmimístné.** Vyhledání i párování dodavatele používá normalizovaný osmimístný tvar, takže
   například `01234567` není zaměněno za jiný identifikátor ani uloženo bez úvodní nuly.
+- **Karta bez IČO se najde podle DIČ.** Když doklad nese IČO, které žádná karta nemá, hledá se dál podle DIČ mezi kartami bez
+  IČO. IČO se na takovou kartu doplní, jen když jí odpovídá DIČ (`CZ` + IČO), jinak ho doplňte sami. Karta s jiným IČO se podle
+  DIČ nespáruje, protože stejné DIČ skupinové registrace nese víc firem. Číslice zahraničního DIČ ani identifikátor delší než
+  8 číslic se na nové kartě neuloží jako IČO; delší identifikátor se uloží jako daňové číslo.
+- **Účet dodavatele musí pocházet z dokladu.** Účet nebo IBAN, který se shoduje s ukázkovým číslem z návodu pro AI, se nevyplní
+  a doklad dostane žluté upozornění. Zahraniční dodavatel, u kterého AI vytěžila český účet, dostane upozornění k ověření účtu.
 
 ### 25.9.9 Dodavatel se skupinovou registrací k DPH (dvě DIČ na dokladu)
 
@@ -324,6 +392,12 @@ Doklad odštěpného závodu nebo člena **skupinové registrace k DPH** může 
 - pokud ARES nepotvrdí plátcovství a doklad uvádí odlišné **DIČ k DPH**, ověří se také v registru plátců.
 
 Při novém načtení údajů dodavatele podle IČO ARES u aktivní skupinové registrace předvyplní skupinové DIČ a příznak plátce. Pokud ARES skupinové DIČ nevrátí, neaktivní vlastní DIČ se místo něj nedoplní. IČO přitom zůstává identifikátorem konkrétního člena, zatímco skupinové DIČ může sdílet více členů. Při vytěžení zkontrolujte čísla proti dokladu; skupinové DIČ lze samostatně ověřit v registru plátců. Automatické předvyplnění vychází z aktuálního stavu ARES a nepotvrzuje platnost registrace k historickému datu dokladu.
+
+Zahraniční firma registrovaná k DPH v ČR uvádí na faktuře DIČ svého státu (například `DE…`) i české DIČ (`CZ…`).
+Extrakce vrací všechna DIČ z dokladu. Jde-li o tuzemské plnění (české sazby DPH, bez přenesení daňové povinnosti,
+odběratel bez DIČ jiného státu), použije se pro kartu dodavatele i pro údaje na dokladu české DIČ, protože pod ním se
+plnění vykazuje v kontrolním hlášení. Existující karta dodavatele se dohledá podle kteréhokoli DIČ z dokladu, takže
+nevznikne druhá karta s cizím DIČ.
 
 ### 25.9.10 Reverse charge ze zahraničí: automatika
 
@@ -348,6 +422,13 @@ Když extraktor detekuje **reverse charge** (zahraniční dodavatel a všechny �
 
 Detail daňové logiky viz [§ 23.11.10](23_Prijate_faktury.md#231110-reverse-charge-z-eu-porizeni-zbozi-vs-sluzba).
 
+**Kurz u tuzemské faktury v cizí měně.** Tuzemský plátce, který fakturuje v EUR nebo jiné měně, uvádí na dokladu daň v Kč
+a kurz, kterým ji přepočetl (§ 29 odst. 1 písm. l ZDPH), a odpočet se uplatní ve výši daně z dokladu (§ 73 odst. 5). AI proto
+převezme **kurz uvedený na dokladu** (například „1 EUR = 24,461 CZK"), takže daň v Kč sedí s dokladem na haléř. Kurz se
+nastaví jako kurz z dokladu a změna DUZP ho nepřepíše. Kurz ČNB k DUZP se použije, když doklad kurz neuvádí, když jde
+o přenesení daňové povinnosti (daň si přepočítáváte sami) nebo když se kurz z dokladu od ČNB liší o více než 10 % (nejspíš
+je špatně vyčtený). Kurz můžete v editoru vždy přepsat nebo znovu načíst z ČNB.
+
 ### 25.9.11 Hromadný import, typ dokladu a poslední import
 
 Na stránce `Nákup → AI import` lze vybrat nebo přetáhnout víc souborů naráz. Vznikne z nich dávka, která se zpracuje postupně
@@ -360,6 +441,12 @@ jen zařazení, částky ani DPH se nepřepočítávají. Záloha se tu měnit n
 
 Po dokončení dávky ukáže souhrn počet úspěšných a chybných dokladů a tlačítko **Zobrazit v přijatých fakturách**, které otevře
 seznam vyfiltrovaný na tuto dávku. Tam lze vybraným dokladům změnit typ hromadně akcí **Nastavit typ**.
+
+**Jeden doklad ve více souborech.** Když máte jednu fakturu nebo účtenku rozdělenou do více souborů (třeba každou stranu
+jako samostatné PDF nebo fotku), použijte sekci **Spojit více PDF do jednoho dokladu** pod nahráváním. Je na stránce
+`Nákup → AI import` i `Prodej → AI import`. Nahrajte všechny části, seřaďte je přetažením řádků nebo šipkami a klikněte na **Spojit a importovat
+jako jeden doklad**. Části se v prohlížeči spojí do jednoho PDF a vytěží se jako jediný doklad, takže vznikne jeden koncept.
+Spojit lze PDF a fotky JPG, PNG a WebP. PDF chráněné heslem spojit nejde a spojený soubor smí mít nejvýš 32 MB.
 
 ### 25.9.12 Kontrola vytěžených dokladů: podrobnosti
 
@@ -377,40 +464,45 @@ seznam vyfiltrovaný na tuto dávku. Tam lze vybraným dokladům změnit typ hro
 AI extrakce neběží natvrdo nad jedním modelem, MyÚčto.cz nabízí **AI bránu** s pěti poskytovateli, mezi kterými si každá firma
 vybere podle toho, co už používá, kde chce mít API klíč a jaké má požadavky na rezidenci dat:
 
-- **Anthropic Claude** - BYOK (vlastní klíč z `platform.claude.com`), výchozí model `claude-haiku-4-5`, dále `claude-sonnet-5`,
-  `claude-sonnet-4-6`, `claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7` a `claude-fable-5`. Výchozí volba, na kterou je AI
-  extrakce primárně odladěná. Umí nativně číst PDF jako dokument (ne jen text či obrázek), takže má nejlepší přesnost na
-  vícesloupcových a naskenovaných fakturách.
-- **Azure OpenAI** - vlastní Azure resource (`endpoint`, `deployment`, `api_version`), hodí se, pokud firma už má Azure OpenAI
-  smlouvu nebo potřebuje EU rezidenci dat se smluvním zajištěním od Microsoftu.
-- **OpenAI** (přímé API) - BYOK klíč z platformy OpenAI, výchozí model `gpt-5.4-mini`, dále `gpt-5.6-sol`, `gpt-5.6-terra`,
-  `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.4`, `gpt-5.1`, `gpt-5`, `gpt-4.1`, `gpt-4o` a jejich `mini` a `nano` varianty. Modely řady
-  `gpt-5` interně „přemýšlejí", bývají proto výrazně pomalejší než ostatní brány (u běžné faktury desítky sekund místo
-  jednotek), přesnost je srovnatelná.
-- **Google Gemini** - BYOK klíč z Google AI Studio, výchozí model `gemini-3.7-flash`, dostupné jsou také `gemini-3.6-flash`,
-  `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3.1-pro-preview` a `gemini-2.5-pro`.
-- **Ollama (lokální)** - open-source model spuštěný na vlastním stroji, bez API klíče (komunikace přes lokální nebo privátní
-  síť). Data neopouštějí vaši infrastrukturu. Viz [§ 25.7](#257-krok-za-krokem-pouzit-lokalni-model-pres-ollamu).
+- **Anthropic Claude** - vlastní klíč z Claude Console. Výchozí je `claude-sonnet-5-5`. Claude čte PDF přímo jako dokument.
+  V nabídce jsou i `claude-haiku-5-5`, `claude-sonnet-5-6`, `claude-opus-5-5`, `claude-opus-5-6` a `claude-fable-5-2`.
+  Sonnet 5.6 a Opus 5.6 vyberete ručně ve **Firma → AI nastavení**. Přidání těchto modelů nemění uloženou volbu firmy.
+  U [Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide) vyžaduje Anthropic uchování dat
+  po dobu 30 dnů, pokud vaše organizace nemá pro tento model povolený režim bez uchovávání dat (ZDR).
+  Před odesláním dokladů ověřte podmínky svého účtu a nastavení pracovního prostoru u poskytovatele.
+- **Azure OpenAI** - zadáte název vlastního nasazeného modelu a adresu Azure. Azure se hodí, pokud firma využívá vlastní
+  smlouvu s Microsoftem nebo potřebuje provoz v evropském regionu.
+- **OpenAI** (přímé API) - vlastní klíč z platformy OpenAI. Výchozí je `gpt-6-luna`, pro náročné doklady lze zvolit
+  `gpt-6.2-sol` nebo `gpt-6.2-astra`. Katalog se načítá ze zvolené adresy OpenAI.
+  Při změně adresy zadejte pro načtení katalogu klíč.
+- **Google Gemini** - vlastní klíč z Google AI Studio. Výchozí je `gemini-3.5-flash-lite`. Pro rychlé zpracování je v nabídce
+  také `gemini-4-hydrogen`, pro náročné úlohy `gemini-4-carbon`.
+- **Ollama (lokální)** - nabídka vychází z modelů nainstalovaných na zadané adrese. Pokud Ollamu chrání proxy s autentizací,
+  lze použít volitelný API klíč. Viz [§ 25.7](#257-krok-za-krokem-pouzit-lokalni-model-pres-ollamu).
 
 Nastavení je **na firmu** (celá firma sdílí jednoho aktivního poskytovatele a jeho přihlašovací údaje, ne po jednotlivých
 uživatelích).
+
+Volba **Výchozí model** používá aktuální výchozí model poskytovatele pro vytěžování i AI asistenci. Když firma vybere
+konkrétní model, používá se uložená volba. Na systémový výchozí model se můžete kdykoli přepnout v nastavení AI.
 
 Podrobnosti k formuláři:
 
 - Zelená značka u tlačítka poskytovatele znamená, že poskytovatel už má uložené přihlašovací údaje. Štítek **aktivní** nese
   poskytovatel, přes kterého extrakce opravdu běží.
-- **Anthropic, OpenAI, Gemini**: jen pole **API klíč** (BYOK, jen pro zápis, po uložení se nikdy nezobrazí zpátky, jen
-  placeholder „uloženo") a volitelně **Model** (výběr z povoleného whitelistu daného poskytovatele, prázdné znamená výchozí
-  model poskytovatele). **Azure OpenAI** navíc **Azure endpoint**, **Deployment** (název nasazeného modelu v Azure resource)
-  a **API verze**. **Anthropic** má navíc nepovinné pole **ID workspace** (začíná `wrkspc_`), které vyplníte jen u klíče
-  nepřiřazeného k žádnému workspace; Anthropic takový klíč bez ID odmítne s hláškou, že požadavek musí obsahovat
-  `anthropic-workspace-id`.
+- **Anthropic, OpenAI, Gemini**: pole **API klíč** (po uložení je vidět pouze stav „uloženo") a volitelně **Model**.
+  **OpenAI** má také nepovinné pole **Base URL** pro evropský endpoint. **Azure OpenAI** vyžaduje **Azure endpoint**,
+  **Deployment** (název nasazeného modelu v Azure resource)
+  a **API verze**. Uložený Azure klíč platí jen pro endpoint, se kterým byl zadán: při změně pole **Azure endpoint**
+  vyplňte znovu i pole **API klíč**, jinak se změna neuloží. Deployment a API verzi měníte bez nového klíče. **Anthropic** má navíc nepovinné pole **ID workspace** (začíná `wrkspc_`), které vyplníte jen u klíče
+  nepřiřazeného k žádnému workspace.
 - **Test připojení** ověří klíč a endpoint reálným voláním a nahlásí, jaký model odpověděl (nebo chybu). Před uložením se
   kontroluje i základní formát klíče (Anthropic musí začínat `sk-ant-`, OpenAI `sk-`, Gemini přijímá podporované standardní
   i autorizační klíče z AI Studia), ušetří to zbytečný test s očividně špatně vloženým klíčem.
 - **Uložit nastavení do všech firem** uloží stejného poskytovatele, klíč, model, region dat, EU rezidenci a míru uvažování i do
   ostatních firem, ve kterých smíte měnit nastavení AI. Volba **Jen do firem s nenastavenou AI** (výchozí zapnutá) přeskočí
-  firmy, jejichž aktivní poskytovatel už má klíč, takže fungující nastavení jinde nepřepíšete. Klíč se otestuje jen jednou, na
+  firmy, jejichž aktivní poskytovatel už má klíč, takže fungující nastavení jinde nepřepíšete. Pro hromadné uložení zadejte
+  API klíč ve formuláři. Klíč se otestuje jen jednou, na
   aktuální firmě. Když test neprojde, do dalších firem se nic neuloží. Každá firma dostane vlastní šifrovanou kopii klíče.
   **Poznámky k extrakci** se nekopírují, každá firma si drží vlastní. Firma, která vyžaduje EU rezidenci dat, nastavení bez EU
   regionu nedostane a ve výsledku je uvedená jako přeskočená. Po uložení se pod formulářem vypíše, do kterých firem se
@@ -477,8 +569,8 @@ při přepnutí brány.
 | **Rychle a levně** | Zkrátí uvažování. Nižší cena a latence, u složitých faktur na úkor přesnosti. |
 | **Přesně (víc uvažování)** | Nechá model uvažovat déle. Vyšší přesnost na komplikovaných dokladech, ale pomalejší a dražší. |
 
-Ne každý model to umí. `claude-haiku-4-5` a modely řady `gpt-4` volbu nemají a prostě ji ignorují (extrakce běží dál, jen bez
-efektu). U Azure OpenAI se volba neuplatní vůbec, protože pod deploymentem může být libovolný model.
+Volba se uplatní u modelů, které míru uvažování podporují. Patří mezi ně řady GPT-5, GPT-6 a Gemini 3 a 4. U Azure OpenAI
+určuje chování nasazený model.
 
 **Poznámky k extrakci** jsou volný text (maximálně 2000 znaků), který se připojí k zadání pro AI. Patří sem to, co model nemá
 odkud vědět o *vašich* fakturách:
@@ -514,6 +606,11 @@ variabilní symbol a částky jsou v textu přesnější než na obrázku. Volba
 z balíku Poppler (je v Docker image), záložně Imagick s Ghostscriptem. Bez nich se posílá jen text a sken bez textové vrstvy
 nejde vytěžit. Spojení s Ollamou vyžaduje PHP rozšíření `curl` (v Docker image je), bez něj ohlásí test spojení chybu
 `ollama_curl_missing`.
+
+Při importu přijaté faktury přes Ollamu MyÚčto žádá model, aby odběratele přečetl přímo z dokladu.
+Do zadání mu předem nevkládá název, IČO ani DIČ aktivní firmy. Poznámky k extrakci se přikládají dál.
+Pokud je na dokladu pouze jméno odběratele, model má ostatní údaje nechat prázdné.
+Před schválením proto porovnejte odběratele s předlohou, zvlášť pokud chybí IČO.
 
 **Rychlost a časový limit.** Rychlost závisí hlavně na tom, jestli se model celý vejde do paměti grafické karty:
 
@@ -558,12 +655,20 @@ použije aktivního poskytovatele a model z [§ 25.9.13](#25913-poskytovatele-ai
 
 Z jednoho souboru aplikace vytěží odběratele, data dokladu, měnu, platební údaje a položky. Odběratele vyhledá nebo založí,
 vytvoří koncept stejnou interní cestou jako ruční editor a přepočítá jeho součty. Číslo z dokladu převezme jen tehdy, pokud
-v aktuální firmě nekoliduje, jinak dostane koncept nové číslo až při vystavení. U ISDOC navíc ověří, že dodavatelem je aktuálně
-zvolená firma. Existující ISDOC se stejným variabilním symbolem vrátí jako duplicita místo založení druhé faktury.
+v aktuální firmě nekoliduje, jinak dostane koncept nové číslo až při vystavení. U AI i ISDOC se známé IČO dodavatele
+porovnává s IČO aktuální firmy. Při neshodě koncept nevznikne. Pokud MyÚčto opraví prohozené strany z AI nebo
+zjistí nesrovnalost v DIČ, názvu či textu hlavičky, upozorní na to ve výsledku importu.
+Existující ISDOC se stejným variabilním symbolem vrátí jako duplicita místo založení druhé faktury.
 
 Při přetažení více souborů vznikne dávka. Zpracovává se **postupně po jednom**, aby nepřetížila limit poskytovatele. U každého
 řádku je samostatný výsledek a odkaz na vytvořený koncept. Maximální velikost jednoho uploadu je 32 MiB, konkrétní poskytovatel
 může mít nižší limit uvedený v [§ 25.9.15](#25915-vyber-modelu-a-chovani-shodne-napric-poskytovateli).
+
+Import zálohy nepáruje. Konečná faktura, která v souboru odečítá zálohu, vznikne s položkami v plné výši a bez vazby na zálohu,
+takže by po vystavení nesla plnou DPH. Nese-li ISDOC odpočet zálohy nebo nesedí-li součet řádků na částku k úhradě, dostane
+koncept upozornění **Koncept zkontrolujte před vystavením**. Zálohu s daňovým dokladem k přijaté platbě odečtěte na konceptu
+tlačítkem **Odečíst zálohu**, ne tlačítkem **Spárovat se zálohou**, které odečte jen úhradu v hlavičce
+([§ 15.4.3](15_Faktura_editor.md#1543-konecna-faktura-k-zaloze-s-danovym-dokladem-jak-nezdvojit-dph)).
 
 Výsledek nese zdroj (`ISDOC`, `AI` nebo duplicita), poskytovatele, model, region a případně spotřebu tokenů. Tyto údaje se spolu
 s názvem a velikostí souboru zapisují do activity logu, samotné přihlašovací údaje ani obsah dokladu se do něj nezapisují.

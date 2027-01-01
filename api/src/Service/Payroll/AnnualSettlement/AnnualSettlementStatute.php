@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\AnnualSettlement;
 
 use DateTimeImmutable;
+use MyInvoice\Service\Payroll\Deadline\PayrollTaxStatementDeadlinePolicy;
+use MyInvoice\Service\Report\CzechWorkingDays;
 
 /**
  * Lhůty a prahy ročního zúčtování, které stojí PŘÍMO V ZÁKONĚ.
@@ -117,7 +119,18 @@ final class AnnualSettlementStatute
         return self::date($taxYear + 1, 1, 1);
     }
 
-    /** § 38ch odst. 4: poslední den, kdy smí plátce zúčtování provést. */
+    public static function reportsInJmhz(int $taxYear): bool
+    {
+        return !PayrollTaxStatementDeadlinePolicy::statementRequiredForYear($taxYear);
+    }
+
+    public static function regularProcessingEnds(int $taxYear): DateTimeImmutable
+    {
+        return !self::reportsInJmhz($taxYear)
+            ? self::settlementDeadline($taxYear)
+            : CzechWorkingDays::shiftToWorkingDay(self::date($taxYear + 1, 4, 20));
+    }
+
     public static function settlementDeadline(int $taxYear): DateTimeImmutable
     {
         return self::date(
@@ -135,6 +148,29 @@ final class AnnualSettlementStatute
     public static function payoutPeriodStart(int $taxYear): DateTimeImmutable
     {
         return self::date($taxYear + 1, self::SETTLEMENT_DEADLINE_MONTH, 1);
+    }
+
+    /**
+     * Zdaňovací období, jehož přeplatek ze zúčtování smí vyplatit mzdový běh
+     * za dané období, nebo null.
+     *
+     * § 38ch odst. 1 a 4 ZDP: zúčtování se dělá po uplynutí roku, nejpozději
+     * do 31. března; § 38ch odst. 5: přeplatek se vrací „nejpozději při
+     * zúčtování mzdy za březen". Okno jsou tedy běhy za leden až březen
+     * následujícího roku — totéž okno, ve kterém výplatu páruje
+     * {@see \MyInvoice\Repository\Payroll\PayrollAnnualSettlementRepository::payableOutcomesForPeriod()}.
+     */
+    public static function payoutWindowTaxYear(string $periodStart): ?int
+    {
+        if (preg_match('/^(\d{4})-(\d{2})-01$/D', $periodStart, $match) !== 1) {
+            return null;
+        }
+        $month = (int) $match[2];
+        if ($month < 1 || $month > self::SETTLEMENT_DEADLINE_MONTH) {
+            return null;
+        }
+
+        return (int) $match[1] - 1;
     }
 
     /**

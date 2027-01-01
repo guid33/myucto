@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementStatute;
 use MyInvoice\Service\Payroll\Migration\PayrollEmploymentMonths;
 use PDO;
 use PDOException;
@@ -22,9 +23,53 @@ final class PayrollAnnualSettlementRepository
     // Strop se klampuje i tady, ne jen na HTTP hranici: repozitář volá i jiný
     // kód než akce a „vypiš všechny lidi firmy" nesmí jít objednat nikudy.
     public const LIST_MAX_LIMIT = 200;
-    public const LIST_STATES = ['all', 'requested', 'settled', 'unsettled'];
+    public const LIST_STATES = ['all', 'requested', 'settled', 'unsettled', 'request_undecided'];
+
+    private const LATE_DECLARATION_FIELDS = [
+        'late_declaration_signed_on',
+        'late_declaration_months_mask',
+        'late_declaration_evidence_reference',
+    ];
 
     public function __construct(private readonly Connection $db) {}
+
+    public function withholdingRevisions(int $supplierId, int $paymentYear): iterable
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT annual.employee_id, annual.tax_year, annual.snapshot_ciphertext,
+                    annual.snapshot_hash, annual.source_manifest_hash,
+                    (SELECT JSON_OBJECTAGG(MONTH(source.period_start), run.payment_date)
+                       FROM payroll_annual_document_sources source
+                       JOIN payroll_run_revisions revision ON revision.supplier_id = source.supplier_id
+                            AND revision.id = source.run_revision_id
+                       JOIN payroll_runs run ON run.supplier_id = revision.supplier_id AND run.id = revision.run_id
+                      WHERE source.supplier_id = annual.supplier_id AND source.annual_revision_id = annual.id
+                        AND source.employee_id = annual.employee_id) AS payment_dates
+               FROM payroll_annual_settlement_outcomes outcome
+               JOIN payroll_annual_document_revisions annual
+                 ON annual.supplier_id = outcome.supplier_id AND annual.employee_id = outcome.employee_id
+                AND annual.id = outcome.annual_revision_id AND annual.tax_year = outcome.tax_year
+                AND annual.purpose = "annual_settlement_result"
+              WHERE outcome.supplier_id = ? AND outcome.tax_year BETWEEN ? AND ?
+                AND (
+                    EXISTS (
+                        SELECT 1 FROM payroll_statutory_accumulator_entries entry
+                         WHERE entry.supplier_id = outcome.supplier_id AND entry.employee_id = outcome.employee_id
+                           AND entry.tax_year = outcome.tax_year AND entry.calculation_kind = "income_tax"
+                           AND JSON_VALUE(entry.values_json, "$.withholding_tax_minor_units") > 0
+                    ) OR EXISTS (
+                        SELECT 1 FROM payroll_statutory_accumulator_openings opening
+                         WHERE opening.supplier_id = outcome.supplier_id AND opening.employee_id = outcome.employee_id
+                           AND opening.tax_year = outcome.tax_year AND opening.calculation_kind = "income_tax"
+                           AND JSON_VALUE(opening.values_json, "$.withholding_tax_minor_units") > 0
+                    )
+                )',
+        );
+        $statement->execute([$supplierId, $paymentYear - 1, min($paymentYear, 2026)]);
+        while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
+            yield $row;
+        }
+    }
 
     /** @return array<string,mixed>|null */
     public function findRequest(
@@ -78,6 +123,22 @@ final class PayrollAnnualSettlementRepository
 
         try {
             $existing = $this->findRequest($supplierId, $employeeId, $taxYear, true);
+            $late = [];
+            foreach (self::LATE_DECLARATION_FIELDS as $field) {
+                $late[$field] = array_key_exists($field, $values)
+                    ? $values[$field]
+                    : ($existing[$field] ?? null);
+            }
+            $statusChanged = ($existing['request_status'] ?? null) !== $values['request_status'];
+            $lateChanged = array_any($late, static fn (mixed $value, string $field): bool =>
+                $value !== ($existing[$field] ?? null));
+            if (($statusChanged || $lateChanged)
+                && $this->findOutcome($supplierId, $employeeId, $taxYear, true) !== null
+            ) {
+                throw new PayrollAnnualSettlementConflictException($statusChanged
+                    ? 'Zúčtování již proběhlo. Stav žádosti nelze zpětně změnit.'
+                    : 'Zúčtování již proběhlo. Dodatečné prohlášení k dani nelze zpětně změnit.');
+            }
             $caregiverStatus = (string) (
                 $values['other_household_caregiver_status']
                 ?? $existing['other_household_caregiver_status']
@@ -100,8 +161,10 @@ final class PayrollAnnualSettlementRepository
                          prior_documents_received_on, filing_obligation,
                          filing_obligation_reason, annual_claims, annual_claims_note,
                          other_household_caregiver_status,
+                         late_declaration_signed_on, late_declaration_months_mask,
+                         late_declaration_evidence_reference,
                          note, created_by, updated_by)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
                 );
                 try {
                     $statement->execute([
@@ -118,6 +181,7 @@ final class PayrollAnnualSettlementRepository
                         $values['annual_claims'],
                         $values['annual_claims_note'],
                         $caregiverStatus,
+                        ...array_values($late),
                         $values['note'],
                         $actorUserId,
                         $actorUserId,
@@ -145,6 +209,9 @@ final class PayrollAnnualSettlementRepository
                             annual_claims = ?,
                             annual_claims_note = ?,
                             other_household_caregiver_status = ?,
+                            late_declaration_signed_on = ?,
+                            late_declaration_months_mask = ?,
+                            late_declaration_evidence_reference = ?,
                             note = ?,
                             updated_by = ?,
                             row_version = row_version + 1
@@ -162,6 +229,7 @@ final class PayrollAnnualSettlementRepository
                     $values['annual_claims'],
                     $values['annual_claims_note'],
                     $caregiverStatus,
+                    ...array_values($late),
                     $values['note'],
                     $actorUserId,
                     $supplierId,
@@ -253,6 +321,18 @@ final class PayrollAnnualSettlementRepository
                 );
                 $existing->execute([$supplierId, $taxYear, ...$chunk]);
                 $existingCount = (int) $existing->fetchColumn();
+
+                $settled = $pdo->prepare(
+                    'SELECT employee_id FROM payroll_annual_settlement_outcomes
+                      WHERE supplier_id = ? AND tax_year = ?
+                        AND employee_id IN (' . $placeholders . ') LIMIT 1 FOR UPDATE'
+                );
+                $settled->execute([$supplierId, $taxYear, ...$chunk]);
+                if ($settled->fetchColumn() !== false) {
+                    throw new \InvalidArgumentException(
+                        'Výběr zahrnuje již zúčtovanou osobu. Obnovte seznam a vyberte nezúčtované žádosti.',
+                    );
+                }
 
                 $rows = implode(', ', array_fill(0, count($chunk), '(?, ?, ?, ?, ?, ?)'));
                 $params = [];
@@ -359,6 +439,61 @@ final class PayrollAnnualSettlementRepository
     }
 
     /** @return array<string,mixed>|null */
+    /**
+     * Žádosti a výsledky ročního zúčtování za rok pro víc osob najednou
+     * (stejné zámky jako {@see self::findRequest()} a {@see self::findOutcome()}).
+     *
+     * @param list<int> $employeeIds
+     * @return array{requests:array<int,array<string,mixed>>,outcomes:array<int,array<string,mixed>>}
+     */
+    public function findManyForYear(
+        int $supplierId,
+        array $employeeIds,
+        int $taxYear,
+        bool $forUpdate = false,
+    ): array {
+        $requests = [];
+        $outcomes = [];
+        foreach (array_chunk(array_values(array_unique($employeeIds)), 500) as $chunk) {
+            $in = implode(',', array_fill(0, count($chunk), '?'));
+            $statement = $this->db->pdo()->prepare(
+                'SELECT * FROM payroll_annual_settlement_requests
+                  WHERE supplier_id = ? AND tax_year = ? AND employee_id IN (' . $in . ')'
+                . ($forUpdate ? ' FOR UPDATE' : '')
+            );
+            $statement->execute([$supplierId, $taxYear, ...$chunk]);
+            foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $request = self::castRequest($row);
+                $request['other_household_caregivers'] = $this->otherCaregiversForRequest(
+                    $supplierId,
+                    (int) $request['id'],
+                    $forUpdate,
+                );
+                $requests[(int) $row['employee_id']] = $request;
+            }
+            $statement = $this->db->pdo()->prepare(
+                'SELECT * FROM payroll_annual_settlement_outcomes
+                  WHERE supplier_id = ? AND tax_year = ? AND employee_id IN (' . $in . ')'
+                . ($forUpdate ? ' FOR UPDATE' : '')
+            );
+            $statement->execute([$supplierId, $taxYear, ...$chunk]);
+            foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $outcomes[(int) $row['employee_id']] = self::castOutcome($row);
+            }
+        }
+
+        return ['requests' => $requests, 'outcomes' => $outcomes];
+    }
+
+    private function assertNotSettled(int $supplierId, int $employeeId, int $taxYear): void
+    {
+        if ($this->findOutcome($supplierId, $employeeId, $taxYear, true) !== null) {
+            throw new \DomainException(
+                'Roční zúčtování už proběhlo. Změna podkladů by jeho výsledek nezměnila, proto se neuložila.',
+            );
+        }
+    }
+
     public function findOutcome(
         int $supplierId,
         int $employeeId,
@@ -432,6 +567,19 @@ final class PayrollAnnualSettlementRepository
         return ['outcome' => $outcome, 'created' => true];
     }
 
+    /** Uvolní rok pro nové provedení. Zmrazený doklad zůstává v archivu, další provedení na něj naváže revizí. */
+    public function deleteUnpaidOutcome(int $supplierId, int $employeeId, int $taxYear, int $outcomeId): bool
+    {
+        $statement = $this->db->pdo()->prepare(
+            'DELETE FROM payroll_annual_settlement_outcomes
+              WHERE supplier_id = ? AND employee_id = ? AND tax_year = ? AND id = ?
+                AND payout_run_id IS NULL'
+        );
+        $statement->execute([$supplierId, $employeeId, $taxYear, $outcomeId]);
+
+        return $statement->rowCount() === 1;
+    }
+
     /**
      * Co se v daném mzdovém období vyplácí (§ 38ch odst. 5, § 35d odst. 8).
      *
@@ -448,17 +596,21 @@ final class PayrollAnnualSettlementRepository
         int $runId,
         string $periodStart,
     ): array {
+        $year = AnnualSettlementStatute::payoutWindowTaxYear($periodStart);
+        if ($year === null) {
+            return [];
+        }
         $statement = $this->db->pdo()->prepare(
             'SELECT employee_id, SUM(payable_minor) AS payable_minor
                FROM payroll_annual_settlement_outcomes
               WHERE supplier_id = ?
                 AND payable_minor > 0
                 AND (payout_run_id IS NULL OR payout_run_id = ?)
-                AND ? >= DATE_FORMAT(settled_on, \'%Y-%m-01\')
-                AND ? <= CONCAT(tax_year + 1, \'-03-01\')
+                AND settled_on <= ?
+                AND tax_year = ?
               GROUP BY employee_id'
         );
-        $statement->execute([$supplierId, $runId, $periodStart, $periodStart]);
+        $statement->execute([$supplierId, $runId, self::settledThrough($periodStart, $year), $year]);
         $payouts = [];
         foreach ($statement->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
             $payouts[(int) $row['employee_id']] = (int) $row['payable_minor'];
@@ -483,17 +635,43 @@ final class PayrollAnnualSettlementRepository
         int $revisionId,
         string $periodStart,
         array $payouts,
+        bool $keepApproved = false,
     ): void {
+        $year = AnnualSettlementStatute::payoutWindowTaxYear($periodStart);
+        if ($year === null) {
+            return;
+        }
         $release = $this->db->pdo()->prepare(
             'UPDATE payroll_annual_settlement_outcomes
                 SET payout_run_id = NULL,
                     payout_revision_id = NULL,
                     payout_period_start = NULL
               WHERE supplier_id = ? AND payout_run_id = ?'
+            . ($keepApproved ? ' AND NOT EXISTS (
+                SELECT 1 FROM payroll_run_revisions r
+                 WHERE r.supplier_id = payroll_annual_settlement_outcomes.supplier_id
+                   AND r.id = payroll_annual_settlement_outcomes.payout_revision_id
+                   AND r.status = "approved"
+            )' : '')
         );
         $release->execute([$supplierId, $runId]);
         if ($payouts === []) {
             return;
+        }
+        if ($keepApproved) {
+            $retained = $this->db->pdo()->prepare(
+                'SELECT employee_id, payable_minor
+                   FROM payroll_annual_settlement_outcomes
+                  WHERE supplier_id = ? AND payout_run_id = ? AND tax_year = ?
+                  FOR UPDATE'
+            );
+            $retained->execute([$supplierId, $runId, $year]);
+            foreach ($retained->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $employeeId = (int) $row['employee_id'];
+                if (($payouts[$employeeId] ?? null) === (int) $row['payable_minor']) {
+                    unset($payouts[$employeeId]);
+                }
+            }
         }
         $link = $this->db->pdo()->prepare(
             'UPDATE payroll_annual_settlement_outcomes
@@ -504,20 +682,51 @@ final class PayrollAnnualSettlementRepository
                 AND employee_id = ?
                 AND payable_minor > 0
                 AND payout_run_id IS NULL
-                AND ? >= DATE_FORMAT(settled_on, \'%Y-%m-01\')
-                AND ? <= CONCAT(tax_year + 1, \'-03-01\')'
+                AND settled_on <= ?
+                AND tax_year = ? AND payable_minor = ?'
         );
-        foreach (array_keys($payouts) as $employeeId) {
+        foreach ($payouts as $employeeId => $amount) {
             $link->execute([
                 $runId,
                 $revisionId,
                 $periodStart,
                 $supplierId,
                 $employeeId,
-                $periodStart,
-                $periodStart,
+                self::settledThrough($periodStart, $year),
+                $year,
+                $amount,
             ]);
+            if ($link->rowCount() !== 1) {
+                throw new \DomainException('Výplata ročního zúčtování se změnila. Ověřte ji v ostatních bězích a mzdy přepočítejte.');
+            }
         }
+    }
+
+    private static function settledThrough(string $periodStart, int $year): string
+    {
+        if (AnnualSettlementStatute::reportsInJmhz($year) && $periodStart === AnnualSettlementStatute::payoutPeriodStart($year)->format('Y-m-d')) {
+            return AnnualSettlementStatute::regularProcessingEnds($year)->format('Y-m-d');
+        }
+
+        return (new \DateTimeImmutable($periodStart))->format('Y-m-t');
+    }
+
+    public function restorePayouts(int $supplierId, int $runId, string $periodStart, ?array $revision): void
+    {
+        if (AnnualSettlementStatute::payoutWindowTaxYear($periodStart) === null) {
+            return;
+        }
+        $payouts = [];
+        foreach ($revision['result_snapshot']['statutory']['people'] ?? [] as $person) {
+            $amount = $person['net_pay']['annual_settlement_minor_units'] ?? 0;
+            if ($amount > 0) {
+                if (!preg_match('/^employee:([1-9]\d*)$/D', $person['person_reference'] ?? '', $match)) {
+                    throw new \DomainException('U doplatku ročního zúčtování chybí vazba na zaměstnance.');
+                }
+                $payouts[(int) $match[1]] = $amount;
+            }
+        }
+        $this->linkPayout($supplierId, $runId, (int) ($revision['id'] ?? 0), $periodStart, $payouts);
     }
 
     /**
@@ -535,7 +744,15 @@ final class PayrollAnnualSettlementRepository
      *  - `requested`   — požádal podle § 38ch odst. 1 a nemá výsledek
      *  - `settled`     — zúčtování je provedené (existuje výsledek)
      *  - `unsettled`   — výsledek neexistuje, ať už požádal, nebo ne
+     *  - `request_undecided` — o žádosti není rozhodnuto (řádek chybí nebo
+     *    má stav `unknown`) a osoba měla v roce nebo má teď pracovní vztah
      *
+     * `$employeeIds` zúží seznam na konkrétní osoby, typicky ty, kvůli kterým
+     * stojí měsíční hlášení (odkaz z kontroly před během nebo z testu JMHZ).
+     * Bez toho stránka nabídla všechny nerozhodnuté osoby roku, i ty, které
+     * v hlášeném měsíci vůbec nepracovaly.
+     *
+     * @param list<int> $employeeIds
      * @return array{items:list<array<string,mixed>>,total:int}
      */
     public function listForYear(
@@ -545,6 +762,7 @@ final class PayrollAnnualSettlementRepository
         int $offset,
         string $search = '',
         string $state = 'all',
+        array $employeeIds = [],
     ): array {
         $limit = max(1, min(self::LIST_MAX_LIMIT, $limit));
         $offset = max(0, $offset);
@@ -555,15 +773,56 @@ final class PayrollAnnualSettlementRepository
         $conditions = '';
         $filterParams = [];
         if ($search !== '') {
-            $conditions .= ' AND employee.full_name LIKE ?';
-            $filterParams[] = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\%', '\_'], $search) . '%';
+            $conditions .= ' AND (employee.full_name LIKE ? OR EXISTS (
+                SELECT 1 FROM payroll_employments search_employment
+                 WHERE search_employment.supplier_id = employee.supplier_id
+                   AND search_employment.employee_id = employee.id
+                   AND search_employment.code LIKE ?))';
+            $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\%', '\_'], $search) . '%';
+            array_push($filterParams, $like, $like);
         }
         $conditions .= match ($state) {
             'requested' => ' AND request.request_status = "requested" AND outcome.id IS NULL',
             'settled' => ' AND outcome.id IS NOT NULL',
             'unsettled' => ' AND outcome.id IS NULL',
+            // Lidé, za které hlášení za leden a únor potřebuje odpověď
+            // a nemá ji. Bývalé zaměstnance skončené před rokem vynechá —
+            // u firmy s historií by jich byly stovky a hlášení za ně nejde.
+            'request_undecided' => ' AND (request.id IS NULL
+                    OR request.request_status NOT IN ("requested", "not_requested"))
+                AND EXISTS (
+                    SELECT 1 FROM payroll_employments undecided_employment
+                     WHERE undecided_employment.supplier_id = employee.supplier_id
+                       AND undecided_employment.employee_id = employee.id
+                       AND (undecided_employment.end_date IS NULL
+                            OR undecided_employment.end_date >= ?))',
             default => '',
         };
+        if ($state === 'request_undecided') {
+            $filterParams[] = sprintf('%04d-01-01', $taxYear);
+        } elseif (in_array($state, ['all', 'unsettled'], true) && $employeeIds === []) {
+            // Kdo u firmy v roce nepracoval, nemá zde co zúčtovat (§ 38ch odst. 1
+            // ZDP žádá posledního plátce toho roku). V seznamu zůstane, kdo už má
+            // zapsanou odpověď nebo nemá založený žádný vztah.
+            $conditions .= ' AND (request.id IS NOT NULL OR outcome.id IS NOT NULL OR NOT EXISTS (
+                SELECT 1 FROM payroll_employments any_employment
+                 WHERE any_employment.supplier_id = employee.supplier_id
+                   AND any_employment.employee_id = employee.id) OR EXISTS (
+                SELECT 1 FROM payroll_employments year_employment
+                 WHERE year_employment.supplier_id = employee.supplier_id
+                   AND year_employment.employee_id = employee.id
+                   AND year_employment.start_date <= ?
+                   AND (year_employment.end_date IS NULL OR year_employment.end_date >= ?)))';
+            array_push($filterParams, sprintf('%04d-12-31', $taxYear), sprintf('%04d-01-01', $taxYear));
+        }
+        $employeeIds = array_values(array_unique(array_filter(
+            array_map('intval', $employeeIds),
+            static fn (int $id): bool => $id > 0,
+        )));
+        if ($employeeIds !== []) {
+            $conditions .= ' AND employee.id IN (' . implode(',', array_fill(0, count($employeeIds), '?')) . ')';
+            array_push($filterParams, ...$employeeIds);
+        }
 
         $joins =
             '  FROM payroll_employees employee
@@ -610,7 +869,7 @@ final class PayrollAnnualSettlementRepository
             $statement->bindValue(++$position, $value, PDO::PARAM_INT);
         }
         foreach ($filterParams as $value) {
-            $statement->bindValue(++$position, $value, PDO::PARAM_STR);
+            $statement->bindValue(++$position, $value, is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR);
         }
         $statement->bindValue(++$position, $limit, PDO::PARAM_INT);
         $statement->bindValue(++$position, $offset, PDO::PARAM_INT);
@@ -781,6 +1040,7 @@ final class PayrollAnnualSettlementRepository
                 'Přepis potvrzení od jiných plátců musí běžet v transakci.',
             );
         }
+        $this->assertNotSettled($supplierId, $employeeId, $taxYear);
 
         $delete = $pdo->prepare(
             'DELETE FROM payroll_annual_settlement_certificates
@@ -948,6 +1208,7 @@ final class PayrollAnnualSettlementRepository
                 'Přepis ročních nároků musí běžet v transakci.',
             );
         }
+        $this->assertNotSettled($supplierId, $employeeId, $taxYear);
 
         foreach ([
             'payroll_annual_settlement_deductions',
@@ -1125,7 +1386,7 @@ final class PayrollAnnualSettlementRepository
         $yearEnd = sprintf('%04d-12-31', $taxYear);
 
         $declarations = $this->db->pdo()->prepare(
-            'SELECT status, effective_from, effective_to
+            'SELECT status, effective_from, effective_to, evidence_reference, signed_on
                FROM payroll_person_tax_declarations
               WHERE supplier_id = ? AND employee_id = ?
                 AND effective_from <= ?
@@ -1150,21 +1411,28 @@ final class PayrollAnnualSettlementRepository
         ];
     }
 
-    /**
-     * Měsíce roku, ve kterých u plátce trval pracovní vztah.
-     *
-     * Bere se PŘEKRYV s měsícem, ne jeho počátek: kdo nastoupil 15. ledna, má
-     * leden ve mzdách i v zúčtování. (Počátek měsíce je test nároku na slevu
-     * podle § 35ba odst. 3, což je jiná otázka než „za které měsíce se vůbec
-     * zúčtovává".)
-     *
-     * Rozpracované a stornované vztahy se nepočítají — mzda z nich nevznikla.
-     * Souběh více vztahů u téhož plátce se slévá do jedné množiny měsíců;
-     * prohlášení k dani se v modulu vede na zaměstnance, ne na vztah.
-     *
-     * @return list<int>
-     */
-    public function employmentMonths(
+    public function withholdingGroups(int $supplierId, int $employeeId, array $revisionIds): array
+    {
+        if ($revisionIds === []) {
+            return [];
+        }
+        $statement = $this->db->pdo()->prepare(sprintf(
+            "SELECT revision_id, JSON_EXTRACT(result_json, '$.statutory.income_tax.withholding_groups') AS tax_groups
+               FROM payroll_run_persons
+              WHERE supplier_id = ? AND employee_id = ? AND revision_id IN (%s)",
+            implode(', ', array_fill(0, count($revisionIds), '?')),
+        ));
+        $statement->execute([$supplierId, $employeeId, ...$revisionIds]);
+        $groups = [];
+        while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
+            $groups[(int) $row['revision_id']] = json_decode($row['tax_groups'] ?? '[]', true, flags: JSON_THROW_ON_ERROR);
+        }
+
+        return $groups;
+    }
+
+    /** @return list<array{start_date:?string,end_date:?string}> */
+    public function employmentPeriods(
         int $supplierId,
         int $employeeId,
         int $taxYear,
@@ -1186,10 +1454,7 @@ final class PayrollAnnualSettlementRepository
             sprintf('%04d-01-01', $taxYear),
         ]);
 
-        return PayrollEmploymentMonths::covered(
-            $statement->fetchAll(PDO::FETCH_ASSOC) ?: [],
-            $taxYear,
-        );
+        return $statement->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /**

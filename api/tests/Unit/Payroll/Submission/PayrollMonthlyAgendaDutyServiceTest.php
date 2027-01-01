@@ -122,6 +122,22 @@ final class PayrollMonthlyAgendaDutyServiceTest extends TestCase
         );
     }
 
+    /**
+     * Agentura s DPP pod rozhodným příjmem: pojišťovny ve snímku jsou, ale
+     * vypočtený zdravotní výsledek nemá u žádné závazek. Přehled o platbě
+     * se podává jen pojišťovně, u které měl zaměstnavatel pojištěnce.
+     */
+    public function testInsurerWithoutInsuredPeopleGetsNoPaymentOverview(): void
+    {
+        $none = $this->service([$this->runRow(insurerCodes: ['111', '201'], insuredCodes: [])])
+            ->unprepared(11, self::PERIOD, []);
+        self::assertSame([JmhzSubmissionBridgeService::AGENDA_CODE], array_column($none, 'agenda_code'));
+
+        $one = $this->service([$this->runRow(insurerCodes: ['111', '201'], insuredCodes: ['201'])])
+            ->unprepared(11, self::PERIOD, []);
+        self::assertSame([null, '201'], array_column($one, 'insurer_code'));
+    }
+
     public function testInvalidPeriodIsRejected(): void
     {
         $this->expectException(\InvalidArgumentException::class);
@@ -129,24 +145,90 @@ final class PayrollMonthlyAgendaDutyServiceTest extends TestCase
     }
 
     /**
-     * @param list<string> $insurerCodes
-     * @return array{run_id:int,revision_id:int,person_count:int,insurer_codes:list<string>}
+     * Hlášení za měsíc podané mimo MyÚčto (převzatý doklad nebo potvrzení
+     * účetní) povinnost splnilo. Příprava druhé řádné hlášení stejně odmítne;
+     * přehled ho dřív nabízel jako „Nepřipraveno". Přehled o platbě tím
+     * splněný není.
      */
-    private function runRow(array $insurerCodes, int $personCount = 3): array
+    public function testMonthlyReportFiledOutsideMyUctoIsNotUnprepared(): void
+    {
+        $duties = $this->service([$this->runRow(insurerCodes: ['111'])], [self::PERIOD])
+            ->unprepared(11, self::PERIOD, []);
+
+        self::assertSame(
+            [HealthInsuranceSubmissionService::AGENDA_PAYMENT_OVERVIEW],
+            array_column($duties, 'agenda_code'),
+        );
+    }
+
+    /**
+     * Okno hlídače termínů bere tatáž pravidla jako jeden měsíc: povinnost
+     * jen ze schváleného běhu, s lhůtou v okně a bez evidované povinnosti.
+     */
+    public function testWindowKeepsOnlyRequestedAgendaWithDueInWindow(): void
+    {
+        $service = $this->service([$this->runRow(insurerCodes: ['111'])], [], [self::PERIOD]);
+
+        $duties = $service->unpreparedInWindow(11, 'production', '2026-09-01', '2026-09-30', [
+            JmhzSubmissionBridgeService::AGENDA_CODE,
+        ]);
+        self::assertSame([JmhzSubmissionBridgeService::AGENDA_CODE], array_column($duties, 'agenda_code'));
+        self::assertSame([self::PERIOD], array_column($duties, 'period'));
+
+        self::assertSame([], $service->unpreparedInWindow(11, 'production', '2026-09-22', '2026-10-31', [
+            JmhzSubmissionBridgeService::AGENDA_CODE,
+        ]));
+    }
+
+    public function testBothOfficesMustBeRegisteredForTheSameRun(): void
+    {
+        $jmhz = JmhzSubmissionBridgeService::AGENDA_CODE;
+        $run = $this->runRow([]) + ['office_ids' => [4, 7]];
+        $registered = [
+            ['agenda_code' => $jmhz, 'subject_reference' => 'payroll_run:3:office:4'],
+            ['agenda_code' => $jmhz, 'subject_reference' => 'payroll_run:30:office:7'],
+        ];
+        $service = $this->service([$run], runPeriods: [self::PERIOD], registered: $registered);
+        self::assertSame([$jmhz], array_column($service->unprepared(11, self::PERIOD, $registered), 'agenda_code'));
+        self::assertSame([$jmhz], array_column(
+            $service->unpreparedInWindow(11, 'test', '2026-09-01', '2026-10-31', [$jmhz]),
+            'agenda_code',
+        ));
+
+        $registered[] = ['agenda_code' => $jmhz, 'subject_reference' => 'payroll_run:3:office:7'];
+        $service = $this->service([$run], runPeriods: [self::PERIOD], registered: $registered);
+        self::assertSame([], $service->unprepared(11, self::PERIOD, $registered));
+        self::assertSame([], $service->unpreparedInWindow(11, 'test', '2026-09-01', '2026-10-31', [$jmhz]));
+    }
+
+    /**
+     * @param list<string> $insurerCodes
+     * @param ?list<string> $insuredCodes
+     * @return array{run_id:int,revision_id:int,person_count:int,insurer_codes:list<string>,insured_codes:?list<string>}
+     */
+    private function runRow(array $insurerCodes, int $personCount = 3, ?array $insuredCodes = null): array
     {
         return [
             'run_id' => 3,
             'revision_id' => 7,
             'person_count' => $personCount,
             'insurer_codes' => $insurerCodes,
+            'insured_codes' => $insuredCodes,
         ];
     }
 
-    /** @param list<array<string,mixed>> $runs */
-    private function service(array $runs): PayrollMonthlyAgendaDutyService
+    /**
+     * @param list<array<string,mixed>> $runs
+     * @param list<string> $filedElsewhere období podaná mimo MyÚčto
+     * @param list<string> $runPeriods období se schváleným během (okno)
+     */
+    private function service(array $runs, array $filedElsewhere = [], array $runPeriods = [], array $registered = []): PayrollMonthlyAgendaDutyService
     {
         $repository = $this->createStub(PayrollMonthlyAgendaDutyRepository::class);
         $repository->method('approvedRunsForPeriod')->willReturn($runs);
+        $repository->method('externallyFiledMonthlyPeriods')->willReturn($filedElsewhere);
+        $repository->method('approvedRunPeriods')->willReturn($runPeriods);
+        $repository->method('registeredObligations')->willReturn($registered);
 
         // Lhůta JMHZ žije v rulesetu (tedy v databázi), takže se sem předává
         // hotová; lhůta přehledu o platbě se počítá SKUTEČNOU politikou —

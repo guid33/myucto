@@ -135,6 +135,7 @@ final class TenantPredicateTest extends TestCase
         'cash_registers',
         'cash_documents',
         'bank_posting_rules',
+        'bank_posting_rule_dimensions',
         'bank_posting_suggestions',
         'supplier_bank_accounts',
         'bank_transfer_matches',
@@ -187,6 +188,8 @@ final class TenantPredicateTest extends TestCase
         'dimension_defaults',
         // Účtotvorná dimenze — mapa hodnota × syntetika → analytika je per firma (1952).
         'dimension_account_map',
+        // Činnost odvozená z hodnoty jiné dimenze (2458).
+        'dimension_value_implications',
     ];
 
     /**
@@ -410,6 +413,7 @@ final class TenantPredicateTest extends TestCase
         'LedgerInvariantService.php::ledgerIsEmpty' => 'invariant nad deníkem celé instance (viz docblock služby)',
         'LedgerInvariantService.php::i25AccumulatedNotAboveInputPrice' => 'invariant nad veškerým majetkem instance',
         'ActivityLogHashChain.php::verify' => 'hash chain auditního logu je jeden pro celou instanci',
+        'ActivityLogHashChain.php::redactionAttestations' => 'atestace redakcí pro verify() jediného hash chainu celé instance',
         'ActivityLogHashChain.php::prune' => 'retence spravovaného provozu promazává jediný hash chain celé instance',
         'ActivityLogHashChain.php::lastIdCreatedBefore' => 'hledá hranici retence v jediném hash chainu celé instance',
         'AnonymizationService.php::resealAuditChain' => 'znovu zapečetí jediný hash chain celé anonymizované kopie instance',
@@ -430,6 +434,7 @@ final class TenantPredicateTest extends TestCase
         // zápisu nad pěti firmami je jedno licenční místo. Zúžit počítání na
         // jednu firmu by limit rozbilo — každá firma by měla vlastní počet.
         'SeatPolicy.php::seatConditionSql' => 'licenční místa se počítají za celou instalaci',
+        'SeatPolicy.php::activeWriteTokens' => 'tokeny se zápisem se do licenčních míst počítají za celou instalaci',
 
         // Superadmin-only endpointy (jinak 403) — globální rozsah je jejich smysl.
         'ListSentEmailsAction.php::__invoke'         => 'superadmin přehled odeslaných e-mailů napříč instancí',
@@ -444,6 +449,10 @@ final class TenantPredicateTest extends TestCase
 
         // Feature-detekce schématu, data nečte.
         'DemoProvisioner.php::assertSchemaReady' => 'kontrola existence tabulky, bez čtení dat',
+
+        // Kurzovní historie `exchange_rates` je jedna pro celou instanci (cron, aktualizace,
+        // Diagnostika superadmina), proto se hlídají měny všech firem. Vrací jen kódy měn.
+        'CnbRateGapFiller.php::currencies' => 'kódy měn všech firem pro sdílenou historii kurzů ČNB',
     ];
 
     /**

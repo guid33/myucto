@@ -60,7 +60,7 @@ final readonly class PayrollExemptIncomeSplit
     ): self {
         $component = $frozenInput['component'] ?? null;
         if (!is_array($component) || array_is_list($component)) {
-            throw new \DomainException("Vstup {$inputId} nemá zmrazenou složku.");
+            throw new \DomainException("Vstup {$inputId} nemá uloženou složku.");
         }
         $treatment = $component['tax_treatment'] ?? null;
         if (!in_array($treatment, ['included', 'withholding_candidate', 'exempt'], true)) {
@@ -90,19 +90,41 @@ final readonly class PayrollExemptIncomeSplit
                 "Podklad osvobození složky vstupu {$inputId} není uveden.",
             );
         }
+        return new self($basis, self::frozenExemptPart(
+            $frozenInput,
+            $sourceAmountMinorUnits,
+            $inputId,
+        ));
+    }
+
+    /**
+     * Osvobozená část částky vstupu osvobozené složky: u vstupu v koši
+     * osvobození zmrazený podíl `benefit_exempt_minor`, jinak celá částka.
+     *
+     * Zdaněná nadlimitní část koše mezi osvobozené příjmy nepatří. Čtou to
+     * doklady o mzdě i příprava měsíčního hlášení (10289 „úhrn osvobozených
+     * příjmů“), proto je rozpad tady a ne u každého čtenáře zvlášť.
+     *
+     * @param array<string,mixed> $frozenInput zmrazený mzdový vstup revize
+     */
+    public static function frozenExemptPart(
+        array $frozenInput,
+        int $sourceAmountMinorUnits,
+        int $inputId,
+    ): int {
         if (($frozenInput['benefit_basket'] ?? null) === null) {
-            return new self($basis, $sourceAmountMinorUnits);
+            return $sourceAmountMinorUnits;
         }
 
         $exempt = self::nonNegativeInt($frozenInput, 'benefit_exempt_minor', $inputId);
         $taxable = self::nonNegativeInt($frozenInput, 'benefit_taxable_minor', $inputId);
         if ($exempt + $taxable !== $sourceAmountMinorUnits) {
             throw new \DomainException(
-                "Zmrazený rozpad koše osvobození vstupu {$inputId} nedává částku vstupu.",
+                "Uložený rozpad koše osvobození vstupu {$inputId} nedává částku vstupu.",
             );
         }
 
-        return new self($basis, $exempt);
+        return $exempt;
     }
 
     /** @param array<string,mixed> $row */
@@ -111,7 +133,7 @@ final readonly class PayrollExemptIncomeSplit
         $value = $row[$key] ?? null;
         if (!is_int($value) || $value < 0) {
             throw new \DomainException(
-                "Zmrazený rozpad koše osvobození vstupu {$inputId} nemá pole {$key}.",
+                "Uložený rozpad koše osvobození vstupu {$inputId} nemá pole {$key}.",
             );
         }
 

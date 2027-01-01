@@ -16,6 +16,7 @@ use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Branding\AccentColor;
 use MyInvoice\Service\IpMatcher;
+use MyInvoice\Service\Mail\EmailProfileSecretRequiredException;
 use MyInvoice\Service\Mail\MailDeliveredArchiveException;
 use MyInvoice\Service\Mail\Mailer;
 use MyInvoice\Service\Mail\SentMailImapAppender;
@@ -112,6 +113,7 @@ final class EmailProfilesAction
             'imap_sent_enabled' => $profile['imap_sent_enabled'] ?? false,
             'imap_folder' => $profile['imap_folder'] ?? null,
             'imap_on_failure' => $profile['imap_on_failure'] ?? 'log_only',
+            'invoice_sender_by_login' => $profile['invoice_sender_by_login'] ?? false,
             'is_default' => $profile['is_default'] ?? false,
             'signing_profile_id' => $profile['signing_profile_id'] ?? null,
         ]);
@@ -146,7 +148,9 @@ final class EmailProfilesAction
             return $locked;
         }
         try {
-            $this->profiles->updateProfile($supplierId, $profileId, $body, RequestAuthorization::isClientType($request));
+            $this->profiles->updateProfile($supplierId, $profileId, $body);
+        } catch (EmailProfileSecretRequiredException $e) {
+            return $this->secretRequired($response, $e);
         } catch (\InvalidArgumentException $e) {
             return Json::error($response, 'validation_failed', $e->getMessage(), 400);
         } catch (\PDOException $e) {
@@ -162,7 +166,7 @@ final class EmailProfilesAction
         $this->log($request, 'email_profile.updated', $profileId, [
             'changed_fields' => array_values(array_filter(
                 array_keys($body),
-                static fn (string $field): bool => !in_array($field, ['smtp_password', 'imap_password'], true),
+                static fn (string $field): bool => !in_array($field, ['smtp_password', 'imap_password', 'imap_oauth_client_secret'], true),
             )),
             'code' => $profile['code'] ?? null,
             'from_email' => $profile['from_email'] ?? null,
@@ -172,6 +176,7 @@ final class EmailProfilesAction
             'imap_sent_enabled' => $profile['imap_sent_enabled'] ?? false,
             'imap_folder' => $profile['imap_folder'] ?? null,
             'imap_on_failure' => $profile['imap_on_failure'] ?? 'log_only',
+            'invoice_sender_by_login' => $profile['invoice_sender_by_login'] ?? false,
             'is_default' => $profile['is_default'] ?? false,
             'signing_profile_id' => $profile['signing_profile_id'] ?? null,
         ]);
@@ -237,12 +242,9 @@ final class EmailProfilesAction
         }
 
         try {
-            $profile = $this->profiles->profileForDraftTest(
-                $supplierId,
-                $profileData,
-                $profileId,
-                RequestAuthorization::isClientType($request),
-            );
+            $profile = $this->profiles->profileForDraftTest($supplierId, $profileData, $profileId);
+        } catch (EmailProfileSecretRequiredException $e) {
+            return $this->secretRequired($response, $e);
         } catch (\InvalidArgumentException $e) {
             if ($profileId !== null && $this->profiles->findProfile($supplierId, $profileId) === null) {
                 return Json::error($response, 'not_found', 'E-mailový profil nenalezen.', 404);
@@ -314,16 +316,23 @@ final class EmailProfilesAction
             : $body;
         unset($profileData['id'], $profileData['profile_id'], $profileData['profile']);
 
-        return $this->profiles->imapProbeSettingsForDraft(
-            $supplierId,
-            $profileData,
-            $profileId,
-            RequestAuthorization::isClientType($request),
-        );
+        return $this->profiles->imapProbeSettingsForDraft($supplierId, $profileData, $profileId);
+    }
+
+    /**
+     * Změna cíle nebo oslabení TLS bez nového hesla. `field` říká UI, u kterého
+     * pole má chybu ukázat, aby uživatel věděl, co vyplnit znovu.
+     */
+    private function secretRequired(Response $response, EmailProfileSecretRequiredException $e): Response
+    {
+        return Json::error($response, EmailProfileSecretRequiredException::CODE, $e->getMessage(), 400, ['field' => $e->field]);
     }
 
     private function imapProbeError(Request $request, Response $response, array $args, \InvalidArgumentException $e): Response
     {
+        if ($e instanceof EmailProfileSecretRequiredException) {
+            return $this->secretRequired($response, $e);
+        }
         $profileId = $this->imapProfileId($request, $args);
         if ($profileId !== null && $this->profiles->findProfile($this->supplierId($request), $profileId) === null) {
             return Json::error($response, 'not_found', 'E-mailový profil nenalezen.', 404);
@@ -408,6 +417,9 @@ final class EmailProfilesAction
                 'code' => $profile['code'] ?? null,
                 'to' => $recipient,
                 'draft' => $draft,
+                'transport_type' => $profile['transport_type'] ?? 'global',
+                'smtp_host' => $profile['smtp_host'] ?? null,
+                'imap_host' => !empty($profile['imap_sent_enabled']) ? ($profile['imap_host'] ?? null) : null,
                 'error' => mb_substr($e->getMessage(), 0, 500),
             ]);
 
@@ -420,6 +432,8 @@ final class EmailProfilesAction
             'to' => $recipient,
             'draft' => $draft,
             'transport_type' => $profile['transport_type'] ?? 'global',
+            'smtp_host' => $profile['smtp_host'] ?? null,
+            'imap_host' => !empty($profile['imap_sent_enabled']) ? ($profile['imap_host'] ?? null) : null,
             'smtp_response' => $smtpResponse,
             'imap_append_status' => $imapAppend['status'] ?? 'skipped',
             'imap_append_folder' => $imapAppend['folder'] ?? null,
@@ -498,6 +512,9 @@ final class EmailProfilesAction
                 return Json::error($response, 'field_not_delegable', 'Vyber firemní S/MIME profil dostupný pro tuto firmu.', 403);
             }
         }
+        if (array_key_exists('invoice_sender_by_login', $body)) {
+            return Json::error($response, 'field_not_delegable', 'Osobní odesílání faktur nastavuje správce instalace.', 403);
+        }
         if (array_key_exists('sendmail_command', $body)
             || strtolower(trim((string) ($body['transport_type'] ?? ''))) === 'sendmail'
         ) {
@@ -545,6 +562,7 @@ final class EmailProfilesAction
     /** @param array<string,mixed> $profile */
     private function clientManageableProfile(array $profile): bool
     {
+        if (!empty($profile['invoice_sender_by_login'])) return false;
         if (strtolower((string) ($profile['transport_type'] ?? 'global')) === 'sendmail') return false;
         if (($profile['signing_profile_id'] ?? null) === null) return true;
         return $this->clientSigning->canManageLinkedProfile((int) $profile['supplier_id'], (int) $profile['signing_profile_id']);

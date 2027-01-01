@@ -22,7 +22,7 @@ describe('bounded nonprofit J6 HTTP v2 client', () => {
     await nonprofitTaxJ6Api.patchFundingMembers(4, 7, 11, 'revenue', 'line:41', { expected_revision: 3, upserts: ['line:41'], deletes: [] })
     await nonprofitTaxJ6Api.preview(4, 7, 11, 4)
     await nonprofitTaxJ6Api.previewPage(4, 7, 11, 'a'.repeat(64), 'funding_history', 2)
-    await nonprofitTaxJ6Api.confirm(4, 7, 11, { expected_revision: 4, expected_assessment_id: null, reason: 'Synthetic review', idempotency_key: 'synthetic-confirm' })
+    await nonprofitTaxJ6Api.confirm(4, 7, 11, { expected_revision: 4, expected_assessment_id: null, expected_preview_hash: 'c'.repeat(64), reason: 'Synthetic review', idempotency_key: 'synthetic-confirm' })
     await nonprofitTaxJ6Api.history(4, 7, 'opaque-history', 100)
     await nonprofitTaxJ6Api.frozenSource(4, 13, 'opaque-frozen')
 
@@ -38,7 +38,7 @@ describe('bounded nonprofit J6 HTTP v2 client', () => {
     expect(calls.post.mock.calls.map(call => [call[0], call[1]])).toEqual([
       ['/accounting/periods/7/nonprofit-tax/draft', { profile: { kind: 'narrow_vpp', evidence: 'Synthetic statutes' } }],
       ['/accounting/periods/7/nonprofit-tax/drafts/11/preview', { expected_revision: 4 }],
-      ['/accounting/periods/7/nonprofit-tax/drafts/11/confirm', { expected_revision: 4, expected_assessment_id: null, reason: 'Synthetic review', idempotency_key: 'synthetic-confirm' }],
+      ['/accounting/periods/7/nonprofit-tax/drafts/11/confirm', { expected_revision: 4, expected_assessment_id: null, expected_preview_hash: 'c'.repeat(64), reason: 'Synthetic review', idempotency_key: 'synthetic-confirm' }],
     ])
     expect(calls.patch.mock.calls[0]?.slice(0, 2)).toEqual([
       '/accounting/periods/7/nonprofit-tax/drafts/11/funding-pools/revenue/line%3A41/members',
@@ -70,6 +70,28 @@ describe('bounded nonprofit J6 HTTP v2 client', () => {
     ])
   })
 
+  it('reads the group summary and group rows with opaque cursors and checks one batch of a group', async () => {
+    calls.get.mockClear(); calls.post.mockClear()
+    await nonprofitTaxJ6Api.sourceGroups(4, 7, 11)
+    await nonprofitTaxJ6Api.sourceGroups(4, 7, 11, 'opaque-part')
+    await nonprofitTaxJ6Api.sourceGroupRows(4, 7, 11, 'expense|41|main|77|subject', true)
+    await nonprofitTaxJ6Api.sourceGroupRows(4, 7, 11, 'expense|41|main|77|subject', false, 'opaque-rows')
+    const body = { revision: 4, group: 'expense|41|main|77|subject', template: { title: 'cost', evidence: 'Synthetic' }, deductible: 'full' as const, source_ids: ['line:1'] }
+    await nonprofitTaxJ6Api.sourceGroupCheck(4, 7, 11, body)
+    expect(calls.get.mock.calls.map(call => [call[0], call[1]?.params, call[1]?.headers])).toEqual([
+      ['/accounting/periods/7/nonprofit-tax/drafts/11/source-groups', {}, { 'X-Supplier-Id': '4' }],
+      ['/accounting/periods/7/nonprofit-tax/drafts/11/source-groups', { after: 'opaque-part' }, { 'X-Supplier-Id': '4' }],
+      ['/accounting/periods/7/nonprofit-tax/drafts/11/source-groups/rows', { group: 'expense|41|main|77|subject', undecided: '1' }, { 'X-Supplier-Id': '4' }],
+      ['/accounting/periods/7/nonprofit-tax/drafts/11/source-groups/rows', { group: 'expense|41|main|77|subject', after: 'opaque-rows' }, { 'X-Supplier-Id': '4' }],
+    ])
+    expect(calls.post.mock.calls).toEqual([['/accounting/periods/7/nonprofit-tax/drafts/11/source-groups/check', body, { headers: { 'X-Supplier-Id': '4' } }]])
+    // Dávka ověření = nejvýš jedna stránka seznamu skupiny (500 řádků) a aspoň jeden řádek.
+    expect(() => nonprofitTaxJ6Api.sourceGroupCheck(4, 7, 11, { ...body, source_ids: Array.from({ length: 501 }, (_, index) => `line:${index + 1}`) })).toThrow('nonprofitTaxJ6.batchLimit')
+    expect(() => nonprofitTaxJ6Api.sourceGroupCheck(4, 7, 11, { ...body, source_ids: [] })).toThrow('nonprofitTaxJ6.batchLimit')
+    expect(() => nonprofitTaxJ6Api.sourceGroupCheck(4, 7, 11, { ...body, revision: 0 })).toThrow('nonprofitTaxJ6.batchLimit')
+    expect(calls.post).toHaveBeenCalledTimes(1)
+  })
+
   it('rejects an edit batch over 500 before HTTP', async () => {
     const before = calls.patch.mock.calls.length
     expect(() => nonprofitTaxJ6Api.patchDecisions(4, 7, 11, {
@@ -84,5 +106,39 @@ describe('bounded nonprofit J6 HTTP v2 client', () => {
     const before = calls.get.mock.calls.length
     expect(() => nonprofitTaxJ6Api.draftSource(4, 7, 11, null, 101)).toThrow('nonprofitTaxJ6.pageLimit')
     expect(calls.get).toHaveBeenCalledTimes(before)
+  })
+
+  it('opens without a posture and pins the current legal profile revision of the draft', async () => {
+    const before = calls.post.mock.calls.length
+    await nonprofitTaxJ6Api.openDraft(4, 7, {})
+    await nonprofitTaxJ6Api.pinLegalProfile(4, 7, 11, { expected_revision: 5 })
+    expect(calls.post.mock.calls.slice(before).map(call => [call[0], call[1]])).toEqual([
+      ['/accounting/periods/7/nonprofit-tax/draft', {}],
+      ['/accounting/periods/7/nonprofit-tax/drafts/11/legal-profile', { expected_revision: 5 }],
+    ])
+  })
+
+  it('sends only the chosen source filters and reads the confirmed source through the workspace route', async () => {
+    calls.get.mockClear()
+    await nonprofitTaxJ6Api.draftSource(4, 7, 11, null, 100, { account_id: 41, kind: 'expense', activity_kind_id: 77, decided: 'no' })
+    await nonprofitTaxJ6Api.draftSource(4, 7, 11, 'opaque-filtered', 50, { kind: 'receipt' })
+    await nonprofitTaxJ6Api.draftSource(4, 7, 11, null, 100, { group: 'revenue|60|main|77|subject', decided: 'no' })
+    await nonprofitTaxJ6Api.assessmentSource(4, 7, 13, 'opaque-assessment', 100, { activity_kind_id: 77 })
+    expect(calls.get.mock.calls.map(call => [call[0], call[1]?.params])).toEqual([
+      ['/accounting/periods/7/nonprofit-tax/drafts/11/source', { account_id: '41', kind: 'expense', activity_kind_id: '77', decided: 'no', limit: 100 }],
+      ['/accounting/periods/7/nonprofit-tax/drafts/11/source', { kind: 'receipt', after: 'opaque-filtered', limit: 50 }],
+      ['/accounting/periods/7/nonprofit-tax/drafts/11/source', { decided: 'no', group: 'revenue|60|main|77|subject', limit: 100 }],
+      ['/accounting/periods/7/nonprofit-tax/assessments/13/source', { activity_kind_id: '77', after: 'opaque-assessment', limit: 100 }],
+    ])
+  })
+
+  it('sends the stated receipt-year test result to the receipt offer only when it is set', async () => {
+    calls.get.mockClear()
+    await nonprofitTaxJ6Api.receiptCandidates(4, 7, 11, 'line:42', 'gift', { claim_exemption: false, asset_purpose: false, receipt_regime: 'out_of_scope' })
+    await nonprofitTaxJ6Api.receiptCandidates(4, 7, 11, 'line:42', 'gift', { claim_exemption: false, asset_purpose: false })
+    expect(calls.get.mock.calls.map(call => call[1]?.params)).toEqual([
+      { source_id: 'line:42', title: 'gift', claim_exemption: 'false', asset_purpose: 'false', receipt_regime: 'out_of_scope', limit: 100 },
+      { source_id: 'line:42', title: 'gift', claim_exemption: 'false', asset_purpose: 'false', limit: 100 },
+    ])
   })
 })

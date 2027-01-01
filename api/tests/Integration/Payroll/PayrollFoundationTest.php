@@ -7,7 +7,6 @@ namespace MyInvoice\Tests\Integration\Payroll;
 use MyInvoice\Action\Payroll\PayrollActivationAction;
 use MyInvoice\Action\Payroll\PayrollCapabilitiesAction;
 use MyInvoice\Action\Settings\SettingsAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -51,7 +50,7 @@ final class PayrollFoundationTest extends TestCase
         }
 
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->states = $container->get(PayrollModuleStateRepository::class);
             $this->ownership = $container->get(PayrollPeriodOwnershipService::class);
@@ -520,6 +519,28 @@ final class PayrollFoundationTest extends TestCase
         self::assertSame(422, $response->getStatusCode());
         self::assertSame('validation_failed', $this->json($response)['error']['code']);
         self::assertSame('disabled', $this->states->get($this->supplierId)['status']);
+    }
+
+    public function testActiveModuleStartCanBeMovedEarlierByPayrollSettingsAdmin(): void
+    {
+        $this->states->setActivation($this->supplierId, true, '2026-12-01', 0, $this->userId);
+        $this->states->promoteToActive($this->supplierId, $this->userId);
+        $previous = $this->states->get($this->supplierId);
+        $body = ['enabled' => true, 'start_period' => '2026-11', 'row_version' => $previous['row_version']];
+
+        $request = $this->request('PUT', 'accountant')->withParsedBody($body);
+        self::assertSame(403, $this->activationAction->put($request, new Response())->getStatusCode());
+
+        $caps = ($this->capabilitiesAction)($this->request('GET', 'admin'), new Response());
+        self::assertTrue($this->json($caps)['onboarding']['can_move_start_earlier']);
+        $request = $this->request('PUT', 'admin')->withParsedBody($body);
+        $response = $this->activationAction->put($request, new Response());
+        self::assertSame(200, $response->getStatusCode());
+        $saved = $this->json($response)['state'];
+        self::assertSame('active', $saved['status']);
+        self::assertSame('2026-11', $saved['start_period']);
+        self::assertSame($previous['activated_at'], $saved['activated_at']);
+        self::assertSame($previous['row_version'] + 1, $saved['row_version']);
     }
 
     public function testProductionQualificationRequiresCurrentSupportMatrix(): void

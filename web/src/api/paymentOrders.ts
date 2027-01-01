@@ -1,4 +1,5 @@
 import { requestSupplierId } from '@/workspace/supplierContext'
+import { downloadApiFile } from '@/utils/downloadFile'
 import { api } from './client'
 import type { PaymentAccountSource } from './purchaseInvoices'
 import type { PaymentMethod, PaymentMethodSource } from './invoices'
@@ -65,6 +66,7 @@ export interface PaymentCandidate {
 }
 
 export interface VerifyAccountResponse {
+  checked_at?: string | null
   account_verified: PaymentAccountVerified
   found: boolean
   unreliable: boolean | null
@@ -121,6 +123,39 @@ export interface PaymentOrderCandidatesResponse {
   refund_candidates?: RefundCandidate[]
   /** Daně firmy finančnímu úřadu (DPH z podaných přiznání, zálohy na daň z příjmů). */
   tax_candidates?: TaxPaymentCandidate[]
+  /** Ostatní závazky k úhradě (jen CZK): nejbližší splátka, nebo celý zbytek. */
+  other_candidates?: OtherPayablePaymentCandidate[]
+}
+
+/**
+ * Ostatní závazek k úhradě. Jeden řádek = nejbližší otevřená splátka, která ještě
+ * není v příkazu, nebo celý zbytek bez kalendáře. Zařazené splátky chodí s `ordered_at`
+ * a `payable: false`. Účet, VS i částku určuje server, do příkazu se posílá jen ID.
+ */
+export interface OtherPayablePaymentCandidate {
+  key: string
+  other_item_id: number
+  installment_id: number | null
+  installment_position: number | null
+  installment_count: number | null
+  side: 'payable'
+  kind: string
+  kind_name: string | null
+  title: string
+  partner_name: string | null
+  document_no: string | null
+  due_date: string
+  amount: number
+  currency: 'CZK'
+  account_number: string | null
+  bank_code: string | null
+  iban: string | null
+  variable_symbol: string | null
+  has_account: boolean
+  abo_eligible: boolean
+  ordered_at: string | null
+  payable: boolean
+  reason: 'no_account' | 'already_ordered' | null
 }
 
 /** Daň k úhradě FÚ. Účet, VS i částku určuje server, do příkazu se posílá jen ID. */
@@ -147,6 +182,8 @@ export interface PaymentOrderItem {
   invoice_id?: number
   tax_submission_id?: number
   tax_advance_schedule_id?: number
+  other_item_id?: number
+  other_item_installment_id?: number
   payee_name: string | null
   account_number: string | null
   bank_code: string | null
@@ -163,6 +200,9 @@ export interface PaymentOrderItem {
 
 /** Detail platebního příkazu (hlavička + položky) — kanonický pohled `view()`. */
 export interface PaymentOrderView {
+  flow_batch_pending?: boolean
+  flow_batch_version?: string | null
+  flow_batch_creator?: number
   id: number
   currency: string
   payment_date: string
@@ -187,6 +227,8 @@ export interface PaymentOrderView {
 
 /** Položka v přehledu historie platebních příkazů. */
 export interface PaymentOrderListItem {
+  flow_batch_review?: boolean
+  flow_batch_approved_by?: number | null
   id: number
   currency: string
   payment_date: string
@@ -209,11 +251,28 @@ export interface CreatePaymentOrderPayload {
   tax_submission_ids?: number[]
   /** Zálohy na daň z příjmů (tax_advance_schedules.id). */
   tax_advance_ids?: number[]
+  /** Ostatní závazky: ID položky a splátka, kterou seznam nabídl. */
+  other_items?: Array<{ id: number; installment_id: number | null }>
   payer_currency_id: number
   payment_date: string
   constant_symbol?: string
   note?: string
   mark_paid?: boolean
+  vat_risk_decisions?: VatPaymentDecisions
+}
+
+export type VatPaymentDecisions = Record<number, { choice: 'pay' | 'split'; fingerprint: string }>
+
+export interface VatPaymentRiskRow {
+  id: number
+  document_number: string
+  vendor: string | null
+  account: string | null
+  currency: string
+  amount: number
+  status: 'unreliable' | 'not_listed'
+  fingerprint: string
+  split: { supplier_amount: number; tax_amount: number; tax_account: string; tax_office: string } | null
 }
 
 /** Důvod přeskočení faktury při vytváření příkazu. */
@@ -225,11 +284,12 @@ export type PaymentOrderSkipReason =
   | 'refund_disabled'
   | 'cash'
   | 'invalid_account'
+  | 'already_ordered'
 
 export interface CreatePaymentOrderResponse {
   order_id: number
   view: PaymentOrderView
-  skipped: Array<{ id: number; reason: PaymentOrderSkipReason | string; document?: 'invoice' }>
+  skipped: Array<{ id: number; reason: PaymentOrderSkipReason | string; document?: 'invoice' | 'tax_vat' | 'tax_advance' | 'other_item' }>
   clamped_date: boolean
 }
 
@@ -278,9 +338,11 @@ export interface CreateRefundOrderResponse {
   saved_account: Record<string, unknown> | null
 }
 
-export type PaymentOrderFormat = 'abo' | 'csv' | 'pdf' | 'sepa'
+export type PaymentOrderFormat = 'abo' | 'csv' | 'pdf' | 'pdf_qr' | 'sepa'
 
 export const paymentOrdersApi = {
+  approveBatch: (id: number, version: string) =>
+    api.post('/purchase-invoices/payment-orders/' + id + '/approve-batch', { version }),
   delete: (id: number) => api.delete(`/purchase-invoices/payment-orders/${id}`),
   archiveAfterBankCancellation: (id: number) => api.post(`/purchase-invoices/payment-orders/${id}/archive`, { bank_cancellation_confirmed: true }),
   /**
@@ -321,11 +383,6 @@ export const paymentOrdersApi = {
       params: { invoice_id: invoiceId },
     }).then(r => r.data),
 
-  /**
-   * Stažení vygenerovaného souboru příkazu (ABO/KPC, CSV nebo PDF).
-   * Mirror Export.vue: přímá navigace v prohlížeči (session cookie),
-   * supplier_id v query param (X-Supplier-Id header se při window.open neposílá).
-   */
   downloadUrl: (id: number, format: PaymentOrderFormat): string => {
     const sid = requestSupplierId()
     const params = new URLSearchParams({ format })
@@ -333,8 +390,9 @@ export const paymentOrdersApi = {
     return `/api/purchase-invoices/payment-orders/${id}/download?${params.toString()}`
   },
 
-  downloadPaymentOrder: (id: number, format: PaymentOrderFormat): void => {
-    window.open(paymentOrdersApi.downloadUrl(id, format), '_blank')
+  downloadPaymentOrder: (id: number, format: PaymentOrderFormat) => {
+    const extensions = { abo: 'kpc', sepa: 'xml', pdf_qr: 'pdf', pdf: 'pdf', csv: 'csv' }
+    return downloadApiFile(paymentOrdersApi.downloadUrl(id, format), `prikaz-${id}.${extensions[format]}`)
   },
 
   /** Podklady pro „Vrátit peníze" z detailu dokladu k vyplacení. */

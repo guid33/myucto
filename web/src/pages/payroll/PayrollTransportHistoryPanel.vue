@@ -27,10 +27,12 @@
  * aplikace nezná datovou větu, nemůže se doptat na stav ani uzavřít transakci,
  * a tvářit se, že ano, by bylo horší než ho neukázat.
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, ref, watch } from 'vue'
+import { useSessionAwarePolling } from '@/composables/useSessionAwarePolling'
+import { windowContextKey } from '@/workspace/windowContext'
 import { useI18n } from 'vue-i18n'
 import { navigateFullPage } from '@/workspace/fullPageNavigation'
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import { dataBoxApi, type GatewayStart } from '@/api/dataBox'
 import {
   payrollApi,
@@ -40,6 +42,7 @@ import {
   type PayrollJmhzXmlDryRunBlocker,
   type PayrollJmhzContentCorrectionPreparation,
   type PayrollJmhzImportedProtocol,
+  type PayrollJmhzInboxProtocol,
   type PayrollJmhzIsdsEnqueueResult,
   type PayrollJmhzProtocolError,
   type PayrollJmhzProtocolReverification,
@@ -65,13 +68,18 @@ import ProductionSendConfirmDialog from '@/components/payroll/ProductionSendConf
 import PayrollSubmissionManualAcceptance from '@/components/payroll/PayrollSubmissionManualAcceptance.vue'
 import PayrollPossiblyDeliveredNotice from '@/components/payroll/PayrollPossiblyDeliveredNotice.vue'
 import { useProductionSendConfirm } from '@/composables/useProductionSendConfirm'
+import { usePayrollLabels } from '@/composables/usePayrollLabels'
 import { useWindowRefresh } from '@/composables/useWindowRefresh'
+import { appIsoDate } from '@/utils/date'
 import { isTestEnvironmentRejection, useSubmissionEnvironment } from '@/composables/useSubmissionEnvironment'
 import { jmhzBlockerLabel } from './jmhzBlockerRemediation'
+import { apiErrorDetails } from './payrollFieldFeedback'
 import JmhzProtocolErrorRemediation from './JmhzProtocolErrorRemediation.vue'
 import IsdsSendMethods from '@/components/submission/IsdsSendMethods.vue'
 
 const { t, te } = useI18n()
+const { submissionAgendaLabel } = usePayrollLabels()
+const props = defineProps<{ targetPeriod?: string | null, targetSubmission?: number | null }>()
 const auth = useAuthStore()
 const {
   request: sendConfirmRequest,
@@ -97,6 +105,17 @@ const loading = ref(false)
 const attempts = ref<PayrollJmhzTransportAttempt[]>([])
 const readySubmissions = ref<PayrollJmhzReadySubmission[]>([])
 const dispatchedSubmissions = ref<PayrollJmhzDispatchedSubmission[]>([])
+const inboxProtocols = ref<PayrollJmhzInboxProtocol[]>([])
+const protocolsBySubmission = computed(() => {
+  const grouped = new Map<number, PayrollJmhzInboxProtocol[]>()
+  for (const protocol of inboxProtocols.value) {
+    const list = grouped.get(protocol.submission_id) ?? []
+    list.push(protocol)
+    grouped.set(protocol.submission_id, list)
+  }
+  return grouped
+})
+const canOpenDataBox = computed(() => auth.canWrite('settings.signing'))
 const imported = ref<PayrollJmhzImportedProtocol[]>([])
 /** Poslední ruční potvrzení přijetí podle podání — štítek „Přijato ručně". */
 const manualAcceptances = ref<Record<number, ManualAcceptanceSummary>>({})
@@ -110,6 +129,7 @@ const fileInput = ref<HTMLInputElement | null>(null)
  */
 const loadError = ref('')
 const actionError = ref('')
+const pendingCorrection = ref<{ id: number, message: string } | null>(null)
 const success = ref('')
 
 const pollingId = ref<number | null>(null)
@@ -131,6 +151,9 @@ const correctableComponents = ref<PayrollJmhzContentCorrectionForm[]>([])
 const correctionPreparations = ref<PayrollJmhzContentCorrectionPreparation[]>([])
 const selectedCorrectionGuids = ref<string[]>([])
 const correctionPreparationId = ref<number | null>(null)
+const correctionCurrentRevisionId = ref<number | null>(null)
+const correctionPreparing = ref(false)
+const correctionPrepareIssue = ref('')
 const correctionCandidatesLoaded = ref(false)
 const correctionQuery = ref('')
 const correctionImpactConfirmed = ref(false)
@@ -156,12 +179,17 @@ const protocolErrorsFailed = ref<Record<number, boolean>>({})
 const protocolDetailAvailable = ref<Record<number, boolean>>({})
 
 // Rychlý filtr podle OBDOBÍ hlášení — podle toho, čím je karta nadepsaná.
-const filterYear = ref<number | null>(null)
-const filterMonth = ref<number | null>(null)
+function parseTargetPeriod(period?: string | null) {
+  const parsed = period?.match(/^(\d{4})-(0[1-9]|1[0-2])$/)
+  return parsed ? { year: Number(parsed[1]), month: Number(parsed[2]) } : null
+}
+const initialPeriod = parseTargetPeriod(props.targetPeriod)
+const filterYear = ref<number | null>(initialPeriod?.year ?? null)
+const filterMonth = ref<number | null>(initialPeriod?.month ?? null)
 const filterYears = ref<number[]>([])
 
 /** Aby se předvolení roku stalo právě jednou, ne po každém načtení. */
-const defaultYearApplied = ref(false)
+const defaultYearApplied = ref(initialPeriod !== null || Boolean(props.targetSubmission))
 
 /**
  * Předvolí rok, jakmile je z čeho vybírat, a vrátí, jestli se něco změnilo.
@@ -286,9 +314,22 @@ const busy = computed(() =>
   || readyDispatchPending.value !== null,
 )
 
+function inboxProtocolLink(protocol?: PayrollJmhzInboxProtocol) {
+  return {
+    name: 'admin-databox',
+    query: {
+      tab: 'inbox', type: 'cssz_protocol', direction: 'received', environment: requestEnvironment.value, payroll: '1',
+      ...(protocol ? { q: protocol.external_message_id } : {}),
+    },
+  }
+}
+
 const variableSymbolValid = computed(() =>
   /^[0-9]{1,10}$/.test(variableSymbol.value.trim()),
 )
+
+const JMHZ_AGENDA = 'JMHZ25'
+const REGISTRATION_AGENDAS = ['PREZEC26', 'REGZEC25']
 
 interface AttemptGroup {
   submissionId: number
@@ -298,6 +339,12 @@ interface AttemptGroup {
   submissionKind: string | null
   submissionStatus: string | null
   correctsSubmissionId: number | null
+  /** Chybějící agenda = JMHZ (starší odpověď serveru, osiřelý pokus). */
+  agendaCode: string
+  subjectReference: string | null
+  subjectLabel: string | null
+  subjectEmployeeId: number | null
+  registrationAction: string | null
   attempts: PayrollJmhzTransportAttempt[]
   /**
    * Odchozí zpráva datové schránky, pokud podání odešlo tudy. Skupina pak
@@ -328,6 +375,11 @@ const groups = computed<AttemptGroup[]>(() => {
         submissionKind: attempt.submission_kind,
         submissionStatus: attempt.submission_status,
         correctsSubmissionId: attempt.corrects_submission_id,
+        agendaCode: attempt.agenda_code ?? JMHZ_AGENDA,
+        subjectReference: attempt.subject_reference ?? null,
+        subjectLabel: attempt.subject_label ?? null,
+        subjectEmployeeId: attempt.subject_employee_id ?? null,
+        registrationAction: attempt.registration_action ?? null,
         attempts: [],
         dispatched: null,
       }
@@ -350,6 +402,11 @@ const groups = computed<AttemptGroup[]>(() => {
       submissionKind: sent.submission_kind,
       submissionStatus: sent.submission_status,
       correctsSubmissionId: sent.corrects_submission_id,
+      agendaCode: sent.agenda_code,
+      subjectReference: null,
+      subjectLabel: null,
+      subjectEmployeeId: null,
+      registrationAction: null,
       attempts: [],
       dispatched: sent,
     }
@@ -423,6 +480,10 @@ const visibleCorrectionComponents = computed(() => {
   })
 })
 
+const requiredCorrectionForms = computed(() => correctableComponents.value
+  .filter(component => component.required ?? component.changed === true)
+  .map(component => component.employment_external_identifier))
+
 const correctionPreparationOptions = computed(() => correctionPreparations.value.map(preparation => ({
   value: preparation.id,
   label: t('payroll.submissions.transport.correction.preparation_option', {
@@ -475,8 +536,26 @@ function protocolPeriodKey(protocol: PayrollJmhzImportedProtocol): string {
     : ''
 }
 
+function isJmhz(group: AttemptGroup): boolean {
+  return group.agendaCode === JMHZ_AGENDA
+}
+
+/** Registrace nemá mzdové období: začátek je první den k podání, rozhoduje den události. */
+function isRegistration(group: AttemptGroup): boolean {
+  return REGISTRATION_AGENDAS.includes(group.agendaCode)
+}
+
+/**
+ * Pozdější podání nahrazuje jen podání téže věci. Přihláška jednoho zaměstnance
+ * nic neříká o odmítnuté přihlášce druhého, i když obě patří do stejného měsíce.
+ */
+function sameMatter(left: AttemptGroup, right: AttemptGroup): boolean {
+  if (left.agendaCode !== right.agendaCode || left.registrationAction !== right.registrationAction) return false
+  return isJmhz(left) || left.subjectReference === right.subjectReference
+}
+
 function groupPeriodKey(group: AttemptGroup): string {
-  return group.periodStart ? group.periodStart.slice(0, 7) : ''
+  return (isRegistration(group) ? group.periodEnd : group.periodStart)?.slice(0, 7) ?? ''
 }
 
 function chainRoot(group: AttemptGroup): number {
@@ -507,8 +586,9 @@ function replacementsFor(periodGroups: AttemptGroup[]): Map<number, Replacement>
       })
       continue
     }
-    if (group.submissionStatus === 'rejected' && later.length > 0) {
-      result.set(group.submissionId, { by: later[0]!.submissionId, reason: 'resubmitted' })
+    const resubmitted = later.find(other => sameMatter(group, other))
+    if (group.submissionStatus === 'rejected' && resubmitted) {
+      result.set(group.submissionId, { by: resubmitted.submissionId, reason: 'resubmitted' })
     }
   }
   return result
@@ -522,10 +602,14 @@ const PROTOCOL_SUBMISSION_STATUS: Record<string, string> = {
   NotAccepted: 'rejected',
 }
 
-function sentDates(group: AttemptGroup): string[] {
-  const values = group.attempts.map(attempt => attempt.sent_at)
-  values.push(group.dispatched?.outbox_sent_at ?? null)
-  return values.filter((value): value is string => typeof value === 'string' && value !== '')
+/** Den odeslání v českém kalendáři: pokusy přes VREP mají čas v UTC, datová schránka místní. */
+function sentDays(group: AttemptGroup): string[] {
+  const days = group.attempts
+    .filter(attempt => typeof attempt.sent_at === 'string' && attempt.sent_at !== '')
+    .map(attempt => appIsoDate(new Date(`${attempt.sent_at!.slice(0, 19).replace(' ', 'T')}Z`)))
+  const databox = group.dispatched?.outbox_sent_at
+  if (databox) days.push(databox.slice(0, 10))
+  return days
 }
 
 /**
@@ -553,7 +637,7 @@ function protocolOwner(
   const submittedDay = (protocol.submitted_at ?? '').slice(0, 10)
   if (submittedDay !== '') {
     const byDay = candidates.filter(group =>
-      sentDates(group).some(value => value.slice(0, 10) === submittedDay))
+      sentDays(group).includes(submittedDay))
     if (byDay.length === 1) return byDay[0]!.submissionId
   }
   const status = PROTOCOL_SUBMISSION_STATUS[protocol.status_name]
@@ -629,7 +713,7 @@ const timeline = computed<TimelineEntry[]>(() => {
     const attached = new Map<number, PayrollJmhzImportedProtocol[]>()
     const orphans: PayrollJmhzImportedProtocol[] = []
     for (const protocol of period.protocols) {
-      const owner = periodKey === '' ? null : protocolOwner(protocol, ordered)
+      const owner = periodKey === '' ? null : protocolOwner(protocol, ordered.filter(isJmhz))
       if (owner === null) orphans.push(protocol)
       else attached.set(owner, [...(attached.get(owner) ?? []), protocol])
     }
@@ -684,17 +768,25 @@ const visibleTimeline = computed(() => timeline.value.filter(entry =>
   !('zone' in entry) || entry.zone === 'current' || historyOpen.value[entry.periodKey] === true))
 
 /** Výsledek podání čitelný bez rozklikávání: z protokolu, ne z přenosu. */
-function resultKey(group: AttemptGroup): 'accepted' | 'partially_accepted' | 'rejected' | 'pending' {
+function resultKey(group: AttemptGroup): keyof typeof RESULT_TONES {
   const status = group.submissionStatus ?? ''
   if (status === 'accepted' || status === 'partially_accepted' || status === 'rejected') return status
+  if (status === 'cancelled_in_time') return 'cancelled'
+  if (group.dispatched) return 'pending'
+  const latest = group.attempts[0]
+  if (latest?.status === 'possibly_delivered') return 'check_delivery'
+  if (latest?.status === 'failed' || latest?.status === 'expired' || latest?.unverified_receipt_id) return 'check_transport'
   return 'pending'
 }
 
-const RESULT_TONES: Record<string, string> = {
+const RESULT_TONES = {
   accepted: 'bg-success-100 text-success-700',
   partially_accepted: 'bg-warning-100 text-warning-800',
   rejected: 'bg-danger-100 text-danger-700',
   pending: 'bg-payroll-100 text-payroll-800',
+  cancelled: 'bg-neutral-100 text-neutral-700',
+  check_delivery: 'bg-warning-100 text-warning-800',
+  check_transport: 'bg-warning-100 text-warning-800',
 }
 
 function replacementLabel(replacement: Replacement): string {
@@ -804,6 +896,7 @@ function reverifyMessage(result: PayrollJmhzProtocolReverification): string {
 function canCancel(group: AttemptGroup): boolean {
   const target = actionTargetGroup(group)
   return canWrite.value
+    && isJmhz(group)
     // Nahrazené (opravené nebo stornované) podání už není platný stav období.
     && !replacements.value.has(group.submissionId)
     && target !== null
@@ -853,6 +946,7 @@ function canCorrect(group: AttemptGroup): boolean {
   const target = actionTargetGroup(group)
   if (
     !canWrite.value
+    || !isJmhz(group)
     || replacements.value.has(group.submissionId)
     || target === null
     || !RESULT_STATUSES.includes(group.submissionStatus ?? '')
@@ -878,9 +972,19 @@ function canCorrect(group: AttemptGroup): boolean {
  * u pokusu chybí (podání už v evidenci není), zůstane jen odkaz na podání —
  * chybějící období není důvod neukázat stavy.
  */
+function groupTitle(group: AttemptGroup): string {
+  if (isJmhz(group)) return periodLabel(group)
+  return group.registrationAction
+    ? t(`payroll.submissions.queue.registration_action.${group.registrationAction}`)
+    : submissionAgendaLabel(group.agendaCode)
+}
+
 function periodLabel(group: AttemptGroup): string {
   if (!group.periodStart || !group.periodEnd) {
     return t('payroll.submissions.transport.group.period_unknown')
+  }
+  if (isRegistration(group)) {
+    return t('payroll.submissions.transport.group.event_on', { date: formatDate(group.periodEnd) })
   }
   return t('payroll.submissions.transport.group.period', {
     start: formatDate(group.periodStart),
@@ -979,7 +1083,7 @@ let loadSequence = 0
  * hlášky poslední akce zůstanou a chyba se jen předá dál, ať se obnova zkusí
  * při dalším návratu do okna.
  */
-async function load(silent = false) {
+async function load(silent = false, signal?: AbortSignal) {
   const sequence = ++loadSequence
   const requestedEnvironment = requestEnvironment.value
   if (!silent) {
@@ -999,19 +1103,23 @@ async function load(silent = false) {
     const [history, protocols] = await Promise.all([
       payrollApi.jmhzTransportHistory(
         requestedEnvironment,
-        { limit: attemptsPageSize, offset: attemptsOffset.value },
+        { limit: attemptsPageSize, offset: attemptsOffset.value,
+          ...(props.targetSubmission ? { focus_submission_id: props.targetSubmission } : {}) },
         { year: filterYear.value, month: filterMonth.value },
+        signal,
       ),
       payrollApi.jmhzImportedProtocols(
         requestedEnvironment,
         { limit: importedPageSize, offset: importedOffset.value },
         { year: filterYear.value, month: filterMonth.value },
+        signal,
       ),
     ])
-    if (sequence !== loadSequence) return
+    if (signal?.aborted || sequence !== loadSequence) return
     attempts.value = history.attempts ?? []
     readySubmissions.value = history.ready_submissions ?? []
     dispatchedSubmissions.value = history.dispatched_submissions ?? []
+    inboxProtocols.value = history.inbox_protocols ?? []
     manualAcceptances.value = Object.fromEntries(
       (history.manual_acceptances ?? []).map(entry => [entry.submission_id, entry]),
     )
@@ -1020,8 +1128,9 @@ async function load(silent = false) {
     imported.value = protocols.protocols ?? []
     importedTotal.value = protocols.total ?? 0
     loadError.value = ''
+    void loadStoredReports(sequence)
   } catch (exception: unknown) {
-    if (sequence !== loadSequence) return
+    if (signal?.aborted || sequence !== loadSequence) return
     // Odmítnutý test (server je mimo vývoj, i když klient měl starý stav) není
     // selhání načtení, jen dotaz do prostředí, které tu neexistuje. Platí
     // produkce, takže se načte ta.
@@ -1131,20 +1240,53 @@ function replaceAttempt(updated: PayrollJmhzTransportAttempt) {
   )
 }
 
+const storedReportFailed = ref<Record<number, boolean>>({})
+
+/** Odmítnuté a částečně přijaté podání má důvody vidět rovnou, i po návratu na stránku. */
+async function loadStoredReports(sequence: number) {
+  const requested = requestEnvironment.value
+  const pending = groups.value
+    .filter(group => ['rejected', 'partially_accepted'].includes(group.submissionStatus ?? ''))
+    .flatMap(group => group.attempts)
+    .filter(attempt => attempt.status === 'completed' && !polls.value[attempt.id]?.report)
+  await Promise.all(pending.map(async (attempt) => {
+    let failed = false
+    try {
+      const result = await payrollApi.jmhzTransportStoredProtocol(attempt.id, requested)
+      if (sequence !== loadSequence) return
+      polls.value = { ...polls.value, [attempt.id]: result }
+    } catch {
+      failed = true
+    }
+    if (sequence !== loadSequence) return
+    storedReportFailed.value = { ...storedReportFailed.value, [attempt.id]: failed }
+  }))
+}
+
 async function poll(attempt: PayrollJmhzTransportAttempt) {
-  if (!variableSymbolValid.value || busy.value) return
+  if (busy.value) return
   pollingId.value = attempt.id
   actionError.value = ''
   success.value = ''
   try {
     const result = await payrollApi.pollJmhzTransportAttempt(
       attempt.id,
-      variableSymbol.value.trim(),
+      undefined,
       requestEnvironment.value,
     )
     polls.value = { ...polls.value, [attempt.id]: result }
     if (result.attempt) replaceAttempt(result.attempt)
+    await load(true).catch(() => undefined)
   } catch (exception: unknown) {
+    if (apiErrorCode(exception) === 'jmhz_dispatch_attempt_closed') {
+      try {
+        await load(true)
+        success.value = t('payroll.submissions.transport.result_refreshed')
+        return
+      } catch {
+        // Zachováme původní informaci o pokusu, pokud čtení historie selhalo.
+      }
+    }
     actionError.value = apiErrorMessage(
       exception,
       t('payroll.submissions.transport.poll_failed'),
@@ -1330,6 +1472,52 @@ function askToCancel(submissionId: number) {
   success.value = ''
 }
 
+async function prepareCorrectionFromCurrentRevision(submissionId: number) {
+  const revisionId = correctionCurrentRevisionId.value
+  if (!canWrite.value || revisionId === null || correctionPreparing.value) return
+  correctionPreparing.value = true
+  correctionPrepareIssue.value = ''
+  actionError.value = ''
+  try {
+    const preparation = await payrollApi.freezeJmhzPreparation(
+      revisionId,
+      crypto.randomUUID(),
+      requestEnvironment.value,
+    )
+    await askToCorrect(submissionId)
+    if (correctionPreparations.value.length === 0) {
+      correctionPrepareIssue.value = preparation.readiness_status === 'source_ready'
+        ? t('payroll.submissions.transport.correction.prepare_current_unusable')
+        : t('payroll.submissions.transport.correction.prepare_current_blocked', { count: preparation.issue_count })
+    }
+  } catch (exception: unknown) {
+    actionError.value = apiErrorMessage(
+      exception,
+      t('payroll.submissions.transport.correction.prepare_current_failed'),
+    )
+  } finally {
+    correctionPreparing.value = false
+  }
+}
+
+function showContentCorrectionError(error: unknown, fallback: string) {
+  const id = apiErrorDetails(error).pending_submission_id
+  const message = apiErrorMessage(error, fallback)
+  pendingCorrection.value = typeof id === 'number' && Number.isSafeInteger(id) && id > 0
+    ? { id, message }
+    : null
+  actionError.value = message
+}
+
+async function openPendingCorrection(id: number) {
+  closeCorrection()
+  if (!readySubmissions.value.some(submission => submission.submission_id === id)) await load()
+  await nextTick()
+  const card = transportRoot.value?.querySelector<HTMLElement>(`[data-test="transport-ready-${id}"]`)
+  card?.focus({ preventScroll: true })
+  card?.scrollIntoView?.({ block: 'center' })
+}
+
 async function askToCorrect(submissionId: number) {
   if (!canWrite.value || busy.value) return
   cancellingId.value = null
@@ -1343,6 +1531,7 @@ async function askToCorrect(submissionId: number) {
   correctionImpactConfirmed.value = false
   actionError.value = ''
   success.value = ''
+  correctionPrepareIssue.value = ''
   correctionPreparationLoadingId.value = submissionId
   let autoSelected: number | null = null
   try {
@@ -1352,14 +1541,12 @@ async function askToCorrect(submissionId: number) {
     )
     if (correctingId.value !== submissionId) return
     correctionPreparations.value = result.preparations
+    correctionCurrentRevisionId.value = result.current_revision_id ?? null
     correctionPreparationId.value = result.auto_selected_preparation_id
     autoSelected = result.auto_selected_preparation_id
   } catch (exception: unknown) {
     correctingId.value = null
-    actionError.value = apiErrorMessage(
-      exception,
-      t('payroll.submissions.transport.correction.preparation_load_failed'),
-    )
+    showContentCorrectionError(exception, t('payroll.submissions.transport.correction.preparation_load_failed'))
   } finally {
     correctionPreparationLoadingId.value = null
   }
@@ -1381,17 +1568,11 @@ async function loadContentCorrectionCandidates(submissionId: number) {
     )
     correctableComponents.value = result.forms
     correctionBlocked.value = result.blocked_forms ?? []
-    // Předvybrané jsou jen formuláře, které se proti přijatému podání změnily.
-    selectedCorrectionGuids.value = result.forms
-      .filter(component => component.changed === true)
-      .map(component => component.employment_external_identifier)
+    selectedCorrectionGuids.value = [...requiredCorrectionForms.value]
     correctionCandidatesLoaded.value = true
   } catch (exception: unknown) {
     correctingId.value = null
-    actionError.value = apiErrorMessage(
-      exception,
-      t('payroll.submissions.transport.correction.load_failed'),
-    )
+    showContentCorrectionError(exception, t('payroll.submissions.transport.correction.load_failed'))
   } finally {
     correctionLoadingId.value = null
   }
@@ -1410,7 +1591,7 @@ function closeCorrection() {
 }
 
 function selectProtocolErrors() {
-  selectedCorrectionGuids.value = [...protocolErrorComponentGuids.value]
+  selectedCorrectionGuids.value = [...new Set([...requiredCorrectionForms.value, ...protocolErrorComponentGuids.value])]
 }
 
 async function confirmCorrection(submissionId: number) {
@@ -1441,10 +1622,7 @@ async function confirmCorrection(submissionId: number) {
       ? t('payroll.submissions.transport.correction.frozen', { id: result.submission_id })
       : t('payroll.submissions.transport.correction.already', { id: result.submission_id })
   } catch (exception: unknown) {
-    actionError.value = apiErrorMessage(
-      exception,
-      t('payroll.submissions.transport.correction.failed'),
-    )
+    showContentCorrectionError(exception, t('payroll.submissions.transport.correction.failed'))
   } finally {
     correctionPendingId.value = null
   }
@@ -1488,6 +1666,12 @@ function isSplitSubmission(submission: PayrollJmhzReadySubmission): boolean {
   return (submission.package_count ?? 0) > 1
 }
 
+/** Neodeslaná nebo zrušená zpráva podání nedrží, stejně jako ve frontě podání. */
+function hasOpenOutbox(submission: PayrollJmhzReadySubmission): boolean {
+  return submission.outbox_id !== null
+    && !['failed', 'cancelled'].includes(submission.outbox_dispatch_state ?? '')
+}
+
 async function dispatchReady(
   submission: PayrollJmhzReadySubmission,
   channel: 'isds' | 'vrep',
@@ -1495,7 +1679,7 @@ async function dispatchReady(
   if (
     !canWrite.value
     || busy.value
-    || submission.outbox_id !== null
+    || hasOpenOutbox(submission)
     || (channel === 'vrep' && !variableSymbolValid.value)
   ) return
   const confirmed = await confirmProductionSend(
@@ -1572,14 +1756,14 @@ function continueReadyGateway(submissionId: number) {
 }
 
 async function close(attempt: PayrollJmhzTransportAttempt) {
-  if (!canWrite.value || !variableSymbolValid.value || busy.value) return
+  if (!canWrite.value || busy.value) return
   closingId.value = attempt.id
   actionError.value = ''
   success.value = ''
   try {
     const result = await payrollApi.closeJmhzTransportAttempt(
       attempt.id,
-      variableSymbol.value.trim(),
+      undefined,
       requestEnvironment.value,
     )
     // Potvrzení až po znovunačtení: `load()` hlášky čistí, takže nastavené
@@ -1639,16 +1823,52 @@ watch(environment, () => {
   void loadVariableSymbols()
 })
 
+watch([() => props.targetPeriod, () => props.targetSubmission], ([period, id], [, previous]) => {
+  const target = parseTargetPeriod(period)
+  if (target && (target.year !== filterYear.value || target.month !== filterMonth.value)) {
+    importedOffset.value = 0
+    void applyPeriodFilter(target)
+  } else if (id !== previous) {
+    attemptsOffset.value = 0
+    void load()
+  }
+})
+
+const transportRoot = ref<HTMLElement | null>(null)
+let lastFocusedId: number | null = null
+watch([() => props.targetSubmission, visibleTimeline], async ([id]) => {
+  if (id !== lastFocusedId) lastFocusedId = null
+  if (!id || id === lastFocusedId) return
+  const entry = timeline.value.find(row => row.source === 'app' && row.group.submissionId === id)
+  if (!entry || entry.source !== 'app') return
+  lastFocusedId = id
+  if (entry.zone === 'history') historyOpen.value = { ...historyOpen.value, [entry.periodKey]: true }
+  await nextTick()
+  transportRoot.value?.querySelector(`[data-test="transport-group-${id}"]`)?.scrollIntoView?.({ block: 'center' })
+})
+
 onMounted(() => load())
 onMounted(loadVariableSymbols)
 // Podání odeslané v jiném okně (měsíční přehled, fronta, datová schránka)
 // patří do Odesláno; rozepsané storno, oprava ani výmaz se nepřepisují.
-useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === null
-  && correctingId.value === null && correctionPreparationId.value === null && deletingId.value === null)
+const canRefreshHistory = () => !busy.value && cancellingId.value === null
+  && correctingId.value === null && correctionPreparationId.value === null && deletingId.value === null
+useWindowRefresh(() => load(true), canRefreshHistory, { partial: true })
+const transportWindow = inject(windowContextKey, null)
+const visibleTransportWindow = transportWindow?.visible ?? transportWindow?.active
+useSessionAwarePolling(async signal => {
+  if (canRefreshHistory()) await load(true, signal)
+}, 60_000, () => (visibleTransportWindow?.value ?? true) && (attempts.value.some(canPoll)
+  || dispatchedSubmissions.value.some(awaitsInboxProtocol)))
+
+function awaitsInboxProtocol(submission: PayrollJmhzDispatchedSubmission): boolean {
+  return ['submitted', 'processing', 'waiting_for_identity'].includes(submission.submission_status)
+    && !protocolsBySubmission.value.has(submission.submission_id)
+}
 </script>
 
 <template>
-  <section class="space-y-4" data-test="payroll-transport-history">
+  <section ref="transportRoot" class="space-y-4" data-test="payroll-transport-history">
     <div class="rounded-xl border border-neutral-200 bg-surface p-4 shadow-sm sm:p-6">
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="max-w-3xl">
@@ -1739,7 +1959,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
         </p>
       </div>
 
-      <div class="mt-5 rounded-lg border border-neutral-200 p-4">
+      <div v-if="canWrite && readySubmissions.some(submission => !hasOpenOutbox(submission))" class="mt-5 rounded-lg border border-neutral-200 p-4">
         <label class="block max-w-xs">
           <span class="mb-1 block text-sm font-medium text-neutral-700">
             {{ t('payroll.submissions.transport.vs.label') }}
@@ -1833,14 +2053,24 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
         @update:year="applyPeriodFilter({ year: $event })"
         @update:month="applyPeriodFilter({ month: $event })"
       />
-      <p
+      <div
         v-if="actionError"
-        data-test="transport-error"
-        class="rounded-xl border border-danger-500/30 bg-danger-50 p-4 text-sm text-danger-700"
-        role="alert"
+        class="flex flex-wrap items-center gap-3 rounded-xl border border-danger-500/30 bg-danger-50 p-4 text-sm text-danger-700"
       >
-        {{ actionError }}
-      </p>
+        <p data-test="transport-error" role="alert">{{ actionError }}</p>
+        <button
+          v-if="pendingCorrection?.message === actionError"
+          type="button"
+          :class="btnOutlineSm('warning')"
+          data-test="transport-open-pending-correction"
+          @click="openPendingCorrection(pendingCorrection.id)"
+        >
+          <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path :d="ICONS.chevronRight" />
+          </svg>
+          {{ t('payroll.submissions.transport.correction.open_pending', { id: pendingCorrection.id }) }}
+        </button>
+      </div>
       <p
         v-if="success"
         data-test="transport-success"
@@ -1869,6 +2099,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
             :key="submission.submission_id"
             class="p-4 sm:p-6"
             :data-test="`transport-ready-${submission.submission_id}`"
+            tabindex="-1"
           >
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div>
@@ -1896,7 +2127,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                   type="button"
                   :data-test="`transport-ready-vrep-${submission.submission_id}`"
                   :class="btnOutline('neutral')"
-                  :disabled="busy || !variableSymbolValid || submission.outbox_id !== null"
+                  :disabled="busy || !variableSymbolValid || hasOpenOutbox(submission)"
                   @click="dispatchReady(submission, 'vrep')"
                 >
                   <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -1914,7 +2145,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                   type="button"
                   :data-test="`transport-ready-isds-${submission.submission_id}`"
                   :class="btnFilled('primary')"
-                  :disabled="busy || submission.outbox_id !== null"
+                  :disabled="busy || hasOpenOutbox(submission)"
                   @click="dispatchReady(submission, 'isds')"
                 >
                   <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -1961,7 +2192,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                 }) }}
               </p>
               <a
-                href="/admin/databox?tab=outbox"
+                :href="`/admin/databox?tab=outbox&payroll=1${requestEnvironment === 'test' ? '&environment=test' : ''}`"
                 :class="btnOutline('neutral')"
               >
                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -2053,8 +2284,19 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
           <div class="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-200 p-4 sm:p-6">
             <div>
               <h3 class="text-base font-semibold text-neutral-900">
-                {{ periodLabel(entry.group) }}
+                {{ groupTitle(entry.group) }}
+                <template v-if="!isJmhz(entry.group) && entry.group.subjectLabel">
+                  ·
+                  <RouterLink
+                    v-if="entry.group.subjectEmployeeId"
+                    :to="{ path: '/payroll/people', query: { person: String(entry.group.subjectEmployeeId) } }"
+                    class="text-primary-700 hover:underline"
+                    :data-test="`transport-subject-${entry.group.submissionId}`"
+                  >{{ entry.group.subjectLabel }}</RouterLink>
+                  <template v-else>{{ entry.group.subjectLabel }}</template>
+                </template>
               </h3>
+              <p v-if="!isJmhz(entry.group)" class="mt-1 text-sm text-neutral-700">{{ periodLabel(entry.group) }}</p>
               <p class="mt-1 text-xs text-neutral-500">
                 {{ t('payroll.submissions.transport.group.submission', {
                   id: entry.group.submissionId,
@@ -2088,7 +2330,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                 {{ replacementLabel(entry.replacement) }}
               </span>
               <span
-                v-if="entry.group.dispatched && entry.group.attempts.length === 0"
+                v-if="entry.group.dispatched"
                 class="rounded-full bg-payroll-100 px-2.5 py-1 text-xs font-medium text-payroll-800"
                 :data-test="`transport-source-app-${entry.group.submissionId}`"
               >
@@ -2141,6 +2383,35 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
           </div>
 
           <div
+            v-if="protocolsBySubmission.has(entry.group.submissionId)"
+            class="flex flex-wrap items-center gap-2 border-b border-neutral-200 bg-neutral-50 p-4 sm:px-6"
+            :data-test="`transport-inbox-protocols-${entry.group.submissionId}`"
+          >
+            <p class="mr-2 text-sm text-neutral-700">
+              {{ t(entry.group.attempts.length > 0
+                ? 'payroll.submissions.transport.inbox_vrep_copy'
+                : 'payroll.submissions.transport.inbox_verified') }}
+            </p>
+            <template v-for="protocol in protocolsBySubmission.get(entry.group.submissionId)" :key="protocol.message_id">
+              <RouterLink v-if="canOpenDataBox" :to="inboxProtocolLink(protocol)" :class="btnOutlineSm('neutral')">
+                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.doc" /></svg>
+                {{ t('payroll.submissions.transport.inbox_open_protocol', { at: formatUtcDateTime(protocol.received_at) }) }}
+              </RouterLink>
+            </template>
+          </div>
+          <div
+            v-else-if="entry.group.dispatched && awaitsInboxProtocol(entry.group.dispatched)"
+            class="flex flex-wrap items-center gap-2 border-b border-neutral-200 bg-neutral-50 p-4 sm:px-6"
+            :data-test="`transport-awaiting-inbox-${entry.group.submissionId}`"
+          >
+            <p class="mr-2 text-sm text-neutral-700">{{ t('payroll.submissions.transport.inbox_waiting') }}</p>
+            <RouterLink v-if="canOpenDataBox" :to="inboxProtocolLink()" :class="btnOutlineSm('primary')">
+              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.inbox" /></svg>
+              {{ t('payroll.submissions.transport.inbox_open') }}
+            </RouterLink>
+          </div>
+
+          <div
             v-if="correctingId === actionTarget(entry.group) && canCorrectFormHost(entry)"
             :data-test="`transport-correct-form-${actionTarget(entry.group)}`"
             class="border-b border-warning-500/30 bg-warning-50 p-4 sm:p-6"
@@ -2170,6 +2441,24 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
               class="mt-4 rounded-lg border border-warning-500/30 bg-surface p-4 text-sm text-neutral-700"
             >
               {{ t('payroll.submissions.transport.correction.preparation_empty') }}
+              <div v-if="canWrite && correctionCurrentRevisionId !== null" class="mt-3">
+                <button
+                  type="button"
+                  :class="btnOutline('warning')"
+                  :disabled="busy || correctionPreparing"
+                  data-test="transport-correct-prepare-current"
+                  @click="prepareCorrectionFromCurrentRevision(actionTarget(entry.group))"
+                >
+                  {{ correctionPreparing ? t('common.loading') : t('payroll.submissions.transport.correction.prepare_current') }}
+                </button>
+              </div>
+              <p
+                v-if="correctionPrepareIssue"
+                class="mt-2 text-xs text-warning-800"
+                data-test="transport-correct-prepare-current-issue"
+              >
+                {{ correctionPrepareIssue }}
+              </p>
             </div>
             <div
               v-else-if="correctionPreparations.length > 1"
@@ -2278,6 +2567,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                     v-model="selectedCorrectionGuids"
                     type="checkbox"
                     :value="component.employment_external_identifier"
+                    :disabled="component.required === true"
                     class="mt-0.5 h-4 w-4 rounded border-neutral-300 text-warning-700 focus:ring-warning-500"
                   >
                   <span class="min-w-0 flex-1">
@@ -2326,22 +2616,6 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                 {{ t('payroll.submissions.transport.correction.no_results') }}
               </p>
 
-              <div
-                v-if="correctionBlocked.length"
-                class="mt-3 rounded-lg border border-neutral-300 bg-surface p-3 text-sm text-neutral-700"
-                data-test="transport-correct-blocked"
-              >
-                <p class="font-medium">
-                  {{ t('payroll.jmhz_gate.correction_blocked.title', { count: correctionBlocked.length }) }}
-                </p>
-                <ul class="mt-1 list-disc pl-4 text-xs">
-                  <li v-for="(blocker, index) in correctionBlocked" :key="`${blocker.code}-${blocker.entity_type}-${blocker.entity_id ?? index}`">
-                    {{ jmhzBlockerLabel(t, te, blocker) }}
-                  </li>
-                </ul>
-                <p class="mt-1 text-xs">{{ t('payroll.jmhz_gate.correction_blocked.hint') }}</p>
-              </div>
-
               <label
                 class="mt-4 flex cursor-pointer items-start gap-3 rounded-lg border border-warning-500/40 bg-surface p-4"
               >
@@ -2356,6 +2630,21 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                 </span>
               </label>
             </template>
+            <div
+              v-if="correctionBlocked.length"
+              class="mt-3 rounded-lg border border-neutral-300 bg-surface p-3 text-sm text-neutral-700"
+              data-test="transport-correct-blocked"
+            >
+              <p class="font-medium">
+                {{ t('payroll.jmhz_gate.correction_blocked.title', { count: correctionBlocked.length }) }}
+              </p>
+              <ul class="mt-1 list-disc pl-4 text-xs">
+                <li v-for="(blocker, index) in correctionBlocked" :key="`${blocker.code}-${blocker.entity_type}-${blocker.entity_id ?? index}`">
+                  {{ jmhzBlockerLabel(t, te, blocker) }}
+                </li>
+              </ul>
+              <p class="mt-1 text-xs">{{ t('payroll.jmhz_gate.correction_blocked.hint') }}</p>
+            </div>
             <div class="mt-4 flex flex-wrap gap-2 border-t border-warning-500/30 pt-4">
               <button
                 type="button"
@@ -2364,6 +2653,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                 :disabled="busy
                   || correctionPreparationId === null
                   || selectedCorrectionGuids.length === 0
+                  || correctionBlocked.length > 0
                   || !correctionImpactConfirmed"
                 @click="confirmCorrection(actionTarget(entry.group))"
               >
@@ -2617,9 +2907,6 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
             :data-test="`transport-dispatched-${entry.group.submissionId}`"
             class="border-b border-neutral-100 p-4 sm:p-6"
           >
-            <p class="text-sm text-neutral-700">
-              {{ t('payroll.submissions.transport.dispatched.note') }}
-            </p>
             <dl class="mt-3 grid gap-x-6 gap-y-2 sm:grid-cols-2">
               <div>
                 <dt class="text-xs uppercase tracking-wide text-neutral-500">
@@ -2699,7 +2986,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                     type="button"
                     :data-test="`transport-poll-${attempt.id}`"
                     :class="btnOutlineSm('primary')"
-                    :disabled="busy || !variableSymbolValid"
+                    :disabled="busy"
                     @click="poll(attempt)"
                   >
                     <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -2746,7 +3033,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                     type="button"
                     :data-test="`transport-close-${attempt.id}`"
                     :class="btnOutlineSm('neutral')"
-                    :disabled="busy || !variableSymbolValid"
+                    :disabled="busy"
                     @click="close(attempt)"
                   >
                     <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -2760,14 +3047,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
               </div>
 
               <p
-                v-if="attempt.status === 'awaiting_protocol'"
-                class="mt-3 rounded-lg border border-warning-500/30 bg-warning-50 p-3 text-sm text-warning-800"
-                :data-test="`transport-awaiting-note-${attempt.id}`"
-              >
-                {{ t('payroll.submissions.transport.awaiting_note') }}
-              </p>
-              <p
-                v-else-if="attempt.status === 'completed' && !attempt.closed_at"
+                v-if="attempt.status === 'completed' && !attempt.closed_at"
                 class="mt-3 text-sm text-neutral-600"
                 :data-test="`transport-close-note-${attempt.id}`"
               >
@@ -2784,16 +3064,17 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
 
               <!-- Co dělá automatika. Bez tohohle by uživatel nevěděl, jestli
                    se aplikace ptá sama, nebo jestli na něj podání čeká. -->
-              <div
+              <details
                 v-if="attempt.status === 'awaiting_protocol' || attempt.status === 'completed'"
+                :open="attempt.status === 'awaiting_protocol' || !attempt.closed_at"
                 :data-test="`transport-automation-${attempt.id}`"
                 class="mt-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-700"
               >
-                <p class="font-medium text-neutral-900">
+                <summary class="cursor-pointer font-medium text-neutral-900">
                   {{ t('payroll.submissions.transport.automation.title') }}
-                </p>
-                <p class="mt-1">
-                  {{ t('payroll.submissions.transport.automation.description') }}
+                </summary>
+                <p v-if="attempt.status === 'awaiting_protocol'" class="mt-1" :data-test="`transport-awaiting-note-${attempt.id}`">
+                  {{ t('payroll.submissions.transport.awaiting_note') }}
                 </p>
                 <ul class="mt-2 space-y-1 text-xs text-neutral-600">
                   <li v-if="attempt.status === 'awaiting_protocol'">
@@ -2818,9 +3099,6 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                       at: formatUtcDateTime(attempt.closed_at),
                     }) }}
                   </li>
-                  <li v-else-if="attempt.status === 'completed'">
-                    {{ t('payroll.submissions.transport.automation.close_pending') }}
-                  </li>
                 </ul>
                 <p
                   v-if="attempt.last_poll_error"
@@ -2840,7 +3118,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                     message: attempt.close_error,
                   }) }}
                 </p>
-              </div>
+              </details>
 
               <div
                 v-if="attempt.error_code || attempt.error_message"
@@ -2853,6 +3131,17 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                 </p>
                 <p v-if="attempt.error_message" class="mt-1">{{ attempt.error_message }}</p>
               </div>
+
+              <p
+                v-if="attempt.released_at"
+                :data-test="`transport-released-${attempt.id}`"
+                class="mt-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-700"
+              >
+                {{ t('payroll.submissions.transport.released', {
+                  at: formatUtcDateTime(attempt.released_at),
+                  reason: attempt.released_reason ?? '',
+                }) }}
+              </p>
 
               <!--
                 Požadavek odešel, odpověď nepřišla. Postup je tady celý: kde
@@ -2949,6 +3238,13 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                 </div>
               </dl>
 
+              <p
+                v-if="storedReportFailed[attempt.id]"
+                class="mt-4 text-sm text-warning-700"
+                :data-test="`transport-stored-report-failed-${attempt.id}`"
+              >
+                {{ t('payroll.submissions.transport.imported.errors_failed') }}
+              </p>
               <div
                 v-if="polls[attempt.id]"
                 :data-test="`transport-poll-result-${attempt.id}`"
@@ -2993,6 +3289,20 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                       </div>
                       <p class="mt-1 font-medium">{{ error.message }}</p>
                       <p
+                        v-if="error.test_environment_form_2027"
+                        class="mt-2 rounded-md border border-warning-300 bg-warning-50 p-2 text-xs text-warning-900"
+                        :data-test="`transport-report-test-form-${attempt.id}-${index}`"
+                      >
+                        {{ t('payroll.submissions.transport.report.test_form_2027') }}
+                      </p>
+                      <p
+                        v-if="error.existing_employment_id"
+                        class="mt-2 rounded-md border border-warning-300 bg-warning-50 p-2 text-xs text-warning-900"
+                        :data-test="`transport-report-existing-${attempt.id}-${index}`"
+                      >
+                        {{ t('payroll.submissions.transport.report.existing_employment', { id: error.existing_employment_id }) }}
+                      </p>
+                      <p
                         v-if="error.original_at_cssz"
                         class="mt-2 rounded-md border border-warning-300 bg-warning-50 p-2 text-xs text-warning-900"
                         :data-test="`transport-report-original-${attempt.id}-${index}`"
@@ -3027,7 +3337,7 @@ useWindowRefresh(() => load(true), () => !busy.value && cancellingId.value === n
                         </div>
                       </template>
                       <p
-                        v-else
+                        v-else-if="!error.test_environment_form_2027 && !error.existing_employment_id"
                         class="mt-2 text-xs text-neutral-600"
                         :data-test="`transport-report-uncatalogued-${attempt.id}-${index}`"
                       >

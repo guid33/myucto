@@ -98,6 +98,8 @@ final class TakeoverTabularImportService
      * vypisuje všechny.
      */
     private const OPTIONAL_COLUMNS = ['worked_hours', 'activity_code', 'external_relationship_ref'];
+    /** Šířky textových sloupců `payroll_migration_reference_totals` (db/schema.snapshot.json). */
+    private const TEXT_LENGTHS = ['activity_code' => 32, 'external_relationship_ref' => 64];
 
     /**
      * Nepovinné čerpání ročních košů benefitů (§ 6 odst. 9 písm. d) a m) ZDP) v převzatém
@@ -113,6 +115,7 @@ final class TakeoverTabularImportService
         private readonly PayrollInputTabularParser $parser,
         private readonly PayrollMigrationReferenceTotalsWriter $writer,
         private readonly RegistrationImportLookup $lookup,
+        private readonly MoneyS3PayrollStatementImport $moneyStatements,
     ) {}
 
     /** @return list<string> sloupce, které musí mít každý soubor */
@@ -177,9 +180,15 @@ final class TakeoverTabularImportService
     /**
      * Náhled — nic nezapisuje.
      *
+     * Sestavu Money S3 „Vyúčtování mezd" (XML i CSV) pozná podle obsahu
+     * a převezme ji pod zdrojem `money_s3` ({@see MoneyS3PayrollStatementImport});
+     * `$period` je mzdové období sestavy, která ho sama nenese.
+     *
      * @return array{
-     *   format:string,source:string,source_name:string,row_count:int,
+     *   format:string,source:string,source_name:string,row_count:int,period:?string,
      *   errors:list<array{row_number:int,error_code:string,field_name:?string,error_message:string}>,
+     *   warnings:list<array{row_number:int,message:string}>,
+     *   skipped:list<array{period:?string,label:string,reason:string}>,
      *   periods:list<array<string,mixed>>,
      *   people:list<array<string,mixed>>
      * }
@@ -190,8 +199,9 @@ final class TakeoverTabularImportService
         string $format,
         string $sourceName,
         string $content,
+        ?string $period = null,
     ): array {
-        $prepared = $this->prepare($supplierId, $source, $format, $sourceName, $content);
+        $prepared = $this->prepare($supplierId, $source, $format, $sourceName, $content, $period);
 
         $periods = [];
         $people = [];
@@ -222,7 +232,10 @@ final class TakeoverTabularImportService
             'source' => $prepared['source'],
             'source_name' => $prepared['source_name'],
             'row_count' => $prepared['row_count'],
+            'period' => $prepared['period'],
             'errors' => $prepared['errors'],
+            'warnings' => $prepared['warnings'],
+            'skipped' => $prepared['skipped'],
             'periods' => array_values($periods),
             'people' => $people,
         ];
@@ -239,8 +252,12 @@ final class TakeoverTabularImportService
      * Opakovaný import týchž dat nic nezdvojí: zapisovač má UNIQUE na
      * (firma, zdroj, období, identita vztahu) a řádek přepíše.
      *
+     * Měsíc, který sestava Money přeskočí (počítá ho už MyÚčto, nebo je u vztahu
+     * převzatý z jiného zdroje), se nezapíše a vrátí se v `skipped`.
+     *
      * @return array{format:string,source:string,source_name:string,written:int,
-     *   employee_count:int,periods:list<string>}
+     *   employee_count:int,periods:list<string>,
+     *   skipped:list<array{period:?string,label:string,reason:string}>}
      */
     public function apply(
         int $supplierId,
@@ -248,8 +265,9 @@ final class TakeoverTabularImportService
         string $format,
         string $sourceName,
         string $content,
+        ?string $period = null,
     ): array {
-        $prepared = $this->prepare($supplierId, $source, $format, $sourceName, $content);
+        $prepared = $this->prepare($supplierId, $source, $format, $sourceName, $content, $period);
         if ($prepared['errors'] !== []) {
             $first = $prepared['errors'][0];
             throw new \InvalidArgumentException(sprintf(
@@ -260,6 +278,12 @@ final class TakeoverTabularImportService
             ));
         }
         if ($prepared['totals'] === []) {
+            if ($prepared['skipped'] !== []) {
+                throw new \InvalidArgumentException(
+                    'Soubor nemá co zapsat, všechny měsíce jsou přeskočené. První důvod: '
+                        . $prepared['skipped'][0]['reason'],
+                );
+            }
             throw new \InvalidArgumentException('Soubor neobsahuje žádný převzatý měsíc.');
         }
 
@@ -285,6 +309,7 @@ final class TakeoverTabularImportService
             'written' => $written,
             'employee_count' => count($employees),
             'periods' => array_keys($periods),
+            'skipped' => $prepared['skipped'],
         ];
     }
 
@@ -292,8 +317,10 @@ final class TakeoverTabularImportService
      * Rozparsuje, ověří a složí řádky. Společný krok náhledu i zápisu, aby se
      * nemohly zeptat jinak.
      *
-     * @return array{format:string,source:string,source_name:string,row_count:int,
+     * @return array{format:string,source:string,source_name:string,row_count:int,period:?string,
      *   errors:list<array{row_number:int,error_code:string,field_name:?string,error_message:string}>,
+     *   warnings:list<array{row_number:int,message:string}>,
+     *   skipped:list<array{period:?string,label:string,reason:string}>,
      *   totals:list<PayrollMigrationReferenceTotals>,
      *   names:array<string,string>}
      */
@@ -303,13 +330,37 @@ final class TakeoverTabularImportService
         string $format,
         string $sourceName,
         string $content,
+        ?string $period = null,
     ): array {
         if ($supplierId <= 0) {
             throw new \InvalidArgumentException('Firma musí být zvolená.');
         }
         $source = self::source($source);
-        $format = self::format($format);
         $sourceName = self::sourceName($sourceName);
+        if (MoneyS3PayrollStatementReader::isStatement($content)) {
+            // Sestava Money má vlastní zdroj: pod jiným pojmenovaným zdrojem by se
+            // tvářila jako převod z jiného programu.
+            if (!in_array($source, ['other', MoneyS3PayrollStatementImport::SOURCE], true)) {
+                throw new \InvalidArgumentException(
+                    'Soubor je sestava Money S3 „Vyúčtování mezd"; jako zdroj zvolte Money S3.',
+                );
+            }
+            $prepared = $this->moneyStatements->prepare($supplierId, $content, $sourceName, $period);
+
+            return [
+                'format' => $prepared['format'],
+                'source' => MoneyS3PayrollStatementImport::SOURCE,
+                'source_name' => $sourceName,
+                'row_count' => $prepared['row_count'],
+                'period' => $prepared['period'],
+                'errors' => $prepared['errors'],
+                'warnings' => $prepared['warnings'],
+                'skipped' => $prepared['skipped'],
+                'totals' => $prepared['totals'],
+                'names' => $prepared['names'],
+            ];
+        }
+        $format = self::format($format);
         $parsed = $this->parser->parse($format, $content, self::requiredColumns(), decimals: true);
 
         $errors = $parsed['errors'];
@@ -353,7 +404,10 @@ final class TakeoverTabularImportService
             'source' => $source,
             'source_name' => $sourceName,
             'row_count' => count($parsed['rows']) + count($parsed['errors']),
+            'period' => null,
             'errors' => $errors,
+            'warnings' => [],
+            'skipped' => [],
             'totals' => $totals,
             'names' => $names,
         ];
@@ -643,10 +697,12 @@ final class TakeoverTabularImportService
         if ($value === '') {
             return null;
         }
-        if (mb_strlen($value) > 64) {
+        $max = self::TEXT_LENGTHS[$column];
+        if (mb_strlen($value) > $max) {
             throw new \InvalidArgumentException(sprintf(
-                'Sloupec „%s" smí mít nejvýše 64 znaků.',
+                'Sloupec „%s" smí mít nejvýše %d znaků.',
                 $column,
+                $max,
             ));
         }
 

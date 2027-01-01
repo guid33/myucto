@@ -6,7 +6,9 @@ namespace MyInvoice\Service\Migration\MoneyS3;
 
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Accounting\Reports\FinancialStatementService;
+use MyInvoice\Service\Accounting\Reports\ReportException;
 use MyInvoice\Service\Accounting\Reports\TrialBalanceService;
+use MyInvoice\Service\Invoice\IssuedCzkAmounts;
 use MyInvoice\Service\Migration\Shared\ForeignCurrencyTakeover;
 use MyInvoice\Service\Migration\Shared\ReconciliationTolerance;
 use MyInvoice\Service\Migration\Shared\ReconciliationVerdict;
@@ -39,6 +41,10 @@ final class MoneyS3Reconciler
     public function run(ImportContext $ctx): void
     {
         $p = $ctx->protocol;
+        if ($ctx->nonprofit()) {
+            $p->info(self::STEP, 'nonprofit_money_reports_skipped',
+                'Výkazy podle vyhlášky 504 se se sestavami Money S3 neporovnávají. Předvaha se ověřuje po účtech proti převzatému deníku.');
+        }
         $years = [];
         $moneyByYear = $this->moneyTrialBalances($ctx);
         foreach ($ctx->periods as $year => $period) {
@@ -106,7 +112,7 @@ final class MoneyS3Reconciler
 
         $report = null;
         $reportPath = $ctx->options->moneyReports[$year] ?? null;
-        if ($reportPath !== null && is_file($reportPath)) {
+        if (!$ctx->nonprofit() && $reportPath !== null && is_file($reportPath)) {
             $parsed = $this->reports->parse((string) file_get_contents($reportPath));
             $reportDiffs = self::compare($mine, $parsed['accounts']);
             $report = [
@@ -122,7 +128,16 @@ final class MoneyS3Reconciler
             $checks[] = ['key' => 'documents_' . $d['key'], 'ok' => $d['ok']];
         }
 
-        $balanceSheet = TrialBalanceReconciliation::balanceSheet($this->statements->balanceSheet($ctx->supplierId, $periodId, null, 'full'));
+        try {
+            $balanceSheet = TrialBalanceReconciliation::balanceSheet(
+                $this->statements->balanceSheet($ctx->supplierId, $periodId, null, 'full'), framework504: $ctx->nonprofit(),
+            );
+        } catch (ReportException $e) {
+            if (!$ctx->nonprofit()) {
+                throw $e;
+            }
+            $balanceSheet = self::nonprofitStatementUnavailable($ctx, $year, $e);
+        }
         $unmapped = $balanceSheet['unmapped'];
         $checks[] = $balanceSheet['check'];
 
@@ -167,12 +182,14 @@ final class MoneyS3Reconciler
         // Banka se porovnává celá: pohyb je doklad sám o sobě a převod mezi vlastními účty
         // (221 na obou stranách) se v součtu pohybů vyruší stejně jako v deníku.
         // Navázaný ruční zápis (`manual`, zápočet interním dokladem) je vyrovnání, ne předpis.
+        // Doklad počátečního stavu ({@see OpeningDocuments}) je navázaný na otevírací zápis,
+        // který nese celý počáteční stav účtu: předpisem roku není ani jeden z nich.
         $ledger = static fn (string $docType, string $prefix, string $sign, bool $onlyOneSided = true): string =>
             "SELECT COALESCE(SUM({$sign}), 0)
                FROM journal_entry_lines l
                JOIN journal_entries e ON e.id = l.entry_id AND e.supplier_id = l.supplier_id
                JOIN chart_of_accounts a ON a.id = l.account_id AND a.supplier_id = l.supplier_id
-              WHERE l.supplier_id = ? AND e.period_id = ? AND e.source_type <> 'manual'
+              WHERE l.supplier_id = ? AND e.period_id = ? AND e.source_type NOT IN ('manual', 'opening')
                 AND a.account_code LIKE '{$prefix}%'
                 " . ($onlyOneSided ? 'AND ' . $oneSided('e.id', 'l.supplier_id', $prefix) : '') . "
                 AND EXISTS (SELECT 1 FROM journal_entry_document_links k
@@ -185,7 +202,7 @@ final class MoneyS3Reconciler
               WHERE d.supplier_id = ?
                 AND EXISTS (SELECT 1 FROM journal_entry_document_links k
                              JOIN journal_entries e ON e.id = k.entry_id AND e.supplier_id = k.supplier_id
-                            WHERE k.supplier_id = d.supplier_id AND k.doc_id = d.id AND e.period_id = ? AND e.source_type <> 'manual'
+                            WHERE k.supplier_id = d.supplier_id AND k.doc_id = d.id AND e.period_id = ? AND e.source_type NOT IN ('manual', 'opening')
                               AND k.doc_type = '" . ($kind === 'bank_transaction' ? 'bank' : ($kind === 'cash_document' ? 'cash' : $kind)) . "'
                               AND " . ($onAccount ? '' : 'NOT ') . $oneSided('k.entry_id', 'k.supplier_id', $prefix) . ")
                 AND EXISTS (SELECT 1 FROM money_s3_import_map m WHERE m.supplier_id = d.supplier_id AND m.kind = '{$kind}' AND m.target_id = d.id)";
@@ -193,7 +210,7 @@ final class MoneyS3Reconciler
         $spec = [
             // [klíč, tabulka, částka dokladu, druh v mapě, účet, znaménko řádku]
             ['purchase_invoices', 'purchase_invoices', self::documentTotal(), 'purchase_invoice', '321', "CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END"],
-            ['issued_invoices', 'invoices', self::documentTotal(), 'invoice', '311', "CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END"],
+            ['issued_invoices', 'invoices', IssuedCzkAmounts::grossSql('d', self::documentTotal()), 'invoice', '311', "CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END"],
             // Znaménko pokladního dokladu nese doc_type (in = příjem na MD 211, out = výdej z 211).
             ['cash', 'cash_documents', "CASE WHEN d.doc_type = 'in' THEN d.total_amount ELSE -d.total_amount END", 'cash_document', '211', "CASE WHEN l.side = 'debit' THEN l.signed_amount ELSE -l.signed_amount END"],
         ];
@@ -238,12 +255,37 @@ final class MoneyS3Reconciler
      * Druh dokladu v kontrole dokladů proti deníku: tabulka, částka dokladu, druh v mapě,
      * typ vazby, účet a znaménko řádku (jako ve {@see documentsAgainstJournal()}).
      */
+    /**
+     * Výkaz 504 se nesestavil. Rok před 2024 a nevypořádaný výsledek ve schvalovacím řízení
+     * (běžný stav, než účetní jednotka rozdělí výsledek minulého roku) nejsou chybou převodu:
+     * vyrovnanost ověřila předvaha. Účet bez řádku výkazu chybou je a jmenuje se.
+     *
+     * @return array{check:array{key:string,ok:bool},unmapped:list<array{account:string,name:string,balance:float}>,negative_net_rows:list<mixed>}
+     */
+    private static function nonprofitStatementUnavailable(ImportContext $ctx, int $year, ReportException $e): array
+    {
+        $skipped = in_array($e->errorCode, ['statement_version_missing', 'statement_result_pending_approval_unresolved'], true);
+        $unmapped = [];
+        if ($e->errorCode === 'statement_account_unmapped' && isset($e->context['account_code'])) {
+            $unmapped[] = ['account' => (string) $e->context['account_code'], 'name' => '', 'balance' => 0.0];
+        }
+        $text = "Rok {$year}: výkaz podle vyhlášky 504 nejde sestavit: {$e->getMessage()}"
+            . ($unmapped !== [] ? " Účet {$unmapped[0]['account']}." : '')
+            . ($skipped ? ' Vyrovnanost ověřila předvaha.' : '');
+        if ($skipped) {
+            $ctx->protocol->info(self::STEP, 'nonprofit_statement_skipped', $text, ['year' => $year, 'reason' => $e->errorCode]);
+        } else {
+            $ctx->protocol->warn(self::STEP, 'nonprofit_statement_failed', $text, ['year' => $year, 'reason' => $e->errorCode]);
+        }
+        return ['check' => ['key' => 'balance_sheet_balanced', 'ok' => $skipped], 'unmapped' => $unmapped, 'negative_net_rows' => []];
+    }
+
     private static function sources(): array
     {
         $total = self::documentTotal();
         return [
             'purchase_invoices' => ['purchase_invoices', $total, 'purchase_invoice', 'purchase_invoice', '321', true],
-            'issued_invoices' => ['invoices', $total, 'invoice', 'invoice', '311', false],
+            'issued_invoices' => ['invoices', IssuedCzkAmounts::grossSql('d', $total), 'invoice', 'invoice', '311', false],
             'cash' => ['cash_documents', "CASE WHEN d.doc_type = 'in' THEN d.total_amount ELSE -d.total_amount END", 'cash_document', 'cash', '211', false],
         ];
     }
@@ -380,8 +422,7 @@ final class MoneyS3Reconciler
                     continue;
                 }
                 if ($table === 'BankKnih') {
-                    $currency = strtoupper(trim((string) ($r['Mena'] ?? '')));
-                    if ($currency !== '' && !in_array($currency, ['CZK', 'KČ', 'KC'], true)) {
+                    if (!MoneyS3Currency::isCzk($r['Mena'] ?? null)) {
                         continue;
                     }
                     $add($doc, CashBankImporter::transactionAmount($r, 'CZK')[0]);

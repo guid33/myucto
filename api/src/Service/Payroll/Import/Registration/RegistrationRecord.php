@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Payroll\Import\Registration;
 
 use MyInvoice\Service\Payroll\PayrollEmploymentJmhzActivityFamily;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 
 /**
  * Jedna věta registrace ČSSZ (element `employee`) tak, jak ji přečetl
@@ -113,9 +114,16 @@ final readonly class RegistrationRecord
         public ?string $vcp = null,
         /** Vztah skončil úmrtím zaměstnance (`job@endbydeath`, 10225). */
         public bool $endedByDeath = false,
-        /** Kód důvodu ukončení z podkladů pro úřad práce (`unemplcomp@rsnterempl`/`rsnterrel`, 10380/10381). */
+        /** Kód důvodu ukončení z podkladů pro úřad práce (`unemplcomp@rsnterempl`, 10380). */
         public ?string $terminationReasonCode = null,
+        public ?string $serviceTerminationReasonCode = null,
+        public ?string $unemploymentEmploymentType = null,
     ) {}
+
+    public function isRegzec(): bool
+    {
+        return in_array($this->documentType, JmhzSpecVersion::REGISTRATION_AGENDA_CODES, true);
+    }
 
     public function isCsszExport(): bool
     {

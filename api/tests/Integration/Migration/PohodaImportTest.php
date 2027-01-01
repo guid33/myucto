@@ -13,16 +13,28 @@ use MyInvoice\Service\Accounting\Assets\AssetService;
 use MyInvoice\Service\Accounting\Reports\SaldoService;
 use MyInvoice\Service\Accounting\Bank\BankPostingService;
 use MyInvoice\Service\Accounting\OperationType;
+use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Migration\MoneyS3\ImportProtocol;
 use MyInvoice\Service\Migration\Pohoda\NonprofitActivityByCentre;
 use MyInvoice\Service\Migration\Pohoda\PohodaException;
 use MyInvoice\Service\Migration\Pohoda\PohodaExport;
 use MyInvoice\Service\Migration\Pohoda\PohodaImporter;
+use MyInvoice\Service\Migration\Pohoda\PohodaPreviousPeriodDraftRepair;
+use MyInvoice\Service\Migration\Pohoda\PohodaPriorYearPaymentRepair;
+use MyInvoice\Service\Migration\Pohoda\PohodaPriorYearPayments;
+use MyInvoice\Service\Invoice\InvoicePaymentService;
+use MyInvoice\Service\License\CommercialFeatureAccess;
+use MyInvoice\Service\Migration\Shared\PayrollMigrationNotice;
 use MyInvoice\Service\Oss\OssLedgerService;
+use MyInvoice\Service\Payroll\PayrollModuleAccess;
+use MyInvoice\Service\Stock\StockAccountingMethod;
 use MyInvoice\Tests\Fixtures\Pohoda\OssVariant;
 use MyInvoice\Tests\Fixtures\Pohoda\SyntheticPohodaExport;
+use MyInvoice\Tests\Fixtures\Pohoda\SyntheticPohodaMdbExport;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use MyInvoice\Tests\Support\SyntheticCnbRates;
 
 /**
  * Převod syntetického XML exportu z POHODY do firmy v MyÚčtu - celý řetěz nad skutečnou
@@ -32,6 +44,7 @@ use PHPUnit\Framework\TestCase;
 #[Group('integration')]
 final class PohodaImportTest extends TestCase
 {
+    use SyntheticCnbRates;
     private Connection $db;
     private PohodaImporter $importer;
     private OssLedgerService $ossLedger;
@@ -52,6 +65,7 @@ final class PohodaImportTest extends TestCase
         }
         try {
             $container = Bootstrap::buildContainer();
+            $this->useSyntheticCnbRates($container);
             $this->db = $container->get(Connection::class);
             $this->importer = $container->get(PohodaImporter::class);
             $this->ossLedger = $container->get(OssLedgerService::class);
@@ -80,6 +94,9 @@ final class PohodaImportTest extends TestCase
 
     protected function tearDown(): void
     {
+        if (isset($this->db) && !$this->db->pdo()->inTransaction()) {
+            $this->purgeSyntheticCnbRates($this->db);
+        }
         if (isset($this->db) && $this->inTx) {
             $pdo = $this->db->pdo();
             if ($pdo->inTransaction()) {
@@ -94,6 +111,42 @@ final class PohodaImportTest extends TestCase
             }
             @rmdir($this->tmp);
         }
+    }
+
+    /** Daňovost účtu z osnovy POHODY má přednost před příznakem syntetiky ze šablony. */
+    public function testImportedAnalyticTakesTaxDeductibilityFromPohodaChart(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        $chart = (string) (array_merge(glob($dir . '/' . PohodaExport::FILES['chart']) ?: [], glob($dir . '/*/' . PohodaExport::FILES['chart']) ?: [])[0] ?? '');
+        file_put_contents($chart, str_replace('code="518000" ', 'code="518000" taxDeductibility="non_deductible" ',(string) file_get_contents($chart), $count));
+        self::assertSame(1, $count);
+
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertSame(1, $this->rows('chart_of_accounts', $supplierId, "account_code = '518.000' AND tax_deductibility = 'non_deductible'"));
+        self::assertSame(1, $this->rows('chart_of_accounts', $supplierId, "account_code = '518' AND tax_deductibility = 'deductible'"));
+    }
+
+    /**
+     * Uzávěrka POHODY zaúčtovaná interním dokladem (převod 5xx/6xx na 710 a VH na 702) se
+     * nepřebírá stejně jako agenda Konečné stavy: převedená jako ruční zápis by vynulovala
+     * výsledovku a VH pro DPPO by vyšel 0.
+     */
+    public function testYearEndClosingPostedAsInternalDocumentIsNotImported(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withYearEndClosingInternalDocument($dir);
+
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertSame(0, $this->rows('journal_entries', $supplierId, "document_no = 'ZAV0001'"));
+        self::assertSame(0, $this->rows('journal_entry_lines', $supplierId,
+            "account_id IN (SELECT id FROM chart_of_accounts WHERE account_code LIKE '710%' OR account_code LIKE '702%')"));
+        $journal = array_column($protocol->toArray()['steps'], null, 'key')['journal'];
+        self::assertContains('year_end_closing_skipped', array_column($journal['messages'], 'code'));
+        self::assertTrue($protocol->get('reconciliation')[0]['ok'], json_encode($protocol->get('reconciliation'), JSON_UNESCAPED_UNICODE));
     }
 
     public function testImportReconcilesToTheCentAndIsIdempotent(): void
@@ -150,7 +203,7 @@ final class PohodaImportTest extends TestCase
 
         // Doklad minulého období je v deníku zastoupený počátečními stavy - Doúčtování
         // dokladů ho nesmí nabízet, jinak by se zaúčtoval podruhé.
-        $pending = Bootstrap::buildContainer()->get(PendingBackfillCounter::class)->count($supplierId);
+        $pending = $this->syntheticContainer()->get(PendingBackfillCounter::class)->count($supplierId);
         self::assertSame(0, $pending['invoices'], json_encode($pending));
         self::assertSame(0, $pending['purchase_invoices'], json_encode($pending));
         self::assertSame(0, $pending['cash_documents'], json_encode($pending));
@@ -174,6 +227,44 @@ final class PohodaImportTest extends TestCase
         self::assertFalse($repair->hasErrors(), $this->explain($repair));
         self::assertSame(1, $this->rows('invoice_payments', $supplierId, "amount = 1210.00 AND source = 'bank'"));
         self::assertSame($before, $this->snapshot($supplierId));
+    }
+
+    public function testTransferredJournalWritesOnePostingAuditPerEntry(): void
+    {
+        $supplierId = $this->supplier();
+        $importMap = new PohodaImportRepository($this->db);
+        $runId = $importMap->startRun($supplierId, null, 'import', ['year' => 2026], $this->userId);
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        $export = PohodaExport::open($dir);
+        $audit = $this->db->pdo()->prepare(
+            "SELECT e.id, e.source_type, a.id AS audit_id, a.user_id, a.payload
+               FROM journal_entries e LEFT JOIN activity_log a
+                 ON a.supplier_id = e.supplier_id AND a.entity_type = 'journal_entry'
+                AND a.entity_id = e.id AND a.action = 'accounting.posted'
+              WHERE e.supplier_id = ? AND e.posted_at IS NOT NULL ORDER BY e.id, a.id"
+        );
+
+        $dryRun = $this->importer->run($supplierId, $this->userId, $export, true);
+        self::assertFalse($dryRun->hasErrors(), $this->explain($dryRun));
+        self::assertSame(0, $this->rows('activity_log', $supplierId, "entity_type = 'journal_entry'"));
+
+        $first = $this->importer->run($supplierId, $this->userId, $export, false, $runId);
+        self::assertFalse($first->hasErrors(), $this->explain($first));
+        $audit->execute([$supplierId]);
+        $rows = $audit->fetchAll(\PDO::FETCH_ASSOC);
+        self::assertCount(6, $rows);
+        self::assertContains('opening', array_column($rows, 'source_type'));
+        foreach ($rows as $row) {
+            self::assertNotNull($row['audit_id'], 'Chybí audit zaúčtovaného převzetí zápisu ' . $row['id']);
+            self::assertSame($this->userId, (int) $row['user_id']);
+            self::assertSame(['source' => 'pohoda_import', 'import_run_id' => $runId], json_decode($row['payload'], true, flags: JSON_THROW_ON_ERROR));
+        }
+
+        $secondRunId = $importMap->startRun($supplierId, null, 'import', ['year' => 2026], $this->userId);
+        $again = $this->importer->run($supplierId, $this->userId, $export, false, $secondRunId);
+        self::assertFalse($again->hasErrors(), $this->explain($again));
+        $audit->execute([$supplierId]);
+        self::assertSame($rows, $audit->fetchAll(\PDO::FETCH_ASSOC));
     }
 
     /**
@@ -273,6 +364,38 @@ final class PohodaImportTest extends TestCase
         self::assertTrue($protocol->get('reconciliation')[0]['ok']);
     }
 
+    public function testCashAccountingDateTypoDoesNotCreateAnAccountingPeriod(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withCashReceipt($dir, 'TEST-POK-1', '2026-09-01', 300);
+        SyntheticPohodaExport::withCashReceipt($dir, 'TEST-POK-2', '2026-09-02', 200);
+        $journal = $dir . '/' . PohodaExport::FILES['journal'];
+        file_put_contents($journal, strtr((string) file_get_contents($journal), [
+            '<act:date>2026-09-01</act:date>' => '<act:date>6026-09-01</act:date>',
+            '<act:date>2026-09-02</act:date>' => '<act:date>2026-09-03</act:date>',
+        ]));
+        $cash = $dir . '/' . PohodaExport::FILES['cash'];
+        file_put_contents($cash, strtr((string) file_get_contents($cash), [
+            '<vch:date>2026-09-01</vch:date>' => '<vch:date>2026-09-01</vch:date><vch:dateAccounting>6026-09-01</vch:dateAccounting>',
+            '<vch:date>2026-09-02</vch:date>' => '<vch:date>2026-09-02</vch:date><vch:dateAccounting>2026-09-03</vch:dateAccounting>',
+        ]));
+
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $stmt = $this->db->pdo()->prepare(
+            "SELECT j.document_no, j.entry_date
+               FROM journal_entries j JOIN cash_documents c ON c.supplier_id = j.supplier_id AND c.id = j.source_id
+              WHERE j.supplier_id = ? AND j.source_type = 'cash' AND j.document_no IN ('TEST-POK-1', 'TEST-POK-2')
+              ORDER BY j.document_no"
+        );
+        $stmt->execute([$supplierId]);
+        self::assertSame(['TEST-POK-1' => '2026-09-01', 'TEST-POK-2' => '2026-09-03'], $stmt->fetchAll(\PDO::FETCH_KEY_PAIR));
+        self::assertSame(0, $this->rows('accounting_periods', $supplierId, 'fiscal_year = 6026'));
+        $warnings = array_values(array_filter((array) $protocol->get('preflight'), static fn (array $m): bool => $m['code'] === 'accounting_date_corrected'));
+        self::assertSame([['document_no' => 'TEST-POK-1', 'accounting_date' => '6026-09-01', 'document_date' => '2026-09-01']], array_column($warnings, 'context'));
+    }
+
     public function testOtherItemsReuseImportedJournalAndDoNotDuplicateOnRerun(): void
     {
         $supplierId = $this->supplier();
@@ -296,7 +419,7 @@ final class PohodaImportTest extends TestCase
         self::assertSame(2, $this->rows('pohoda_import_map', $supplierId, "kind = 'other_item'"));
     }
 
-    public function testSettledOtherItemKeepsBankPaymentsAndPayrollLiabilityStaysInModule(): void
+    public function testSettledOtherItemKeepsBankPaymentsAndPayrollLiabilityBecomesOtherItem(): void
     {
         $supplierId = $this->supplier();
         $dir = SyntheticPohodaExport::write($this->tmp);
@@ -305,11 +428,13 @@ final class PohodaImportTest extends TestCase
 
         $first = $this->importer->run($supplierId, $this->userId, $export, false);
         self::assertFalse($first->hasErrors(), $this->explain($first));
-        self::assertSame(4, $this->rows('other_items', $supplierId));
-        self::assertSame(0, $this->rows('other_items', $supplierId, "document_no IN ('26OZM0001', '26OZD0001', '26OZD0002')"));
+        self::assertSame(5, $this->rows('other_items', $supplierId));
+        self::assertSame(0, $this->rows('other_items', $supplierId, "document_no IN ('26OZD0001', '26OZD0002')"));
         $counts = self::stepCounts($first, 'other_items');
-        // Odvod na 336 a doplatek daně na 341 vlastní mzdový a daňový modul.
-        self::assertSame(2, $counts['payroll_or_tax'] ?? 0);
+        // Doplatek daně na 341 vlastní daňový modul. Odvod na 336 je ostatní závazek
+        // a převezme svůj zápis, firma mzdy v MyÚčtu nepočítá.
+        self::assertSame(1, $counts['payroll_or_tax'] ?? 0);
+        self::assertSame(1, $counts['payroll'] ?? 0);
         self::assertSame(1, $counts['created_unposted'] ?? 0);
         self::assertSame(1, $counts['tax_advances'] ?? 0);
 
@@ -340,9 +465,68 @@ final class PohodaImportTest extends TestCase
 
         $again = $this->importer->run($supplierId, $this->userId, $export, false);
         self::assertFalse($again->hasErrors(), $this->explain($again));
-        self::assertSame(4, $this->rows('other_items', $supplierId));
+        self::assertSame(5, $this->rows('other_items', $supplierId));
         self::assertSame(3, $this->rows('other_item_allocations', $supplierId));
         self::assertSame(1, $this->rows('tax_advance_schedules', $supplierId));
+    }
+
+    /**
+     * Mzdové závazky (331, 336, 342) firmy, která mzdy v MyÚčtu nepočítá, jsou v agendě
+     * Ostatní pohledávky a závazky: pojistné s vlastním zápisem ho převezme bez nového
+     * účtování a páruje úhradu z banky, mzda zaměstnance (předpis nese interní doklad mezd)
+     * a daň ze mzdy z počátečního stavu jsou potvrzené bez zápisu. Pojistné bez členění DPH
+     * (MDB export) není přijatá faktura. Opakovaný převod nic nezdvojí.
+     */
+    public function testPayrollLiabilitiesBecomeOtherItemsWithoutNewPosting(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withOtherItems($dir, true);
+        SyntheticPohodaExport::withPayrollItems($dir);
+        $export = PohodaExport::open($dir);
+        $pdo = $this->db->pdo();
+        $item = static fn (string $number): array|false => $pdo->query(
+            "SELECT id, status, account_code, amount, journal_entry_id FROM other_items
+              WHERE supplier_id = {$supplierId} AND document_no = '{$number}'")->fetch(\PDO::FETCH_ASSOC);
+
+        $first = $this->importer->run($supplierId, $this->userId, $export, false);
+        self::assertFalse($first->hasErrors(), $this->explain($first));
+        $journal = $this->rows('journal_entries', $supplierId);
+        $counts = self::stepCounts($first, 'other_items');
+        self::assertSame(4, $counts['payroll'] ?? 0, 'Odvod 26OZM0001 a tři mzdové závazky.');
+
+        $insurance = $item(SyntheticPohodaExport::PAYROLL_INSURANCE);
+        self::assertNotFalse($insurance);
+        self::assertSame(['posted', '336.000', '6000.00'], [$insurance['status'], $insurance['account_code'], (string) $insurance['amount']]);
+        self::assertNotNull($insurance['journal_entry_id']);
+        self::assertSame(1, $this->rows('journal_entries', $supplierId,
+            "id = {$insurance['journal_entry_id']} AND source_type = 'other_item' AND source_id = {$insurance['id']}"));
+        self::assertSame(0, $this->rows('pohoda_import_map', $supplierId,
+            "kind = 'purchase_invoice' AND pohoda_key LIKE 'commitment|" . SyntheticPohodaExport::PAYROLL_INSURANCE . "|%'"));
+        self::assertSame(1, $this->rows('purchase_invoices', $supplierId), 'Jen přijatá faktura základního exportu.');
+        self::assertSame('6000.00', (string) $pdo->query("SELECT SUM(amount) FROM other_item_allocations
+            WHERE other_item_id = {$insurance['id']} AND reversed_on IS NULL")->fetchColumn());
+
+        foreach ([[SyntheticPohodaExport::PAYROLL_WAGE, '331.000', '20000.00'], [SyntheticPohodaExport::PAYROLL_OPENING_TAX, '342.000', '1500.00']] as [$number, $account, $amount]) {
+            $row = $item($number);
+            self::assertNotFalse($row, $number);
+            self::assertSame(['confirmed', $account, $amount, null], [$row['status'], $row['account_code'], (string) $row['amount'], $row['journal_entry_id']], $number);
+            self::assertSame(0, $this->rows('journal_entries', $supplierId, "source_type = 'other_item' AND source_id = {$row['id']}"), $number);
+        }
+        // Klíč mapy převodu sdílí jednorázové doplnění mzdových závazků u převedených firem.
+        self::assertSame(1, $this->rows('pohoda_import_map', $supplierId,
+            "kind = 'other_item' AND pohoda_key = 'commitment|" . SyntheticPohodaExport::PAYROLL_WAGE . "|2026-02-08'"));
+        self::assertSame(1, $this->rows('pohoda_import_map', $supplierId,
+            "kind = 'other_item' AND pohoda_key = 'commitment|" . SyntheticPohodaExport::PAYROLL_OPENING_TAX . "|2025-12-31'"));
+
+        $items = $this->rows('other_items', $supplierId);
+        $allocations = $this->rows('other_item_allocations', $supplierId);
+        $again = $this->importer->run($supplierId, $this->userId, $export, false);
+        self::assertFalse($again->hasErrors(), $this->explain($again));
+        self::assertSame($items, $this->rows('other_items', $supplierId));
+        self::assertSame($allocations, $this->rows('other_item_allocations', $supplierId));
+        self::assertSame($journal, $this->rows('journal_entries', $supplierId));
+        self::assertSame(0, self::stepCounts($again, 'other_items')['payroll'] ?? 0);
     }
 
     /**
@@ -581,6 +765,343 @@ final class PohodaImportTest extends TestCase
             self::assertSame('600.00', (string) $row['settled_outside_amount'], "běh {$run}");
             self::assertEqualsWithDelta(400.0, (float) $row['remaining'], 0.001, "běh {$run}");
             self::assertNotSame('paid', $row['status'], "běh {$run}");
+        }
+    }
+
+    /**
+     * Zaokrouhlení v sazbě s členěním `PN` POHODA do přiznání nezahrne: převod ho vede jako
+     * zaokrouhlení dokladu, odpočet na ř. 40 je jen ze služby.
+     */
+    public function testRoundingItemOutsideReturnStaysOutOfDeduction(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withRoundingItemOutsideReturn($dir);
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+
+        $id = $this->documentId('purchase_invoices', $supplierId, SyntheticPohodaExport::PURCHASE_ROUNDING_PN);
+        $doc = $this->db->pdo()->query("SELECT total_vat, rounding, total_with_vat FROM purchase_invoices WHERE id = {$id}")->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame(['210.00', '1.00', '1211.00'], array_map('strval', [$doc['total_vat'], $doc['rounding'], $doc['total_with_vat']]));
+
+        $deduction = ['base' => 0.0, 'vat' => 0.0];
+        foreach ($this->syntheticContainer()->get(\MyInvoice\Service\Report\VatLedgerService::class)->rows($supplierId, '2026-02-01', '2026-02-28') as $row) {
+            if ($row['source'] === 'purchase' && (int) $row['invoice_id'] === $id) {
+                $deduction['base'] += $row['deduction_base_czk'];
+                $deduction['vat'] += $row['deduction_vat_czk'];
+            }
+        }
+        self::assertEqualsWithDelta(1000.0, $deduction['base'], 0.005);
+        self::assertEqualsWithDelta(210.0, $deduction['vat'], 0.005);
+    }
+
+    /**
+     * Přijatá faktura v cizí měně, kterou POHODA vede jako uhrazenou bez pohybu v bance:
+     * zbytek do částky k úhradě v měně dokladu nese `settled_outside_amount`, jinak by byla
+     * uhrazená bez krytí. Opakovaný převod částku nenásobí.
+     */
+    public function testForeignPurchasePaidOutsideIsCoveredInDocumentCurrency(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withForeignPurchasePaidOutside($dir);
+        $export = PohodaExport::open($dir);
+        $pdo = $this->db->pdo();
+        $id = null;
+        foreach ([1, 2] as $run) {
+            $protocol = $this->importer->run($supplierId, $this->userId, $export, false);
+            self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+            $id ??= $this->documentId('purchase_invoices', $supplierId, SyntheticPohodaExport::PURCHASE_EUR_PAID_OUTSIDE);
+            $row = $pdo->query('SELECT pi.status, pi.amount_to_pay, pi.settled_outside_amount, ' . \MyInvoice\Support\Sql\PurchaseSettledExpr::settled('pi') . " AS settled
+                FROM purchase_invoices pi WHERE pi.id = {$id}")->fetch(\PDO::FETCH_ASSOC);
+            self::assertSame('paid', $row['status'], "běh {$run}");
+            self::assertSame('200.00', (string) $row['amount_to_pay'], "běh {$run}");
+            self::assertSame('200.00', (string) $row['settled_outside_amount'], "běh {$run}");
+            self::assertEqualsWithDelta(200.0, (float) $row['settled'], 0.001, "běh {$run}");
+        }
+    }
+
+    /**
+     * Vydaná faktura minulého roku uhrazená zčásti před začátkem agendy: úhrada minulého roku
+     * je evidovanou platbou k poslednímu dni před agendou, bez pohybu v bance a zápisu v deníku.
+     * Saldokonto sedí na hlavní knihu, opakovaný převod platbu nezdvojí a nová platba ani její
+     * smazání převzatou úhradu nesmaže (přepočet uhrazené částky ze součtu plateb).
+     */
+    public function testIssuedInvoicePaidPartlyInEarlierYearKeepsPriorPayment(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withIssuedPaidEarlier($dir);
+        $export = PohodaExport::open($dir);
+        $pdo = $this->db->pdo();
+        $id = 0;
+        $journal = null;
+        $state = static function () use ($pdo, &$id): array {
+            return $pdo->query("SELECT status, paid_total FROM invoices WHERE id = {$id}")->fetch(\PDO::FETCH_ASSOC);
+        };
+        foreach ([1, 2] as $run) {
+            $protocol = $this->importer->run($supplierId, $this->userId, $export, false);
+            self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+            $id = $this->documentId('invoices', $supplierId, SyntheticPohodaExport::ISSUED_PAID_EARLIER);
+            self::assertSame([['2025-12-31', '600.00', 'settlement', PohodaPriorYearPayments::NOTE, null]],
+                $pdo->query("SELECT paid_on, amount, source, note, bank_transaction_id FROM invoice_payments WHERE invoice_id = {$id}")->fetchAll(\PDO::FETCH_NUM), "běh {$run}");
+            self::assertSame(['status' => 'sent', 'paid_total' => '600.00'], $state(), "běh {$run}");
+            $journal ??= $this->rows('journal_entries', $supplierId);
+            self::assertSame($journal, $this->rows('journal_entries', $supplierId), "běh {$run}");
+            self::assertSame(['difference' => 0.0, 'gl' => 900.0, 'open' => 900.0], $this->saldoOf($supplierId, '311'), "běh {$run}");
+        }
+        // Párování banky platbu minulého roku jako protějšek pohybu nebere.
+        self::assertSame(0, $this->rows('invoice_payments', $supplierId, "invoice_id = {$id} AND " . InvoicePaymentService::bankReconcilableSql('invoice_payments')));
+
+        $payments = $this->syntheticContainer()->get(InvoicePaymentService::class);
+        $new = $payments->recordPayment($id, 100.0, '2026-03-02');
+        self::assertSame(['status' => 'sent', 'paid_total' => '700.00'], $state());
+        $payments->deletePayment($new['payment_id']);
+        self::assertSame(['status' => 'sent', 'paid_total' => '600.00'], $state());
+        self::assertSame(['difference' => 0.0, 'gl' => 900.0, 'open' => 900.0], $this->saldoOf($supplierId, '311'));
+        self::assertSame($journal, $this->rows('journal_entries', $supplierId));
+    }
+
+    /**
+     * Oprava firmy převedené dřív, než převod platbu za úhrady minulých let zakládal: nanečisto
+     * nic nezapíše, zápis doplní platbu na rozdíl uhrazené částky bez změny deníku a stavu
+     * dokladu, druhý běh už nic nenajde a opravený převod platbu nezdvojí.
+     */
+    public function testPriorYearPaymentRepairRestoresPaymentOnce(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withIssuedPaidEarlier($dir);
+        $export = PohodaExport::open($dir);
+        $protocol = $this->importer->run($supplierId, $this->userId, $export, false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $pdo = $this->db->pdo();
+        $id = $this->documentId('invoices', $supplierId, SyntheticPohodaExport::ISSUED_PAID_EARLIER);
+        // Stav po dřívějším převodu: uhrazenou část nese jen paid_total.
+        $pdo->exec("DELETE FROM invoice_payments WHERE invoice_id = {$id}");
+        $invoice = static fn (): array => $pdo->query("SELECT status, paid_total, paid_at FROM invoices WHERE id = {$id}")->fetch(\PDO::FETCH_ASSOC);
+        $before = $invoice();
+        $journal = $this->rows('journal_entries', $supplierId);
+        // Dokončený převod eviduje úloha převodu, rok agendy určuje datum platby.
+        $pdo->prepare("INSERT INTO pohoda_imports (supplier_id, mode, status, agenda_year) VALUES (?, 'import', 'completed', ?)")
+            ->execute([$supplierId, SyntheticPohodaExport::YEAR]);
+        $repair = $this->syntheticContainer()->get(PohodaPriorYearPaymentRepair::class);
+        self::assertContains($supplierId, $repair->convertedSuppliers());
+
+        $dry = $repair->run([$supplierId], false)[0];
+        self::assertSame(['would_repair', 1, 600.0, '2025-12-31'], [$dry['status'], $dry['count'], $dry['amount_czk'], $dry['paid_on']]);
+        self::assertSame([$id], array_column($dry['invoices'], 'id'));
+        self::assertSame(0, $this->rows('invoice_payments', $supplierId, "invoice_id = {$id}"), 'Nanečisto se nic nezapíše.');
+
+        $applied = $repair->run([$supplierId], true, $this->userId)[0];
+        self::assertSame(['repaired', 1, 600.0], [$applied['status'], $applied['count'], $applied['amount_czk']]);
+        self::assertSame([['2025-12-31', '600.00', 'settlement', PohodaPriorYearPayments::NOTE, null]],
+            $pdo->query("SELECT paid_on, amount, source, note, bank_transaction_id FROM invoice_payments WHERE invoice_id = {$id}")->fetchAll(\PDO::FETCH_NUM));
+        self::assertSame($before, $invoice());
+        self::assertSame($journal, $this->rows('journal_entries', $supplierId));
+        self::assertSame(1, $this->rows('activity_log', $supplierId, "action = '" . PohodaPriorYearPaymentRepair::AUDIT_ACTION . "' AND entity_id = {$id}"));
+
+        $again = $repair->run([$supplierId], true, $this->userId)[0];
+        self::assertSame(['nothing', 0], [$again['status'], $again['count']]);
+        self::assertSame(1, $this->rows('invoice_payments', $supplierId, "invoice_id = {$id}"));
+
+        $relink = $this->importer->run($supplierId, $this->userId, $export, false);
+        self::assertFalse($relink->hasErrors(), $this->explain($relink));
+        self::assertSame(['600.00'], $pdo->query("SELECT amount FROM invoice_payments WHERE invoice_id = {$id}")->fetchAll(\PDO::FETCH_COLUMN));
+        self::assertSame(['difference' => 0.0, 'gl' => 900.0, 'open' => 900.0], $this->saldoOf($supplierId, '311'));
+    }
+
+    /**
+     * Doklad, jehož úhradu minulého roku po starém převodu smazal přepočet z plateb (říjnová
+     * platba): rozdíl je nulový a doplnění ho nevidí. Oprava podle knihy pohledávek k 30. 9.
+     * vrátí úhradu minulého roku tak, aby zbytek seděl na knihu po pozdějších platbách, doklad
+     * zůstane neuhrazený, deník se nezmění a druhý běh nic nemění.
+     */
+    public function testPriorYearBalancesRestoreWipedPayment(): void
+    {
+        [$supplierId, $id, $repair] = $this->wipedPriorYearPayment();
+        $pdo = $this->db->pdo();
+        $journal = $this->rows('journal_entries', $supplierId);
+        self::assertSame(0, $repair->run([$supplierId], false)[0]['count'], 'Doplnění podle uhrazené částky smazanou úhradu nevidí.');
+
+        $dry = $repair->runBalances($supplierId, [SyntheticPohodaExport::ISSUED_PAID_EARLIER => 400.0], '2026-09-30', false);
+        self::assertSame(['would_repair', '2025-12-31', 1, 1, 0], [$dry['status'], $dry['paid_on'], $dry['totals']['count'], $dry['totals']['changed'], $dry['totals']['refused']]);
+        $doc = $dry['documents'][0];
+        self::assertSame([$id, 'change', 0.0, 600.0, 300.0, 'Odběratel Test s.r.o.'],
+            [$doc['id'], $doc['state'], $doc['old_prior'], $doc['new_prior'], $doc['remaining_after'], $doc['client']]);
+        self::assertSame(['100.00'], $this->paymentAmounts($id), 'Nanečisto se nic nezapíše.');
+
+        $applied = $repair->runBalances($supplierId, [SyntheticPohodaExport::ISSUED_PAID_EARLIER => 400.0], '2026-09-30', true, $this->userId);
+        self::assertSame('repaired', $applied['status']);
+        self::assertSame([['2025-12-31', '600.00', 'settlement', PohodaPriorYearPayments::NOTE], ['2026-10-05', '100.00', 'manual', null]],
+            $pdo->query("SELECT paid_on, amount, source, note FROM invoice_payments WHERE invoice_id = {$id} ORDER BY paid_on")->fetchAll(\PDO::FETCH_NUM));
+        // 1 000 k úhradě − (400 podle knihy − 100 v říjnu) = 700 uhrazeno, doklad zůstává otevřený.
+        $invoice = $pdo->query("SELECT status, paid_total, paid_at FROM invoices WHERE id = {$id}")->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame('700.00', $invoice['paid_total']);
+        self::assertNotSame('paid', $invoice['status']);
+        self::assertNull($invoice['paid_at']);
+        self::assertSame($journal, $this->rows('journal_entries', $supplierId));
+        self::assertSame(1, $this->rows('activity_log', $supplierId, "action = '" . PohodaPriorYearPaymentRepair::AUDIT_ACTION . "' AND entity_id = {$id}"
+            . " AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.mode')) = '" . PohodaPriorYearPaymentRepair::MODE_BALANCES . "'"));
+
+        $again = $repair->runBalances($supplierId, [SyntheticPohodaExport::ISSUED_PAID_EARLIER => 400.0], '2026-09-30', true, $this->userId);
+        self::assertSame(['nothing', 0, 'unchanged'], [$again['status'], $again['totals']['changed'], $again['documents'][0]['state']]);
+        self::assertSame(['600.00', '100.00'], $this->paymentAmounts($id));
+        self::assertSame(1, $this->rows('activity_log', $supplierId, "action = '" . PohodaPriorYearPaymentRepair::AUDIT_ACTION . "' AND entity_id = {$id}"));
+    }
+
+    /**
+     * Kniha, podle které by doklad po pozdějších platbách byl přeplacený, se nezapíše, jen
+     * ohlásí. Kniha se zbytkem, který pozdější platba uhradí celý, doklad uzavře: uhrazený je
+     * podle evidovaných plateb, datum úhrady je datum poslední platby.
+     */
+    public function testPriorYearBalancesRefuseOverpaymentAndPayFromRecords(): void
+    {
+        [$supplierId, $id, $repair] = $this->wipedPriorYearPayment();
+        $pdo = $this->db->pdo();
+        $journal = $this->rows('journal_entries', $supplierId);
+
+        $refused = $repair->runBalances($supplierId, [SyntheticPohodaExport::ISSUED_PAID_EARLIER => 50.0], '2026-09-30', true, $this->userId);
+        self::assertSame(['nothing', 1, 0], [$refused['status'], $refused['totals']['refused'], $refused['totals']['changed']]);
+        self::assertSame(['refused', 950.0, -50.0], [$refused['documents'][0]['state'], $refused['documents'][0]['new_prior'], $refused['documents'][0]['remaining_after']]);
+        self::assertStringContainsString('přeplacený', (string) $refused['documents'][0]['reason']);
+        self::assertSame(['100.00'], $this->paymentAmounts($id));
+        self::assertSame(['100.00', 0], [$pdo->query("SELECT paid_total FROM invoices WHERE id = {$id}")->fetchColumn(),
+            $this->rows('activity_log', $supplierId, "action = '" . PohodaPriorYearPaymentRepair::AUDIT_ACTION . "'")]);
+
+        $negative = $repair->runBalances($supplierId, [SyntheticPohodaExport::ISSUED_PAID_EARLIER => 1200.0], '2026-09-30', true, $this->userId);
+        self::assertSame(['refused', -200.0], [$negative['documents'][0]['state'], $negative['documents'][0]['new_prior']]);
+        self::assertSame(['100.00'], $this->paymentAmounts($id));
+
+        $paid = $repair->runBalances($supplierId, PohodaPriorYearPaymentRepair::parseBalances(
+            "\u{FEFF}Číslo dokladu;Zbývá uhradit\r\n" . SyntheticPohodaExport::ISSUED_PAID_EARLIER . ";100,00\r\n"), '2026-09-30', true, $this->userId);
+        self::assertSame(['repaired', 900.0, 0.0], [$paid['status'], $paid['documents'][0]['new_prior'], $paid['documents'][0]['remaining_after']]);
+        self::assertSame(['status' => 'paid', 'paid_total' => '1000.00', 'paid_at' => '2026-10-05'],
+            $pdo->query("SELECT status, paid_total, paid_at FROM invoices WHERE id = {$id}")->fetch(\PDO::FETCH_ASSOC));
+        self::assertSame($journal, $this->rows('journal_entries', $supplierId));
+    }
+
+    /**
+     * Stará oprava připsala úhradě minulého roku i úhradu z agendy, ke které export neměl
+     * pohyb (uhrazená částka POHODY ji obsahovala). Když pak úhradu z agendy zaeviduje
+     * párování, je doklad uhrazený dvakrát. Kniha úhradu minulého roku sníží a doklad
+     * vrátí mezi neuhrazené.
+     */
+    public function testPriorYearBalancesLowerOverstatedPayment(): void
+    {
+        [$supplierId, $id, $repair] = $this->importedPriorYearPayment();
+        $pdo = $this->db->pdo();
+        $pdo->exec("DELETE FROM invoice_payments WHERE invoice_id = {$id}");
+        $pdo->exec("UPDATE invoices SET paid_total = 800 WHERE id = {$id}");
+        self::assertSame('repaired', $repair->run([$supplierId], true, $this->userId)[0]['status']);
+        self::assertSame(['800.00'], $this->paymentAmounts($id));
+        $this->syntheticContainer()->get(InvoicePaymentService::class)->recordPayment($id, 200.0, '2026-03-02');
+        self::assertSame('paid', $pdo->query("SELECT status FROM invoices WHERE id = {$id}")->fetchColumn());
+        $journal = $this->rows('journal_entries', $supplierId);
+
+        $applied = $repair->runBalances($supplierId, [SyntheticPohodaExport::ISSUED_PAID_EARLIER => 200.0], '2026-09-30', true, $this->userId);
+        self::assertSame(['repaired', 800.0, 600.0, 200.0], [$applied['status'], $applied['documents'][0]['old_prior'],
+            $applied['documents'][0]['new_prior'], $applied['documents'][0]['remaining_after']]);
+        self::assertSame(['600.00', '200.00'], $this->paymentAmounts($id));
+        $invoice = $pdo->query("SELECT status, paid_total, paid_at FROM invoices WHERE id = {$id}")->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame('800.00', $invoice['paid_total']);
+        self::assertNotSame('paid', $invoice['status']);
+        self::assertNull($invoice['paid_at']);
+        self::assertSame($journal, $this->rows('journal_entries', $supplierId));
+    }
+
+    /**
+     * Doklad před agendou, který v knize chybí (k datu knihy uhrazený), se nemění, jen se
+     * ohlásí. Stejně tak čísla z knihy, která ve firmě nejsou, a doklady agendy z knihy.
+     */
+    public function testPriorYearBalancesLeaveDocumentMissingInBookUntouched(): void
+    {
+        [$supplierId, $id, $repair] = $this->wipedPriorYearPayment();
+        $pdo = $this->db->pdo();
+        $agendaNo = (string) $pdo->query("SELECT varsymbol FROM invoices WHERE supplier_id = {$supplierId} AND invoice_type = 'invoice'
+            AND issue_date >= '2026-01-01' AND status NOT IN ('draft', 'cancelled') ORDER BY id LIMIT 1")->fetchColumn();
+        self::assertNotSame('', $agendaNo);
+        $journal = $this->rows('journal_entries', $supplierId);
+
+        $r = $repair->runBalances($supplierId, ['NEEXISTUJE-1' => 100.0, $agendaNo => 0.0], '2026-09-30', true, $this->userId);
+        self::assertSame(['nothing', [], ['NEEXISTUJE-1']], [$r['status'], $r['documents'], $r['not_found']]);
+        self::assertSame([$agendaNo], array_column($r['skipped'], 'document_no'));
+        self::assertStringContainsString('agendě', (string) $r['skipped'][0]['reason']);
+        self::assertSame(900.0, array_column($r['missing'], 'remaining', 'id')[$id] ?? null);
+        self::assertSame(['100.00'], $this->paymentAmounts($id));
+        self::assertSame('100.00', $pdo->query("SELECT paid_total FROM invoices WHERE id = {$id}")->fetchColumn());
+        self::assertSame($journal, $this->rows('journal_entries', $supplierId));
+        self::assertSame(0, $this->rows('activity_log', $supplierId, "action = '" . PohodaPriorYearPaymentRepair::AUDIT_ACTION . "'"));
+    }
+
+    /**
+     * Firma převedená z POHODY s fakturou minulého roku uhrazenou zčásti (600 z 1 000) před
+     * agendou, dokončený převod je v evidenci úloh.
+     *
+     * @return array{0:int,1:int,2:PohodaPriorYearPaymentRepair}
+     */
+    private function importedPriorYearPayment(): array
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withIssuedPaidEarlier($dir);
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $this->db->pdo()->prepare("INSERT INTO pohoda_imports (supplier_id, mode, status, agenda_year) VALUES (?, 'import', 'completed', ?)")
+            ->execute([$supplierId, SyntheticPohodaExport::YEAR]);
+        return [$supplierId, $this->documentId('invoices', $supplierId, SyntheticPohodaExport::ISSUED_PAID_EARLIER),
+            $this->syntheticContainer()->get(PohodaPriorYearPaymentRepair::class)];
+    }
+
+    /**
+     * Stav po starém převodu a říjnovém spárování: úhradu minulého roku nesl jen `paid_total`
+     * a přepočet z plateb (říjnová platba 100) ji smazal.
+     *
+     * @return array{0:int,1:int,2:PohodaPriorYearPaymentRepair}
+     */
+    private function wipedPriorYearPayment(): array
+    {
+        [$supplierId, $id, $repair] = $this->importedPriorYearPayment();
+        $pdo = $this->db->pdo();
+        $pdo->exec("DELETE FROM invoice_payments WHERE invoice_id = {$id}");
+        $this->syntheticContainer()->get(InvoicePaymentService::class)->recordPayment($id, 100.0, '2026-10-05');
+        self::assertSame('100.00', $pdo->query("SELECT paid_total FROM invoices WHERE id = {$id}")->fetchColumn());
+        return [$supplierId, $id, $repair];
+    }
+
+    /** @return list<string> částky plateb dokladu podle data */
+    private function paymentAmounts(int $invoiceId): array
+    {
+        return $this->db->pdo()->query("SELECT amount FROM invoice_payments WHERE invoice_id = {$invoiceId} ORDER BY paid_on, id")->fetchAll(\PDO::FETCH_COLUMN);
+    }
+
+    /**
+     * Doklad, jehož skupinu párovacího symbolu má POHODA vyrovnanou, je uhrazený i ve stavu,
+     * jinak by na něj chodily upomínky. Deník se nemění a opakovaný převod úhradu nezdvojí.
+     */
+    public function testClosedPairingGroupSettlesDocumentIncludingItsStatus(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withClosedPairingGroups($dir);
+        $export = PohodaExport::open($dir);
+        $pdo = $this->db->pdo();
+        foreach ([1, 2] as $run) {
+            $protocol = $this->importer->run($supplierId, $this->userId, $export, false);
+            self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+            $issued = $this->documentId('invoices', $supplierId, SyntheticPohodaExport::PAIRED_ISSUED);
+            $purchase = $this->documentId('purchase_invoices', $supplierId, SyntheticPohodaExport::PAIRED_PURCHASE);
+
+            $invoice = $pdo->query("SELECT status, paid_total, paid_at FROM invoices WHERE id = {$issued}")->fetch(\PDO::FETCH_ASSOC);
+            self::assertSame(['paid', '1210.00', '2026-12-31'], [$invoice['status'], (string) $invoice['paid_total'], (string) $invoice['paid_at']], "běh {$run}");
+            self::assertSame(['1210.00'], $pdo->query("SELECT amount FROM invoice_payments WHERE invoice_id = {$issued} AND source = 'settlement'")->fetchAll(\PDO::FETCH_COLUMN), "běh {$run}");
+
+            $received = $pdo->query("SELECT status, settled_outside_amount FROM purchase_invoices WHERE id = {$purchase}")->fetch(\PDO::FETCH_ASSOC);
+            self::assertSame(['paid', '1210.00'], [$received['status'], (string) $received['settled_outside_amount']], "běh {$run}");
+
+            self::assertSame(4, $this->rows('journal_entries', $supplierId, "document_no IN ('" . SyntheticPohodaExport::PAIRED_ISSUED . "', '" . SyntheticPohodaExport::PAIRED_PURCHASE . "', '26IN0090', '26IN0091')"), "běh {$run}");
+            self::assertEqualsWithDelta(0.0, $this->saldoOf($supplierId, '311')['difference'], 0.001, "běh {$run}");
+            self::assertEqualsWithDelta(0.0, $this->saldoOf($supplierId, '321')['difference'], 0.001, "běh {$run}");
         }
     }
 
@@ -993,7 +1514,7 @@ final class PohodaImportTest extends TestCase
         $coefficient->execute([$supplierId, SyntheticPohodaExport::YEAR]);
         self::assertSame(['100', null], array_values(array_map(static fn ($v) => $v === null ? null : (string) $v, $coefficient->fetch(\PDO::FETCH_ASSOC) ?: [])));
 
-        $return = Bootstrap::buildContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class)->build($supplierId, SyntheticPohodaExport::YEAR, 1, 'monthly');
+        $return = $this->syntheticContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class)->build($supplierId, SyntheticPohodaExport::YEAR, 1, 'monthly');
         self::assertEqualsWithDelta(105.0, (float) ($return['summary']['lines']['40k']['vat'] ?? 0), 0.005, 'Krácený odpočet ř. 40 (sloupec krácený).');
     }
 
@@ -1008,17 +1529,111 @@ final class PohodaImportTest extends TestCase
         self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
         self::assertSame(1, $this->rows('purchase_invoices', $supplierId, "vendor_invoice_number = 'D-2026-7' AND is_fixed_asset = 1"));
 
-        $return = Bootstrap::buildContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class)->build($supplierId, SyntheticPohodaExport::YEAR, 1, 'monthly');
+        $return = $this->syntheticContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class)->build($supplierId, SyntheticPohodaExport::YEAR, 1, 'monthly');
         self::assertEqualsWithDelta(500.0, (float) ($return['summary']['lines']['47']['base'] ?? 0), 0.005, json_encode($return['summary']['lines']));
         self::assertEqualsWithDelta(105.0, (float) ($return['summary']['lines']['40']['vat'] ?? 0), 0.005);
     }
 
     /**
+     * Adresář vede tentýž subjekt (IČO) na dvou kartách se starým a novým názvem. Každá karta
+     * je samostatný kontakt; doklad patří ke kartě podle vazby na adresář (i ke kartě s jiným
+     * IČO), bez vazby podle IČO a názvu, a bez shody k první kartě s upozorněním v protokolu. Opakovaný převod nic
+     * nezdvojí a kontakt firmy se stejným IČO a názvem se použije.
+     */
+    public function testCardsWithSameIcoAndDifferentNamesStaySeparateContacts(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withRenamedVendor($dir);
+        $export = PohodaExport::open($dir);
+        foreach ([1, 2] as $run) {
+            $protocol = $this->importer->run($supplierId, $this->userId, $export, false);
+            self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+            self::assertSame([
+                SyntheticPohodaExport::RENAMED_BY_CARD => SyntheticPohodaExport::RENAMED_NEW_NAME,
+                SyntheticPohodaExport::RENAMED_BY_NAME => SyntheticPohodaExport::RENAMED_NEW_NAME,
+                SyntheticPohodaExport::RENAMED_FOREIGN_CARD => 'Dodavatel Test s.r.o.',
+                SyntheticPohodaExport::RENAMED_AMBIGUOUS => SyntheticPohodaExport::RENAMED_OLD_NAME,
+            ], $this->renamedVendors($supplierId), "běh {$run}");
+            self::assertSame([SyntheticPohodaExport::RENAMED_OLD_NAME, SyntheticPohodaExport::RENAMED_NEW_NAME], $this->renamedContacts($supplierId), "běh {$run}");
+        }
+        $first = $this->importer->run($this->supplier(), $this->userId, $export, false);
+        self::assertSame(1, self::stepCounts($first, 'partners')['split_by_name'] ?? null);
+        self::assertSame(1, self::stepCounts($first, 'partners')['partner_name_ambiguous'] ?? null);
+
+        $own = $this->supplier();
+        $this->db->pdo()->prepare("INSERT INTO clients (supplier_id, company_name, ic, street, city, zip, country_id, currency_default_id)
+            SELECT ?, ?, ?, 'Ulice 1', 'Brno', '60200', ?, default_currency_id FROM supplier WHERE id = ?")
+            ->execute([$own, SyntheticPohodaExport::RENAMED_NEW_NAME, SyntheticPohodaExport::RENAMED_ICO, $this->czId, $own]);
+        $manual = (int) $this->db->pdo()->lastInsertId();
+        $protocol = $this->importer->run($own, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertSame([SyntheticPohodaExport::RENAMED_NEW_NAME, SyntheticPohodaExport::RENAMED_OLD_NAME], $this->renamedContacts($own));
+        self::assertSame(2, $this->rows('purchase_invoices', $own, "vendor_id = {$manual}"));
+    }
+
+    /**
+     * Mapa dřívějšího převodu, který obě karty IČO spojil do kontaktu první karty: karta
+     * s novým názvem se při dalším převodu přesměruje na jediný kontakt se stejným IČO
+     * a názvem karty (doklad s vazbou na ni jde k němu). Bez takového kontaktu vazba zůstává
+     * a protokol ji ohlásí - převod nové kontakty naslepo nezakládá.
+     */
+    public function testStaleCardMappingIsVerifiedAgainstAddressbookCardName(): void
+    {
+        foreach ([true, false] as $withNamedContact) {
+            $supplierId = $this->supplier();
+            $pdo = $this->db->pdo();
+            $insert = $pdo->prepare("INSERT INTO clients (supplier_id, company_name, ic, street, city, zip, country_id, currency_default_id)
+                SELECT ?, ?, ?, 'Testovací 1', 'Brno', '60200', ?, default_currency_id FROM supplier WHERE id = ?");
+            $insert->execute([$supplierId, SyntheticPohodaExport::RENAMED_OLD_NAME, SyntheticPohodaExport::RENAMED_ICO, $this->czId, $supplierId]);
+            $old = (int) $pdo->lastInsertId();
+            $map = $pdo->prepare('INSERT INTO pohoda_import_map (supplier_id, kind, pohoda_key, target_id, run_id) VALUES (?, ?, ?, ?, NULL)');
+            $map->execute([$supplierId, PohodaImportRepository::KIND_CLIENT, 'ab:' . SyntheticPohodaExport::RENAMED_OLD_CARD, $old]);
+            $map->execute([$supplierId, PohodaImportRepository::KIND_CLIENT_MATCH, 'ab:' . SyntheticPohodaExport::RENAMED_NEW_CARD, $old]);
+            $named = null;
+            if ($withNamedContact) {
+                $insert->execute([$supplierId, SyntheticPohodaExport::RENAMED_NEW_NAME, SyntheticPohodaExport::RENAMED_ICO, $this->czId, $supplierId]);
+                $named = (int) $pdo->lastInsertId();
+            }
+            $dir = SyntheticPohodaExport::write($this->tmp . '/' . ($withNamedContact ? 'a' : 'b'));
+            SyntheticPohodaExport::withRenamedVendor($dir);
+            $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+            self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+            $vendor = (int) $pdo->query("SELECT vendor_id FROM purchase_invoices WHERE supplier_id = {$supplierId} AND varsymbol = '" . SyntheticPohodaExport::RENAMED_BY_CARD . "'")->fetchColumn();
+            $target = (int) $pdo->query("SELECT target_id FROM pohoda_import_map WHERE supplier_id = {$supplierId} AND pohoda_key = 'ab:" . SyntheticPohodaExport::RENAMED_NEW_CARD . "'")->fetchColumn();
+            if ($withNamedContact) {
+                self::assertSame([$named, $named], [$vendor, $target], $this->explain($protocol));
+                self::assertSame(1, self::stepCounts($protocol, 'partners')['remapped_by_name'] ?? null);
+            } else {
+                self::assertSame([$old, $old], [$vendor, $target], $this->explain($protocol));
+                self::assertContains('partner_mapping_name_mismatch', $this->messageCodes($protocol));
+            }
+        }
+    }
+
+    /** @return array<string,string> číslo přijaté faktury z {@see SyntheticPohodaExport::withRenamedVendor()} => název jejího kontaktu */
+    private function renamedVendors(int $supplierId): array
+    {
+        return $this->db->pdo()->query("SELECT pi.varsymbol, c.company_name FROM purchase_invoices pi JOIN clients c ON c.id = pi.vendor_id
+            WHERE pi.supplier_id = {$supplierId} AND pi.varsymbol LIKE '26PF007%' ORDER BY pi.varsymbol")->fetchAll(\PDO::FETCH_KEY_PAIR);
+    }
+
+    /** @return list<string> názvy kontaktů subjektu */
+    private function renamedContacts(int $supplierId): array
+    {
+        return $this->db->pdo()->query("SELECT company_name FROM clients WHERE supplier_id = {$supplierId} AND ic = '"
+            . SyntheticPohodaExport::RENAMED_ICO . "' ORDER BY id")->fetchAll(\PDO::FETCH_COLUMN);
+    }
+
+    /**
      * Služba z EU se samovyměřením v cizí měně: POHODA vyměří daň ze základu 2 500 Kč (kurz ke
-     * dni plnění), faktura zní na 2 530 Kč (kurz faktury). Rozdíl 30 Kč je položka dokladu, ale
+     * dni plnění), faktura zní na 100 EUR = 2 530 Kč (kurz faktury 25,30). Rozdíl 30 Kč
      * předmětem daně není - v přiznání ani v KH A.2 nesmí být. Dřív ho evidence DPH kvůli
      * příznaku samovyměření na hlavičce zařadila jako službu z EU (24e) a dopočítala z něj
      * daň 6,30 Kč na ř. 5 i ř. 43 a do KH A.2.
+     *
+     * Doklad se převezme v EUR (dřív v Kč s důvodem „samovyměření DPH"): jedna položka 100 EUR
+     * se základem samovyměření 2 500 Kč ze zdroje, přiznání i KH zůstávají stejné.
      */
     public function testSelfAssessedForeignPurchaseDoesNotTaxTheRateDifference(): void
     {
@@ -1028,10 +1643,24 @@ final class PohodaImportTest extends TestCase
 
         $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
         self::assertSame(1, self::stepCounts($protocol, 'purchase_invoices')['self_assessed'] ?? 0, $this->explain($protocol));
-        self::assertSame(1, $this->rows('purchase_invoices', $supplierId, sprintf(
-            "varsymbol = '%s' AND reverse_charge = 1 AND total_with_vat = 2530.00 AND status <> 'draft'", SyntheticPohodaExport::SELF_ASSESSED_PURCHASE)), $this->explain($protocol));
+        self::assertSame(1, self::stepCounts($protocol, 'purchase_invoices')['foreign_currency'] ?? 0, $this->explain($protocol));
+        $doc = $this->db->pdo()->query(sprintf(
+            "SELECT c.code, pi.exchange_rate, pi.total_without_vat, pi.total_vat, pi.total_with_vat, pi.reverse_charge, pi.status, pi.note_below_items
+               FROM purchase_invoices pi JOIN currencies c ON c.id = pi.currency_id WHERE pi.supplier_id = %d AND pi.varsymbol = '%s'",
+            $supplierId, SyntheticPohodaExport::SELF_ASSESSED_PURCHASE))->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame(['EUR', '25.300000', '100.00', '0.00', '100.00', 1], [$doc['code'], $doc['exchange_rate'], $doc['total_without_vat'],
+            $doc['total_vat'], $doc['total_with_vat'], (int) $doc['reverse_charge']], $this->explain($protocol));
+        self::assertNotSame('draft', $doc['status']);
+        self::assertStringContainsString('doklad v EUR, převzat v měně dokladu kurzem 25,3 Kč', (string) $doc['note_below_items']);
+        self::assertStringContainsString('samovyměření DPH ze základu 2 500,00 Kč', (string) $doc['note_below_items']);
+        $items = $this->db->pdo()->query(sprintf(
+            "SELECT i.total_without_vat, i.total_vat, i.import_tax_base_czk FROM purchase_invoice_items i JOIN purchase_invoices pi ON pi.id = i.purchase_invoice_id
+              WHERE pi.supplier_id = %d AND pi.varsymbol = '%s'", $supplierId, SyntheticPohodaExport::SELF_ASSESSED_PURCHASE))->fetchAll(\PDO::FETCH_NUM);
+        self::assertSame([['100.00', '0.00', '2500.00']], $items);
 
         $container = Bootstrap::buildContainer();
+
+        $this->useSyntheticCnbRates($container);
         $lines = $container->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class)->build($supplierId, SyntheticPohodaExport::YEAR, 2, 'monthly')['summary']['lines'];
         self::assertEqualsWithDelta(2500.0, (float) ($lines['5']['base'] ?? 0), 0.005, json_encode($lines));
         self::assertEqualsWithDelta(525.0, (float) ($lines['5']['vat'] ?? 0), 0.005, json_encode($lines));
@@ -1046,6 +1675,72 @@ final class PohodaImportTest extends TestCase
         }
         self::assertEqualsWithDelta(2500.0, $a2['base'], 0.005, 'KH A.2 jen ze základu samovyměření.');
         self::assertEqualsWithDelta(525.0, $a2['vat'], 0.005);
+    }
+
+    /**
+     * Zahraniční dodavatel, kterého adresář POHODY vede bez DIČ a státu: DIČ z dokladu se
+     * doplní na kontakt i se státem podle předpony, jinak by evidence DPH brala samovyměření
+     * jako tuzemský doklad a zařadila ho podle data vystavení místo DUZP.
+     */
+    public function testForeignVendorGetsVatIdAndCountryFromDocument(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withForeignVendorWithoutVatIdInAddressbook($dir);
+
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+
+        $vendor = $this->db->pdo()->query(sprintf(
+            "SELECT c.dic, co.iso2 FROM purchase_invoices pi JOIN clients c ON c.id = pi.vendor_id LEFT JOIN countries co ON co.id = c.country_id
+              WHERE pi.supplier_id = %d AND pi.varsymbol = '%s'", $supplierId, SyntheticPohodaExport::SELF_ASSESSED_PURCHASE))->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame(['dic' => 'DE999999999', 'iso2' => 'DE'], $vendor, $this->explain($protocol));
+    }
+
+    /**
+     * Zahraniční dodavatel z EU bez IČO, kterého firma už má pod jiným názvem: doklad bez vazby
+     * na adresář ho najde podle DIČ (uloženého s mezerou) a nezaloží duplicitní kontakt.
+     */
+    public function testForeignVendorWithoutIcoIsMatchedByVatId(): void
+    {
+        $supplierId = $this->supplier();
+        $pdo = $this->db->pdo();
+        $pdo->prepare("INSERT INTO clients (supplier_id, company_name, dic, street, city, zip, country_id, currency_default_id)
+            SELECT ?, 'Lieferant Test Gesellschaft', 'DE 999999999', 'Teststraße 1', 'Berlin', '10115', ?, default_currency_id FROM supplier WHERE id = ?")
+            ->execute([$supplierId, $this->czId, $supplierId]);
+        $existing = (int) $pdo->lastInsertId();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withSelfAssessedForeignPurchase($dir);
+
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertSame(1, $this->rows('purchase_invoices', $supplierId, sprintf("varsymbol = '%s' AND vendor_id = %d",
+            SyntheticPohodaExport::SELF_ASSESSED_PURCHASE, $existing)), $this->explain($protocol));
+        self::assertSame(0, $this->rows('clients', $supplierId, "company_name = 'Lieferant Test GmbH'"));
+    }
+
+    /**
+     * Karta adresáře bez IČO se páruje stejně jako partner dokladu bez IČO: kontakt firmy se
+     * stejným názvem karta znovu nezakládá.
+     */
+    public function testAddressbookCardWithoutIcoIsMatchedLikeDocumentPartner(): void
+    {
+        $supplierId = $this->supplier();
+        $pdo = $this->db->pdo();
+        $pdo->prepare("INSERT INTO clients (supplier_id, company_name, street, city, zip, country_id, currency_default_id)
+            SELECT ?, 'Lieferant Test GmbH', '-', '-', '-', ?, default_currency_id FROM supplier WHERE id = ?")
+            ->execute([$supplierId, $this->czId, $supplierId]);
+        $existing = (int) $pdo->lastInsertId();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withForeignVendorWithoutVatIdInAddressbook($dir);
+
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertSame(1, $this->rows('clients', $supplierId, "company_name = 'Lieferant Test GmbH'"), $this->explain($protocol));
+        self::assertSame(1, $this->rows('purchase_invoices', $supplierId, sprintf("varsymbol = '%s' AND vendor_id = %d",
+            SyntheticPohodaExport::SELF_ASSESSED_PURCHASE, $existing)));
+        $card = $pdo->query("SELECT c.city, c.dic FROM clients c WHERE c.id = {$existing}")->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame(['city' => 'Berlin', 'dic' => 'DE999999999'], $card, 'karta doplní chybějící údaje kontaktu');
     }
 
     /**
@@ -1074,7 +1769,7 @@ final class PohodaImportTest extends TestCase
         self::assertSame(1, $this->rows('purchase_invoices', $supplierId, sprintf("varsymbol = '%s' AND vat_deduction = 'none'", SyntheticPohodaExport::PAIR_NO_DEDUCTION)));
         self::assertSame(1, $this->rows('purchase_invoices', $supplierId, sprintf("varsymbol = '%s' AND total_with_vat = 11210.00 AND total_vat = 210.00", SyntheticPohodaExport::PAIR_MIXED)));
 
-        $builder = Bootstrap::buildContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class);
+        $builder = $this->syntheticContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class);
         $before = $builder->build($base, SyntheticPohodaExport::YEAR, 2, 'monthly')['summary']['lines'];
         $after = $builder->build($supplierId, SyntheticPohodaExport::YEAR, 2, 'monthly')['summary']['lines'];
         $delta = static fn (string $line, string $key): float => (float) ($after[$line][$key] ?? 0) - (float) ($before[$line][$key] ?? 0);
@@ -1116,10 +1811,10 @@ final class PohodaImportTest extends TestCase
     }
 
     /**
-     * Odpočet uplatněný v POHODĚ před datem plnění. Doklad běžného období zařadí evidence
-     * DPH do období plnění a protokol na posun upozorní. Doklad minulého období s datem
-     * pro KH v minulém roce má POHODA v prvním období agendy, stejně jako evidence DPH
-     * podle data plnění - v lednu zůstává a varování nedostane.
+     * Odpočet uplatněný v POHODĚ (datum odp./doruč.) před DUZP z dokladu dodavatele (datum
+     * KH DPH). Doklad běžného období zařadí evidence DPH do období DUZP a protokol na posun
+     * upozorní. Doklad minulého období s DUZP v minulém roce a odpočtem v lednu je v lednu
+     * u POHODY i v evidenci DPH a varování nedostane - odpočet po DUZP je běžný stav.
      */
     public function testEarlyClaimIsReportedOnlyWhenThePeriodDiffers(): void
     {
@@ -1138,7 +1833,7 @@ final class PohodaImportTest extends TestCase
             static fn (array $m): bool => $m['code'] === 'claim_before_document'), 'context');
         self::assertSame([SyntheticPohodaExport::EARLY_CLAIM_CURRENT], array_column($warned, 'document_no'));
 
-        $builder = Bootstrap::buildContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class);
+        $builder = $this->syntheticContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class);
         $delta = function (int $month, string $line) use ($builder, $base, $supplierId): float {
             $after = $builder->build($supplierId, SyntheticPohodaExport::YEAR, $month, 'monthly')['summary']['lines'];
             $before = $builder->build($base, SyntheticPohodaExport::YEAR, $month, 'monthly')['summary']['lines'];
@@ -1146,6 +1841,173 @@ final class PohodaImportTest extends TestCase
         };
         self::assertEqualsWithDelta(210.0, $delta(1, '40'), 0.005, 'Doklad minulého období v prvním období agendy.');
         self::assertEqualsWithDelta(210.0, $delta(3, '40'), 0.005, 'Odpočet běžného dokladu v období plnění.');
+    }
+
+    /**
+     * DUZP a datum odpočtu přijatého dokladu (issue s doklady 26FP0194/0196/0198): POHODA
+     * vede DUZP z dokladu dodavatele v „Datum KH DPH" a odpočet v „Datum odp./doruč.".
+     * DUZP jde do `tax_date` (DPPD v KH), odpočet do ručního data přijetí - přiznání je
+     * v měsíci odpočtu, KH nese DUZP. Zahraniční přenesení s DUZP v jiném měsíci drží
+     * období POHODY, protože evidence DPH ho řadí podle `tax_date`.
+     */
+    public function testReceivedDocumentSplitsDuzpAndDeductionDate(): void
+    {
+        $base = $this->supplier();
+        $baseDir = $this->tmp . DIRECTORY_SEPARATOR . 'base';
+        mkdir($baseDir);
+        self::assertFalse($this->importer->run($base, $this->userId, PohodaExport::open(SyntheticPohodaExport::write($baseDir)), false)->hasErrors());
+
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withSplitVatDates($dir);
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+
+        $dates = $this->purchaseDates($supplierId);
+        self::assertSame(['2026-02-27', '2026-03-01', 'manual'], $dates[SyntheticPohodaExport::SPLIT_DOMESTIC] ?? null, $this->explain($protocol));
+        self::assertSame(['2026-03-05', '2026-03-20', 'manual'], $dates[SyntheticPohodaExport::SPLIT_FOREIGN_SAME_MONTH] ?? null);
+        self::assertSame(['2026-03-02', '2026-03-02', 'import'], $dates[SyntheticPohodaExport::SPLIT_FOREIGN_OTHER_MONTH] ?? null);
+        self::assertSame(['2026-01-12', '2026-01-15', 'manual'], $dates[SyntheticPohodaExport::SPLIT_JANUARY] ?? null);
+
+        // Žádný doklad nemá odpočet před DUZP - falešné varování o posunu nevzniká.
+        self::assertSame([], $this->messages($protocol, 'claim_before_document'), $this->explain($protocol));
+        self::assertSame([SyntheticPohodaExport::SPLIT_FOREIGN_OTHER_MONTH],
+            array_column(array_column($this->messages($protocol, 'foreign_reverse_dppd_kept'), 'context'), 'document_no'));
+
+        // Přiznání: únor beze změny, březen nese tuzemský odpočet i obě samovyměření.
+        $dph = $this->syntheticContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class);
+        $lines = static fn (int $sid, int $month): array => $dph->build($sid, SyntheticPohodaExport::YEAR, $month, 'monthly')['summary']['lines'];
+        self::assertSame($lines($base, 2), $lines($supplierId, 2));
+        $delta = static fn (int $month, string $line, string $col): float
+            => (float) ($lines($supplierId, $month)[$line][$col] ?? 0) - (float) ($lines($base, $month)[$line][$col] ?? 0);
+        self::assertEqualsWithDelta(10000.0, $delta(3, '40', 'base'), 0.005);
+        self::assertEqualsWithDelta(2100.0, $delta(3, '40', 'vat'), 0.005);
+        self::assertEqualsWithDelta(4500.0, $delta(3, '5', 'base'), 0.005);
+        self::assertEqualsWithDelta(1000.0, $delta(1, '40', 'base'), 0.005);
+
+        // KH za březen: DPPD je DUZP z dokladu dodavatele, u přenesení v jiném měsíci datum POHODY.
+        $kh = $this->syntheticContainer()->get(\MyInvoice\Service\Report\KontrolniHlaseniBuilder::class)->build($supplierId, SyntheticPohodaExport::YEAR, 3);
+        self::assertSame('27.02.2026', self::khDppd((string) $kh['xml'], 'VetaB2', 'D-' . SyntheticPohodaExport::SPLIT_DOMESTIC), (string) $kh['xml']);
+        self::assertSame('05.03.2026', self::khDppd((string) $kh['xml'], 'VetaA2', 'D-' . SyntheticPohodaExport::SPLIT_FOREIGN_SAME_MONTH));
+        self::assertSame('02.03.2026', self::khDppd((string) $kh['xml'], 'VetaA2', 'D-' . SyntheticPohodaExport::SPLIT_FOREIGN_OTHER_MONTH));
+    }
+
+    /**
+     * Oprava dokladů převedených před opravou mapování: prohodí DUZP a datum odpočtu,
+     * přeskočí podané období a zahraniční přenesení s daty v různých měsících, přiznání
+     * se nezmění, KH dostane DUZP. Doklad převedený opravenou verzí výběru neodpovídá
+     * a druhý běh nic nemění.
+     */
+    public function testDuzpRepairSwapsLegacyImportOnly(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withSplitVatDates($dir);
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $repair = $this->syntheticContainer()->get(\MyInvoice\Service\Migration\Pohoda\PohodaDuzpRepair::class);
+        self::assertSame([], $repair->run($supplierId, false), 'Převod s opravou nemá co opravovat.');
+
+        // Stav po původním převodu: datum odpočtu v DUZP, datum KH DPH jako ruční datum přijetí.
+        $legacy = $this->db->pdo()->prepare("UPDATE purchase_invoices SET tax_date = ?, received_at = ?, received_at_source = 'manual' WHERE supplier_id = ? AND varsymbol = ?");
+        foreach ([
+            SyntheticPohodaExport::SPLIT_DOMESTIC => ['2026-03-01', '2026-02-27'],
+            SyntheticPohodaExport::SPLIT_FOREIGN_SAME_MONTH => ['2026-03-20', '2026-03-05'],
+            SyntheticPohodaExport::SPLIT_FOREIGN_OTHER_MONTH => ['2026-03-02', '2026-02-26'],
+            SyntheticPohodaExport::SPLIT_JANUARY => ['2026-01-15', '2026-01-12'],
+        ] as $number => [$tax, $received]) {
+            $legacy->execute([$tax, $received, $supplierId, $number]);
+        }
+        $this->db->pdo()->prepare(
+            "INSERT INTO tax_submissions (supplier_id, form_code, period_year, period_month, xml_content, xml_size_bytes, xml_sha256, status, submitted_at)
+             VALUES (?, 'dphkh1', ?, 1, '<x/>', 4, ?, 'submitted', NOW())"
+        )->execute([$supplierId, SyntheticPohodaExport::YEAR, hash('sha256', 'x')]);
+        $dph = $this->syntheticContainer()->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class);
+        $kh = $this->syntheticContainer()->get(\MyInvoice\Service\Report\KontrolniHlaseniBuilder::class);
+        $returnBefore = $dph->build($supplierId, SyntheticPohodaExport::YEAR, 3, 'monthly')['summary']['lines'];
+        self::assertSame('01.03.2026', self::khDppd((string) $kh->build($supplierId, SyntheticPohodaExport::YEAR, 3)['xml'], 'VetaB2', 'D-' . SyntheticPohodaExport::SPLIT_DOMESTIC));
+        $before = $this->purchaseDates($supplierId);
+
+        $status = static fn (array $rows): array => array_column(array_map(static fn (array $r): array
+            => ['n' => $r['document_no'], 's' => $r['status'] . ($r['reason'] !== null ? ':' . $r['reason'] : '')], $rows), 's', 'n');
+        $expected = [
+            SyntheticPohodaExport::SPLIT_JANUARY => 'skipped:filed_vat_period',
+            SyntheticPohodaExport::SPLIT_FOREIGN_OTHER_MONTH => 'skipped:foreign_reverse_other_month',
+            SyntheticPohodaExport::SPLIT_DOMESTIC => 'would_repair',
+            SyntheticPohodaExport::SPLIT_FOREIGN_SAME_MONTH => 'would_repair',
+        ];
+        $dry = $status($repair->run($supplierId, false));
+        ksort($dry);
+        ksort($expected);
+        self::assertSame($expected, $dry);
+        self::assertSame($before, $this->purchaseDates($supplierId), 'Nanečisto se nic nemění.');
+
+        $applied = $status($repair->run($supplierId, true, $this->userId));
+        self::assertSame('repaired', $applied[SyntheticPohodaExport::SPLIT_DOMESTIC]);
+        self::assertSame('repaired', $applied[SyntheticPohodaExport::SPLIT_FOREIGN_SAME_MONTH]);
+        $after = $this->purchaseDates($supplierId);
+        self::assertSame(['2026-02-27', '2026-03-01', 'manual'], $after[SyntheticPohodaExport::SPLIT_DOMESTIC]);
+        self::assertSame(['2026-03-05', '2026-03-20', 'manual'], $after[SyntheticPohodaExport::SPLIT_FOREIGN_SAME_MONTH]);
+        self::assertSame($before[SyntheticPohodaExport::SPLIT_FOREIGN_OTHER_MONTH], $after[SyntheticPohodaExport::SPLIT_FOREIGN_OTHER_MONTH]);
+        self::assertSame($before[SyntheticPohodaExport::SPLIT_JANUARY], $after[SyntheticPohodaExport::SPLIT_JANUARY]);
+
+        self::assertSame($returnBefore, $dph->build($supplierId, SyntheticPohodaExport::YEAR, 3, 'monthly')['summary']['lines'], 'Přiznání se opravou nemění.');
+        $khXml = (string) $kh->build($supplierId, SyntheticPohodaExport::YEAR, 3)['xml'];
+        self::assertSame('27.02.2026', self::khDppd($khXml, 'VetaB2', 'D-' . SyntheticPohodaExport::SPLIT_DOMESTIC));
+        self::assertSame('05.03.2026', self::khDppd($khXml, 'VetaA2', 'D-' . SyntheticPohodaExport::SPLIT_FOREIGN_SAME_MONTH));
+        self::assertSame(2, $this->rows('activity_log', $supplierId, "action = '" . \MyInvoice\Service\Migration\Pohoda\PohodaDuzpRepair::AUDIT_ACTION . "'"));
+
+        $again = $status($repair->run($supplierId, true, $this->userId));
+        ksort($again);
+        self::assertSame([
+            SyntheticPohodaExport::SPLIT_FOREIGN_OTHER_MONTH => 'skipped:foreign_reverse_other_month',
+            SyntheticPohodaExport::SPLIT_JANUARY => 'skipped:filed_vat_period',
+        ], $again);
+        self::assertSame($after, $this->purchaseDates($supplierId));
+    }
+
+    /** Datový soubor (MDB): „Datum KH DPH" (`DatKHDPH`) je DUZP, `DatZdPln` datum odpočtu - stejně jako v XML. */
+    public function testMdbReceivedDocumentSplitsDuzpAndDeductionDate(): void
+    {
+        $supplierId = $this->supplier();
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open(\MyInvoice\Tests\Fixtures\Pohoda\SyntheticPohodaMdbExport::writeSplitVatDates($this->tmp)), false);
+        self::assertSame(['2026-02-27', '2026-03-01', 'manual'], $this->purchaseDates($supplierId)[\MyInvoice\Tests\Fixtures\Pohoda\SyntheticPohodaMdbExport::SPLIT_PURCHASE] ?? null, $this->explain($protocol));
+        self::assertSame([], $this->messages($protocol, 'claim_before_document'));
+        $kh = $this->syntheticContainer()->get(\MyInvoice\Service\Report\KontrolniHlaseniBuilder::class)->build($supplierId, SyntheticPohodaExport::YEAR, 3);
+        self::assertSame('27.02.2026', self::khDppd((string) $kh['xml'], 'VetaB2', 'D-' . \MyInvoice\Tests\Fixtures\Pohoda\SyntheticPohodaMdbExport::SPLIT_PURCHASE), (string) $kh['xml']);
+    }
+
+    /** @return array<string,array{0:string,1:string,2:string}> číslo dokladu => [tax_date, received_at, received_at_source] */
+    private function purchaseDates(int $supplierId): array
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT varsymbol, tax_date, received_at, received_at_source FROM purchase_invoices WHERE supplier_id = ? ORDER BY varsymbol');
+        $stmt->execute([$supplierId]);
+        $out = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_NUM) as [$number, $tax, $received, $source]) {
+            $out[(string) $number] = [(string) $tax, (string) $received, (string) $source];
+        }
+        return $out;
+    }
+
+    /** DPPD věty KH s daným evidenčním číslem dokladu, nebo null. */
+    private static function khDppd(string $xml, string $veta, string $number): ?string
+    {
+        return preg_match('~<' . $veta . '\b[^>]*c_evid_dd="' . preg_quote($number, '~') . '"[^>]*/>~', $xml, $m) === 1
+            && preg_match('~dppd="([^"]*)"~', $m[0], $d) === 1 ? $d[1] : null;
+    }
+
+    /** Předkontace „Nevím": doklad bez zápisu v deníku POHODY zůstane nezaúčtovaný a půjde zaúčtovat. */
+    public function testNotYetPostedDocumentsAreNotMarkedBooked(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withNotYetPosted($dir);
+
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertSame(1, $this->rows('purchase_invoices', $supplierId, sprintf("varsymbol = '%s' AND booked_at IS NULL AND status = 'received'", SyntheticPohodaExport::NOT_POSTED_PURCHASE)), $this->explain($protocol));
+        self::assertSame(1, $this->rows('invoices', $supplierId, sprintf("varsymbol = '%s' AND booked_at IS NULL AND status = 'sent'", SyntheticPohodaExport::NOT_POSTED_ISSUED)), $this->explain($protocol));
+        self::assertSame(0, $this->rows('purchase_invoices', $supplierId, sprintf("varsymbol <> '%s' AND booked_at IS NULL AND status <> 'draft' AND document_kind <> 'advance'", SyntheticPohodaExport::NOT_POSTED_PURCHASE)), 'Ostatní doklady zůstávají zaúčtované.');
     }
 
     /** Vydaný doklad v tuzemském přenesení daňové povinnosti (ř. 25) nese příznak na hlavičce. */
@@ -1159,6 +2021,26 @@ final class PohodaImportTest extends TestCase
         self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
         self::assertSame(1, $this->rows('invoices', $supplierId, sprintf("varsymbol = '%s' AND vat_classification_code = '25s' AND reverse_charge = 1 AND status <> 'draft'", SyntheticPohodaExport::REVERSE_SALE)), $this->explain($protocol));
         self::assertSame(0, $this->rows('invoices', $supplierId, sprintf("varsymbol <> '%s' AND reverse_charge = 1", SyntheticPohodaExport::REVERSE_SALE)));
+    }
+
+    /** Ř. 26: tuzemský odběratel = § 71i, zahraniční = služba s místem plnění mimo tuzemsko. */
+    public function testLine26SplitsByCustomerCountry(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withOtherSupplyLine26($dir);
+
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        foreach ([SyntheticPohodaExport::LINE26_DOMESTIC => '71i', SyntheticPohodaExport::LINE26_FOREIGN => '26s'] as $number => $code) {
+            self::assertSame(1, $this->rows('invoices', $supplierId, sprintf(
+                "varsymbol = '%s' AND vat_classification_code = '%s' AND reverse_charge = 0 AND status <> 'draft'", $number, $code)), $number . ' ' . $this->explain($protocol));
+            $items = $this->db->pdo()->prepare(
+                'SELECT DISTINCT ii.vat_classification_code FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id
+                  WHERE i.supplier_id = ? AND i.varsymbol = ?');
+            $items->execute([$supplierId, $number]);
+            self::assertSame([$code], $items->fetchAll(\PDO::FETCH_COLUMN), $number . ': položky nesou kód hlavičky.');
+        }
     }
 
     /** Dvě firmy v jednom procesu: kontakty každé dostanou měnu z číselníku své firmy. */
@@ -1220,6 +2102,7 @@ final class PohodaImportTest extends TestCase
         $protocol = $this->importer->run($supplierId, $this->userId, $export, false);
         self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
         self::assertSame(1, self::stepCounts($protocol, 'assets')['created'] ?? 0, $this->explain($protocol));
+        self::assertSame(1, self::stepCounts($protocol, 'assets')['balances_match'] ?? 0, $this->explain($protocol));
 
         $stmt = $this->db->pdo()->prepare('SELECT * FROM assets WHERE supplier_id = ? AND inventory_number = ?');
         $stmt->execute([$supplierId, SyntheticPohodaExport::ASSET_NUMBER]);
@@ -1238,7 +2121,7 @@ final class PohodaImportTest extends TestCase
         // Zařazení se neúčtuje - zůstatky 022/082 přišly počátečními stavy.
         self::assertSame(0, $this->rows('journal_entries', $supplierId, "source_type = 'asset'"));
 
-        $plan = Bootstrap::buildContainer()->get(AssetService::class)->plan($supplierId, (int) $asset['id']);
+        $plan = $this->syntheticContainer()->get(AssetService::class)->plan($supplierId, (int) $asset['id']);
         $year = array_values(array_filter($plan['accounting'], static fn (array $row): bool => (int) $row['fiscal_year'] === SyntheticPohodaExport::YEAR))[0] ?? null;
         self::assertNotNull($year, json_encode($plan['accounting']));
         self::assertEqualsWithDelta(45000.0, (float) $year['amount'], 0.005, 'Duben až prosinec 2026 po 5 000 Kč.');
@@ -1284,15 +2167,115 @@ final class PohodaImportTest extends TestCase
     }
 
     /**
+     * Pohyby majetku z POHODY (`IMpohyb`): technické zhodnocení se převede na kartu, karta
+     * se vede od ceny zařazení a zůstatky ke konci roku sedí s POHODOU, takže není koncept.
+     * Pohyb druhu, který převod nezná, nechá kartu jako koncept s varováním. Rozdíl zůstatků
+     * proti POHODĚ pošle jinak hotovou kartu ke kontrole.
+     */
+    public function testAssetMovementsImprovementIsTakenOver(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp, withAssetMovements: true);
+
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $counts = self::stepCounts($protocol, 'assets');
+        self::assertSame([2, 1, 1, 3, 0], [$counts['created'] ?? 0, $counts['drafts'] ?? 0, $counts['improvements'] ?? 0, $counts['balances_match'] ?? 0, $counts['balances_differ'] ?? 0], $this->explain($protocol));
+
+        $card = $this->assetCard($supplierId, SyntheticPohodaExport::IMPROVED_ASSET);
+        self::assertSame('in_use', $card['status'], (string) $card['description']);
+        self::assertNull($card['description']);
+        self::assertSame(['180000.00', '022.002', '082.002'], [(string) $card['input_price'], $card['asset_account_code'], $card['accumulated_account_code']]);
+        self::assertSame([3, '125400.00'], [(int) $card['opening_tax_years'], (string) $card['opening_tax_amount']]);
+        self::assertSame([38, '159000.00', 59], [(int) $card['opening_acc_months'], (string) $card['opening_acc_amount'], (int) $card['acc_useful_life_months']]);
+        $improvements = $this->db->pdo()->prepare('SELECT completed_on, amount, description FROM asset_improvements WHERE supplier_id = ? AND asset_id = ?');
+        $improvements->execute([$supplierId, (int) $card['id']]);
+        self::assertSame([['completed_on' => '2024-06-15', 'amount' => '84000.00', 'description' => 'Přístavba linky']], $improvements->fetchAll(\PDO::FETCH_ASSOC));
+
+        // Odpisy v MyÚčtu navážou na POHODU: daňově sazba pro zvýšenou cenu, účetně 5 000 Kč od dubna.
+        $plan = $this->syntheticContainer()->get(AssetService::class)->plan($supplierId, (int) $card['id']);
+        self::assertSame(264000.0, (float) $plan['asset_summary']['increased_input_price']);
+        $tax = array_column($plan['tax'], 'full_amount', 'fiscal_year');
+        self::assertEqualsWithDelta(52800.0, (float) ($tax[SyntheticPohodaExport::YEAR] ?? 0), 0.005, json_encode($plan['tax']));
+        $acc = array_column($plan['accounting'], 'amount', 'fiscal_year');
+        self::assertEqualsWithDelta(45000.0, (float) ($acc[SyntheticPohodaExport::YEAR] ?? 0), 0.005, json_encode($plan['accounting']));
+
+        $unknown = $this->assetCard($supplierId, SyntheticPohodaExport::UNKNOWN_MOVEMENT_ASSET);
+        self::assertSame('draft', $unknown['status']);
+        self::assertStringContainsString('pohyb majetku druhu 16 (5 000,00 Kč) převod nezná, doplňte ho na kartě', (string) $unknown['description']);
+        // Vozík odpisy v roce nemá: účet je zbytek počátečního stavu 022002 po lince (314 000 - 264 000).
+        self::assertSame(['022.002', '082.002'], [$unknown['asset_account_code'], $unknown['accumulated_account_code']], (string) $unknown['description']);
+        self::assertStringNotContainsString('nepodařilo určit', (string) $unknown['description']);
+        self::assertSame(1, self::stepCounts($protocol, 'assets')['account_by_remainder'] ?? 0);
+        $reviews = array_column(array_filter($this->messages($protocol, 'asset_review'),
+            static fn (array $m): bool => ($m['context']['document_no'] ?? '') === SyntheticPohodaExport::UNKNOWN_MOVEMENT_ASSET), 'text');
+        self::assertCount(1, $reviews, $this->explain($protocol));
+        self::assertStringContainsString('pohyb majetku druhu 16', $reviews[0]);
+
+        // Opakovaný převod nic nezdvojí.
+        $again = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertSame(3, self::stepCounts($again, 'assets')['existing'] ?? 0, $this->explain($again));
+        self::assertSame(3, $this->rows('assets', $supplierId));
+        self::assertSame(1, $this->rows('asset_improvements', $supplierId));
+
+        // Karty převodu smazané s mapou (jako reset) vezmou zhodnocení s sebou. Zůstatek, který
+        // s POHODOU nesedí, pak kartu pošle ke kontrole s varováním.
+        $pdo = $this->db->pdo();
+        $pdo->prepare("DELETE a FROM assets a JOIN pohoda_import_map m ON m.supplier_id = a.supplier_id AND m.target_id = a.id AND m.kind = 'asset' WHERE a.supplier_id = ?")->execute([$supplierId]);
+        $pdo->prepare("DELETE FROM pohoda_import_map WHERE supplier_id = ? AND kind = 'asset'")->execute([$supplierId]);
+        self::assertSame(0, $this->rows('asset_improvements', $supplierId));
+        $file = $dir . '/90_majetek.xml';
+        file_put_contents($file, str_replace(['<KcZust>85800</KcZust>', '<KcZust>0</KcZust>'], ['<KcZust>80000</KcZust>', '<KcZust>1000</KcZust>'], (string) file_get_contents($file)));
+
+        $differ = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), false);
+        self::assertSame(2, self::stepCounts($differ, 'assets')['balances_differ'] ?? 0, $this->explain($differ));
+        $mismatch = $this->messages($differ, 'asset_balance_mismatch');
+        self::assertCount(2, $mismatch, $this->explain($differ));
+        self::assertStringContainsString('daňová zůstatková cena MyÚčto 85 800,00 Kč, POHODA 80 000,00 Kč', $mismatch[0]['text']);
+        $card = $this->assetCard($supplierId, SyntheticPohodaExport::IMPROVED_ASSET);
+        self::assertSame('draft', $card['status']);
+        self::assertStringContainsString('nesedí s POHODOU', (string) $card['description']);
+        self::assertSame(1, $this->rows('asset_improvements', $supplierId));
+        // Karta, která je konceptem z jiného důvodu, nese na kartě i rozdíl zůstatků: vyřešení
+        // prvního důvodu ji nesmí pustit do užívání s nesouhlasícími zůstatky.
+        $unknown = $this->assetCard($supplierId, SyntheticPohodaExport::UNKNOWN_MOVEMENT_ASSET);
+        self::assertSame('draft', $unknown['status']);
+        self::assertStringContainsString('pohyb majetku druhu 16', (string) $unknown['description']);
+        self::assertStringContainsString('nesedí s POHODOU: daňová zůstatková cena', (string) $unknown['description']);
+    }
+
+    /** @return array<string,mixed> */
+    private function assetCard(int $supplierId, string $number): array
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT * FROM assets WHERE supplier_id = ? AND inventory_number = ?');
+        $stmt->execute([$supplierId, $number]);
+        $card = $stmt->fetch(\PDO::FETCH_ASSOC);
+        self::assertIsArray($card, $number);
+        return $card;
+    }
+
+    public static function stockMethods(): iterable
+    {
+        yield 'způsob B' => ['B'];
+        yield 'způsob A' => ['A'];
+    }
+
+    /**
      * Sklad z `92_sklad.xml`: karta ze dvou skladů je jedna, stav se založí po skladech
      * příjemkou na haléř podle ocenění POHODY a do deníku nic nejde (hodnotu zásob nese
      * převedený deník). Konsignační sklad zvolený jako „nepřevádět" se nepřevede, záporný
      * stav ani služba stav nedostanou, ceníky jsou cenové hladiny s cenou bez DPH.
      */
-    public function testStockIsTakenOverWithOpeningPricesAndCategories(): void
+    #[DataProvider('stockMethods')]
+    public function testStockIsTakenOverWithOpeningPricesAndCategories(string $method): void
     {
         $supplierId = $this->supplier();
-        $this->db->pdo()->prepare('UPDATE supplier SET stock_enabled = 1 WHERE id = ?')->execute([$supplierId]);
+        $pdo = $this->db->pdo();
+        $pdo->prepare('UPDATE supplier SET stock_enabled = 1, stock_method = ? WHERE id = ?')->execute([$method, $supplierId]);
+        if ($method === 'A') {
+            $pdo->prepare("INSERT INTO stock_accounting_methods (supplier_id, starts_on, method) VALUES (?, '2026-01-01', 'A')")
+                ->execute([$supplierId]);
+        }
         $dir = SyntheticPohodaExport::write($this->tmp);
         SyntheticPohodaExport::withStock($dir);
         $export = PohodaExport::open($dir);
@@ -1324,14 +2307,17 @@ final class PohodaImportTest extends TestCase
         self::assertSame(0, $this->rows('stock_items', $supplierId, "sku IN ('KON-01', 'T-01')"));
         self::assertSame(1, $this->rows('stock_items', $supplierId, "sku = 'SL-01' AND is_stocked = 0"));
         self::assertSame(1, $this->rows('stock_items', $supplierId, "sku = 'K-001' AND unit = 'm' AND ean = '4006381333931' AND sale_price_without_vat = 25.00 AND min_qty = 10.000 AND weight_g = 50"));
-        self::assertSame(2, $this->rows('stock_documents', $supplierId, "doc_type = 'receipt' AND status = 'posted' AND doc_date = '2026-06-30' AND journal_entry_id IS NULL"));
+        self::assertSame($method === 'A', StockAccountingMethod::isA($pdo, $supplierId, '2026-06-30'));
+        self::assertSame(2, $this->rows('stock_documents', $supplierId,
+            "doc_type = 'receipt' AND status = 'posted' AND doc_date = '2026-06-30' AND accounting_purpose = 'opening' AND journal_entry_id IS NULL"));
+        self::assertSame(0, $this->rows('journal_entries', $supplierId, "source_type IN ('stock','stock_adjustment')"));
 
         $rules = $this->db->pdo()->prepare(
             'SELECT l.code, r.fixed_price, r.currency_code FROM stock_price_level_rules r JOIN stock_price_levels l ON l.id = r.price_level_id
               WHERE r.supplier_id = ? ORDER BY l.code'
         );
         $rules->execute([$supplierId]);
-        self::assertSame([['B2B', '30.00', 'CZK'], ['EUR', '1.20', 'EUR']],
+        self::assertSame([['B2B', '30.000000', 'CZK'], ['EUR', '1.200000', 'EUR']],
             array_map(static fn (array $r): array => array_values(array_map('strval', $r)), $rules->fetchAll(\PDO::FETCH_ASSOC)));
 
         $category = $this->db->pdo()->prepare(
@@ -1355,9 +2341,13 @@ final class PohodaImportTest extends TestCase
         self::assertSame(2, $this->rows('stock_price_level_rules', $supplierId));
     }
 
-    /** Bez volby v průvodci a bez zapnutého skladu se sklad nepřevede, zbytek převodu ano. */
-    public function testStockIsSkippedWithoutChoiceOrStockModule(): void
+    /**
+     * Bez volby v průvodci se sklad nepřevede. Firmě s vypnutým skladem zkouška nanečisto
+     * nastavení nemění: ohlásí, že ostrý převod sklad zapne, a sklad projde nanečisto.
+     */
+    public function testStockIsSkippedWithoutChoiceAndDryRunOnlyAnnouncesEnablingStock(): void
     {
+        $this->requireCommercialModules();
         $supplierId = $this->supplier();
         $dir = SyntheticPohodaExport::write($this->tmp);
         SyntheticPohodaExport::withStock($dir);
@@ -1365,9 +2355,170 @@ final class PohodaImportTest extends TestCase
 
         $protocol = $this->importer->run($supplierId, $this->userId, $export, true);
         self::assertContains('stock_not_selected', $this->messageCodes($protocol));
-        $protocol = $this->importer->run($supplierId, $this->userId, $export, true, stock: ['warehouses' => []]);
-        self::assertContains('stock_module_missing', $this->messageCodes($protocol));
+        $protocol = $this->importer->run($supplierId, $this->userId, $export, true, stock: ['warehouses' => ['KON' => 'skip']]);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $codes = $this->messageCodes($protocol);
+        self::assertContains('stock_module_will_enable', $codes);
+        self::assertNotContains('stock_module_enabled', $codes);
+        self::assertNotContains('stock_module_missing', $codes);
+        self::assertStringContainsString('krok Zásoby', $this->message($protocol, 'stock_module_will_enable'));
+        self::assertSame(2, self::stepCounts($protocol, 'stock')['warehouses'] ?? 0, 'Sklad projde nanečisto: ' . $this->explain($protocol));
+        self::assertFalse($this->stockEnabled($supplierId), 'Zkouška nanečisto nastavení firmy nemění.');
         self::assertSame(0, $this->rows('stock_items', $supplierId));
+        self::assertSame(0, $this->stockActivity($supplierId));
+    }
+
+    /**
+     * Ostrý převod s vybraným skladem zapne firmě modul Sklad, zapíše to do auditu jako
+     * uložení v Nastavení firmy a v protokolu upozorní na krok Zásoby v uzávěrce.
+     */
+    public function testLiveImportEnablesStockModuleAndLogsIt(): void
+    {
+        $this->requireCommercialModules();
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withStock($dir);
+        $export = PohodaExport::open($dir);
+
+        $protocol = $this->importer->run($supplierId, $this->userId, $export, false, stock: ['warehouses' => ['HL' => 'goods', 'MAT' => 'material', 'KON' => 'skip']]);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertContains('stock_module_enabled', $this->messageCodes($protocol));
+        self::assertStringContainsString('krok Zásoby', $this->message($protocol, 'stock_module_enabled'));
+        self::assertTrue($this->stockEnabled($supplierId));
+        self::assertSame(1, $this->stockActivity($supplierId));
+        self::assertSame(2, $this->rows('warehouses', $supplierId));
+        self::assertSame(2, $this->rows('stock_documents', $supplierId, "doc_type = 'receipt'"));
+
+        // Opakovaný převod už sklad zapnutý najde: nic nezapíná ani neloguje.
+        $again = $this->importer->run($supplierId, $this->userId, $export, false, stock: ['warehouses' => ['HL' => 'goods', 'MAT' => 'material', 'KON' => 'skip']]);
+        self::assertNotContains('stock_module_enabled', $this->messageCodes($again));
+        self::assertSame(1, $this->stockActivity($supplierId));
+    }
+
+    /**
+     * Otevřené objednávky z datového souboru ({@see SyntheticPohodaMdbExport::writeOrders()}):
+     * vydaná se převede jako odeslaná nákupní objednávka se zbývajícím množstvím a kartou
+     * ze skladu, takže proti ní jde přijímat; vyřízená a celá dodaná se nepřevedou; položka
+     * s kartou, kterou sklad nepřevedl, zůstane textová s upozorněním; přijatá objednávka je
+     * koncept prodejní objednávky. Opakovaný převod nic nepřidá.
+     */
+    public function testOpenOrdersAreTakenOverWithRemainingQuantityAndStockCards(): void
+    {
+        $supplierId = $this->supplier();
+        $this->db->pdo()->prepare('UPDATE supplier SET stock_enabled = 1 WHERE id = ?')->execute([$supplierId]);
+        $dir = SyntheticPohodaMdbExport::writeOrders($this->tmp);
+        SyntheticPohodaExport::withStock($dir);
+        $export = PohodaExport::open($dir);
+        $stock = ['warehouses' => ['HL' => 'goods', 'MAT' => 'material', 'KON' => 'skip']];
+
+        // Zkouška nanečisto objednávky projde a nic nezanechá.
+        $dry = $this->importer->run($supplierId, $this->userId, $export, true, stock: $stock);
+        self::assertFalse($dry->hasErrors(), $this->explain($dry));
+        self::assertSame(2, self::stepCounts($dry, 'orders')['created'] ?? 0, $this->explain($dry));
+        self::assertSame(0, $this->rows('purchase_orders', $supplierId) + $this->rows('sales_orders', $supplierId));
+
+        $protocol = $this->importer->run($supplierId, $this->userId, $export, false, stock: $stock);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $counts = self::stepCounts($protocol, 'orders');
+        foreach (['created' => 2, 'purchase_orders' => 1, 'sales_orders' => 1, 'skipped_fulfilled' => 2, 'lines' => 4,
+            'lines_partially_delivered' => 1, 'lines_without_card' => 1, 'lines_skipped_text' => 1] as $key => $expected) {
+            self::assertSame($expected, $counts[$key] ?? 0, $key . ': ' . $this->explain($protocol));
+        }
+        self::assertContains('order_lines_without_card', $this->messageCodes($protocol));
+        self::assertStringContainsString('Neznámá karta', $this->message($protocol, 'order_lines_without_card'));
+
+        $order = $this->db->pdo()->prepare(
+            "SELECT o.id, o.state, o.order_date, o.expected_date, c.ic, w.code AS warehouse FROM purchase_orders o
+               JOIN clients c ON c.id = o.vendor_id JOIN warehouses w ON w.id = o.warehouse_id
+              WHERE o.supplier_id = ? AND o.order_number = ?"
+        );
+        $order->execute([$supplierId, SyntheticPohodaMdbExport::OPEN_ISSUED_ORDER]);
+        $header = $order->fetch(\PDO::FETCH_ASSOC);
+        self::assertIsArray($header, $this->explain($protocol));
+        self::assertSame(['sent', '2026-03-02', '2026-03-20', SyntheticPohodaExport::VENDOR_ICO, 'HL'],
+            [$header['state'], $header['order_date'], $header['expected_date'], $header['ic'], $header['warehouse']]);
+        $lines = $this->db->pdo()->prepare(
+            'SELECT l.description, i.sku, w.code AS warehouse, l.unit, l.qty_ordered, l.unit_price, v.rate_percent
+               FROM purchase_order_lines l LEFT JOIN stock_items i ON i.id = l.stock_item_id
+               LEFT JOIN warehouses w ON w.id = l.warehouse_id LEFT JOIN vat_rates v ON v.id = l.vat_rate_id
+              WHERE l.supplier_id = ? AND l.order_id = ? ORDER BY l.line_no'
+        );
+        $lines->execute([$supplierId, $header['id']]);
+        self::assertSame([
+            ['Kabel', 'K-001', 'HL', 'm', '6.000', '95.000000', '21.00'],
+            ['Doprava', null, null, 'ks', '1.000', '150.000000', '21.00'],
+            ['Neznámá karta', null, null, 'ks', '2.000', '20.000000', '21.00'],
+        ], array_map(static fn (array $r): array => array_values(array_map(static fn ($v) => $v === null ? null : (string) $v, $r)), $lines->fetchAll(\PDO::FETCH_ASSOC)));
+        self::assertSame(0, $this->rows('purchase_orders', $supplierId, "order_number IN ('" . SyntheticPohodaMdbExport::FULFILLED_ISSUED_ORDER . "', '" . SyntheticPohodaMdbExport::DELIVERED_ISSUED_ORDER . "')"));
+
+        // Na skladě zbývá přijmout 6 m kabelu proti objednávce (řádky bez karty se nepřijímají).
+        $detail = $this->syntheticContainer()->get(\MyInvoice\Service\Stock\PurchaseOrderService::class)->detail($supplierId, (int) $header['id']);
+        self::assertSame(['6.000', '0.000'], [$detail['qty_remaining_total'] ?? null, $detail['qty_received_total'] ?? null]);
+
+        $sales = $this->db->pdo()->prepare(
+            "SELECT o.commercial_status, o.currency_code, c.ic, l.description, i.sku, w.code AS warehouse, l.quantity, l.unit_price, l.vat_rate_snapshot
+               FROM sales_orders o JOIN clients c ON c.id = o.client_id
+               JOIN sales_order_lines l ON l.order_id = o.id AND l.supplier_id = o.supplier_id
+               LEFT JOIN stock_items i ON i.id = l.stock_item_id LEFT JOIN warehouses w ON w.id = l.warehouse_id
+              WHERE o.supplier_id = ? AND o.order_number = ?"
+        );
+        $sales->execute([$supplierId, SyntheticPohodaMdbExport::OPEN_RECEIVED_ORDER]);
+        self::assertSame([['draft', 'CZK', SyntheticPohodaExport::CUSTOMER_ICO, 'Šroub', 'M-001', 'MAT', '100.000', '0.500000', '21.00']],
+            array_map(static fn (array $r): array => array_values(array_map('strval', $r)), $sales->fetchAll(\PDO::FETCH_ASSOC)), $this->explain($protocol));
+
+        $again = $this->importer->run($supplierId, $this->userId, $export, false, stock: $stock);
+        self::assertFalse($again->hasErrors(), $this->explain($again));
+        $counts = self::stepCounts($again, 'orders');
+        self::assertSame([2, 0, 2], [$counts['existing'] ?? 0, $counts['created'] ?? 0, $counts['skipped_fulfilled'] ?? 0], $this->explain($again));
+        self::assertSame(1, $this->rows('purchase_orders', $supplierId));
+        self::assertSame(3, $this->rows('purchase_order_lines', $supplierId));
+        self::assertSame(1, $this->rows('sales_orders', $supplierId));
+        self::assertSame(1, $this->rows('sales_order_lines', $supplierId));
+    }
+
+    /** Export datového souboru ze staršího převodníku objednávky nenese: krok se přeskočí s informací. */
+    public function testExportWithoutOrderTablesSkipsOrdersWithInfo(): void
+    {
+        $supplierId = $this->supplier();
+        $protocol = $this->importer->run($supplierId, $this->userId, PohodaExport::open(SyntheticPohodaMdbExport::writeSharedBankNumber($this->tmp)), false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        self::assertContains('no_orders_export', $this->messageCodes($protocol));
+        self::assertSame(0, $this->rows('purchase_orders', $supplierId) + $this->rows('sales_orders', $supplierId));
+    }
+
+    /**
+     * Mzdy agendy, které firma převzít nemůže (modul Mzdy vypnutý nebo licence bez mzdového
+     * doplňku), zkouška nanečisto i ostrý převod zapíšou do protokolu jako upozornění.
+     * Převod účetnictví tím nekončí. Firma se zapnutými mzdami upozornění nedostane.
+     */
+    public function testPayrollThatCannotBeTakenOverIsWarnedInProtocolWithoutBlocking(): void
+    {
+        $supplierId = $this->supplier();
+        $this->db->pdo()->prepare('UPDATE supplier SET payroll_enabled = 0 WHERE id = ?')->execute([$supplierId]);
+        $export = PohodaExport::open(SyntheticPohodaExport::write($this->tmp));
+        $payroll = ['employees' => 4, 'months' => 10, 'payslips' => 40, 'first' => '2026-01', 'last' => '2026-10'];
+        $access = $this->syntheticContainer()->get(PayrollModuleAccess::class);
+        $reason = $access->isLicensed() ? PayrollMigrationNotice::REASON_MODULE_DISABLED : PayrollMigrationNotice::REASON_UNLICENSED;
+
+        foreach ([true, false] as $dryRun) {
+            $protocol = $this->importer->run($supplierId, $this->userId, $export, $dryRun, payroll: $payroll);
+            self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+            self::assertSame('completed_with_warnings', $protocol->status());
+            $notice = $this->messages($protocol, PayrollMigrationNotice::CODE);
+            self::assertCount(1, $notice, $this->explain($protocol));
+            self::assertSame('warning', $notice[0]['level']);
+            self::assertSame($reason, $notice[0]['context']['reason']);
+            self::assertStringContainsString('mzdy 4 zaměstnanců za 01/2026 až 10/2026', $notice[0]['text']);
+            self::assertStringContainsString('účetnictví proto zůstává úplné', $notice[0]['text']);
+        }
+        self::assertGreaterThan(0, $this->rows('journal_entries', $supplierId), 'Účetnictví se převedlo.');
+
+        if (!$access->isLicensed()) {
+            self::markTestIncomplete('Licence bez mzdového doplňku: firmu se zapnutými mzdami nejde ověřit.');
+        }
+        $this->db->pdo()->prepare('UPDATE supplier SET payroll_enabled = 1 WHERE id = ?')->execute([$supplierId]);
+        $enabled = $this->importer->run($supplierId, $this->userId, $export, true, payroll: $payroll);
+        self::assertSame([], $this->messages($enabled, PayrollMigrationNotice::CODE));
     }
 
     /**
@@ -1579,6 +2730,76 @@ final class PohodaImportTest extends TestCase
     }
 
     /**
+     * Doklad minulého období (zaúčtovaný před rokem agendy, zůstatek je v počátečních stavech)
+     * s tímtéž členěním: DPH za jeho období už podala POHODA a převod ho nepřiznává. Koncept by
+     * ho vyřadil ze saldokonta (otevírací zápis ho nese, sestava koncepty nebere), proto se
+     * převezme jako vystavený a důvod zůstane jen v poznámce a v protokolu jako informace.
+     */
+    public function testPreviousPeriodUnDocumentWithoutMossIsNotDraft(): void
+    {
+        $supplierId = $this->supplier();
+        $this->enableOss($supplierId);
+        $this->foreignRate(SyntheticPohodaExport::OSS_COUNTRY, SyntheticPohodaExport::OSS_RATE);
+
+        $export = PohodaExport::open(SyntheticPohodaExport::write($this->tmp, withOss: true, ossRateForm: SyntheticPohodaExport::OSS_RATE_PERCENT,
+            oss: new OssVariant(moss: null, date: '2025-11-10')));
+        $protocol = $this->importer->run($supplierId, $this->userId, $export, false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+
+        $row = $this->ossDocument($supplierId);
+        self::assertNotNull($row, $this->explain($protocol));
+        self::assertNotSame('draft', $row['status'], $this->explain($protocol));
+        self::assertNull($this->reviewMessage($protocol), $this->explain($protocol));
+        self::assertContains('previous_period_vat_kept', $this->messageCodes($protocol), $this->explain($protocol));
+        $note = (string) $this->db->pdo()->query('SELECT note_below_items FROM invoices WHERE supplier_id = ' . $supplierId
+            . " AND varsymbol = '" . SyntheticPohodaExport::OSS_DOCUMENT . "'")->fetchColumn();
+        self::assertStringContainsString('chybí stát MOSS', $note);
+        self::assertStringNotContainsString('K ruční kontrole', $note);
+    }
+
+    /**
+     * Starší převod nechal doklad minulého období v konceptu: saldokonto ho nevidělo, přestože
+     * ho otevírací zápis nese. Oprava ho vrátí do stavu, jaký dává opravený převod, nanečisto
+     * nic nemění a opakovaný běh už doklad nenajde.
+     */
+    public function testPreviousPeriodDraftRepairRestoresDocumentToSaldo(): void
+    {
+        $supplierId = $this->supplier();
+        $this->enableOss($supplierId);
+        $this->foreignRate(SyntheticPohodaExport::OSS_COUNTRY, SyntheticPohodaExport::OSS_RATE);
+        $export = PohodaExport::open(SyntheticPohodaExport::write($this->tmp, withOss: true, ossRateForm: SyntheticPohodaExport::OSS_RATE_PERCENT,
+            oss: new OssVariant(moss: null, date: '2025-11-10')));
+        $protocol = $this->importer->run($supplierId, $this->userId, $export, false);
+        self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+        $pdo = $this->db->pdo();
+        $doc = $pdo->query("SELECT id, status, note_below_items FROM invoices WHERE supplier_id = {$supplierId} AND varsymbol = '"
+            . SyntheticPohodaExport::OSS_DOCUMENT . "'")->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame(1, $this->rows('journal_entry_document_links', $supplierId, "doc_type = 'invoice' AND doc_id = {$doc['id']}"), $this->explain($protocol));
+        $fixed = $this->saldoOf($supplierId, '311');
+
+        // Stav po starším převodu: koncept s poznámkou o ruční kontrole.
+        $oldNote = str_replace('. Členění DPH z POHODY, období už podané: ', '. K ruční kontrole: ', (string) $doc['note_below_items']);
+        $pdo->prepare("UPDATE invoices SET status = 'draft', booked_at = NULL, note_below_items = ? WHERE id = ?")->execute([$oldNote, $doc['id']]);
+        $broken = $this->saldoOf($supplierId, '311');
+        self::assertGreaterThan(0.005, abs($broken['open'] - $fixed['open']), 'Koncept musí ze saldokonta vypadnout.');
+
+        $repair = $this->syntheticContainer()->get(PohodaPreviousPeriodDraftRepair::class);
+        $dry = $repair->run($supplierId, false);
+        self::assertSame([['invoice', (int) $doc['id'], 'would_repair', $doc['status']]],
+            array_map(static fn (array $r): array => [$r['doc_type'], $r['id'], $r['status'], $r['new_status']], $dry));
+        self::assertSame('draft', $pdo->query("SELECT status FROM invoices WHERE id = {$doc['id']}")->fetchColumn());
+
+        self::assertSame('repaired', $repair->run($supplierId, true, $this->userId)[0]['status']);
+        $row = $pdo->query("SELECT status, note_below_items, booked_at FROM invoices WHERE id = {$doc['id']}")->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame($doc['status'], $row['status']);
+        self::assertSame($doc['note_below_items'], $row['note_below_items']);
+        self::assertNotNull($row['booked_at']);
+        self::assertSame($fixed, $this->saldoOf($supplierId, '311'));
+        self::assertSame(1, $this->rows('activity_log', $supplierId, "action = '" . PohodaPreviousPeriodDraftRepair::AUDIT_ACTION . "' AND entity_id = {$doc['id']}"));
+        self::assertSame([], $repair->run($supplierId, true, $this->userId));
+    }
+
+    /**
      * Když export sazbu řádku s daní opravdu nenese (ani `percentVAT`, ani `@value`), zůstane
      * doklad konceptem - ale hláška musí říct proč, ne jen zopakovat členění.
      */
@@ -1779,6 +3000,7 @@ final class PohodaImportTest extends TestCase
             'doc_type' => 'invoice', 'doc_id' => 1, 'doc_no' => '26FV0001', 'issue_date' => '2026-01-01', 'due_date' => '2026-01-15', 'currency_code' => 'CZK',
         ]));
         $container = Bootstrap::buildContainer();
+        $this->useSyntheticCnbRates($container);
         $container->set(Connection::class, $this->db);
         $container->set(SaldoRepository::class, $repository);
         $importer = $container->get(PohodaImporter::class);
@@ -1849,14 +3071,15 @@ final class PohodaImportTest extends TestCase
     }
 
     /**
-     * Doklad v EUR se převezme v měně a kurzu z POHODY, jen když částky v EUR kurzem dají
-     * přesně Kč z POHODY - DPH, KH i deník pak zůstanou na haléř stejné jako převzetí v Kč.
+     * Doklad v EUR se převezme v měně a kurzu z POHODY i s rozdílem ze zaokrouhlení.
+     * DPH, KH i deník zůstanou na haléř stejné jako převzetí v Kč.
      * Firma B dostane týž export bez částek v cizí měně (převzetí v Kč, jak to bylo dřív)
      * a přiznání i KH obou firem se musí shodovat.
      */
     public function testForeignCurrencyDocumentsAreTakenOverInTheirCurrencyWithIdenticalVatReturn(): void
     {
         $container = Bootstrap::buildContainer();
+        $this->useSyntheticCnbRates($container);
         $foreign = $this->supplier();
         $this->currency($foreign, 'EUR');
         $dirA = SyntheticPohodaExport::write($this->tmp . '/a');
@@ -1887,13 +3110,14 @@ final class PohodaImportTest extends TestCase
         self::assertSame([['50.000000', '100.00', '21.00'], ['40.000000', '40.00', '8.40']], $items->fetchAll(\PDO::FETCH_NUM));
         $purchase = $doc($this->db, 'purchase_invoices', $foreign, SyntheticPohodaExport::FOREIGN_PURCHASE);
         self::assertSame(['EUR', '25.120000', '200.00', '42.00', '242.00', '0.00'], array_slice(array_values($purchase), 0, 6));
-        // Daň v Kč nevychází přepočtem daně v EUR - doklad zůstává v Kč a poznámka říká proč.
         $mismatch = $doc($this->db, 'invoices', $foreign, SyntheticPohodaExport::FOREIGN_MISMATCH);
-        self::assertSame(['CZK', null, '251.20', '52.76', '303.96'], array_slice(array_values($mismatch), 0, 5));
-        self::assertStringContainsString('doklad v EUR, převzat v Kč (daň 1. položky 2,10 × kurz 25,12 nedává 52,76 Kč ze zdroje)', $mismatch['note_below_items']);
-        self::assertSame([1, 1], [self::stepCounts($protocol, 'issued_invoices')['foreign_currency'] ?? 0, self::stepCounts($protocol, 'issued_invoices')['foreign_currency_in_home'] ?? 0]);
+        self::assertSame(['EUR', '25.120000', '329.00', '69.09', '398.09'], array_slice(array_values($mismatch), 0, 5));
+        $mismatchId = $this->documentId('invoices', $foreign, SyntheticPohodaExport::FOREIGN_MISMATCH);
+        $snapshot = $this->db->pdo()->prepare('SELECT import_tax_base_czk, import_tax_vat_czk FROM invoice_items WHERE invoice_id = ?');
+        $snapshot->execute([$mismatchId]);
+        self::assertSame([['8264.45', '1735.55']], $snapshot->fetchAll(\PDO::FETCH_NUM));
+        self::assertSame([2, 0], [self::stepCounts($protocol, 'issued_invoices')['foreign_currency'] ?? 0, self::stepCounts($protocol, 'issued_invoices')['foreign_currency_in_home'] ?? 0]);
         self::assertSame(1, self::stepCounts($protocol, 'purchase_invoices')['foreign_currency'] ?? 0);
-        self::assertContains('foreign_currency_in_home', $this->messageCodes($protocol));
 
         // Bez částek v měně jsou všechny tři v Kč jako dřív.
         self::assertSame('CZK', $doc($this->db, 'invoices', $home, SyntheticPohodaExport::FOREIGN_ISSUED)['code']);
@@ -1901,9 +3125,14 @@ final class PohodaImportTest extends TestCase
         // Přiznání DPH a KH za únor (všechny tři doklady) na haléř stejné jako převzetí v Kč.
         $dph = $container->get(\MyInvoice\Service\Report\DphPriznaniBuilder::class);
         $kh = $container->get(\MyInvoice\Service\Report\KontrolniHlaseniBuilder::class);
+        $ledger = $container->get(\MyInvoice\Service\Report\VatLedgerService::class);
+        $rows = $ledger->documentRows($foreign, 'sale', $mismatchId, '2026-02-01', '2026-02-28');
+        self::assertCount(1, $rows);
+        self::assertSame([8264.45, 1735.55, 10000.0], [$rows[0]['base_czk'], $rows[0]['vat_czk'], $rows[0]['total_with_vat_czk']]);
+        self::assertNotSame('', \MyInvoice\Service\Report\KontrolniHlaseniBuilder::cleanDic($rows[0]['counterparty_dic']));
         $returnA = $dph->build($foreign, SyntheticPohodaExport::YEAR, 2, 'monthly');
         $returnB = $dph->build($home, SyntheticPohodaExport::YEAR, 2, 'monthly');
-        self::assertEqualsWithDelta(3768.0, (float) $returnB['summary']['lines']['1']['base'], 0.005, 'Kontrola fixture: 3 516,80 + 251,20 Kč na ř. 1.');
+        self::assertEqualsWithDelta(11781.25, (float) $returnB['summary']['lines']['1']['base'], 0.005, 'Kontrola fixture: 3 516,80 + 8 264,45 Kč na ř. 1.');
         self::assertSame($returnB['summary']['lines'], $returnA['summary']['lines']);
         $khA = $kh->build($foreign, SyntheticPohodaExport::YEAR, 2);
         $khB = $kh->build($home, SyntheticPohodaExport::YEAR, 2);
@@ -1911,10 +3140,101 @@ final class PohodaImportTest extends TestCase
         $sections = static fn (string $xml): array => preg_match_all('~<Veta[ABC][^>]*/>~', $xml, $m) > 0 ? $m[0] : [];
         self::assertNotSame([], $sections($khB['xml']));
         self::assertSame($sections($khB['xml']), $sections($khA['xml']));
+        $a5 = $kh->sectionDocuments($foreign, SyntheticPohodaExport::YEAR, 2)['sections']['A.5']['rows'];
+        $byId = array_column($a5, null, 'invoice_id');
+        self::assertArrayHasKey($mismatchId, $byId);
+        self::assertSame(8264.45, $byId[$mismatchId]['base21']);
+        self::assertSame(1735.55, $byId[$mismatchId]['vat21']);
 
         // Deník převzatý z POHODY se nemění.
         $journal = fn (int $supplierId): array => $this->journalTotals($supplierId);
         self::assertSame($journal($home), $journal($foreign));
+    }
+
+    public static function purchasePaymentAtFxClosing(): array
+    {
+        return ['bez úhrady' => [false], 's částečnou bankovní úhradou' => [true]];
+    }
+
+    #[DataProvider('purchasePaymentAtFxClosing')]
+    public function testMdbInvoiceFxClosingIsNotAPayment(bool $withPurchasePayment): void
+    {
+        $supplierId = $this->supplier();
+        $this->currency($supplierId, 'EUR');
+        $export = PohodaExport::open(SyntheticPohodaMdbExport::writeInvoiceFxClosing($this->tmp, $withPurchasePayment));
+        $pdo = $this->db->pdo();
+        $ledger = $this->syntheticContainer()->get(\MyInvoice\Service\Report\VatLedgerService::class);
+
+        foreach ([1, 2] as $run) {
+            $protocol = $this->importer->run($supplierId, $this->userId, $export, false);
+            self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
+            $issuedId = $this->documentId('invoices', $supplierId, SyntheticPohodaMdbExport::FX_CLOSING_ISSUED);
+            $purchaseId = $this->documentId('purchase_invoices', $supplierId, SyntheticPohodaMdbExport::FX_CLOSING_PURCHASE);
+
+            foreach ([['sale', $issuedId], ['purchase', $purchaseId]] as [$side, $id]) {
+                $vat = $ledger->documentRows($supplierId, $side, $id, '2026-02-01', '2026-02-28');
+                self::assertCount(1, $vat, "DPH {$side}, běh {$run}");
+                self::assertSame([25000.0, 5250.0, 30250.0],
+                    [$vat[0]['base_czk'], $vat[0]['vat_czk'], $vat[0]['total_with_vat_czk']], "DPH {$side}, běh {$run}");
+            }
+            $journal = $this->journalTotals($supplierId);
+            self::assertSame('25.00', $journal['563.000'], "uzávěrka pohledávky, běh {$run}");
+            self::assertSame('-25.00', $journal['663.000'], "uzávěrka závazku, běh {$run}");
+            self::assertSame('30225.00', $journal['311.001'], "hlavní kniha pohledávek, běh {$run}");
+            self::assertSame($withPurchasePayment ? '-23975.00' : '-30225.00', $journal['321.001'], "hlavní kniha závazků, běh {$run}");
+
+            $purchase = $pdo->query("SELECT c.code, pi.exchange_rate, pi.amount_to_pay, pi.settled_outside_amount, pi.status, pi.paid_at
+                FROM purchase_invoices pi JOIN currencies c ON c.id = pi.currency_id WHERE pi.id = {$purchaseId}")->fetch(\PDO::FETCH_NUM);
+            self::assertSame(['EUR', '25.000000', '1210.00', '0.00', 'booked', null], $purchase, "přijatá faktura, běh {$run}");
+            $expectedMatches = $withPurchasePayment ? ['250.00'] : [];
+            $matches = $pdo->query("SELECT amount FROM payment_matches WHERE supplier_id = {$supplierId} AND purchase_invoice_id = {$purchaseId}")->fetchAll(\PDO::FETCH_COLUMN);
+            self::assertSame($expectedMatches, $matches, "skutečná bankovní úhrada, běh {$run}");
+
+            $issued = $pdo->query("SELECT c.code, i.exchange_rate, i.amount_to_pay, i.paid_total, i.status, i.paid_at
+                FROM invoices i JOIN currencies c ON c.id = i.currency_id WHERE i.id = {$issuedId}")->fetch(\PDO::FETCH_NUM);
+            self::assertSame(['EUR', '25.000000', '1210.00', '0.00', 'sent', null], $issued, "vydaná faktura, běh {$run}");
+            self::assertSame(0, $this->rows('invoice_payments', $supplierId, "invoice_id = {$issuedId}"), "uzávěrka nesmí založit úhradu, běh {$run}");
+            $links = $pdo->query("SELECT doc_type, fx_basis_foreign FROM journal_entry_document_links
+                WHERE supplier_id = {$supplierId} AND fx_revaluation = 1 ORDER BY doc_type")->fetchAll(\PDO::FETCH_KEY_PAIR);
+            self::assertSame(['invoice' => '1210.00', 'purchase_invoice' => $withPurchasePayment ? '960.00' : '1210.00'], $links);
+        }
+
+        self::assertSame(['difference' => 0.0, 'gl' => 30225.0, 'open' => 30225.0], $this->saldoOf($supplierId, '311'));
+        $purchaseBalance = $withPurchasePayment ? 23975.0 : 30225.0;
+        self::assertSame(['difference' => 0.0, 'gl' => $purchaseBalance, 'open' => $purchaseBalance], $this->saldoOf($supplierId, '321'));
+
+        $date = '2026-03-20';
+        $pdo->prepare("INSERT INTO exchange_rates (rate_date, currency_code, rate) VALUES (?, 'EUR', 25)
+            ON DUPLICATE KEY UPDATE rate = VALUES(rate)")->execute([$date]);
+        $pdo->prepare("INSERT INTO auto_posting_policy (supplier_id, operation_type, level, updated_by)
+            VALUES (?, 'bank.payment.matched', 'auto', ?) ON DUPLICATE KEY UPDATE level = 'auto'")->execute([$supplierId, $this->userId]);
+        $pdo->prepare("INSERT INTO bank_statements (supplier_id, file_name, file_hash, account_number, bank_code, currency, statement_date, imported_by)
+            VALUES (?, 'test-eur.gpc', ?, ?, ?, 'EUR', ?, ?)")->execute([$supplierId, hash('sha256', 'pohoda-fx-closing-' . $supplierId),
+                SyntheticPohodaExport::EUR_ACCOUNT_NUMBER, SyntheticPohodaExport::BANK_CODE, $date, $this->userId]);
+        $statement = (int) $pdo->lastInsertId();
+        $transaction = $pdo->prepare("INSERT INTO bank_transactions (statement_id, source, posted_at, amount, currency, match_status, matched_invoice_id)
+            VALUES (?, 'statement', ?, ?, 'EUR', 'manual', ?)");
+        foreach ([
+            [$issuedId, null, 400.0],
+            [$issuedId, null, 810.0],
+            [null, $purchaseId, $withPurchasePayment ? -960.0 : -1210.0],
+        ] as [$sale, $purchase, $amount]) {
+            $transaction->execute([$statement, $date, $amount, $sale]);
+            $tx = (int) $pdo->lastInsertId();
+            $pdo->prepare("INSERT INTO payment_matches (supplier_id, bank_transaction_id, invoice_id, purchase_invoice_id, amount, match_type)
+                VALUES (?, ?, ?, ?, ?, 'manual')")->execute([$supplierId, $tx, $sale, $purchase, abs($amount)]);
+            if ($sale !== null) {
+                $pdo->prepare("INSERT INTO invoice_payments (supplier_id, invoice_id, paid_on, amount, currency, source, bank_transaction_id)
+                    VALUES (?, ?, ?, ?, 'EUR', 'bank', ?)")->execute([$supplierId, $sale, $date, $amount, $tx]);
+            }
+            $preview = $this->bankPosting->previewTransaction($supplierId, $tx);
+            self::assertNotNull($this->bankPosting->postMatched($supplierId, $tx, $this->userId), json_encode($preview, JSON_UNESCAPED_UNICODE));
+        }
+        $after = $this->journalTotals($supplierId);
+        self::assertSame('0.00', $after['311.001']);
+        self::assertSame('0.00', $after['321.001']);
+        $result = array_filter($after, static fn (string $code): bool => in_array(substr($code, 0, 3), ['563', '663'], true), ARRAY_FILTER_USE_KEY);
+        self::assertSame(0.0, (float) array_sum($result), 'Kurz úhrady je původní kurz faktury, celkový realizovaný rozdíl je nula.');
     }
 
     /** @return array<string,string> účet => obrat MD - D převedeného deníku firmy */
@@ -2299,6 +3619,40 @@ final class PohodaImportTest extends TestCase
         self::assertSame([['debit', '518.000', '1500.00'], ['credit', '221.001', '1500.00']], $this->bankEntryLines($supplierId, SyntheticPohodaExport::PROPOSAL_BY_ACCOUNT));
     }
 
+    public function testUnbookedProposalRespectsRuleLimitedToStatementAccount(): void
+    {
+        $supplierId = $this->supplier();
+        $dir = SyntheticPohodaExport::write($this->tmp);
+        SyntheticPohodaExport::withBookedBankHistory($dir);
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "INSERT INTO supplier_bank_accounts (supplier_id, label, account_number, bank_code, bank_code_norm, currency, account_canonical, kind, source, is_active)
+             VALUES (?, 'Účet z převodu', ?, ?, ?, 'CZK', ?, 'current', 'manual', 1)"
+        )->execute([$supplierId, SyntheticPohodaExport::BANK_ACCOUNT, SyntheticPohodaExport::BANK_CODE, SyntheticPohodaExport::BANK_CODE, SyntheticPohodaExport::BANK_ACCOUNT]);
+        $ownId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            "INSERT INTO supplier_bank_accounts (supplier_id, label, account_number, bank_code, bank_code_norm, currency, account_canonical, kind, source, is_active)
+             VALUES (?, 'Jiný účet', '3000000004', '0100', '0100', 'CZK', '3000000004', 'current', 'manual', 1)"
+        )->execute([$supplierId]);
+        $otherId = (int) $pdo->lastInsertId();
+        $pdo->prepare(
+            "INSERT INTO bank_posting_rules (supplier_id, name, direction, bank_account_id, counterparty_account, debit_account_code, credit_account_code, mode, is_active, priority, applies_currency)
+             VALUES (?, 'Ruční pravidlo účtu', 'outgoing', ?, ?, '501', '221', 'suggest', 1, 100, 'CZK')"
+        )->execute([$supplierId, $otherId, SyntheticPohodaExport::PROPOSAL_ACCOUNT]);
+        $ruleId = (int) $pdo->lastInsertId();
+
+        $other = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), true);
+        self::assertFalse($other->hasErrors(), $this->explain($other));
+        self::assertSame(0, self::stepCounts($other, 'payments')['unbooked_proposal_covered_by_rule'] ?? 0, 'Pravidlo jiného účtu pohyby výpisu nepokrývá.');
+
+        $pdo->prepare('UPDATE bank_posting_rules SET bank_account_id = ? WHERE id = ?')->execute([$ownId, $ruleId]);
+
+        $dry = $this->importer->run($supplierId, $this->userId, PohodaExport::open($dir), true);
+        self::assertFalse($dry->hasErrors(), $this->explain($dry));
+        $payments = self::stepCounts($dry, 'payments');
+        self::assertSame([2, 1], [$payments['unbooked_proposed'] ?? 0, $payments['unbooked_proposal_covered_by_rule'] ?? 0], $this->explain($dry));
+    }
+
     /**
      * Agenda vede i doklady následujícího roku. Jejich zápisy jdou do účetního období podle
      * skutečného data (období se založí otevřené), rok agendy zůstává neuzavřený. Zápis, který
@@ -2388,6 +3742,115 @@ final class PohodaImportTest extends TestCase
         );
         $fee->execute([$supplierId, SyntheticPohodaExport::NEXT_YEAR . '-01-01']);
         self::assertSame(['unmatched'], $fee->fetchAll(\PDO::FETCH_COLUMN));
+        // Nezaúčtovaný pohyb nedostane ani vazbu na zápis loňského pohybu stejného čísla (#386).
+        $links = $this->db->pdo()->prepare(
+            "SELECT COUNT(*) FROM journal_entry_document_links l JOIN bank_transactions t ON t.id = l.doc_id
+               JOIN bank_statements s ON s.id = t.statement_id
+              WHERE l.supplier_id = ? AND l.doc_type = 'bank' AND s.supplier_id = ? AND t.bank_ref = 'BAN0010003' AND t.posted_at >= ?"
+        );
+        $links->execute([$supplierId, $supplierId, SyntheticPohodaExport::NEXT_YEAR . '-01-01']);
+        self::assertSame(0, (int) $links->fetchColumn());
+    }
+
+    /**
+     * POHODA čísluje pokladnu (a řady bez roku) v každé agendě znovu: pokladní doklad i faktura
+     * agendy následujícího roku se stejným číslem jako loňský doklad dostanou vlastní zápis,
+     * ne zápis loňského dokladu (#386).
+     */
+    public function testDocumentsWithRepeatedNumberGetOwnEntryInNextYear(): void
+    {
+        $supplierId = $this->supplier();
+        $number = SyntheticPohodaExport::CASH_REPEATED_NUMBER;
+        $invoice = SyntheticPohodaExport::ISSUED_REPEATED_NUMBER;
+        $y1 = SyntheticPohodaExport::write($this->tmp . '/y1', unbooked: true);
+        SyntheticPohodaExport::withCashReceipt($y1, $number, SyntheticPohodaExport::YEAR . '-03-10', 300);
+        SyntheticPohodaExport::withIssuedInvoice($y1, $invoice, '2026901', SyntheticPohodaExport::YEAR . '-03-11', 1000);
+        $first = $this->importer->run($supplierId, $this->userId, PohodaExport::open($y1), false);
+        self::assertFalse($first->hasErrors(), $this->explain($first));
+
+        $y2 = SyntheticPohodaExport::writeNextYear($this->tmp . '/y2');
+        SyntheticPohodaExport::withCashReceipt($y2, $number, SyntheticPohodaExport::NEXT_YEAR . '-03-10', 400);
+        SyntheticPohodaExport::withIssuedInvoice($y2, $invoice, '2027901', SyntheticPohodaExport::NEXT_YEAR . '-03-11', 2000);
+        $next = $this->importer->run($supplierId, $this->userId, PohodaExport::open($y2), false);
+        self::assertSame(0, self::stepCounts($next, 'link')['orphans'] ?? 0, $this->explain($next));
+
+        $invoices = $this->db->pdo()->prepare(
+            "SELECT i.issue_date, i.total_without_vat,
+                    (SELECT GROUP_CONCAT(e.entry_date) FROM journal_entries e
+                      WHERE e.supplier_id = i.supplier_id AND e.source_type = 'invoice' AND e.source_id = i.id AND e.reversed_by IS NULL) AS own_entries,
+                    (SELECT GROUP_CONCAT(DISTINCT e.entry_date) FROM journal_entry_document_links l JOIN journal_entries e ON e.id = l.entry_id
+                      WHERE l.supplier_id = i.supplier_id AND l.doc_type = 'invoice' AND l.doc_id = i.id) AS linked_entries
+               FROM invoices i WHERE i.supplier_id = ? AND i.payment_variable_symbol IN ('2026901', '2027901') ORDER BY i.issue_date"
+        );
+        $invoices->execute([$supplierId]);
+        $i1 = SyntheticPohodaExport::YEAR . '-03-11';
+        $i2 = SyntheticPohodaExport::NEXT_YEAR . '-03-11';
+        self::assertSame([[$i1, '1000.00', $i1, $i1], [$i2, '2000.00', $i2, $i2]],
+            array_map(static fn (array $r): array => array_map(static fn ($v): ?string => $v === null ? null : (string) $v, $r), $invoices->fetchAll(\PDO::FETCH_NUM)));
+
+        $docs = $this->db->pdo()->prepare(
+            "SELECT d.issue_date, d.total_amount,
+                    (SELECT GROUP_CONCAT(e.entry_date) FROM journal_entries e
+                      WHERE e.supplier_id = d.supplier_id AND e.source_type = 'cash' AND e.source_id = d.id AND e.reversed_by IS NULL) AS own_entries,
+                    (SELECT e.entry_date FROM journal_entries e WHERE e.id = d.journal_entry_id) AS cash_entry,
+                    (SELECT GROUP_CONCAT(e.entry_date ORDER BY e.entry_date) FROM journal_entry_document_links l JOIN journal_entries e ON e.id = l.entry_id
+                      WHERE l.supplier_id = d.supplier_id AND l.doc_type = 'cash' AND l.doc_id = d.id) AS linked_entries
+               FROM cash_documents d WHERE d.supplier_id = ? AND d.description = 'Tržba v hotovosti' ORDER BY d.issue_date"
+        );
+        $y1Date = SyntheticPohodaExport::YEAR . '-03-10';
+        $y2Date = SyntheticPohodaExport::NEXT_YEAR . '-03-10';
+        $expected = [
+            [$y1Date, '300.00', $y1Date, $y1Date, $y1Date],
+            [$y2Date, '400.00', $y2Date, $y2Date, $y2Date],
+        ];
+        $docs->execute([$supplierId]);
+        self::assertSame($expected, array_map(static fn (array $r): array => array_map(static fn ($v): ?string => $v === null ? null : (string) $v, $r), $docs->fetchAll(\PDO::FETCH_NUM)));
+
+        // Stav po dřívějším převodu: doklad druhého roku bez vlastního zápisu, s vazbou
+        // i odkazem na zápis loňského dokladu. Opakovaný převod ho opraví.
+        $pdo = $this->db->pdo();
+        $ids = $pdo->prepare("SELECT d.id, e.id FROM cash_documents d JOIN journal_entries e ON e.supplier_id = d.supplier_id AND e.source_type = 'cash' AND e.source_id = d.id
+            WHERE d.supplier_id = ? AND d.description = 'Tržba v hotovosti' ORDER BY d.issue_date");
+        $ids->execute([$supplierId]);
+        [[, $e1], [$d2, $e2]] = array_map(static fn (array $r): array => array_map('intval', $r), $ids->fetchAll(\PDO::FETCH_NUM));
+        $pdo->prepare('UPDATE journal_entries SET source_id = NULL WHERE id = ?')->execute([$e2]);
+        $pdo->prepare('UPDATE cash_documents SET journal_entry_id = ? WHERE id = ?')->execute([$e1, $d2]);
+        $pdo->prepare("INSERT INTO journal_entry_document_links (supplier_id, entry_id, doc_type, doc_id, note) VALUES (?, ?, 'cash', ?, 'Převzato z Pohody')")
+            ->execute([$supplierId, $e1, $d2]);
+        $this->importer->run($supplierId, $this->userId, PohodaExport::open($y2), false);
+        $docs->execute([$supplierId]);
+        self::assertSame($expected, array_map(static fn (array $r): array => array_map(static fn ($v): ?string => $v === null ? null : (string) $v, $r), $docs->fetchAll(\PDO::FETCH_NUM)));
+    }
+
+    /**
+     * Ostatní závazek se stejným číslem v agendě následujícího roku: zápis loňského dokladu
+     * stejného čísla se mu nepřičte, takže převod nehlásí „víc zápisů v deníku" (#386).
+     * Číslo ostatní položky je ve firmě jedinečné, doklad proto narazí na obsazené číslo.
+     */
+    public function testOtherItemWithRepeatedNumberIsNotTakenAsHavingMoreEntries(): void
+    {
+        $supplierId = $this->supplier();
+        $number = SyntheticPohodaExport::OTHER_ITEM_REPEATED_NUMBER;
+        $y1 = SyntheticPohodaExport::write($this->tmp . '/y1', unbooked: true);
+        SyntheticPohodaExport::withOtherCommitment($y1, $number, SyntheticPohodaExport::YEAR . '-02-07', 250);
+        $first = $this->importer->run($supplierId, $this->userId, PohodaExport::open($y1), false);
+        self::assertFalse($first->hasErrors(), $this->explain($first));
+
+        $y2 = SyntheticPohodaExport::writeNextYear($this->tmp . '/y2');
+        SyntheticPohodaExport::withOtherCommitment($y2, $number, SyntheticPohodaExport::NEXT_YEAR . '-02-07', 260);
+        $next = $this->importer->run($supplierId, $this->userId, PohodaExport::open($y2), false);
+        $codes = array_column((array) ($next->toArray()['steps'][array_search('other_items', array_column($next->toArray()['steps'], 'key'), true)]['messages'] ?? []), 'code');
+        self::assertNotContains('other_item_review', $codes, $this->explain($next));
+        self::assertContains('number_taken', $codes, $this->explain($next));
+
+        $items = $this->db->pdo()->prepare(
+            'SELECT oi.issued_on, oi.amount, e.entry_date FROM other_items oi LEFT JOIN journal_entries e ON e.id = oi.journal_entry_id
+              WHERE oi.supplier_id = ? AND oi.document_no = ? ORDER BY oi.issued_on'
+        );
+        $items->execute([$supplierId, $number]);
+        $y1Date = SyntheticPohodaExport::YEAR . '-02-07';
+        self::assertSame([[$y1Date, '250.00', $y1Date]],
+            array_map(static fn (array $r): array => array_map(static fn ($v): ?string => $v === null ? null : (string) $v, $r), $items->fetchAll(\PDO::FETCH_NUM)));
     }
 
     /** Úhradu, kterou uživatel mezi převody spároval v MyÚčtu, převod nezdvojí. */
@@ -2517,6 +3980,35 @@ final class PohodaImportTest extends TestCase
         )->execute([$id]);
         $pdo->prepare('UPDATE supplier SET default_currency_id = ? WHERE id = ?')->execute([(int) $pdo->lastInsertId(), $id]);
         return $id;
+    }
+
+    private function requireCommercialModules(): void
+    {
+        if (!$this->syntheticContainer()->get(CommercialFeatureAccess::class)->isAvailable()) {
+            self::markTestSkipped('Licence bez komerčních modulů: sklad převod nezapíná.');
+        }
+    }
+
+    private function stockEnabled(int $supplierId): bool
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT stock_enabled FROM supplier WHERE id = ?');
+        $stmt->execute([$supplierId]);
+        return (int) $stmt->fetchColumn() === 1;
+    }
+
+    /** Auditní záznamy zapnutí skladu převodem z POHODY. */
+    private function stockActivity(int $supplierId): int
+    {
+        $stmt = $this->db->pdo()->prepare("SELECT COUNT(*) FROM activity_log WHERE supplier_id = ? AND action = 'supplier.updated'
+            AND entity_type = 'supplier' AND entity_id = ? AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.source')) = 'pohoda_import'
+            AND JSON_CONTAINS(JSON_EXTRACT(payload, '$.fields'), '\"stock_enabled\"')");
+        $stmt->execute([$supplierId, $supplierId]);
+        return (int) $stmt->fetchColumn();
+    }
+
+    private function message(ImportProtocol $protocol, string $code): string
+    {
+        return (string) ($this->messages($protocol, $code)[0]['text'] ?? '');
     }
 
     private function rows(string $table, int $supplierId, string $where = '1 = 1'): int

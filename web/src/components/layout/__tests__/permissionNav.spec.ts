@@ -18,12 +18,8 @@ const supportPage = readFileSync(
 )
 
 describe('navigace podle RBAC oprávnění', () => {
-  it('nabízí importy podle utilities.import, ne podle superadmin role', () => {
-    expect(appLayout).not.toContain("...(isAdmin ? [{ to: '/invoices/import'")
-    expect(appLayout).not.toContain("...(isAdmin ? [{ to: '/purchase-invoices/import'")
-    // Import vydaných, import přijatých a rozcestník převodů z účetních systémů.
-    expect(appLayout.match(/permission: 'utilities\.import' as PermissionKey, access: 'write'/g)).toHaveLength(3)
-    expect(appLayout).toContain("to: '/imports', label: t('nav.accounting_migrations')")
+  it('nabízí rozcestník převodů podle práva zápisu utilities.import', () => {
+    expect(appLayout).toMatch(/to: '\/imports', label: t\('nav.accounting_migrations'\).*permission: 'utilities\.import' as PermissionKey, access: 'write'/)
   })
 
   it('nabízí firemní sekci i staff roli a její položky pak filtruje podle práv', () => {
@@ -41,6 +37,14 @@ describe('navigace podle RBAC oprávnění', () => {
     expect(appLayout).toContain("to: '/admin/accounting-activation', label: t('nav.accounting_activation'), icon: ICONS.updates, permission: 'accounting.periods.manage' as PermissionKey, access: 'write'")
     expect(appLayout).toContain("to: '/accounting/transition-report', label: t('nav.accounting_transition_report'), icon: ICONS.reports, permission: 'tax_evidence' as PermissionKey")
     expect(appLayout).toContain("if (path === '/crm') return 'dashboard.portfolio'")
+  })
+
+  it('řadí Zprávy za Knihu jízd v klientských i interních Dokumentech', () => {
+    const sections = appLayout.split("key: 'documents',").slice(1)
+    expect(sections).toHaveLength(2)
+    for (const section of sections) {
+      expect(section).toMatch(/to: '\/logbook'[^\n]*dividerBefore: true[^\n]*\n\s*\{ to: '\/documents\/messages'[^\n]*permission: 'documents\.messages'[^\n]*dividerBefore: true/)
+    }
   })
 
   it('GoPay je v menu podvojného účetnictví i daňové evidence, jen s komerčními funkcemi', () => {
@@ -71,6 +75,11 @@ describe('navigace podle RBAC oprávnění', () => {
     expect(appLayout).toContain("@click.stop=\"setDesktopNavigationMode('rail')\"")
   })
 
+  it('na širokém displeji má v horní liště odkaz AI podle dostupnosti položky v menu', () => {
+    expect(appLayout).toContain("find(item => item.to === '/accounting/ai-assistant')")
+    expect(appLayout).toMatch(/v-if="aiAssistantItem"\s+:to="aiAssistantItem\.to"\s+class="hidden 2xl:inline-flex /)
+  })
+
   it('na užším desktopu přesouvá utility do patičky a skrývá metadata', () => {
     expect(appLayout.match(/<DesktopUtilityActions/g)).toHaveLength(2)
     expect(appLayout).toContain('class="hidden 2xl:flex"')
@@ -85,7 +94,7 @@ describe('navigace podle RBAC oprávnění', () => {
     expect(appLayout).toContain('prefersCompactNavigation(tabletNavigationRailPreference.value, forceNavigationRail.value)')
     expect(appLayout).toContain('v-if="compactNavigationFits"')
     expect(appLayout).toContain('<TabletNavigationRail')
-    expect(appLayout).toContain('v-if="!tabletNavigationRail"')
+    expect(appLayout).toContain('<AppMenuToggle v-else-if="!tabletNavigationRail"')
     expect(appLayout).toContain("'nav.tablet_menu_drawer' : 'nav.tablet_menu_rail'")
   })
 

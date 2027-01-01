@@ -18,10 +18,13 @@ use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Service\Accounting\Cash\CashDocumentService;
 use MyInvoice\Service\Accounting\Cash\CashException;
 use MyInvoice\Service\Accounting\Cash\CashRegisterService;
+use MyInvoice\Service\Accounting\Cash\CashSettlementService;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
+use MyInvoice\Service\Eet\EetCommandException;
 use MyInvoice\Service\Eet\EetCredentialProvider;
 use MyInvoice\Service\Eet\EetHistoryExistsException;
 use MyInvoice\Service\Eet\EetPaymentCommand;
+use MyInvoice\Service\Eet\PaymentEventService;
 use MyInvoice\Service\Eet\Transport\EetTransportInterface;
 use MyInvoice\Service\Invoice\InvoiceAlreadySettledException;
 use MyInvoice\Service\Invoice\InvoicePaymentService;
@@ -172,6 +175,31 @@ final class EetPaymentPathsTest extends TestCase
         self::assertSame(0, $this->rows('payment_events'));
     }
 
+    public function testGatewayInvoiceWithoutContextIsRemotePaymentOutsideEet(): void
+    {
+        foreach (['payments', 'mark-paid'] as $route) {
+            $invoiceId = $this->invoice(1210);
+            $this->db->pdo()->prepare('UPDATE invoices SET payment_method = "card_online" WHERE id = ?')->execute([$invoiceId]);
+            $response = $route === 'payments'
+                ? $this->createPayment($invoiceId, ['amount' => '1210', 'paid_on' => '2026-11-01', 'bank_reference' => 'GOPAY:1'])
+                : $this->container->get(MarkPaidAction::class)(
+                    $this->request('POST', ['paid_at' => '2026-11-01']), new Psr7Response(), ['id' => (string) $invoiceId]);
+            self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+            self::assertSame('paid', $this->scalar('SELECT status FROM invoices WHERE id = ?', [$invoiceId]));
+        }
+        self::assertSame(0, $this->rows('eet_records'));
+
+        // Osobní kontakt bez způsobu platby se z dokladu neodvozuje.
+        $invoiceId = $this->invoice(1210);
+        $this->db->pdo()->prepare('UPDATE invoices SET payment_method = "card_online" WHERE id = ?')->execute([$invoiceId]);
+        $inPerson = $this->createPayment($invoiceId, ['amount' => '1210', 'contact_context' => 'in_person']);
+        self::assertSame(422, $inPerson->getStatusCode());
+
+        $cash = $this->createPayment($invoiceId, ['amount' => '1210', 'channel' => 'cash', 'contact_context' => 'in_person'], 'gateway-cash-01');
+        self::assertSame(200, $cash->getStatusCode(), (string) $cash->getBody());
+        self::assertSame(1, $this->rows('eet_records'), 'Hotovost se eviduje i u faktury s platební bránou.');
+    }
+
     public function testRemoteTransferShortcutKeepsOriginalPath(): void
     {
         $invoiceId = $this->invoice(1210);
@@ -217,6 +245,52 @@ final class EetPaymentPathsTest extends TestCase
         self::assertSame('paid', $this->json($response)['status']);
         self::assertSame('1210.00', $this->scalar('SELECT total_amount FROM eet_records WHERE supplier_id = ?', [$this->supplierId]));
         self::assertSame(1, $this->rows('invoice_payments'));
+    }
+
+    public function testInvalidMarkPaidDateDoesNotWritePayment(): void
+    {
+        $response = $this->container->get(MarkPaidAction::class)(
+            $this->request('POST', ['paid_at' => '2026-02-29', 'channel' => 'bank_transfer', 'contact_context' => 'remote']),
+            new Psr7Response(), ['id' => (string) $this->invoice(1210)]);
+        self::assertSame(400, $response->getStatusCode());
+        self::assertSame(0, $this->rows('invoice_payments'));
+    }
+
+    public function testStaleMarkPaidDoesNotOverpayInvoiceAfterConcurrentPayment(): void
+    {
+        $id = $this->invoice(1210);
+        $payments = $this->container->get(InvoicePaymentService::class);
+        $payments->recordPayment($id, 210, '2026-10-20', ['source' => 'manual']);
+        foreach ([1210, 1000] as $staleAmount) {
+            try {
+                $payments->recordPayment($id, $staleAmount, '2026-10-20', ['source' => 'mark_paid']);
+                self::fail('Předchozí úhrada nesmí vést k přeplatku.');
+            } catch (\RuntimeException $error) {
+                self::assertStringContainsString('zbývající', $error->getMessage());
+            }
+            if ($staleAmount === 1210) {
+                $payments->recordPayment($id, 1000, '2026-10-20', ['source' => 'mark_paid']);
+            }
+        }
+        self::assertSame(2, $this->rows('invoice_payments'));
+    }
+
+    /** Hromadné „Označit za zaplacené“: platba na dálku zapíše zadané datum a tržbu nezakládá. */
+    public function testMarkPaidWithRemoteContextKeepsChosenDateWithoutSale(): void
+    {
+        foreach (['bank_transfer', 'card_online', 'cash_on_delivery'] as $channel) {
+            $response = $this->container->get(MarkPaidAction::class)(
+                $this->request('POST', ['paid_at' => '2026-10-20', 'channel' => $channel, 'contact_context' => 'remote']),
+                new Psr7Response(), ['id' => (string) $this->invoice(1210)]);
+            self::assertSame(200, $response->getStatusCode(), $channel . ': ' . $response->getBody());
+            $json = $this->json($response);
+            self::assertSame('paid', $json['status'], $channel);
+            self::assertSame('not_subject', $json['eet_decision']['decision'], $channel);
+        }
+        self::assertSame(['2026-10-20', '2026-10-20', '2026-10-20'], $this->db->pdo()->query(
+            'SELECT paid_on FROM invoice_payments WHERE supplier_id = ' . $this->supplierId)->fetchAll(PDO::FETCH_COLUMN));
+        self::assertSame(0, $this->rows('payment_events'));
+        self::assertSame(0, $this->rows('eet_records'));
     }
 
     /** Zakázková záloha a doplatek přes ruční úhradu: dvě tržby, finální částka se nehlásí celá. */
@@ -266,6 +340,62 @@ final class EetPaymentPathsTest extends TestCase
         // Opakované zaúčtování (dvojklik) druhou tržbu nezaloží.
         $this->container->get(CashDocumentService::class)->post($this->supplierId, (int) $created['id'], $this->userId);
         self::assertSame(1, $this->rows('eet_records'));
+    }
+
+    public function testCashSettlementAttachesOriginalReceiptPaymentWithoutNewSale(): void
+    {
+        $this->container->get(EetPaymentCommand::class)->accept($this->supplierId, $this->userId, 'receipt-cash-seed', [
+            'amount' => '1210.00', 'channel' => 'cash', 'contact_context' => 'in_person', 'received_at' => '2026-11-01T18:20:00+01:00',
+        ]);
+        $eventId = (int) $this->scalar('SELECT id FROM payment_events WHERE supplier_id = ?', [$this->supplierId]);
+        $this->db->pdo()->prepare('UPDATE payment_events SET idempotency_key = ? WHERE supplier_id = ? AND id = ?')
+            ->execute([PaymentEventService::internalKey('quick-receipt-recovery', 1), $this->supplierId, $eventId]);
+
+        $registerId = $this->mappedRegister();
+        $wrongInvoiceId = $this->invoice(1211);
+        $this->selectCashRegister($wrongInvoiceId, $registerId);
+        $settlement = $this->container->get(CashSettlementService::class);
+        try {
+            $settlement->syncInvoice($this->supplierId, $wrongInvoiceId, $this->userId, $this->deviceId, existingEventId: $eventId);
+            self::fail('Původní platba se nesmí přiřadit k jiné částce.');
+        } catch (EetCommandException $e) {
+            self::assertSame(409, $e->httpStatus);
+        }
+        self::assertSame(0, $this->rows('cash_documents'));
+        self::assertSame(0, $this->rows('invoice_payments'));
+
+        $invoiceId = $this->invoice(1210);
+        $this->selectCashRegister($invoiceId, $registerId);
+        $created = $settlement->syncInvoice($this->supplierId, $invoiceId, $this->userId, $this->deviceId, existingEventId: $eventId);
+        self::assertSame(CashSettlementService::CREATED, $created['status']);
+        self::assertSame(1, $this->rows('payment_events'));
+        self::assertSame(1, $this->rows('eet_records'));
+        self::assertSame(1, $this->rows('eet_attempts'));
+        self::assertSame(1, $this->rows('invoice_payments'));
+        $allocation = $this->row('SELECT payment_event_id, invoice_id, cash_document_id FROM payment_event_allocations WHERE supplier_id = ?', [$this->supplierId]);
+        self::assertSame([$eventId, $invoiceId, $created['cash_document_id']], array_map('intval', array_values($allocation)));
+        self::assertSame('settled', $this->scalar('SELECT accounting_settlement_status FROM payment_events WHERE supplier_id = ?', [$this->supplierId]));
+        self::assertSame('2026-11-01 18:20:00', $this->scalar('SELECT sale_at FROM eet_records WHERE supplier_id = ?', [$this->supplierId]));
+    }
+
+    public function testCashSettlementUsesCapturedReceiptTimeForEet(): void
+    {
+        $invoiceId = $this->invoice(1210);
+        $this->selectCashRegister($invoiceId, $this->mappedRegister());
+
+        $created = $this->container->get(CashSettlementService::class)
+            ->syncInvoice($this->supplierId, $invoiceId, $this->userId, $this->deviceId, '2026-10-29T18:20:00+01:00');
+        self::assertSame(CashSettlementService::CREATED, $created['status']);
+        self::assertSame('2026-10-29 18:20:00', $this->scalar('SELECT sale_at FROM eet_records WHERE supplier_id = ?', [$this->supplierId]));
+        self::assertSame(1, (int) $this->scalar('SELECT overdue FROM eet_records WHERE supplier_id = ?', [$this->supplierId]));
+        self::assertSame('2026-10-29', $this->scalar('SELECT paid_on FROM payment_events WHERE supplier_id = ?', [$this->supplierId]));
+    }
+
+    private function selectCashRegister(int $invoiceId, int $registerId): void
+    {
+        $this->db->pdo()->prepare("UPDATE invoices SET payment_method = 'cash' WHERE supplier_id = ? AND id = ?")
+            ->execute([$this->supplierId, $invoiceId]);
+        $this->container->get(InvoiceRepository::class)->setCashRegisterId($invoiceId, $this->supplierId, $registerId);
     }
 
     /** Nenamapovaná pokladna eviduje na výchozí zařízení; jiný účel než tržba nic nezakládá. */

@@ -20,7 +20,8 @@ import { apiErrorMessage, distribute, withPeriodForce, type SaldoSettleTarget } 
  * Vyrovnání zálohy na 314/324 čerpáním konečnou fakturou téhož partnera. Zálohu
  * nevyrovnává zápis v deníku, ale faktura, která ji odečítá na zálohovém účtu; dialog
  * zapíše, kolik z odpočtu faktury patří které záloze. Jedna záloha: víc faktur s částkou.
- * Víc záloh: jedna faktura rozdělená mezi zálohy.
+ * Víc záloh: jedna faktura rozdělená mezi zálohy. Zálohu, kterou v hlavní knize vyrovnal
+ * ruční zápis (vrácení zálohy, přeúčtování), přepne `journal` na rozpad zápisu (SaldoSettleDialog).
  */
 const props = defineProps<{
   items: SaldoSettleTarget[]
@@ -30,6 +31,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'done'): void
+  (e: 'journal'): void
 }>()
 
 const { t } = useI18n()
@@ -150,9 +152,11 @@ async function submit() {
 }
 
 async function removeDeduction(d: SaldoAdvanceDeduction) {
+  const id = d.id
+  if (id === null) return
   if (!window.confirm(t('accounting.saldo_settle.advance_delete_confirm'))) return
   try {
-    const result = await withPeriodForce(force => accountingApi.deleteSaldoAdvanceDeduction(d.doc_type, d.id, force), auth.isCompanyAdminRole, confirmForce)
+    const result = await withPeriodForce(force => accountingApi.deleteSaldoAdvanceDeduction(d.doc_type, id, force), auth.isCompanyAdminRole, confirmForce)
     if (result === null) return
     toast.success(t('accounting.saldo_settle.advance_deleted'))
     emit('done')
@@ -197,15 +201,15 @@ onMounted(load)
       <div v-if="data && data.deductions.length > 0" class="border border-neutral-200 rounded-md">
         <div class="px-3 py-2 text-xs font-medium text-neutral-500 uppercase tracking-wide border-b border-neutral-100">{{ t('accounting.saldo_settle.advance_existing') }}</div>
         <ul class="divide-y divide-neutral-100 text-sm">
-          <li v-for="d in data.deductions" :key="d.id" class="px-3 py-2 flex flex-wrap items-center gap-2">
+          <li v-for="d in data.deductions" :key="d.id ?? `invoice-${d.final_id}-${d.advance_id}`" class="px-3 py-2 flex flex-wrap items-center gap-2">
             <span v-if="d.posted_on" class="whitespace-nowrap">{{ formatDate(d.posted_on) }}</span>
             <RouterLink :to="docLink(d.doc_type, d.final_id)" class="font-mono text-primary-600 hover:underline">{{ d.final_no }}</RouterLink>
             <span class="text-[11px] px-1.5 rounded" :class="d.source === 'saldo' ? 'bg-primary-50 text-primary-700' : 'bg-neutral-100 text-neutral-700'">
-              {{ d.source === 'saldo' ? t('accounting.saldo_settle.advance_source_saldo') : t('accounting.saldo_settle.advance_source_import') }}
+              {{ t(`accounting.saldo_settle.advance_source_${d.source}`) }}
             </span>
             <span class="flex-1" />
             <span class="font-mono">{{ formatMoney(d.amount) }}</span>
-            <button v-if="d.deletable" type="button" :class="btnIconSm('danger')" :title="t('accounting.saldo_settle.advance_delete')" :aria-label="t('accounting.saldo_settle.advance_delete')" @click="removeDeduction(d)">
+            <button v-if="d.deletable && d.id !== null" type="button" :class="btnIconSm('danger')" :title="t('accounting.saldo_settle.advance_delete')" :aria-label="t('accounting.saldo_settle.advance_delete')" @click="removeDeduction(d)">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
             </button>
           </li>
@@ -216,7 +220,10 @@ onMounted(load)
       <div v-else-if="data && !data.document.supported" class="text-sm px-3 py-2 rounded-md bg-warning-50 text-warning-700 border border-warning-500/30">
         {{ t('accounting.saldo_settle.advance_unsupported') }}
       </div>
-      <EmptyState v-else-if="!data || data.items.length === 0" dense accent="neutral" icon="search" :title="t('accounting.saldo_settle.advance_no_candidates')" />
+      <EmptyState v-else-if="!data || data.items.length === 0" dense accent="neutral" icon="search" :title="t('accounting.saldo_settle.advance_no_candidates')"
+        :message="data ? t('accounting.saldo_settle.advance_journal_hint') : undefined"
+        :cta="data ? t('accounting.saldo_settle.advance_journal') : undefined" cta-icon="link" cta-variant="primary"
+        data-testid="saldo-advance-settle-journal-empty" @action="emit('journal')" />
       <div v-else class="overflow-x-auto border border-neutral-200 rounded-md">
         <table class="w-full text-sm">
           <thead class="bg-neutral-50 text-xs text-neutral-500 uppercase tracking-wide">
@@ -277,6 +284,11 @@ onMounted(load)
 
     <template #footer>
       <div class="flex flex-wrap justify-end gap-2">
+        <button v-if="data && data.document.supported && data.items.length > 0" type="button" :class="[btnOutline('primary'), 'whitespace-nowrap', 'sm:mr-auto']"
+          data-testid="saldo-advance-settle-journal" @click="emit('journal')">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.link" /></svg>
+          {{ t('accounting.saldo_settle.advance_journal') }}
+        </button>
         <button type="button" :class="[btnOutline('neutral'), 'whitespace-nowrap']" @click="emit('close')">{{ t('common.cancel') }}</button>
         <button type="button" :class="[btnFilled('success'), 'whitespace-nowrap']" :disabled="!!validation || saving" data-testid="saldo-advance-settle-submit" @click="submit">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>

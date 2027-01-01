@@ -1,4 +1,5 @@
 import { api } from './client'
+import type { PdfPagePlan, PdfSplitResult } from './purchasePdfSplit'
 
 /**
  * Externí integrace — iDoklad, Fakturoid (fáze 2b), Anthropic AI (fáze 2c).
@@ -75,6 +76,10 @@ export interface IdokladStartParams {
   include_clients?: boolean
   include_issued?: boolean
   include_received?: boolean
+  include_receipts?: boolean
+  include_proformas?: boolean
+  include_sales_receipts?: boolean
+  include_quotes?: boolean
   /** Incremental sync — jen DateLastChange >= idoklad_last_imported_at bookmark */
   incremental?: boolean
   /** Stáhne PDF přílohy (vydané: rendered; přijaté: první PDF attachment od dodavatele) */
@@ -134,6 +139,7 @@ export interface AnthropicCredentialsUpdateResult {
 
 // ── AI provider brána (Epic F7) — 4 provideři za LlmGateway ─────────────────
 export type AiProvider = 'anthropic' | 'azure_openai' | 'openai' | 'gemini' | 'ollama'
+export type CloudModelProvider = Extract<AiProvider, 'anthropic' | 'openai' | 'gemini'>
 export type AiDataRegion = 'eu' | 'us'
 
 /** Per-provider stav + capability descriptor (whitelist modelů, region). */
@@ -143,6 +149,9 @@ export interface AiProviderInfo {
   /** whitelist model/deployment id z LlmProviderCapabilities. */
   models: string[]
   default_model: string | null
+  system_default_model?: string
+  uses_system_default_model?: boolean
+  replaced_model?: string | null
   data_region: AiDataRegion
   /** true = lze pro tohoto tenanta dosáhnout EU rezidence dat. */
   eu_capable: boolean
@@ -234,7 +243,7 @@ export interface AiBulkCompany {
 
 export interface AiBulkResult {
   applied: boolean
-  reason?: 'test_failed'
+  reason?: 'test_failed' | 'key_required' | 'forbidden'
   updated?: AiBulkCompany[]
   skipped_configured?: AiBulkCompany[]
   skipped_forbidden?: AiBulkCompany[]
@@ -251,6 +260,7 @@ export interface AiCredentialsUpdateResult {
 }
 
 export interface AiExtractResult {
+  cash_document_id?: number
   ok: boolean
   purchase_invoice_id?: number
   vendor_id?: number
@@ -287,6 +297,28 @@ export interface AiIssuedExtractResult {
   usage?: { input_tokens?: number; output_tokens?: number }
   ai_data?: Record<string, unknown>
   error?: string
+  // Upozornění k založenému konceptu (odpočet zálohy, nesedící součet, OSS) — texty serveru.
+  warnings?: string[]
+}
+
+function requestPurchasePdf<T>(file: File, options: {
+  model?: string; importBatchId?: string; withoutItems?: boolean; requireReview?: boolean; plan?: boolean; aiPlan?: boolean; ranges?: string[]
+}) {
+  const fd = new FormData()
+  fd.append('pdf', file, file.name)
+  const qs = new URLSearchParams()
+  if (options.model) qs.set('model', options.model)
+  if (options.importBatchId) qs.set('import_batch_id', options.importBatchId)
+  if (options.withoutItems) qs.set('without_items', '1')
+  if (options.requireReview) qs.set('require_review', '1')
+  if (options.plan) qs.set('pdf_page_plan', '1')
+  if (options.aiPlan) qs.set('pdf_page_ai', '1')
+  if (options.ranges) fd.append('pdf_page_ranges', JSON.stringify(options.ranges))
+  const url = qs.toString() ? `/admin/imports/ai-extract-pdf?${qs.toString()}` : '/admin/imports/ai-extract-pdf'
+  return api.post<T>(url, fd, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    ...(options.ranges ? {} : { timeout: 120000 }),
+  }).then(r => r.data)
 }
 
 export const integrationsApi = {
@@ -319,7 +351,7 @@ export const integrationsApi = {
   // Anthropic Claude
   getAnthropicCreds: () =>
     api.get<AnthropicCredentialsStatus>('/admin/imports/anthropic/credentials').then(r => r.data),
-  setAnthropicCreds: (apiKey: string, defaultModel = 'claude-haiku-5-5') =>
+  setAnthropicCreds: (apiKey: string, defaultModel?: string) =>
     api.put<AnthropicCredentialsUpdateResult>('/admin/imports/anthropic/credentials', {
       api_key: apiKey, default_model: defaultModel,
     }).then(r => r.data),
@@ -341,20 +373,21 @@ export const integrationsApi = {
   testAiConnection: (provider: AiProvider) =>
     api.post<AiCredentialsUpdateResult>('/admin/imports/ai/credentials/test', { provider }).then(r => r.data),
   // POST kvůli CSRF ochraně — server se podle adresy připojuje ven.
-  listOllamaModels: (baseUrl: string) =>
-    api.post<{ models: OllamaModel[] }>('/admin/imports/ai/ollama/models', { base_url: baseUrl }).then(r => r.data),
-  extractPdfAi: (file: File, model?: string, importBatchId?: string) => {
-    const fd = new FormData()
-    fd.append('pdf', file, file.name)
-    const qs = new URLSearchParams()
-    if (model) qs.set('model', model)
-    if (importBatchId) qs.set('import_batch_id', importBatchId)
-    const url = qs.toString() ? `/admin/imports/ai-extract-pdf?${qs.toString()}` : '/admin/imports/ai-extract-pdf'
-    return api.post<AiExtractResult>(url, fd, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-      timeout: 120000, // 2 min — AI inference může trvat
-    }).then(r => r.data)
-  },
+  listCloudModels: (
+    provider: CloudModelProvider,
+    payload: Pick<AiCredentialsPayload, 'api_key' | 'base_url' | 'workspace_id'>,
+    signal: AbortSignal,
+  ) => api.post<{ models: string[]; catalog_error?: 'model_catalog_empty' | 'model_catalog_unavailable' | 'model_catalog_incomplete' }>(
+    `/admin/imports/ai/${provider}/models`, payload, { signal },
+  ).then(r => r.data),
+  listOllamaModels: (payload: Pick<AiCredentialsPayload, 'base_url' | 'api_key' | 'clear_api_key'>) =>
+    api.post<{ models: OllamaModel[] }>('/admin/imports/ai/ollama/models', payload).then(r => r.data),
+  extractPdfAi: (file: File, model?: string, importBatchId?: string, withoutItems = false, requireReview = false) =>
+    requestPurchasePdf<AiExtractResult>(file, { model, importBatchId, withoutItems, requireReview }),
+  planPdfAi: (file: File, aiPlan = false, model?: string) =>
+    requestPurchasePdf<PdfPagePlan>(file, { plan: true, aiPlan, model: aiPlan ? model : undefined }),
+  extractPdfAiParts: (file: File, model: string | undefined, importBatchId: string, withoutItems: boolean, ranges: string[], requireReview = false) =>
+    requestPurchasePdf<PdfSplitResult>(file, { model, importBatchId, withoutItems, ranges, requireReview }),
   // Prodejní zrcadlo — AI import VYDANÉ faktury (draft vydané faktury k revizi v editoru).
   extractPdfAiIssued: (file: File, model?: string) => {
     const fd = new FormData()

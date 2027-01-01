@@ -139,7 +139,7 @@ final class PayrollTakeoverRunService
             ) {
                 throw new \DomainException(
                     'Převzatý běh za tenhle měsíc už existuje. Zrcadlo se '
-                    . 'neopravuje — nejdřív ho zrušte a převezměte znovu.',
+                    . 'neopravuje; nejdřív ho zrušte a převezměte znovu.',
                 );
             }
 
@@ -241,7 +241,7 @@ final class PayrollTakeoverRunService
             }
             if (!PayrollRunKind::isTakeover($run)) {
                 throw new \DomainException(
-                    'Tenhle mzdový běh není převzatý — rušit se dá příkazem workflow.',
+                    'Tenhle mzdový běh není převzatý; tímto příkazem ho zrušit nejde.',
                 );
             }
             $this->yearClose->assertOpenForDateRange(
@@ -296,7 +296,7 @@ final class PayrollTakeoverRunService
         }
         $takeover = $this->takeovers->takeover($supplierId, $runId);
         if ($takeover === null) {
-            throw new \OutOfBoundsException('Převzatý běh nemá zmrazený výsledek.');
+            throw new \OutOfBoundsException('Převzatý běh nemá uložený výsledek.');
         }
 
         return [
@@ -329,7 +329,7 @@ final class PayrollTakeoverRunService
 
     private function assertHistorical(int $supplierId, string $period): void
     {
-        $startPeriod = $this->historical->startPeriod($supplierId);
+        $startPeriod = $this->historical->startPeriodForUpdate($supplierId);
         if ($startPeriod === null) {
             throw new \DomainException(
                 'Firma nemá nastavený první mzdový měsíc, takže není podle čeho '
@@ -368,12 +368,14 @@ final class PayrollTakeoverRunService
             throw new \OutOfBoundsException('Firma nebyla nalezena.');
         }
         if (!(bool) $row['payroll_enabled']) {
-            throw new \DomainException('Firma nemá vedení mezd zapnuté.');
+            throw new \DomainException(PayrollModuleAvailabilityMessage::PAYROLL_DISABLED);
         }
         if ($row['module_status'] === null
             || in_array($row['module_status'], ['disabled', 'suspended'], true)
         ) {
-            throw new \DomainException('Plný mzdový modul firmy není aktivní.');
+            throw new \DomainException(PayrollModuleAvailabilityMessage::moduleInactive(
+                $row['module_status'] === null ? null : (string) $row['module_status'],
+            ));
         }
     }
 }

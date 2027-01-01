@@ -11,11 +11,15 @@ use MyInvoice\Service\Accounting\Bank\BankRuleMatcher;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Bank\AccountNumberNormalizer;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
+use MyInvoice\Support\ColumnText;
 use PDO;
 
 final class RuleMiner
 {
     private const SALDO_BLACKLIST = ['311', '321', '314', '324', '325'];
+
+    /** Šířky sloupců `bank_posting_rules`, které naučené pravidlo plní z textu pohybů. */
+    private const RULE_LIMITS = ['name' => 120, 'message_contains' => 120, 'counterparty_account' => 35, 'variable_symbol' => 10];
 
     public function __construct(
         private readonly Connection $db,
@@ -33,9 +37,10 @@ final class RuleMiner
         $stmt = $this->db->pdo()->prepare(
             "SELECT c.supplier_id, c.entity_id AS tx_id, c.final_debit, c.final_credit,
                     bt.amount, bt.counterparty_account, bt.counterparty_bank, bt.counterparty_name,
-                    bt.variable_symbol, bt.description
+                    bt.variable_symbol, bt.description, bt.card_last4, bs.account_number AS recipient_account, bs.bank_code AS recipient_bank
                FROM accounting_corrections c
                JOIN bank_transactions bt ON bt.id=c.entity_id
+               JOIN bank_statements bs ON bs.id=bt.statement_id
                JOIN supplier s ON s.id=c.supplier_id AND s.accounting_mode='double_entry'
               WHERE c.entity_type='bank_transaction'
                 AND c.event_type IN ('approve_override','manual_post')
@@ -46,11 +51,19 @@ final class RuleMiner
         $stmt->execute($supplierId === null ? [] : [$supplierId]);
 
         $clusters = [];
+        $ownAccounts = new \MyInvoice\Service\Accounting\Bank\StatementOwnAccount($this->db);
         $noAccount = 0;
+        $longAccount = 0;
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
             $account = AccountNumberNormalizer::normalize((string) ($row['counterparty_account'] ?? ''));
+            // Účet delší než sloupec pravidla není tuzemský účet ani IBAN; zkrácený by
+            // pravidlo navázal na jiný účet, takže z něj pravidlo nevznikne.
             if ($account === '') {
                 $noAccount++;
+                continue;
+            }
+            if (strlen($account) > self::RULE_LIMITS['counterparty_account']) {
+                $longAccount++;
                 continue;
             }
             $bank = AccountNumberNormalizer::canonicalBankCode((string) ($row['counterparty_bank'] ?? '')) ?? '';
@@ -68,6 +81,7 @@ final class RuleMiner
             'skipped' => 0, 'skip_reasons' => [], 'proposals' => [],
         ];
         if ($noAccount > 0) $report['skip_reasons']['no_account'] = $noAccount;
+        if ($longAccount > 0) $report['skip_reasons']['account_too_long'] = $longAccount;
 
         foreach ($clusters as $rows) {
             $txs = [];
@@ -93,15 +107,26 @@ final class RuleMiner
                 continue;
             }
             $tenant = (int) $representative['supplier_id'];
-            $tx = $this->matchTx($representative);
+            // Shluk může mít pohyby z více vlastních účtů. Pravidlo omezené na účet ho pokrývá,
+            // jen když leží všechny na jeho účtu; posuzuje se proto každý účet shluku zvlášť.
+            $ownIds = [];
+            foreach ($rows as $row) {
+                $ownIds[(int) ($ownAccounts->idFor($tenant, $row) ?? 0)] = true;
+            }
+            $ownIds = array_keys($ownIds);
+            $txs = array_map(
+                fn (int $own): array => $this->matchTx($representative) + [BankRuleMatcher::OWN_ACCOUNT => $own > 0 ? $own : null],
+                $ownIds,
+            );
             $existing = $this->rules->listForTenant($tenant);
-            if ($this->exactRuleExists($existing, $representative, $debit, $credit)) {
+            if ($this->exactRuleExists($existing, $representative, $debit, $credit, $ownIds)) {
                 $this->skip($report, 'rule_exists');
                 continue;
             }
             $covered = false;
             foreach ($existing as $rule) {
-                if ((bool) $rule['is_active'] && $this->matcher->matching($rule, $tx)) {
+                if ((bool) $rule['is_active']
+                    && array_filter($txs, fn (array $tx): bool => !$this->matcher->matching($rule, $tx)) === []) {
                     $covered = true;
                     break;
                 }
@@ -118,11 +143,13 @@ final class RuleMiner
             )));
             $messages = array_map(static fn (array $row): string => BankMessageNormalizer::normalize((string) ($row['description'] ?? '')), $rows);
             $data = [
-                'name' => trim((string) ($representative['counterparty_name'] ?? '')) ?: 'Naučeno z korekcí',
+                'name' => ColumnText::fit((string) ($representative['counterparty_name'] ?? ''), self::RULE_LIMITS['name']) ?? 'Naučeno z korekcí',
                 'direction' => (string) $representative['direction'],
                 'counterparty_account' => (string) $representative['normalized_account'],
                 'counterparty_bank' => (string) $representative['normalized_bank'] ?: null,
-                'variable_symbol' => count($symbols) === 1 && $symbols[0] !== '' ? $symbols[0] : null,
+                // Symbol delší než VS (10 číslic) není variabilní symbol: kritériem se nestane.
+                'variable_symbol' => count($symbols) === 1 && $symbols[0] !== ''
+                    && strlen($symbols[0]) <= self::RULE_LIMITS['variable_symbol'] ? $symbols[0] : null,
                 'message_contains' => $this->commonPrefix($messages),
                 'amount_min' => floor(min($amounts) * 0.9),
                 'amount_max' => ceil(max($amounts) * 1.1),
@@ -162,11 +189,17 @@ final class RuleMiner
         }
     }
 
-    /** @param list<array<string,mixed>> $rules @param array<string,mixed> $row */
-    private function exactRuleExists(array $rules, array $row, string $debit, string $credit): bool
+    /**
+     * @param list<array<string,mixed>> $rules
+     * @param array<string,mixed> $row
+     * @param list<int> $ownIds vlastní účty pohybů shluku (0 = výpis bez vlastního účtu)
+     */
+    private function exactRuleExists(array $rules, array $row, string $debit, string $credit, array $ownIds): bool
     {
         foreach ($rules as $rule) {
-            if ((string) $rule['direction'] === (string) $row['direction']
+            $ruleAccount = (int) ($rule['bank_account_id'] ?? 0);
+            if (($ruleAccount === 0 || $ownIds === [$ruleAccount])
+                && (string) $rule['direction'] === (string) $row['direction']
                 && AccountNumberNormalizer::equals((string) ($rule['counterparty_account'] ?? ''), (string) $row['normalized_account'])
                 && (AccountNumberNormalizer::canonicalBankCode((string) ($rule['counterparty_bank'] ?? '')) ?? '') === (string) $row['normalized_bank']
                 && (string) $rule['debit_account_code'] === $debit
@@ -189,7 +222,7 @@ final class RuleMiner
         return [
             'amount' => (float) $row['amount'], 'variable_symbol' => $row['variable_symbol'],
             'counterparty_account' => $row['counterparty_account'], 'counterparty_bank' => $row['counterparty_bank'],
-            'description' => $row['description'],
+            'description' => $row['description'], 'card_last4' => $row['card_last4'] ?? null,
         ];
     }
 
@@ -206,8 +239,24 @@ final class RuleMiner
             $prefix = substr($prefix, 0, $i);
             if ($prefix === '') break;
         }
-        $prefix = trim($prefix);
+        $prefix = self::fragmentWithin(trim($prefix), self::RULE_LIMITS['message_contains']);
         return strlen($prefix) >= 4 ? $prefix : null;
+    }
+
+    /**
+     * Společný začátek zpráv zkrácený na šířku sloupce. Kratší začátek je pořád obsažen ve
+     * všech zprávách shluku, takže pravidlo dál pozná tytéž platby (jen o něco šířeji), a
+     * proto se zkracuje: odvozovat jiný vzor není potřeba. Zkracuje se na hranici slova
+     * a bez „…“, protože fragment se hledá jako podřetězec zprávy.
+     */
+    private static function fragmentWithin(string $fragment, int $limit): string
+    {
+        if (mb_strlen($fragment) <= $limit) {
+            return $fragment;
+        }
+        $cut = mb_substr($fragment, 0, $limit);
+        $space = mb_strrpos($cut, ' ');
+        return rtrim($space !== false && $space >= 4 ? mb_substr($cut, 0, $space) : $cut);
     }
 
     /** @param array<string,mixed> $report */

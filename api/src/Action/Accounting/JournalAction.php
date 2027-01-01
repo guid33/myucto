@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\Accounting;
 
-use MyInvoice\Action\Accounting\Reports\DimensionFilterParam;
+use InvalidArgumentException;
 use MyInvoice\Http\GuardsAccountingMode;
+use MyInvoice\Http\IsoDate;
 use MyInvoice\Http\Json;
+use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Accounting\DocumentPostingGroup;
 use MyInvoice\Service\Accounting\Dimension\DimensionPeriodGuard;
@@ -19,29 +21,39 @@ use MyInvoice\Repository\InvoiceListDetailsRepository;
 use MyInvoice\Repository\DimensionListSummaryRepository;
 use MyInvoice\Repository\JournalEntryAttachmentRepository;
 use MyInvoice\Security\AccessLevel;
+use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Accounting\Closing\DocumentSeriesService;
 use MyInvoice\Service\Accounting\Dimension\DimensionException;
 use MyInvoice\Service\Accounting\Dimension\DimensionService;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Accounting\JournalListExtras;
 use MyInvoice\Service\Accounting\Bank\BankPostingService;
 use MyInvoice\Service\Accounting\AutomationProvenanceService;
 use MyInvoice\Service\Accounting\DocumentAutoPoster;
 use MyInvoice\Service\Accounting\DocumentRepostService;
+use MyInvoice\Service\Accounting\EntryForm\EntryForm;
+use MyInvoice\Service\Accounting\EntryForm\EntryFormService;
 use MyInvoice\Service\Accounting\JournalEntryDeletionRules;
 use MyInvoice\Service\Accounting\JournalHistoryService;
-use MyInvoice\Service\Accounting\JournalIntegrityService;
-use MyInvoice\Service\Accounting\JournalLinkService;
 use MyInvoice\Service\Accounting\JournalLineAmount;
+use MyInvoice\Service\Accounting\JournalLinkService;
+use MyInvoice\Service\Accounting\JournalRelatedAccess;
+use MyInvoice\Service\Accounting\DocumentEntryDate;
+use MyInvoice\Service\Accounting\InvoicePostingProposal;
 use MyInvoice\Service\Accounting\InternalDocumentException;
 use MyInvoice\Service\Accounting\InternalDocumentService;
 use MyInvoice\Service\Accounting\ManualJournalEntryException;
 use MyInvoice\Service\Accounting\ManualJournalEntryService;
 use MyInvoice\Service\Accounting\OtherItemException;
 use MyInvoice\Service\Accounting\OtherItemService;
+use MyInvoice\Service\Accounting\Pair\JournalPairException;
+use MyInvoice\Service\Accounting\Pair\JournalPairInvariant;
 use MyInvoice\Service\Accounting\PostingOriginService;
 use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Accounting\PostingService;
+use MyInvoice\Service\Accounting\Reports\JournalDocumentListService;
 use MyInvoice\Service\Accounting\Reports\JournalExportService;
+use MyInvoice\Service\Accounting\Reports\JournalListFilterParser;
 use MyInvoice\Service\Accounting\Reports\ReportException;
 use MyInvoice\Service\Accounting\Reports\ReportXlsxExporter;
 use MyInvoice\Service\Accounting\UnbalancedEntryException;
@@ -73,16 +85,8 @@ final class JournalAction
 {
     use AccountingActionSupport;
     use GuardsAccountingMode;
-    use DimensionFilterParam;
 
     private const MAX_PER_PAGE = 200;
-
-    /**
-     * Strop počtu zápisů, které filtr `?integrity=` promítne do WHERE ... IN (…).
-     * Nálezů integrity bývají jednotky až desítky; strop je pojistka proti
-     * neomezenému IN listu, kdyby se v datech něco rozjelo.
-     */
-    private const INTEGRITY_FILTER_LIMIT = 1000;
 
     /** Strop počtu dokladů v jedné dávce hromadného zaúčtování (audit Fáze A review). */
     private const BULK_POST_LIMIT = 500;
@@ -112,7 +116,6 @@ final class JournalAction
         private readonly JournalLinkService $links,
         private readonly JournalEntryAttachmentRepository $attachments,
         private readonly JournalAttachmentStorage $attachmentStorage,
-        private readonly JournalIntegrityService $integrity,
         private readonly LoggerInterface $log,
         private readonly DimensionService $dimensions,
         private readonly DimensionListSummaryRepository $dimensionSummaries,
@@ -120,6 +123,10 @@ final class JournalAction
         private readonly OtherItemService $otherItems,
         private readonly ManualJournalEntryService $manualEntries,
         private readonly InternalDocumentService $internalDocuments,
+        private readonly InvoicePostingProposal $proposal,
+        private readonly EntryFormService $entryForms,
+        private readonly JournalDocumentListService $documentList,
+        private readonly JournalListFilterParser $filterParser,
     ) {}
 
     public function list(Request $request, Response $response): Response
@@ -133,7 +140,13 @@ final class JournalAction
         $perPage = max(1, min(self::MAX_PER_PAGE, $perPage));
         $offset = ($page - 1) * $perPage;
 
-        $filters = $this->parseFilters($q, $supplierId);
+        try {
+            $filters = $this->filterParser->parse($q, $supplierId, insights: true);
+        } catch (InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        } catch (DimensionException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->context);
+        }
         $filters['sort_key'] = is_scalar($q['sort_key'] ?? null) ? (string) $q['sort_key'] : '';
         $filters['sort_dir'] = is_scalar($q['sort_dir'] ?? null) ? (string) $q['sort_dir'] : '';
         if (!$this->applyDimensionFilter($request, $response, $supplierId, $filters, $err)) return $err;
@@ -145,7 +158,11 @@ final class JournalAction
         // Odznak „má protějšek" (doklad ↔ úhrada) — batch přes celou stránku,
         // viz JournalLinkService::hasRelatedMap(). Bez něj by účetní musel rozbalit
         // každý řádek, aby zjistil, jestli je zápis na něco navázaný.
-        $related = $this->links->hasRelatedMap($supplierId, $result['items']);
+        $related = $this->links->hasRelatedMap(
+            $supplierId,
+            $result['items'],
+            JournalRelatedAccess::fromRequest($request),
+        );
         $includePosting = ($q['include_posting_accounts'] ?? null) === '1';
         $includeVat = ($q['include_vat_breakdown'] ?? null) === '1';
         $includeDimensions = ($q['include_dimensions'] ?? null) === '1';
@@ -161,6 +178,11 @@ final class JournalAction
         $documentCounts = $includeDocuments ? $this->listExtras->documentCounts($supplierId, $entryIds) : [];
         // Odkaz na interní doklad, jehož zaúčtováním nebo stornem zápis je (migrace 2193).
         $internalDocuments = $this->internalDocuments->forJournalEntries($supplierId, $entryIds);
+        // Posouzení zápisu bez dvojic jen u firmy s jednoduchým zápisem; složená firma
+        // klíč nedostane a odpověď zůstává beze změny.
+        $pairStatuses = $this->entryForms->hasAnySingle($supplierId)
+            ? $this->journal->pairStatusesForEntries($supplierId, $entryIds)
+            : null;
         $vatBySource = [];
         if ($includeVat) {
             foreach (['invoice', 'purchase_invoice'] as $source) {
@@ -175,6 +197,9 @@ final class JournalAction
             $item['automation'] = $provenance[(int) $item['id']] ?? null;
             $item['has_related'] = isset($related[(int) $item['id']]);
             $item['internal_document'] = $internalDocuments[(int) $item['id']] ?? null;
+            if ($pairStatuses !== null) {
+                $item['pair_status'] = $pairStatuses[(int) $item['id']] ?? null;
+            }
             if ($includePosting) {
                 $item['posting_lines'] = $linesByEntry[(int) $item['id']] ?? [];
             }
@@ -199,6 +224,7 @@ final class JournalAction
             'total'    => $result['total'],
             'page'     => $page,
             'per_page' => $perPage,
+            ...(isset($result['insights']) ? ['insights' => $result['insights']] : []),
         ]);
     }
 
@@ -218,7 +244,13 @@ final class JournalAction
             return Json::error($response, 'validation_failed', "format musí být 'pdf' nebo 'xlsx'.", 422);
         }
 
-        $filters = $this->parseFilters($request->getQueryParams(), $supplierId);
+        try {
+            $filters = $this->parseFilters($request->getQueryParams(), $supplierId);
+        } catch (InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        } catch (DimensionException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->context);
+        }
         if (!$this->applyDimensionFilter($request, $response, $supplierId, $filters, $err)) return $err;
         try {
             $data = $this->exportService->build($supplierId, $filters);
@@ -250,6 +282,57 @@ final class JournalAction
     }
 
     /**
+     * GET /api/accounting/reports/journal/document-list — soupiska dokladů XLSX (#356).
+     * Zápisy vybírá přesně filtr seznamu Deníku (parseFilters, včetně jeho rozsahu účtů a
+     * hledání), částku k doložení počítá jen z řádků v povinném rozsahu soupisky
+     * `line_account_from`/`line_account_to`, viz {@see JournalDocumentListService}.
+     */
+    public function documentList(Request $request, Response $response): Response
+    {
+        $supplierId = $this->currentSupplierId($request);
+        if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
+
+        $q = $request->getQueryParams();
+        if (strtolower(trim((string) ($q['format'] ?? 'xlsx'))) !== 'xlsx') {
+            return Json::error($response, 'validation_failed', "format musí být 'xlsx'.", 422);
+        }
+        try {
+            $selection = $this->filterParser->documentList($q, $supplierId);
+        } catch (ReportException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        }
+        $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+        try {
+            $data = $this->documentList->build(
+                $supplierId,
+                $selection['filters'],
+                $selection['line_account_from'],
+                $selection['line_account_to'],
+                $selection['dimension_descendants'],
+                trim((string) ($user['name'] ?? '')) ?: null,
+            );
+            $out = $this->xlsx->journalDocumentList($data);
+        } catch (ReportException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        } catch (\Throwable $e) {
+            $this->log->error('Soupisku dokladů se nepodařilo sestavit: ' . $e->getMessage(), ['exception' => $e]);
+            return Json::error($response, 'build_failed', 'Soupisku se nepodařilo vytvořit.', 500);
+        }
+
+        $this->logger->log('report.accounting_export', $this->userId($request), 'report', null,
+            ['report' => 'journal_document_list', 'format' => 'xlsx'],
+            $this->ipMatcher->clientIpFromRequest($request->getServerParams()),
+            $request->getHeaderLine('User-Agent'), $supplierId);
+
+        $response->getBody()->write($out['bytes']);
+        return $response
+            ->withHeader('Content-Type', $out['mime'])
+            ->withHeader('Content-Disposition', 'attachment; filename="' . $out['filename'] . '"')
+            ->withHeader('Content-Length', (string) strlen($out['bytes']))
+            ->withHeader('Cache-Control', 'private, no-store');
+    }
+
+    /**
      * GET /api/accounting/journal/{id}/history — auditní timeline (audit 2026-07,
      * nález „Historie účetního zápisu v UI"). Viz {@see JournalHistoryService}.
      */
@@ -267,66 +350,35 @@ final class JournalAction
     }
 
     /**
+     * Výběr „všech zápisů podle filtru" pro hromadné akce: query parametry seznamu
+     * deníku vyhodnotí tentýž kód jako {@see list()}, takže akce zasáhne přesně to,
+     * co uživatel v seznamu vidí. Vrací id (nejvýš `$limit`) a celkový počet, nebo
+     * text validační chyby.
+     *
+     * @return array{total:int, ids:list<int>}|string
+     */
+    public function bulkSelection(Request $request, int $supplierId, int $limit): array|string
+    {
+        try {
+            $filters = $this->parseFilters($request->getQueryParams(), $supplierId);
+        } catch (InvalidArgumentException|DimensionException $e) {
+            return $e->getMessage();
+        }
+        if (!$this->applyDimensionFilter($request, new \Slim\Psr7\Response(), $supplierId, $filters, $err)) {
+            $body = json_decode((string) $err?->getBody(), true);
+            return (string) ($body['error']['message'] ?? 'Neplatný filtr dimenze.');
+        }
+        return $this->journal->filteredIds($supplierId, $filters, $limit);
+    }
+
+    /**
      * @param array<string,mixed> $q query params (Request::getQueryParams())
-     * @return array{document_no?:string, period_id?:int, date_from?:string, date_to?:string, source_type?:string, source_id?:int, entry_id?:int, entry_ids?:list<int>, posted?:bool, automation?:string, q?:string, account_from?:string, account_to?:string, amount_from?:float, amount_to?:float}
+     * @throws InvalidArgumentException|DimensionException
+     * @return array<string,mixed>
      */
     private function parseFilters(array $q, int $supplierId): array
     {
-        $filters = [];
-        // „Jen nálezy kontroly integrity deníku" — dashboard akce journal_integrity
-        // umí prokliknout jen JEDEN zápis, takže u víc nálezů uživatel skončil na
-        // nefiltrovaném deníku a neměl jak zjistit, co vlastně nesedí. Seznam se
-        // počítá NAŽIVO (ne z journal_integrity_findings, kde je jen vzorek 100
-        // nálezů z posledního nočního běhu), aby filtr odpovídal aktuálním datům.
-        if (($q['integrity'] ?? '') === JournalIntegrityService::TYPE_AMOUNT_MISMATCH) {
-            $filters['entry_ids'] = $this->integrity->amountMismatchEntryIds($supplierId, self::INTEGRITY_FILTER_LIMIT);
-        }
-        if (!empty($q['document_no'])) $filters['document_no'] = mb_substr(trim((string) $q['document_no']), 0, 50);
-        if (!empty($q['period_id']))   $filters['period_id'] = (int) $q['period_id'];
-        if (!empty($q['date_from']))   $filters['date_from'] = (string) $q['date_from'];
-        if (!empty($q['date_to']))     $filters['date_to'] = (string) $q['date_to'];
-        if (!empty($q['source_type'])) $filters['source_type'] = (string) $q['source_type'];
-        if (!empty($q['source_id']))   $filters['source_id'] = (int) $q['source_id'];
-        // Přesný odskok na jeden zápis (deep-link ?entry_id=) — bez něj se filtrovalo
-        // jen datem zápisu a vedle hledaného se vypsal celý ten den.
-        if (!empty($q['entry_id']))    $filters['entry_id'] = (int) $q['entry_id'];
-        if (array_key_exists('posted', $q) && $q['posted'] !== '') {
-            $filters['posted'] = filter_var($q['posted'], FILTER_VALIDATE_BOOLEAN);
-        }
-        if (in_array(($q['automation'] ?? null), ['auto', 'approved', 'manual'], true)) {
-            $filters['automation'] = (string) $q['automation'];
-        }
-        // Stav stornování. `reversed` = zápis, který byl stornovaný; `reversal` = samotný
-        // protizápis; `none` = zápis, kterého se stornování netýká. Bez filtru se v deníku
-        // stornované dvojice hledají očima, protože stojí u sebe jen když se nefiltruje datem.
-        if (in_array(($q['reversal'] ?? null), ['reversed', 'reversal', 'any', 'none'], true)) {
-            $filters['reversal'] = (string) $q['reversal'];
-        }
-        if (!empty($q['account_from'])) $filters['account_from'] = mb_substr(trim((string) $q['account_from']), 0, 20);
-        if (!empty($q['account_to']))   $filters['account_to'] = mb_substr(trim((string) $q['account_to']), 0, 20);
-        // Jedno vyhledávací pole přijímá i přesný kód účtu. Překládá se na tentýž
-        // rozsah jako explicitní účetní filtr, takže částka i export zůstanou na
-        // společné cestě. Explicitní rozsah má přednost a q pak zůstává fulltextem.
-        if (!empty($q['q'])) {
-            $query = mb_substr(trim((string) $q['q']), 0, 100);
-            $account = !isset($filters['account_from']) && !isset($filters['account_to'])
-                ? $this->findAccountFromSearch($supplierId, $query)
-                : null;
-            if ($account !== null) {
-                $code = (string) $account['account_code'];
-                $filters['account_from'] = $code;
-                $filters['account_to'] = (bool) $account['is_synthetic'] ? $code . '999999' : $code;
-            } else {
-                $filters['q'] = $query;
-            }
-        }
-        if (isset($q['amount_from']) && $q['amount_from'] !== '' && is_numeric($q['amount_from'])) {
-            $filters['amount_from'] = (float) $q['amount_from'];
-        }
-        if (isset($q['amount_to']) && $q['amount_to'] !== '' && is_numeric($q['amount_to'])) {
-            $filters['amount_to'] = (float) $q['amount_to'];
-        }
-        return $filters;
+        return $this->filterParser->parse($q, $supplierId);
     }
 
     /**
@@ -337,30 +389,17 @@ final class JournalAction
      */
     private function applyDimensionFilter(Request $request, Response $response, int $supplierId, array &$filters, ?Response &$err): bool
     {
-        $dimension = $this->dimensionFilterParam($this->dimensions, $request, $response, $supplierId, $err);
-        if ($dimension === false) {
+        $err = null;
+        try {
+            $dimension = $this->filterParser->dimension($request->getQueryParams(), $supplierId);
+        } catch (DimensionException $e) {
+            $err = Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
             return false;
         }
         if ($dimension !== null) {
             $filters['dimension'] = $dimension;
         }
         return true;
-    }
-
-    /** @return array<string,mixed>|null */
-    private function findAccountFromSearch(int $supplierId, string $query): ?array
-    {
-        $exact = $this->accounts->findByCode($supplierId, $query);
-        if ($exact !== null) return $exact;
-
-        $normalized = preg_replace('/[.\s_-]+/u', '', $query) ?? '';
-        if ($normalized === '' || !ctype_digit($normalized)) return null;
-
-        $matches = array_values(array_filter(
-            $this->accounts->listForTenant($supplierId, true),
-            static fn (array $account): bool => preg_replace('/[.\s_-]+/u', '', (string) $account['account_code']) === $normalized,
-        ));
-        return count($matches) === 1 ? $matches[0] : null;
     }
 
     public function get(Request $request, Response $response, array $args): Response
@@ -386,6 +425,21 @@ final class JournalAction
             $line['dimension_splits'] = (object) ($lineSplits[(int) $line['id']] ?? []);
             return $line;
         }, $entry['lines']);
+        // Jednoduchý zápis: dvojice a posouzení zápisu bez dvojic. Složený zápis bez
+        // posouzení klíče nedostane, odpověď zůstává jako dřív.
+        $entry += $this->journal->pairView($supplierId, $id, $entry['lines']);
+        if (isset($entry['pairs'])) {
+            // Názvy účtů dvojice z řádků, které už nesou název z osnovy (žádný další dotaz).
+            $names = array_column($entry['lines'], 'account_name', 'id');
+            foreach ($entry['pairs'] as &$pair) {
+                $pair['debit_account_name'] = $names[$pair['debit_line_id']] ?? null;
+                $pair['credit_account_name'] = $names[$pair['credit_line_id']] ?? null;
+            }
+            unset($pair);
+        }
+        if ($this->entryForms->hasAnySingle($supplierId)) {
+            $entry['entry_form'] = $this->entryForms->formAt($supplierId, (string) $entry['entry_date'])->value;
+        }
         $entry['automation'] = $this->automationProvenance->forJournalEntries($supplierId, [$id])[$id] ?? null;
         // Měkké vazby na doklady (migrace 1514) — detail zápisu je jediné místo, kde
         // je uživatel spravuje, takže chodí rovnou s ním, ne dalším requestem.
@@ -417,8 +471,15 @@ final class JournalAction
 
         // Tvar řádků, dimenze i volitelné měkké vazby na doklady (migrace 1514) ověřuje
         // sdílená služba ručních zápisů, stejnou cestou účtují i interní doklady.
+        // Jednoduchý zápis: `pairs` (účet MD, účet Dal, částka). Ve složené formě se dvojice
+        // převedou na řádky bez čísla dvojice; `lines` zůstává pro oba tvary.
+        if (array_key_exists('pairs', $body) && array_key_exists('lines', $body)) {
+            return Json::error($response, 'validation_failed', 'Zadejte buď pairs, nebo lines.', 422);
+        }
         try {
-            $lines = $this->manualEntries->normalizeLines($supplierId, $body['lines'] ?? null);
+            $lines = array_key_exists('pairs', $body)
+                ? $this->manualEntries->normalizePairs($supplierId, $body['pairs'], $this->manualEntries->singleAt($supplierId, $entryDate))
+                : $this->manualEntries->normalizeLines($supplierId, $body['lines'] ?? null);
             $links = $this->manualEntries->normalizeLinks($supplierId, $body['links'] ?? []);
         } catch (ManualJournalEntryException $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
@@ -552,6 +613,8 @@ final class JournalAction
         return match ($segment) {
             'purchase-invoices' => 'purchase_invoice',
             'bank-transactions' => 'bank',
+            'internal-documents' => 'internal_document',
+            'cash-documents' => 'cash',
             default             => 'invoice',
         };
     }
@@ -572,6 +635,7 @@ final class JournalAction
         if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
 
         $sourceType = self::repostSourceType((string) ($args['source'] ?? ''));
+        if ($sourceType === 'cash' && !$this->requirePermission($request, $response, 'cash', AccessLevel::READ, $err)) return $err;
         $docId = (int) ($args['id'] ?? 0);
         if ($docId <= 0) {
             return Json::error($response, 'validation_failed', 'Neplatné ID dokladu.', 422);
@@ -580,15 +644,7 @@ final class JournalAction
         try {
             if (strtoupper($request->getMethod()) === 'POST') {
                 $body = (array) ($request->getParsedBody() ?? []);
-                $lines = is_array($body['lines'] ?? null) ? $this->parsePostingLines($body['lines']) : null;
-                if ($lines === null) {
-                    return Json::error(
-                        $response,
-                        'validation_failed',
-                        'Každý řádek potřebuje account_code, side (debit/credit) a kladnou částku.',
-                        422,
-                    );
-                }
+                $lines = $this->parsePostingLines($body['lines'] ?? null);
                 return Json::ok($response, $this->repost->previewPlan($supplierId, $sourceType, $docId, $lines));
             }
             return Json::ok($response, $this->repost->plan($supplierId, $sourceType, $docId));
@@ -637,6 +693,7 @@ final class JournalAction
         if (!$this->requireDoubleEntry($this->db, $supplierId, $response, $err)) return $err;
 
         $sourceType = self::repostSourceType((string) ($args['source'] ?? ''));
+        if ($sourceType === 'cash' && !$this->requireCashDocumentWrite($request, $response, $err)) return $err;
         // Bankovní pohyb žádnou hlavičku „zaúčtováno kým" nemá (a `bank_transactions`
         // ani sloupec `supplier_id` — tenant se odvozuje z výpisu), takže se tabulka
         // dokladu doplňuje jen u faktur. Vlastnictví pohybu ověřuje
@@ -656,14 +713,10 @@ final class JournalAction
         }
 
         $body = (array) ($request->getParsedBody() ?? []);
-        $lines = is_array($body['lines'] ?? null) ? $this->parsePostingLines($body['lines']) : null;
-        if ($lines === null) {
-            return Json::error(
-                $response,
-                'validation_failed',
-                'Každý řádek potřebuje account_code, side (debit/credit) a kladnou částku.',
-                422,
-            );
+        try {
+            $lines = $this->parsePostingLines($body['lines'] ?? null);
+        } catch (PostingException $e) {
+            return $this->mapPostingError($response, $e);
         }
 
         $meta = array_merge($this->auditMeta($request), array_filter([
@@ -681,6 +734,10 @@ final class JournalAction
                 }
             }
             $meta['expected_posting_entries'] = $expected;
+        }
+
+        if (in_array($sourceType, DocumentRepostService::IN_PLACE_SOURCES, true)) {
+            return $this->repostInPlaceDocument($request, $response, $sourceType, $supplierId, $docId, $body, $lines, $meta);
         }
 
         // Dimenze z dialogu se ukládají v TÉŽE transakci jako přeúčtování: nový zápis
@@ -725,7 +782,7 @@ final class JournalAction
                 $ownTx ? $pdo->rollBack() : $pdo->exec('ROLLBACK TO SAVEPOINT repost_with_dimensions');
             }
             if ($e instanceof DimensionException) {
-                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->context);
             }
             return $this->mapPostingError($response, $e);
         }
@@ -767,6 +824,35 @@ final class JournalAction
         return Json::ok($response, $entry);
     }
 
+    private function repostInPlaceDocument(Request $request, Response $response, string $sourceType, int $supplierId, int $docId, array $body, array $lines, array $meta): Response
+    {
+        if (!$this->requirePermission($request, $response, 'accounting.journal.post', AccessLevel::WRITE, $err)) return $err;
+        $fields = ['lines', 'expected_posting_entries'];
+        if ($sourceType === 'cash') $fields[] = 'dimensions';
+        if (array_diff(array_keys($body), $fields) !== []) {
+            return Json::error($response, 'repost_invalid_fields', 'Přeúčtováním lze upravit jen povolené údaje kontace.', 422);
+        }
+
+        $saveDimensions = null;
+        if (array_key_exists('dimensions', $body)) {
+            $dimensions = $body['dimensions'];
+            if (!is_array($dimensions) || !is_array($dimensions['header'] ?? null) || array_diff(array_keys($dimensions), ['header']) !== []) {
+                return Json::error($response, 'repost_invalid_fields', 'Zadejte platné dimenze hlavičky pokladního dokladu.', 422);
+            }
+            $saveDimensions = fn (): array => $this->dimensions->saveDocument($supplierId, 'cash_document', $docId, $dimensions['header'], null, true);
+        }
+        try {
+            $result = $this->repost->repost($supplierId, $sourceType, $docId, $lines, $meta, saveDimensions: $saveDimensions);
+        } catch (DimensionException $e) {
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus, $e->context);
+        } catch (\Throwable $e) {
+            return $this->mapPostingError($response, $e);
+        }
+        $entry = $this->journal->find((int) $result['entry_id'], $supplierId);
+        $entry['repost'] = $result;
+        return Json::ok($response, $entry);
+    }
+
     /**
      * NÁHLED kontace dokladu — tatáž cesta jako zaúčtování, jen bez zápisu do deníku.
      *
@@ -797,19 +883,32 @@ final class JournalAction
             return Json::error($response, 'not_found', 'Doklad nenalezen.', 404);
         }
 
+        $entryDate = $request->getQueryParams()['entry_date'] ?? $docDate;
+        if (!is_string($entryDate) || !IsoDate::isValid($entryDate) || $entryDate < '1900-01-01') {
+            return Json::error($response, 'validation_failed', 'entry_date musí být datum (YYYY-MM-DD) od 1900-01-01.', 422);
+        }
+
         // Override z AI klasifikace je součástí NÁVRHU, ne až zaúčtování — jinak by
-        // uživatel potvrzoval jiné řádky, než jaké se nakonec zapíšou.
+        // uživatel potvrzoval jiné řádky, než jaké se nakonec zapíšou. Řádky skládá
+        // sdílený návrh ({@see InvoicePostingProposal}), tentýž jako zaúčtování.
         $aiOverride = $sourceType === 'purchase_invoice'
             ? $this->aiOverrides->debitOverrideForPurchase($supplierId, $docId)
             : null;
 
         try {
-            $lines = $sourceType === 'invoice'
-                ? $this->posting->buildFromInvoice($supplierId, $docId, ['entry_date' => $docDate])
-                : $this->posting->buildFromPurchaseInvoice($supplierId, $docId, array_filter([
-                    'entry_date' => $docDate,
-                    'debit_account_code' => $aiOverride,
-                ], static fn (mixed $value): bool => $value !== null));
+            $lines = $this->proposal->lines($supplierId, $sourceType, $docId, $entryDate);
+            $entryForm = $this->entryForms->formAt($supplierId, $entryDate);
+            $previewLines = $lines;
+            $sourceLinesRequired = false;
+            // Náhled ukazuje kódy tak, jak je zápis uloží, v OBOU formách: přesměr syntetiky
+            // s jedinou analytikou i účtotvorná dimenze platí i pro složenou formu.
+            try {
+                $previewLines = $this->proposal->prepared($supplierId, $sourceType, $docId, $lines, $entryDate, $sourceLinesRequired);
+            } catch (PostingException $e) {
+                if (!in_array($e->errorCode, [PostingService::AUTOMATIC_PAIRING_FAILED, 'unknown_account', 'account_inactive'], true)) {
+                    throw $e;
+                }
+            }
         } catch (\Throwable $e) {
             return $this->mapPostingError($response, $e);
         }
@@ -817,12 +916,25 @@ final class JournalAction
         return Json::ok($response, [
             'source_type'   => $sourceType,
             'doc_id'        => $docId,
-            'entry_date'    => $docDate,
-            'lines'         => $this->describeLines($supplierId, $lines),
-            'balanced'      => self::linesBalanced($lines),
+            'entry_date'    => $entryDate,
+            'entry_form'    => $entryForm->value,
+            'document_date' => $docDate,
+            'lines'         => $this->describeLines($supplierId, $previewLines),
+            ...($sourceLinesRequired ? ['editable_lines' => $this->describeLines($supplierId, $lines)] : []),
+            'balanced'      => self::linesBalanced($previewLines),
+            // Pojistka: řádek na syntetice, která má analytiky (zápis ji nepřesměruje).
+            'synthetic_with_analytics' => $this->posting->syntheticsWithAnalytics(
+                $supplierId,
+                array_map(static fn (array $l): string => (string) $l['account_code'], $previewLines),
+                $entryDate,
+            ),
+            // Datum zápisu podle data přijetí v jiném měsíci než DPH: jen upozornění.
+            'vat_period_mismatch' => $sourceType === 'purchase_invoice'
+                ? (new DocumentEntryDate($this->db))->previewVatMismatch($supplierId, $docId, $entryDate)
+                : null,
             'ai_override'   => $aiOverride,
             // Účtotvorná dimenze: kam zaúčtování přesune výsledkové syntetiky (návrh je nese dál).
-            'dimension_routing' => $this->dimensionRouting($supplierId, $sourceType, $docId, $lines, $docDate),
+            'dimension_routing' => $this->dimensionRouting($supplierId, $sourceType, $docId, $lines, $entryDate),
             'already_posted' => $this->existingEntryId($supplierId, $sourceType, $docId),
             'rule_basis'    => $sourceType === 'purchase_invoice'
                 ? $this->ruleBasis($supplierId, $docId)
@@ -897,49 +1009,13 @@ final class JournalAction
      */
     private function describeLines(int $supplierId, array $lines): array
     {
-        $codes = array_values(array_unique(array_map(
-            static fn (array $l): string => (string) $l['account_code'],
-            $lines,
-        )));
-        if ($codes === []) {
-            return [];
-        }
-
-        $ph = implode(',', array_fill(0, count($codes), '?'));
-        $stmt = $this->db->pdo()->prepare(
-            "SELECT account_code, name FROM chart_of_accounts
-              WHERE supplier_id = ? AND account_code IN ({$ph})"
-        );
-        $stmt->execute(array_merge([$supplierId], $codes));
-        $names = [];
-        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) ?: [] as $r) {
-            $names[(string) $r['account_code']] = (string) $r['name'];
-        }
-
-        return array_map(static function (array $l) use ($names): array {
-            $code = (string) $l['account_code'];
-
-            return [
-                'account_code' => $code,
-                'account_name' => $names[$code] ?? null,
-                'side'         => (string) $l['side'],
-                'amount'       => round((float) $l['amount'], 2),
-                'is_red_storno' => (bool) ($l['is_red_storno'] ?? false),
-                'cost_center'  => $l['cost_center'] ?? null,
-            ];
-        }, $lines);
+        return $this->proposal->describe($supplierId, $lines);
     }
 
     /** @param list<array<string,mixed>> $lines */
     private static function linesBalanced(array $lines): bool
     {
-        $delta = 0;
-        foreach ($lines as $l) {
-            $cents = JournalLineAmount::signedCents($l);
-            $delta += (string) $l['side'] === 'debit' ? $cents : -$cents;
-        }
-
-        return $delta === 0;
+        return InvoicePostingProposal::balanced($lines);
     }
 
     /** Id už existujícího zápisu dokladu, nebo null. Náhled tím řekne, že je zaúčtováno. */
@@ -958,36 +1034,85 @@ final class JournalAction
         return $id === false ? null : (int) $id;
     }
     /**
-     * Tvar řádků zaúčtování z požadavku, nebo null když některý řádek nesedí.
+     * Veřejná metadata řádků zaúčtování z požadavku.
      *
      * Záměrně se NEDOPLŇUJÍ chybějící hodnoty: řádek bez účtu nebo s nulovou částkou
      * je chyba v zadání, ne něco, co se má domyslet. Doplněný dohad by se navíc zapsal
      * pod uživatelovým jménem, aniž by ho kdy viděl.
      *
-     * @param list<mixed> $raw
-     * @return list<array{account_code:string, side:string, amount:float, is_red_storno:bool}>|null
+     * @return list<array{account_code:string, side:string, amount:float, is_red_storno:bool, pair_no?:int, cost_center?:string, line_text?:string}>
      */
-    private function parsePostingLines(array $raw): ?array
+    private function parsePostingLines(mixed $raw): array
     {
+        if (!is_array($raw) || !array_is_list($raw) || $raw === []) {
+            throw new PostingException('validation_failed', 'Zaúčtování vyžaduje seznam řádků.');
+        }
         $out = [];
-        foreach ($raw as $line) {
+        $explicitPairs = false;
+        foreach ($raw as $i => $line) {
+            $row = $i + 1;
             if (!is_array($line)) {
-                return null;
+                throw new PostingException('validation_failed', "Řádek {$row} není platný.");
             }
-            $code = trim((string) ($line['account_code'] ?? ''));
-            $side = (string) ($line['side'] ?? '');
-            $amount = round((float) ($line['amount'] ?? 0), 2);
-            if ($code === '' || !in_array($side, ['debit', 'credit'], true) || $amount <= 0) {
-                return null;
+            $account = $line['account_code'] ?? null;
+            $code = is_string($account) || is_int($account) ? trim((string) $account) : '';
+            $side = $line['side'] ?? null;
+            $amount = $line['amount'] ?? null;
+            try {
+                $cents = is_int($amount) || is_float($amount) || is_string($amount)
+                    ? JournalLineAmount::cents($amount) : 0;
+            } catch (\InvalidArgumentException) {
+                $cents = 0;
+            }
+            if ($code === '' || !in_array($side, ['debit', 'credit'], true) || $cents <= 0) {
+                throw new PostingException('validation_failed', "Řádek {$row} vyžaduje účet, stranu (debit/credit) a kladnou částku.");
             }
             if (array_key_exists('is_red_storno', $line) && !is_bool($line['is_red_storno'])) {
-                return null;
+                throw new PostingException('validation_failed', "Řádek {$row}: is_red_storno musí být boolean.");
             }
-            $out[] = ['account_code' => $code, 'side' => $side, 'amount' => $amount,
+            $parsed = ['account_code' => $code, 'side' => $side, 'amount' => $cents / 100.0,
                 'is_red_storno' => (bool) ($line['is_red_storno'] ?? false)];
+            if (isset($line['pair_no'])) {
+                $explicitPairs = true;
+                $pairNo = JournalPairInvariant::pairNoOf($line);
+                if ($pairNo !== null) {
+                    $parsed['pair_no'] = $pairNo;
+                }
+            }
+            foreach (['cost_center' => 50, 'line_text' => 255] as $key => $limit) {
+                if (!isset($line[$key])) {
+                    continue;
+                }
+                if (!is_string($line[$key]) || mb_strlen(trim($line[$key])) > $limit) {
+                    throw new PostingException('validation_failed', "Řádek {$row}: {$key} musí být text o délce nejvýše {$limit} znaků.");
+                }
+                $value = trim($line[$key]);
+                if ($value !== '') {
+                    $parsed[$key] = $value;
+                }
+            }
+            $out[] = $parsed;
+        }
+        if ($explicitPairs) {
+            try {
+                JournalPairInvariant::assert([], $out, EntryForm::Single);
+            } catch (JournalPairException $e) {
+                throw new PostingException($e->errorCode, $e->getMessage(), $e->httpStatus, $e->context);
+            }
+            $texts = [];
+            foreach ($out as $line) {
+                if (!isset($line['line_text'])) {
+                    continue;
+                }
+                $pairNo = $line['pair_no'];
+                if (isset($texts[$pairNo]) && $texts[$pairNo] !== $line['line_text']) {
+                    throw new PostingException('pair_text_mismatch', 'Dvojice může mít jen jeden společný text.', 422, ['pair_no' => $pairNo]);
+                }
+                $texts[$pairNo] = $line['line_text'];
+            }
         }
 
-        return $out === [] ? null : $out;
+        return $out;
     }
 
     /**
@@ -1022,26 +1147,10 @@ final class JournalAction
         // rozúčtování na střediska nebo jiný nákladový účet umí posoudit jen účetní.
         // Vyváženost a existenci účtů kontroluje PostingService — tady se jen ověří tvar,
         // aby se do služby nedostal řádek bez účtu nebo se zápornou částkou.
-        $customLines = null;
-        if (isset($body['lines']) && is_array($body['lines']) && $body['lines'] !== []) {
-            $customLines = $this->parsePostingLines($body['lines']);
-            if ($customLines === null) {
-                return Json::error(
-                    $response,
-                    'validation_failed',
-                    'Každý řádek potřebuje account_code, side (debit/credit) a kladnou částku.',
-                    422,
-                );
-            }
-        }
-
         try {
-            $lines = $customLines ?? ($sourceType === 'invoice'
-                ? $this->posting->buildFromInvoice($supplierId, $docId, ['entry_date' => $entryDate ?? $docDate])
-                : $this->posting->buildFromPurchaseInvoice($supplierId, $docId, array_filter([
-                    'entry_date' => $entryDate ?? $docDate,
-                    'debit_account_code' => $this->aiOverrides->debitOverrideForPurchase($supplierId, $docId),
-                ], static fn (mixed $value): bool => $value !== null)));
+            $rawLines = $body['lines'] ?? null;
+            $customLines = $rawLines === null || $rawLines === [] ? null : $this->parsePostingLines($rawLines);
+            $lines = $customLines ?? $this->proposal->lines($supplierId, $sourceType, $docId, $entryDate ?? $docDate);
 
             $effectiveEntryDate = $entryDate ?? $docDate;
             $meta = array_merge($this->auditMeta($request), [
@@ -1201,7 +1310,7 @@ final class JournalAction
                     // Zápis interního dokladu se stornuje v detailu dokladu (kontrola pod zámkem zápisu).
                     $this->internalDocuments->assertJournalReversible($supplierId, $id);
                     $owner = (new DocumentPostingGroup($this->db))->owner($supplierId, $id, true);
-                    $reversalId = $this->posting->reverse($supplierId, $id, $meta);
+                    $reversalId = $this->posting->reverseManual($supplierId, $id, $meta);
                     // I poslední ruční člen převzatého předpisu odemyká svůj doklad.
                     if ($owner !== null) {
                         $this->unlockSourceAfterReverse($request, $supplierId, $owner['doc_type'],
@@ -1259,6 +1368,8 @@ final class JournalAction
                 if ($ownTx) $pdo->rollBack();
                 return Json::error($response, 'not_found', 'Účetní zápis nenalezen.', 404);
             }
+            // Okruh párování by smazání odneslo kaskádou i s protějšky (pod zámkem zápisu).
+            (new \MyInvoice\Service\Accounting\JournalPairingUseGuard($this->db))->assertEntriesFree($supplierId, [$id]);
             $lock = $pdo->prepare(
                 'SELECT locked_until FROM accounting_supplier_settings WHERE supplier_id = ? FOR UPDATE'
             );
@@ -1272,8 +1383,17 @@ final class JournalAction
             }
             $lockedOverride = JournalEntryDeletionRules::isDateLocked($entry, $lockedUntil);
 
+            \MyInvoice\Service\Stock\StockAcquisitionCaseGuard::journal($pdo, $supplierId, $id);
             $sourceType = (string) $entry['source_type'];
+            if ($sourceType === 'purchase_invoice') {
+                \MyInvoice\Service\Stock\StockReturnMatchGuard::journal($pdo, $supplierId, $id);
+            }
             $sourceId = $entry['source_id'] === null ? null : (int) $entry['source_id'];
+            if ($sourceType === 'purchase_invoice' && !empty($entry['source_id'])
+                && \MyInvoice\Service\PurchaseInvoice\PurchaseItemReferences::bookedStockDocumentLinks($pdo, $supplierId, (int) $entry['source_id']) !== []) {
+                if ($ownTx) $pdo->rollBack();
+                return Json::error($response, 'stock_acquisition_in_use', 'Přijatá faktura je navázána na zaúčtovanou příjemku způsobu A.', 409);
+            }
             if (!in_array($sourceType, JournalEntryDeletionRules::SINGLE_SOURCE_TYPES, true)
                 || ($sourceType !== 'manual' && $sourceId === null)
             ) {
@@ -1329,18 +1449,20 @@ final class JournalAction
                             is_paused, is_half, months_count, detail, status
                        FROM depreciation_entries
                       WHERE supplier_id = ? AND asset_id = ?
-                      ORDER BY fiscal_year, kind
+                      ORDER BY ' . FiscalPeriodKey::sqlOrdinal('fiscal_year') . ', kind
                       FOR UPDATE'
                 );
                 $yearRows->execute([$supplierId, $assetId]);
                 $allDepreciationRows = $yearRows->fetchAll(\PDO::FETCH_ASSOC) ?: [];
-                $lastYear = max(array_map(static fn (array $row): int => (int) $row['fiscal_year'], $allDepreciationRows));
-                if ($lastYear > $fiscalYear) {
+                $depreciationYears = array_map(static fn (array $row): int => (int) $row['fiscal_year'], $allDepreciationRows);
+                usort($depreciationYears, FiscalPeriodKey::compare(...));
+                $lastYear = $depreciationYears[array_key_last($depreciationYears)];
+                if (FiscalPeriodKey::compare($lastYear, $fiscalYear) > 0) {
                     if ($ownTx) $pdo->rollBack();
                     return Json::error(
                         $response,
                         'later_year_confirmed',
-                        'Existuje potvrzený odpis pozdějšího roku (' . $lastYear . ') — mažte roky odzadu.',
+                        'Existuje potvrzený odpis pozdějšího roku (' . FiscalPeriodKey::label($lastYear) . ') — mažte roky odzadu.',
                         409,
                     );
                 }
@@ -1541,7 +1663,7 @@ final class JournalAction
     /** Účetní vědomě potvrdil zásah do uzamčeného období ({@see JournalEntryDeletionRules::blockPeriod()}). */
     private function lockedAcknowledged(Request $request): bool
     {
-        return ($request->getQueryParams()[JournalEntryDeletionRules::ACK_LOCKED_PARAM] ?? '') === '1';
+        return RequestAuthorization::acknowledgesLockedPeriod($request);
     }
 
     /** @param array{code:string, message:string, can_acknowledge?:bool} $block */
@@ -1646,6 +1768,7 @@ final class JournalAction
                 if ($ownTx) $pdo->rollBack();
                 return Json::error($response, 'not_found', 'Protizápis nenalezen.', 404);
             }
+            (new \MyInvoice\Service\Accounting\JournalPairingUseGuard($this->db))->assertEntriesFree($supplierId, [$originalId, $reversalId]);
 
             // Řetěz stornování rozplétej odzadu: storno storna je samostatná dvojice.
             if ($reversal['reversed_by'] !== null || $original['reverses_entry_id'] !== null) {
@@ -1672,7 +1795,17 @@ final class JournalAction
                 $lockedOverride = $lockedOverride || JournalEntryDeletionRules::isDateLocked($row, $lockedUntil);
             }
 
+            \MyInvoice\Service\Stock\StockAcquisitionCaseGuard::journal($pdo, $supplierId, (int) $original['id']);
+            \MyInvoice\Service\Stock\StockAcquisitionCaseGuard::journal($pdo, $supplierId, (int) $reversal['id']);
             $sourceType = (string) $original['source_type'];
+            if ($sourceType === 'purchase_invoice') {
+                \MyInvoice\Service\Stock\StockReturnMatchGuard::journal($pdo, $supplierId, (int) $original['id']);
+            }
+            if ($sourceType === 'purchase_invoice' && !empty($original['source_id'])
+                && \MyInvoice\Service\PurchaseInvoice\PurchaseItemReferences::bookedStockDocumentLinks($pdo, $supplierId, (int) $original['source_id']) !== []) {
+                if ($ownTx) $pdo->rollBack();
+                return Json::error($response, 'stock_acquisition_in_use', 'Přijatá faktura je navázána na zaúčtovanou příjemku způsobu A.', 409);
+            }
             if (!in_array($sourceType, JournalEntryDeletionRules::PAIR_SOURCE_TYPES, true)) {
                 if ($ownTx) $pdo->rollBack();
                 return Json::error(
@@ -1882,13 +2015,7 @@ final class JournalAction
     /** Datum účetního případu z dokladu (DUZP / vystavení). NULL = doklad neexistuje. */
     private function fetchDocDate(string $table, int $supplierId, int $id): ?string
     {
-        // Whitelisted table names (interní volání) — ne z uživatelského vstupu.
-        $stmt = $this->db->pdo()->prepare(
-            "SELECT COALESCE(tax_date, issue_date) AS d FROM {$table} WHERE id = ? AND supplier_id = ?"
-        );
-        $stmt->execute([$id, $supplierId]);
-        $d = $stmt->fetchColumn();
-        return $d === false || $d === null ? null : (string) $d;
+        return $this->proposal->documentDate($supplierId, $table === 'invoices' ? 'invoice' : 'purchase_invoice', $id);
     }
 
     private function nullableString(mixed $v): ?string

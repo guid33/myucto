@@ -9,8 +9,10 @@ use InvalidArgumentException;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Payroll\Employment\PayrollOpenAgreements;
 use MyInvoice\Service\Payroll\IncomeTax\StudentTaxCredit;
 use MyInvoice\Service\Payroll\IncomeTax\TaxCreditKind;
+use MyInvoice\Service\Payroll\IncomeTax\TaxDeclarationEffectiveMonth;
 use MyInvoice\Service\Payroll\IncomeTax\TaxpayerCreditEntitlement;
 use MyInvoice\Service\Payroll\PayrollApprovedPeriodFreeze;
 use MyInvoice\Service\Payroll\Pension\PayrollPensionAgeTable;
@@ -97,7 +99,9 @@ final class PayrollPersonStatutoryEvidenceRepository
                             other_caregiver_birth_date,
                             effective_from, effective_to,
                             evidence_reference, row_version',
-                'order' => 'child_order, child_reference, effective_from, id',
+                // Odkaz `dependant-<id>` se při shodném pořadí řadí číselně (délka, pak text),
+                // jako PayrollChildReference::compareByClaimOrder().
+                'order' => 'child_order, CHAR_LENGTH(child_reference), child_reference, effective_from, id',
             ],
         ],
         'social' => [
@@ -367,6 +371,18 @@ final class PayrollPersonStatutoryEvidenceRepository
     ) {}
 
     /**
+     * Musí řada sekce navazovat den po dni (bez děr)? Hromadná doplnění podle
+     * toho volí začátek věty za skončenou poslední větou.
+     */
+    public static function isContiguous(string $section): bool
+    {
+        $spec = self::EDITABLE[$section]
+            ?? throw new InvalidArgumentException("Neznámá sekce zákonné evidence {$section}.");
+
+        return ($spec['timeline'] ?? 'contiguous') === 'contiguous';
+    }
+
+    /**
      * Tabulka editovatelné sekce — pro dotazy nad celou množinou osob
      * (hromadné doplnění evidence), aby jméno tabulky nežilo na dvou místech.
      */
@@ -520,6 +536,11 @@ final class PayrollPersonStatutoryEvidenceRepository
                 ),
                 // Jen nabídka pro formulář: zapisuje ji účetní, ne server.
                 'pension_age_suggestion' => $this->pensionAgeSuggestion($supplierId, $employeeId),
+                'tax_declaration_checks' => $this->taxDeclarationChecks(
+                    $supplierId,
+                    $employeeId,
+                    $sections['tax_declarations'],
+                ),
             ],
             // Bez tohohle editor ví, že je historie zamčená, ale ne ČÍM —
             // uživatel by musel sám najít mzdový běh, který hranici drží,
@@ -800,9 +821,9 @@ final class PayrollPersonStatutoryEvidenceRepository
             if ($frozenThrough !== null && $start <= $frozenThrough) {
                 throw new InvalidArgumentException(sprintf(
                     'Záznam v evidenci „%s“ od %s spadá do období uzavřeného'
-                    . ' schválenou mzdou — smazat ho nelze, jde jen ukončit.',
+                    . ' schválenou mzdou; smazat ho nelze, jde jen ukončit.',
                     $key,
-                    $start,
+                    PayrollOpenAgreements::czechDate($start),
                 ));
             }
             $deletions[] = $id;
@@ -877,7 +898,7 @@ final class PayrollPersonStatutoryEvidenceRepository
         if ($existingTo !== null && $existingTo < $frozenThrough) {
             throw new InvalidArgumentException(sprintf(
                 'Záznam v evidenci „%s“ už skončil uvnitř období uzavřeného'
-                . ' schválenou mzdou — jeho obsah se měnit nesmí.',
+                . ' schválenou mzdou; jeho obsah se měnit nesmí.',
                 $key,
             ));
         }
@@ -1029,7 +1050,7 @@ final class PayrollPersonStatutoryEvidenceRepository
             if ($previousTo === null) {
                 throw new InvalidArgumentException(sprintf(
                     'Evidence „%s“ má od %s otevřený záznam, na který nemůže'
-                    . ' navazovat další — nejdřív ho ukonči.',
+                    . ' navazovat další; nejdřív ho ukončete.',
                     $key,
                     (string) $previous['effective_from'],
                 ));
@@ -1042,9 +1063,9 @@ final class PayrollPersonStatutoryEvidenceRepository
                     'Evidence „%s“ musí na sebe navazovat: po %s má následující'
                     . ' záznam začít %s, ne %s.',
                     $key,
-                    $previousTo,
-                    $expected,
-                    $from,
+                    PayrollOpenAgreements::czechDate($previousTo),
+                    PayrollOpenAgreements::czechDate($expected),
+                    PayrollOpenAgreements::czechDate($from),
                 ));
             }
             $previous = $row;
@@ -1053,12 +1074,19 @@ final class PayrollPersonStatutoryEvidenceRepository
 
     private function assertMonthAligned(string $key, string $from, ?string $to): void
     {
+        if ($key === 'social_jurisdictions' && (substr($from, 8, 2) !== '01'
+            || ($to !== null && (new DateTimeImmutable($to))->format('Y-m-t') !== $to))) {
+            throw new InvalidArgumentException(
+                'Změnu příslušnosti k sociálnímu pojištění uprostřed měsíce zatím nelze zpracovat. '
+                . 'Neměňte skutečná data podle dokladů. Před schválením vyřešte tento měsíc s mzdovou účetní mimo automatický výpočet.',
+            );
+        }
         if (substr($from, 8, 2) !== '01') {
             throw new InvalidArgumentException(sprintf(
-                'Evidence „%s“ se zadává po celých měsících — začátek %s musí'
+                'Evidence „%s“ se zadává po celých měsících: začátek %s musí'
                 . ' být první den měsíce.',
                 $key,
-                $from,
+                PayrollOpenAgreements::czechDate($from),
             ));
         }
         if ($to === null) {
@@ -1069,11 +1097,11 @@ final class PayrollPersonStatutoryEvidenceRepository
             ->format('Y-m-d');
         if ($to !== $lastDay) {
             throw new InvalidArgumentException(sprintf(
-                'Evidence „%s“ se zadává po celých měsících — konec %s musí být'
+                'Evidence „%s“ se zadává po celých měsících: konec %s musí být'
                 . ' poslední den měsíce (%s).',
                 $key,
-                $to,
-                $lastDay,
+                PayrollOpenAgreements::czechDate($to),
+                PayrollOpenAgreements::czechDate($lastDay),
             ));
         }
     }
@@ -1780,6 +1808,94 @@ final class PayrollPersonStatutoryEvidenceRepository
             (string) $identity['birth_date'],
             $identity['sex'] === null ? null : (string) $identity['sex'],
         );
+    }
+
+    /**
+     * Skutečné dny nástupu vztahů osob u plátce (bez nenastoupených), vstup
+     * pro lhůtu 30 dnů po nástupu ({@see TaxDeclarationEffectiveMonth}).
+     *
+     * @param list<int> $employeeIds
+     * @return array<int,list<string>> klíčováno ID osoby
+     */
+    public function employmentStarts(int $supplierId, array $employeeIds): array
+    {
+        $starts = [];
+        foreach (array_chunk($employeeIds, self::CHUNK_SIZE) as $chunk) {
+            $in = implode(', ', array_fill(0, count($chunk), '?'));
+            foreach ($this->rows(
+                "SELECT employee_id, COALESCE(actual_start_date, start_date) AS started_on
+                   FROM payroll_employments
+                  WHERE supplier_id = ? AND employee_id IN ({$in})
+                    AND status <> 'no_show'
+                    AND COALESCE(actual_start_date, start_date) IS NOT NULL",
+                [$supplierId, ...$chunk],
+            ) as $row) {
+                $starts[(int) $row['employee_id']][] = (string) $row['started_on'];
+            }
+        }
+
+        return $starts;
+    }
+
+    /**
+     * První měsíc prohlášení poplatníka podepsaného k danému dni (§ 38k ZDP)
+     * pro formulář zákonné evidence: nástupy osoby a hranici schválené mzdy
+     * dodá evidence, pravidlo drží {@see TaxDeclarationEffectiveMonth}.
+     *
+     * @return array{
+     *     signed_on:string,tax_year:int,legal_from:string,basis:string,entry:?string,
+     *     open_from:string,frozen:bool,frozen_through:?string
+     * }|null null = osoba firmě nepatří
+     */
+    public function taxDeclarationStart(int $supplierId, int $employeeId, string $signedOn): ?array
+    {
+        if (!$this->employeeExists($supplierId, $employeeId)) {
+            return null;
+        }
+        $frozenThrough = $this->freeze->frozenThrough($supplierId);
+
+        return ['signed_on' => $signedOn]
+            + TaxDeclarationEffectiveMonth::forSignature(
+                $signedOn,
+                $this->employmentStarts($supplierId, [$employeeId])[$employeeId] ?? [],
+                $frozenThrough,
+            )
+            + ['frozen_through' => $frozenThrough];
+    }
+
+    /**
+     * Rozpor podepsaných vět prohlášení se zákonným prvním měsícem
+     * (§ 38k ZDP). Jen upozornění pro editor: větu uloží účetní, jak ji
+     * zadala, protože může mít doklad, který server nezná.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return list<array{id:int,legal_from:?string,basis:string,warning:string}>
+     */
+    private function taxDeclarationChecks(int $supplierId, int $employeeId, array $rows): array
+    {
+        $signed = array_filter(
+            $rows,
+            static fn (array $row): bool => ($row['status'] ?? null) === 'signed'
+                && is_string($row['signed_on'] ?? null)
+                && $row['signed_on'] !== '',
+        );
+        if ($signed === []) {
+            return [];
+        }
+        $starts = $this->employmentStarts($supplierId, [$employeeId])[$employeeId] ?? [];
+        $checks = [];
+        foreach ($signed as $row) {
+            $check = TaxDeclarationEffectiveMonth::check(
+                (string) $row['effective_from'],
+                (string) $row['signed_on'],
+                $starts,
+            );
+            if ($check['warning'] !== null) {
+                $checks[] = ['id' => (int) $row['id']] + $check;
+            }
+        }
+
+        return $checks;
     }
 
     private function employeeExists(int $supplierId, int $employeeId): bool

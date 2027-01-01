@@ -36,6 +36,7 @@ final class StockClientAccessDeniedTest extends TestCase
             ['GET', '/api/stock/documents'],
             ['POST', '/api/stock/items'],
             ['GET', '/api/stock/reports/valuation'],
+            ['POST', '/api/stock/reports/value-trend-jobs'],
             ['POST', '/api/stock/takes'],
             ['POST', '/api/stock/documents'],
             ['POST', '/api/stock/warehouses'],
@@ -44,6 +45,7 @@ final class StockClientAccessDeniedTest extends TestCase
             ['PUT', '/api/stock/items/1/posting-defaults'],
             ['POST', '/api/stock/opening-stock-import/preview'],
             ['GET', '/api/stock/sales-orders'],
+            ['GET', '/api/stock/sales-orders/1/pdf'],
             ['GET', '/api/stock/purchase-orders'],
         ] as [$method, $path]) {
             self::assertFalse($this->allows($method, $path, $this->client), "$method $path");

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Repository\Payroll;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\NamedLockName;
 use PDO;
 use PDOException;
 use MyInvoice\Support\PeriodFilter;
@@ -32,6 +33,20 @@ final class PayrollSubmissionTransportAttemptRepository
     private const DUE_POLL_CONDITION = 'status IN ("awaiting_protocol", "possibly_delivered")'
         . ' AND correlation_reference IS NOT NULL';
 
+    private const REGISTRATION_DUE_POLL_CONDITION = 'status = "awaiting_protocol"'
+        . ' AND correlation_reference IS NOT NULL';
+
+    /** @var list<string> */
+    private const JMHZ_AGENDAS = ['JMHZ', 'JMHZ25'];
+
+    /**
+     * Agendy registrací, které odesílá
+     * {@see \MyInvoice\Service\Payroll\Submission\Registration\PayrollRegistrationTransportService}.
+     *
+     * @var list<string>
+     */
+    public const REGISTRATION_AGENDAS = ['PREZEC26', 'REGZEC25'];
+
     /**
      * Tvrdý strop stránky historie přenosů. Ledger je append-only, takže roste
      * s každým pokusem o odeslání a nikdy se nezmenší.
@@ -53,7 +68,7 @@ final class PayrollSubmissionTransportAttemptRepository
                     response_http_status, error_code, error_message,
                     next_retry_at, poll_count, last_polled_at, last_poll_error,
                     sent_at, completed_at, closed_at, close_attempts,
-                    close_error, row_version,
+                    close_error, released_at, released_reason, row_version,
                     created_by, created_at, updated_at';
 
     /** VARCHAR(500) v utf8mb4 — limit je ve ZNACÍCH, ne v bajtech. */
@@ -214,6 +229,7 @@ final class PayrollSubmissionTransportAttemptRepository
         int $limit = self::LIST_DEFAULT_LIMIT,
         int $offset = 0,
         ?PeriodFilter $period = null,
+        ?int $focusSubmissionId = null,
     ): array {
         if (!$this->isAvailable()) {
             return ['items' => [], 'total' => 0, 'years' => []];
@@ -229,7 +245,7 @@ final class PayrollSubmissionTransportAttemptRepository
         // v přehledu nadepsaná („Období 01. 08. – 31. 08."), ne podle dne
         // odeslání. Pokus bez podání (osiřelý ledger) období nemá a filtrem
         // proto propadne — to je správně, filtruje se na měsíc hlášení.
-        $filter = ($period ?? PeriodFilter::none())->sqlFor('obligation.period_start');
+        $filter = ($period ?? PeriodFilter::none())->sqlFor(self::periodDateSql());
         $join = ' LEFT JOIN payroll_submissions submission
                       ON submission.supplier_id = attempt.supplier_id
                      AND submission.id = attempt.submission_id
@@ -245,6 +261,11 @@ final class PayrollSubmissionTransportAttemptRepository
         );
         $countStatement->execute($params);
         $total = (int) $countStatement->fetchColumn();
+        $priority = '';
+        if ($focusSubmissionId !== null) {
+            $priority = '(attempt.submission_id = ?) DESC, ';
+            $params[] = $focusSubmissionId;
+        }
 
         // `unverified_receipt_id`: protokol dotažený tímhle pokusem (reference
         // protokolu = CorrelationID pokusu), který se uložil neověřený a vedle
@@ -256,6 +277,15 @@ final class PayrollSubmissionTransportAttemptRepository
                     submission.submission_kind,
                     submission.status AS submission_status,
                     submission.corrects_submission_id,
+                    obligation.agenda_code,
+                    obligation.subject_reference,
+                    obligation.source_event_reference,
+                    (SELECT snapshot.action_code
+                       FROM payroll_registration_event_snapshots snapshot
+                      WHERE snapshot.supplier_id = obligation.supplier_id
+                        AND obligation.source_event_reference
+                            = CONCAT("payroll_registration_event:", snapshot.id)
+                    ) AS registration_event_action,
                     (SELECT MAX(receipt.id)
                        FROM payroll_submission_receipts receipt
                        JOIN payroll_submission_artifacts receipt_artifact
@@ -305,7 +335,7 @@ final class PayrollSubmissionTransportAttemptRepository
                         AND package_part.part_reference LIKE "%:package:%"
                     ) AS package_count
                FROM ' . self::TABLE . ' attempt' . $join . $where . '
-              ORDER BY attempt.id DESC
+              ORDER BY ' . $priority . 'attempt.id DESC
               LIMIT ' . $limit . ' OFFSET ' . $offset,
         );
         $statement->execute($params);
@@ -324,6 +354,70 @@ final class PayrollSubmissionTransportAttemptRepository
             // by se v nabídce vůbec neobjevil — a ta data by nešlo najít.
             'years' => $this->availableYears($supplierId, $environment),
         ];
+    }
+
+    /**
+     * Den, podle kterého podání patří do měsíce. Registrace zaměstnance mzdové
+     * období nemá: `period_start` je první den, kdy ji lze podat, takže nástup
+     * k 1. 12. by spadl do listopadu. Rozhoduje den události (`period_end`),
+     * stejně jako ve frontě k odeslání.
+     */
+    private static function periodDateSql(): string
+    {
+        return 'CASE WHEN obligation.agenda_code IN ("' . implode('", "', self::REGISTRATION_AGENDAS)
+            . '") THEN obligation.period_end ELSE obligation.period_start END';
+    }
+
+    /** Agenda podání, ke kterému pokus patří; `null` = pokus nebo podání v evidenci není. */
+    public function agendaCode(int $supplierId, string $environment, int $attemptId): ?string
+    {
+        self::assertEnvironment($environment);
+        $statement = $this->db->pdo()->prepare(
+            'SELECT obligation.agenda_code
+               FROM ' . self::TABLE . ' attempt
+               JOIN payroll_submissions submission
+                 ON submission.supplier_id = attempt.supplier_id
+                AND submission.environment = attempt.environment
+                AND submission.id = attempt.submission_id
+               JOIN payroll_obligations obligation
+                 ON obligation.supplier_id = submission.supplier_id
+                AND obligation.environment = submission.environment
+                AND obligation.id = submission.obligation_id
+              WHERE attempt.supplier_id = ? AND attempt.environment = ? AND attempt.id = ?',
+        );
+        $statement->execute([$supplierId, $environment, $attemptId]);
+        $code = $statement->fetchColumn();
+
+        return is_string($code) ? $code : null;
+    }
+
+    /**
+     * Uložený protokol, který dotáhl tenhle pokus. Ověřený má přednost před
+     * neověřeným, mezi stejnými platí nejnovější.
+     *
+     * @return array{submission_id:int,receipt_id:int}|null
+     */
+    public function protocolReceipt(int $supplierId, string $environment, int $attemptId): ?array
+    {
+        self::assertEnvironment($environment);
+        $statement = $this->db->pdo()->prepare(
+            'SELECT receipt.submission_id, receipt.id AS receipt_id
+               FROM ' . self::TABLE . ' attempt
+               JOIN payroll_submission_receipts receipt
+                 ON receipt.supplier_id = attempt.supplier_id
+                AND receipt.environment = attempt.environment
+                AND receipt.submission_id = attempt.submission_id
+                AND receipt.correlation_reference = attempt.correlation_reference
+              WHERE attempt.supplier_id = ? AND attempt.environment = ? AND attempt.id = ?
+              ORDER BY receipt.verification_status = "trusted" DESC, receipt.id DESC
+              LIMIT 1',
+        );
+        $statement->execute([$supplierId, $environment, $attemptId]);
+        $row = $statement->fetch(PDO::FETCH_ASSOC);
+
+        return is_array($row)
+            ? ['submission_id' => (int) $row['submission_id'], 'receipt_id' => (int) $row['receipt_id']]
+            : null;
     }
 
     /**
@@ -361,7 +455,7 @@ final class PayrollSubmissionTransportAttemptRepository
                 . implode(', ', array_fill(0, count($agendaCodes), '?')) . ')';
         }
         $statement = $this->db->pdo()->prepare(
-            'SELECT DISTINCT YEAR(obligation.period_start) AS y
+            'SELECT DISTINCT YEAR(' . self::periodDateSql() . ') AS y
                FROM payroll_submissions submission
                JOIN payroll_obligations obligation
                  ON obligation.supplier_id = submission.supplier_id
@@ -535,6 +629,7 @@ final class PayrollSubmissionTransportAttemptRepository
                        AND candidate.channel = "isds"
                        AND candidate.agenda_code = obligation.agenda_code
                        AND candidate.artifact_kind = "payroll_submission"
+                       AND NOT ' . PayrollSubmissionRepository::CLOSED_ISDS_OUTBOX_SQL . '
                  )
               WHERE submission.supplier_id = ?
                 AND submission.environment = ?
@@ -614,7 +709,8 @@ final class PayrollSubmissionTransportAttemptRepository
     {
         return 'NOT (' . $alias . '.status = "failed" AND ' . $alias . '.sent_at IS NULL)
                 AND NOT (' . $alias . '.status = "expired"
-                         AND ' . $alias . '.error_code IN ("abandoned_by_user", "retry_confirmed_by_user"))';
+                         AND ' . $alias . '.error_code IN ("abandoned_by_user", "retry_confirmed_by_user"))
+                AND ' . $alias . '.released_at IS NULL';
     }
 
     /**
@@ -766,6 +862,7 @@ final class PayrollSubmissionTransportAttemptRepository
         int $supplierId,
         string $environment,
         int $submissionId,
+        bool $forUpdate = false,
     ): array {
         if (!$this->isAvailable()) {
             return [];
@@ -774,7 +871,7 @@ final class PayrollSubmissionTransportAttemptRepository
             'SELECT ' . self::COLUMNS . '
                FROM ' . self::TABLE . '
               WHERE supplier_id = ? AND environment = ? AND submission_id = ?
-              ORDER BY attempt_no',
+              ORDER BY attempt_no' . ($forUpdate ? ' FOR UPDATE' : ''),
         );
         $statement->execute([$supplierId, $environment, $submissionId]);
         $rows = [];
@@ -813,6 +910,65 @@ final class PayrollSubmissionTransportAttemptRepository
     }
 
     /**
+     * @template T
+     * @param callable(bool):T $operation
+     * @return T
+     */
+    public function withVrepDispatchLock(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+        callable $operation,
+    ): mixed {
+        $pdo = $this->db->pdo();
+        $name = NamedLockName::for($this->db, 'payroll_vrep_dispatch', "{$supplierId}:{$environment}:{$submissionId}");
+        $lock = $pdo->prepare(
+            'SELECT IF(IS_USED_LOCK(?) = CONNECTION_ID(), 0, GET_LOCK(?, 0))',
+        );
+        $lock->execute([$name, $name]);
+        $owned = (int) $lock->fetchColumn() === 1;
+        try {
+            return $operation($owned);
+        } finally {
+            if ($owned) {
+                $pdo->prepare('DO RELEASE_LOCK(?)')->execute([$name]);
+            }
+        }
+    }
+
+    /** @return array{attempt:array<string,mixed>,created:bool} */
+    public function reserveVrep(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+        string $channel,
+        int $attemptNo,
+        string $idempotencyKey,
+        string $requestSha256,
+        ?int $createdBy,
+    ): array {
+        $submissions = new PayrollSubmissionRepository($this->db);
+
+        return $submissions->transaction(function () use (
+            $submissions, $supplierId, $environment, $submissionId, $channel, $attemptNo,
+            $idempotencyKey, $requestSha256, $createdBy,
+        ): array {
+            $submission = $submissions->lockSubmission($supplierId, $submissionId);
+            if ($submission === null || $submission['environment'] !== $environment) {
+                throw new \DomainException('Podání nebylo nalezeno ve stejné firmě a prostředí.');
+            }
+            if ($submissions->hasActiveIsdsOutbox($supplierId, $environment, $submissionId, forUpdate: true, includeIsdsEvidence: true)) {
+                throw new \DomainException('Podání už čeká v odchozí frontě datové schránky nebo jí odešlo. Výsledek přenosu ověřte v odchozí frontě.');
+            }
+
+            return $this->insertAttempt(
+                $supplierId, $environment, $submissionId, $channel, $attemptNo,
+                $idempotencyKey, $requestSha256, $createdBy, true,
+            );
+        });
+    }
+
+    /**
      * Založí pokus ve stavu `prepared`.
      *
      * Souběh na idempotenčním klíči NENÍ chyba — přesně kvůli němu klíč existuje:
@@ -834,6 +990,24 @@ final class PayrollSubmissionTransportAttemptRepository
         string $requestSha256,
         ?int $createdBy,
     ): array {
+        return $this->insertAttempt(
+            $supplierId, $environment, $submissionId, $channel, $attemptNo,
+            $idempotencyKey, $requestSha256, $createdBy, false,
+        )['attempt'];
+    }
+
+    /** @return array{attempt:array<string,mixed>,created:bool} */
+    private function insertAttempt(
+        int $supplierId,
+        string $environment,
+        int $submissionId,
+        string $channel,
+        int $attemptNo,
+        string $idempotencyKey,
+        string $requestSha256,
+        ?int $createdBy,
+        bool $reserveDelivery,
+    ): array {
         self::assertEnvironment($environment);
         self::assertChannel($channel);
         if ($attemptNo < 1) {
@@ -853,25 +1027,35 @@ final class PayrollSubmissionTransportAttemptRepository
                 'INSERT INTO ' . self::TABLE . '
                     (supplier_id, environment, submission_id, channel,
                      attempt_no, status, idempotency_key_hash, request_sha256,
-                     created_by)
-                 VALUES (?, ?, ?, ?, ?, "prepared", ?, ?, ?)',
+                     created_by, error_code, error_message)
+                 SELECT supplier_id, environment, id, ?, ?, ?, ?, ?, ?, ?, ?
+                   FROM payroll_submissions
+                  WHERE supplier_id = ? AND environment = ? AND id = ?
+                    AND status <> "cancelled_in_time"
+                  FOR UPDATE',
             );
             $statement->execute([
-                $supplierId,
-                $environment,
-                $submissionId,
                 $channel,
                 $attemptNo,
+                $reserveDelivery ? 'possibly_delivered' : 'prepared',
                 $hash,
                 $requestSha256,
                 $createdBy,
+                $reserveDelivery ? 'jmhz_dispatch_send_unresolved' : null,
+                $reserveDelivery ? 'Výsledek přenosu zatím nebyl uložen. Ověřte výsledek u ČSSZ.' : null,
+                $supplierId,
+                $environment,
+                $submissionId,
             ]);
+            if ($statement->rowCount() !== 1) {
+                throw new \DomainException('Podání bylo zrušeno nebo nebylo nalezeno ve stejné firmě a prostředí.');
+            }
         } catch (PDOException $exception) {
             if ((int) ($exception->errorInfo[1] ?? 0) !== self::DUPLICATE_KEY) {
                 throw $exception;
             }
 
-            return $this->resolveDuplicate(
+            $attempt = $this->resolveDuplicate(
                 $hash,
                 $supplierId,
                 $environment,
@@ -880,9 +1064,11 @@ final class PayrollSubmissionTransportAttemptRepository
                 $attemptNo,
                 $requestSha256,
             );
+
+            return ['attempt' => $attempt, 'created' => false];
         }
 
-        return $this->requireById((int) $this->db->pdo()->lastInsertId());
+        return ['attempt' => $this->requireById((int) $this->db->pdo()->lastInsertId()), 'created' => true];
     }
 
     /**
@@ -919,7 +1105,7 @@ final class PayrollSubmissionTransportAttemptRepository
         return $this->mutate(
             'SET status = "awaiting_protocol", correlation_reference = ?,
                  response_http_status = ?, sent_at = UTC_TIMESTAMP(),
-                 next_retry_at = ?,
+                 next_retry_at = ?, error_code = NULL, error_message = NULL,
                  row_version = row_version + 1',
             [$correlationReference, $httpStatus, $nextRetryAt],
             $attemptId,
@@ -1008,6 +1194,31 @@ final class PayrollSubmissionTransportAttemptRepository
     }
 
     /**
+     * Uvolní uzavřený pokus k novému odeslání po zahození podání.
+     *
+     * Dokončený, propadlý ani selhaný pokus se nepřepisuje: stav, kód i text
+     * zůstávají jako důkaz a vedle nich se jednou zapíše, kdy a proč účetní
+     * pokus uvolnila (migrace 2556).
+     *
+     * @return array<string,mixed>
+     */
+    public function markReleased(int $attemptId, string $reason, int $expectedVersion): array
+    {
+        $message = trim($reason);
+        if ($message === '') {
+            throw new \DomainException('Uvolnění pokusu k novému odeslání musí nést důvod.');
+        }
+
+        return $this->mutate(
+            'SET released_at = UTC_TIMESTAMP(), released_reason = ?,
+                 row_version = row_version + 1',
+            [mb_substr($message, 0, self::ERROR_MESSAGE_MAX_LENGTH)],
+            $attemptId,
+            $expectedVersion,
+        );
+    }
+
+    /**
      * Doklad o uzavření transakce u VREP. Podací protokol uzavření vyžaduje,
      * takže neuzavřená transakce je porušení pravidel provozu — a bez zápisu by
      * se nedalo poznat, které transakce ještě otevřené jsou.
@@ -1087,9 +1298,10 @@ final class PayrollSubmissionTransportAttemptRepository
      * založené před migrací 1379 termín nemají a vynechat je by znamenalo, že
      * na ně automatika nikdy nesáhne.
      *
-     * Fronta je záměrně jen JMHZ: její worker čte JMHZ identitu a používá
-     * třídu CSSZ_JMHZ. Registrační PREZEC/REGZEC pokusy sdílejí ledger, ale
-     * dotaz na jejich výsledek spouští účetní explicitní transportní akcí.
+     * Fronta je jen JMHZ: její worker čte JMHZ identitu a používá třídu
+     * CSSZ_JMHZ. Registrační PREZEC/REGZEC pokusy sdílejí ledger, ale mají
+     * vlastní frontu {@see self::listDueRegistrationPolls()}, protože se na
+     * výsledek ptají přes registrační transport.
      *
      * @return list<array<string,mixed>>
      */
@@ -1098,6 +1310,38 @@ final class PayrollSubmissionTransportAttemptRepository
         return $this->listDue(
             self::DUE_POLL_CONDITION,
             $limit,
+        );
+    }
+
+    /**
+     * Registrační pokusy (PREZEC/REGZEC), které čekají na protokol.
+     *
+     * Bere jen `awaiting_protocol`, stejně jako ruční „Zjistit výsledek":
+     * registrační transport se u jiného stavu na ČSSZ neptá, takže by pokus
+     * „možná doručeno" padal v každém běhu znovu.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function listDueRegistrationPolls(int $limit = 50): array
+    {
+        return $this->listDue(
+            self::REGISTRATION_DUE_POLL_CONDITION,
+            $limit,
+            self::REGISTRATION_AGENDAS,
+        );
+    }
+
+    /**
+     * Dotažené registrační pokusy s neuzavřenou transakcí.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function listDueRegistrationCloses(int $limit, int $maxCloseAttempts): array
+    {
+        return $this->listDue(
+            self::dueCloseCondition($maxCloseAttempts),
+            $limit,
+            self::REGISTRATION_AGENDAS,
         );
     }
 
@@ -1118,10 +1362,17 @@ final class PayrollSubmissionTransportAttemptRepository
     public static function hasDueWork(PDO $pdo, int $maxCloseAttempts): bool
     {
         $statement = $pdo->query(
-            'SELECT 1 FROM ' . self::TABLE . ' WHERE '
+            'SELECT 1 FROM ' . self::TABLE . ' WHERE ('
             . self::dueCondition('(' . self::DUE_POLL_CONDITION . ') OR ('
                 . self::dueCloseCondition($maxCloseAttempts) . ')')
-            . ' LIMIT 1',
+            . ') OR ('
+            . self::dueCondition(
+                '(' . self::REGISTRATION_DUE_POLL_CONDITION . ') OR ('
+                    . self::dueCloseCondition($maxCloseAttempts) . ')',
+                true,
+                self::REGISTRATION_AGENDAS,
+            )
+            . ') LIMIT 1',
         );
 
         return $statement === false || $statement->fetchColumn() !== false;
@@ -1129,10 +1380,13 @@ final class PayrollSubmissionTransportAttemptRepository
 
     public static function hasUnfinishedJmhzTransport(PDO $pdo): bool
     {
+        $condition = 'status = "awaiting_protocol" OR (status = "completed" AND closed_at IS NULL)';
         $statement = $pdo->query(
-            'SELECT 1 FROM ' . self::TABLE . ' WHERE '
-            . self::dueCondition('status = "awaiting_protocol" OR (status = "completed" AND closed_at IS NULL)', false)
-            . ' LIMIT 1',
+            'SELECT 1 FROM ' . self::TABLE . ' WHERE ('
+            . self::dueCondition($condition, false)
+            . ') OR ('
+            . self::dueCondition($condition, false, self::REGISTRATION_AGENDAS)
+            . ') LIMIT 1',
         );
 
         return $statement === false || $statement->fetchColumn() !== false;
@@ -1145,8 +1399,11 @@ final class PayrollSubmissionTransportAttemptRepository
                AND close_attempts < ' . max(1, $maxCloseAttempts);
     }
 
-    /** @return list<array<string,mixed>> */
-    private function listDue(string $condition, int $limit): array
+    /**
+     * @param list<string> $agendas
+     * @return list<array<string,mixed>>
+     */
+    private function listDue(string $condition, int $limit, array $agendas = self::JMHZ_AGENDAS): array
     {
         if (!$this->isAvailable()) {
             return [];
@@ -1155,7 +1412,7 @@ final class PayrollSubmissionTransportAttemptRepository
         $statement = $this->db->pdo()->prepare(
             'SELECT ' . self::COLUMNS . '
                FROM ' . self::TABLE . '
-              WHERE ' . self::dueCondition($condition) . '
+              WHERE ' . self::dueCondition($condition, true, $agendas) . '
               ORDER BY next_retry_at IS NOT NULL, next_retry_at, id
               LIMIT ' . $limit,
         );
@@ -1170,8 +1427,12 @@ final class PayrollSubmissionTransportAttemptRepository
         return $rows;
     }
 
-    private static function dueCondition(string $condition, bool $respectSchedule = true): string
-    {
+    /** @param list<string> $agendas */
+    private static function dueCondition(
+        string $condition,
+        bool $respectSchedule = true,
+        array $agendas = self::JMHZ_AGENDAS,
+    ): string {
         return '(' . $condition . ') AND EXISTS (
                     SELECT 1
                       FROM payroll_submissions due_submission
@@ -1185,7 +1446,8 @@ final class PayrollSubmissionTransportAttemptRepository
                         . self::TABLE . '.environment
                        AND due_submission.id = '
                         . self::TABLE . '.submission_id
-                       AND due_obligation.agenda_code IN ("JMHZ", "JMHZ25")
+                       AND due_obligation.agenda_code IN ("'
+                        . implode('", "', $agendas) . '")
                 )' . ($respectSchedule
                     ? ' AND (next_retry_at IS NULL OR next_retry_at <= UTC_TIMESTAMP())'
                     : '');
@@ -1368,7 +1630,7 @@ final class PayrollSubmissionTransportAttemptRepository
         } catch (\PDOException $exception) {
             if (str_contains($exception->getMessage(), 'are append-only')) {
                 throw new \DomainException(
-                    'Databáze smazání pokusu odmítla — chybí migrace 1758,'
+                    'Databáze smazání pokusu odmítla; chybí migrace 1758,'
                     . ' která k tomu ledgeru otevírá adresnou výjimku.',
                     0,
                     $exception,
@@ -1467,7 +1729,7 @@ final class PayrollSubmissionTransportAttemptRepository
         }
         if ($existing['request_sha256'] !== $requestSha256) {
             throw new \DomainException(
-                'Stejný idempotenční klíč nesmí nést jiný obsah požadavku.',
+                'Stejný klíč požadavku nesmí nést jiný obsah požadavku.',
             );
         }
 

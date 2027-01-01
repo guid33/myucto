@@ -29,6 +29,13 @@ use MyInvoice\Service\Report\EpoPayerBlockBuilder;
  * část II.; rozdíl proti původnímu vyúčtování jde do sl. 10 (u DPSVD2 do sl. 9).
  * Rozdíl aplikace nepočítá — musela by k tomu znát původní podání jako celek,
  * ne jen aktuální stav mezd.
+ *
+ * ## Zástupce
+ *
+ * `$meta['representation']` (výstup `TaxRepresentationService::at()`) naplní
+ * `zast_*` a `opr_*` ve `VetaP` stejnou cestou jako DPH, DPPO, DPFO a hlášení
+ * nerezidentů. Upozornění na kódy mimo 4b a 4c se tu nevrací: lhůtu vyúčtování
+ * neprodlužuje žádný zástupce, ani daňový poradce.
  */
 final class TaxStatementXmlBuilder
 {
@@ -41,7 +48,7 @@ final class TaxStatementXmlBuilder
     /**
      * @param array<string,mixed> $supplier Řádek z
      *        {@see \MyInvoice\Service\Report\EpoSupplierBlockBuilder::loadSupplier()}.
-     * @param array{verze_sw?:string,verze_pis?:string,d_zjist?:string} $meta
+     * @param array{verze_sw?:string,verze_pis?:string,d_zjist?:string,representation?:array<string,mixed>} $meta
      * @return array{xml:string,warnings:list<string>}
      */
     public function buildDependentActivity(
@@ -69,6 +76,10 @@ final class TaxStatementXmlBuilder
         $vetaD->setAttribute('zdobd_od', sprintf('1.1.%d', $statement->year));
         $vetaD->setAttribute('zdobd_do', sprintf('31.12.%d', $statement->year));
         $this->applyDiscoveryDate($vetaD, $additional, $meta, $warnings);
+        if ($additional && $total->correctionDifference === 0) {
+            $warnings[] = 'Rozdíl proti původnímu vyúčtování (sloupec 10) aplikace nepočítá, v XML je nula. '
+                . 'Před podáním ho doplňte v EPO.';
+        }
 
         foreach ($statement->headcounts as $month => $headcount) {
             $vetaD->setAttribute('poc_zam' . $month, (string) $headcount);
@@ -104,7 +115,7 @@ final class TaxStatementXmlBuilder
 
         // ── VetaP — plátce daně ─────────────────────────────────────────────
         $vetaP = $dom->createElement('VetaP');
-        EpoPayerBlockBuilder::fillVetaP($vetaP, $supplier, true);
+        EpoPayerBlockBuilder::fillVetaP($vetaP, $supplier, true, representation: (array) ($meta['representation'] ?? []));
         $root->appendChild($vetaP);
 
         // ── VetaO — část I. po měsících ─────────────────────────────────────
@@ -144,7 +155,7 @@ final class TaxStatementXmlBuilder
         }
         if ($statement->workplaces === []) {
             $warnings[] = 'Příloha č. 1 (počet zaměstnanců podle místa výkonu práce) '
-                . 'je prázdná — doplňte u vztahů obec místa výkonu práce.';
+                . 'je prázdná; doplňte u vztahů obec místa výkonu práce.';
         }
 
         // ── VetaG — časové rozlišení vrácených přeplatků z ročního zúčtování ─
@@ -184,7 +195,7 @@ final class TaxStatementXmlBuilder
 
     /**
      * @param array<string,mixed> $supplier
-     * @param array{verze_sw?:string,verze_pis?:string,d_zjist?:string} $meta
+     * @param array{verze_sw?:string,verze_pis?:string,d_zjist?:string,representation?:array<string,mixed>} $meta
      * @return array{xml:string,warnings:list<string>}
      */
     public function buildWithholdingTax(
@@ -212,6 +223,10 @@ final class TaxStatementXmlBuilder
         $vetaD->setAttribute('zdobd_od', sprintf('1.1.%d', $statement->year));
         $vetaD->setAttribute('zdobd_do', sprintf('31.12.%d', $statement->year));
         $this->applyDiscoveryDate($vetaD, $additional, $meta, $warnings);
+        if ($additional && $total->correctionDifferenceMinor === 0) {
+            $warnings[] = 'Rozdíl proti původnímu vyúčtování (sloupec 9) aplikace nepočítá, v XML je nula. '
+                . 'Před podáním ho doplňte v EPO.';
+        }
         if (!$additional) {
             // Část II. má jen tři obsazené řádky: 1 = mělo být sraženo,
             // 4 = bylo odvedeno, 5 = jejich rozdíl. Řádky 2 a 3 se od
@@ -223,7 +238,7 @@ final class TaxStatementXmlBuilder
         $root->appendChild($vetaD);
 
         $vetaP = $dom->createElement('VetaP');
-        EpoPayerBlockBuilder::fillVetaP($vetaP, $supplier, true);
+        EpoPayerBlockBuilder::fillVetaP($vetaP, $supplier, true, representation: (array) ($meta['representation'] ?? []));
         $root->appendChild($vetaP);
 
         foreach ($statement->months as $month => $row) {
@@ -283,7 +298,7 @@ final class TaxStatementXmlBuilder
         if ($office === '') {
             // `c_ufo_cil` je povinné a `VetaP` téhle rodiny atribut `c_ufo` NEMÁ,
             // takže chybějící kód se nedá dohnat jinde v podání.
-            $warnings[] = 'Firma nemá vyplněný finanční úřad — ve vyúčtování je '
+            $warnings[] = 'Firma nemá vyplněný finanční úřad; ve vyúčtování je '
                 . 'předvyplněný FÚ pro Prahu 1, ověřte ho.';
 
             return '451';

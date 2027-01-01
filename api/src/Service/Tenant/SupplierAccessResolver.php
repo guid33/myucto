@@ -41,6 +41,8 @@ final class SupplierAccessResolver
     /** @var array<int, array<int, ?int>> memo membership mapy per user */
     private array $assignmentsMemo = [];
 
+    private array $existenceMemo = [];
+
     /**
      * @param DefaultSupplierService|null $defaultSupplier výchozí firma uživatele pro
      *        požadavek bez výběru firmy; null = dřívější nejnižší id (unit testy)
@@ -50,6 +52,7 @@ final class SupplierAccessResolver
         private readonly UserSupplierRepository $memberships,
         ?EntityCache $cache = null,
         private readonly ?DefaultSupplierService $defaultSupplier = null,
+        private readonly ?MyeetCompanyAccess $myeet = null,
     ) {
         $this->cache = $cache ?? EntityCache::disabled();
     }
@@ -58,15 +61,112 @@ final class SupplierAccessResolver
 
     public function resolve(Request $request): SupplierAccess
     {
+        $access = $this->resolveMembership($request);
+        if ($access->denied || $access->supplierId <= 0) {
+            return $access;
+        }
+        $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+        if (self::isSuperadmin($user)) {
+            return $access;
+        }
+        $license = $this->myeet?->license($access->supplierId);
+        if ($license === null) {
+            return $access;
+        }
+        $blocked = $license['state'] === 'expired';
+        if ($blocked && $this->requestedId($request) === 0
+            && \MyInvoice\Security\RequestAuthorization::boundSupplierId($request) === null) {
+            $assignments = $this->assignmentsFor((int) $user['id']);
+            $ids = $this->filterAllowedSupplierIds($request, array_keys($assignments));
+            sort($ids);
+            if ($ids !== []) {
+                $id = $ids[0];
+                return new SupplierAccess($id, false, $assignments[$id], $this->myeet?->license($id));
+            }
+        }
+        return new SupplierAccess($access->supplierId, $blocked, $access->roleIdOverride, $license);
+    }
+
+    /** @param list<int> $supplierIds @return list<int> */
+    public function expiredMyeetSupplierIds(Request $request, array $supplierIds): array
+    {
+        return $this->myeetSupplierIdsInState($request, $supplierIds, ['expired']);
+    }
+
+    /**
+     * Firmy, jejichž licenci MyEET jde obnovit: zablokované i ty v ochranné lhůtě jen pro
+     * čtení. Přístup se tím nemění, slouží jen k nabídce úhrady.
+     *
+     * @param list<int> $supplierIds @return list<int>
+     */
+    public function renewableMyeetSupplierIds(Request $request, array $supplierIds): array
+    {
+        return $this->myeetSupplierIdsInState($request, $supplierIds, ['expired', 'readonly']);
+    }
+
+    /** @param list<int> $supplierIds @param list<string> $states @return list<int> */
+    private function myeetSupplierIdsInState(Request $request, array $supplierIds, array $states): array
+    {
+        $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+        if ($this->myeet === null || self::isSuperadmin($user)) {
+            return [];
+        }
+        $this->myeet->preload($supplierIds);
+        return array_values(array_filter($supplierIds,
+            fn (int $id): bool => in_array($this->myeet->license($id)['state'] ?? null, $states, true)));
+    }
+
+    /** @return array{state: string, valid_until: int, readonly_until: int}|null */
+    public function myeetLicense(Request $request, int $supplierId): ?array
+    {
+        $user = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
+        return $this->myeet === null || self::isSuperadmin($user) ? null : $this->myeet->license($supplierId);
+    }
+
+    /**
+     * Z firem, které volající už povolil podle členství, ponechá jen ty, kam požadavek
+     * pustí i jeho vazba (vlastní doména, token vázaný na firmu).
+     *
+     * Členství se tu znovu nerozhoduje: každý volající má vlastní, otestovaný výklad
+     * (globální správce, klient bez členství), a druhý výklad by ho tiše zúžil.
+     *
+     * @param list<int|string> $supplierIds
+     * @return list<int>
+     */
+    public function filterAllowedSupplierIds(Request $request, array $supplierIds): array
+    {
+        $supplierIds = array_values(array_unique(array_filter(array_map('intval', $supplierIds), static fn (int $id): bool => $id > 0)));
+        if ($supplierIds === []) return [];
+        $boundSupplierId = \MyInvoice\Security\RequestAuthorization::boundSupplierId($request);
+        if ($boundSupplierId !== null) {
+            $supplierIds = in_array($boundSupplierId, $supplierIds, true) ? [$boundSupplierId] : [];
+        }
+        return array_values(array_diff($supplierIds, $this->expiredMyeetSupplierIds($request, $supplierIds)));
+    }
+
+    public function preloadSupplierIds(array $supplierIds): void
+    {
+        $supplierIds = array_values(array_unique(array_filter(array_map('intval', $supplierIds), static fn (int $id): bool => $id > 0)));
+        if ($supplierIds === []) return;
+        $missing = array_values(array_filter($supplierIds, fn (int $id): bool => !array_key_exists($id, $this->existenceMemo)));
+        if ($missing !== []) {
+            $marks = implode(',', array_fill(0, count($missing), '?'));
+            $stmt = $this->db->pdo()->prepare("SELECT id FROM supplier WHERE id IN ($marks)");
+            $stmt->execute($missing);
+            foreach ($missing as $id) $this->existenceMemo[$id] = false;
+            foreach ($stmt->fetchAll(\PDO::FETCH_COLUMN) as $id) $this->existenceMemo[(int) $id] = true;
+        }
+    }
+
+    private function resolveMembership(Request $request): SupplierAccess
+    {
         $user     = (array) $request->getAttribute(AuthMiddleware::ATTR_USER, []);
         if (\MyInvoice\Security\InstanceAdminRoutePolicy::isTechnicalUser($user)) {
             return new SupplierAccess(0, true, null);
         }
         $userId   = (int) ($user['id'] ?? 0);
         $roleId = (int) ($user['role_id'] ?? ($user['role_summary']['id'] ?? 0));
-        $isSuperadmin = (bool) ($user['is_superadmin'] ?? false)
-            || (($user['role_summary']['type'] ?? null) === 'superadmin')
-            || (($user['role_summary']['system_key'] ?? null) === 'superadmin');
+        $isSuperadmin = self::isSuperadmin($user);
 
         // Vlastní aktivní hostname je nejsilnější tenantová autorita. Ani PAT,
         // X-Supplier-Id ani query parametr nesmí request přesměrovat do jiné firmy.
@@ -164,6 +264,13 @@ final class SupplierAccessResolver
         return new SupplierAccess($sid, false, $assignments[$sid]);
     }
 
+    private static function isSuperadmin(array $user): bool
+    {
+        return (bool) ($user['is_superadmin'] ?? false)
+            || ($user['role_summary']['type'] ?? null) === 'superadmin'
+            || ($user['role_summary']['system_key'] ?? null) === 'superadmin';
+    }
+
     /** Požadované supplier id z headeru X-Supplier-Id, fallback ?supplier_id (PDF/ZIP navigace). */
     private function requestedId(Request $request): int
     {
@@ -185,9 +292,10 @@ final class SupplierAccessResolver
 
     private function exists(int $supplierId): bool
     {
+        if (array_key_exists($supplierId, $this->existenceMemo)) return $this->existenceMemo[$supplierId];
         $stmt = $this->db->pdo()->prepare('SELECT id FROM supplier WHERE id = ? LIMIT 1');
         $stmt->execute([$supplierId]);
-        return (int) $stmt->fetchColumn() > 0;
+        return $this->existenceMemo[$supplierId] = (int) $stmt->fetchColumn() > 0;
     }
 
     /**

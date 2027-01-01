@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
+use MyInvoice\Repository\Payroll\PayrollRegistrationA2EvidenceRepository;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzContentCorrectionSubmissionService;
 use MyInvoice\Action\Payroll\PayrollDependantAction;
 use MyInvoice\Repository\Payroll\PayrollAttendanceImportRepository;
 use MyInvoice\Repository\Payroll\PayrollComponentJmhzMappingRepository;
@@ -62,6 +64,22 @@ final class PayrollJmhzScenarioFlowTest extends TestCase
         $this->tearDownPayrollFullFlow();
     }
 
+    public function testHourlyVacationUsesCurrentStatutoryAverageFloor(): void
+    {
+        $person = $this->hire('Syntetická Dovolená', 'female', '1988-04-12');
+        $pdo = $this->db->pdo();
+        $pdo->prepare('UPDATE payroll_employment_terms SET remuneration_type = "hourly", monthly_gross_minor = NULL, hourly_rate_minor = 13000, remuneration_basis_kind = "contract", remuneration_basis = "Syntetické podmínky", weekly_hours = 37.5, workload_basis_points = 10000 WHERE supplier_id = ? AND employment_id = ?')->execute([$this->supplierId, $person['employment_id']]);
+        $pdo->prepare('UPDATE payroll_average_earning_snapshots SET average_hourly_minor = 13440 WHERE supplier_id = ? AND id = ?')->execute([$this->supplierId, $person['average_id']]);
+        $this->createApprovedAbsence($person['employment_id'], 'vacation', '2026-07-20', '2026-07-21', $person['average_id']);
+        $stmt = $pdo->prepare('SELECT input.amount_minor, input.source_snapshot_json FROM payroll_inputs input JOIN payroll_component_definitions component ON component.supplier_id = input.supplier_id AND component.id = input.component_id WHERE input.supplier_id = ? AND input.employment_id = ? AND component.code = "NAHRADA_MZDY_DOVOLENA"');
+        $stmt->execute([$this->supplierId, $person['employment_id']]);
+        $input = $stmt->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame(229500, (int) $input['amount_minor']);
+        $trace = json_decode((string) $input['source_snapshot_json'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame(14340, $trace['hourly_average_floor'][0]['average_hourly_minor']);
+        self::assertCount(2, $trace['hourly_average_segments']);
+    }
+
     public function testFullTimeEmployeeWithVacation(): void
     {
         $person = $this->hire('Eva Dovolená', 'female', '1988-04-12');
@@ -113,6 +131,121 @@ final class PayrollJmhzScenarioFlowTest extends TestCase
                 . '<form:hodinyNeodpracNahrada>8.000</form:hodinyNeodpracNahrada></form:neodpracovaneHodiny>',
             $xml,
         );
+    }
+
+    #[\PHPUnit\Framework\Attributes\TestWith([4_000_000, 'manual', 28_000, 2_240])]
+    #[\PHPUnit\Framework\Attributes\TestWith([3_826_100, 'manual', 28_000, 2_240])]
+    #[\PHPUnit\Framework\Attributes\TestWith([3_826_100, 'import', 10_000, 1_076])]
+    public function testMonthlyWageHolidayCompensationUsesEffectivePolicyAndReachesJmhz(int $base, string $kind, int $average, int $compensation): void
+    {
+        $policies = $this->container->get(\MyInvoice\Repository\Payroll\PayrollEmployerPolicyRepository::class);
+        $old = $policies->findEffective($this->supplierId, '2026-06-01');
+        self::assertIsArray($old);
+        $policies->update($this->supplierId, $old['id'], ['valid_to' => '2026-06-30'] + $old, $old['row_version'], $this->actors[0]);
+        $policyService = $this->container->get(\MyInvoice\Service\Payroll\Settings\PayrollEmployerPolicyService::class);
+        $policyService->save($this->supplierId, null, [
+            'valid_from' => '2026-07-01',
+            'pay_monthly_holiday_at_average' => true,
+        ] + $this->employerPolicy(), 0, $this->actors[0]);
+
+        $person = $this->hire('Syntetická Náhrada', 'female', '1986-02-14');
+        $this->db->pdo()->prepare('UPDATE payroll_employment_terms SET monthly_gross_minor = 4000000 WHERE supplier_id = ? AND employment_id = ?')
+            ->execute([$this->supplierId, $person['employment_id']]);
+        $this->db->pdo()->prepare('UPDATE payroll_average_earning_snapshots SET average_hourly_minor = ? WHERE supplier_id = ? AND id = ?')
+            ->execute([$average, $this->supplierId, $person['average_id']]);
+        $this->approveMonth($person['employment_id'], self::workdays(self::PERIOD));
+        $this->pay($person, $base);
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            'INSERT INTO payroll_person_addresses
+                (supplier_id, employee_id, address_type, street_line, city, postal_code, country_code, effective_from)
+             VALUES (?, ?, "residence", "Zkušební 5", "Testov", "10000", "CZ", "2026-01-01")',
+        )->execute([$this->supplierId, $person['employee_id']]);
+        if ($kind === 'import') {
+            $pdo->prepare(
+                'INSERT INTO payroll_input_imports (supplier_id, period_start, source_kind, source_name, content_hash, status, row_count, accepted_count)
+                 VALUES (?, ?, "csv", "synthetic-base-wage.csv", ?, "accepted", 1, 1)',
+            )->execute([$this->supplierId, self::PERIOD_START, hash('sha256', 'synthetic baseline', true)]);
+            $importId = (int) $pdo->lastInsertId();
+            $pdo->prepare('UPDATE payroll_inputs SET source_kind = ?, import_id = ? WHERE supplier_id = ? AND employment_id = ? AND component_id = ?')
+                ->execute([$kind, $importId, $this->supplierId, $person['employment_id'], $this->baseComponentId]);
+        }
+
+        $pdo->prepare('INSERT INTO accounting_periods (supplier_id, fiscal_year, starts_on, ends_on, status) VALUES (?, 2026, "2026-01-01", "2026-12-31", "open")')
+            ->execute([$this->supplierId]);
+        $this->container->get(\MyInvoice\Service\Accounting\ChartOfAccountsSeeder::class)->seedForSupplier($this->supplierId);
+        $this->configureIncomeTaxOutput();
+        $pdo->prepare(
+            'INSERT INTO payroll_payout_rules
+                (supplier_id, employee_id, allocation_reference, destination_kind, allocation_kind, priority_no, is_active)
+             VALUES (?, ?, "HOLIDAY-CASH", "cash", "remainder", 100, 1)',
+        )->execute([$this->supplierId, $person['employee_id']]);
+        $xml = $this->submission('monthly-holiday-compensation');
+        self::assertStringContainsString("<form:svatky>{$compensation}</form:svatky>", $xml);
+        self::assertStringContainsString('<form:hodinyNeodpracNahrada>8.000</form:hodinyNeodpracNahrada>', $xml);
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT input_json, result_json FROM payroll_run_employments WHERE supplier_id = ? AND employment_id = ?',
+        );
+        $stmt->execute([$this->supplierId, $person['employment_id']]);
+        $frozen = $stmt->fetch(\PDO::FETCH_ASSOC);
+        $result = json_decode($frozen['result_json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(3_826_100, $result['totals']['average_earning_base_minor']);
+        self::assertSame(3_826_100 + 100 * $compensation, $result['totals']['source_amount_minor']);
+
+        $run = $pdo->prepare(
+            'SELECT r.id, r.row_version, rev.id AS revision_id, rev.result_snapshot_json
+               FROM payroll_runs r JOIN payroll_run_revisions rev
+                 ON rev.supplier_id = r.supplier_id AND rev.run_id = r.id AND rev.revision_no = r.current_revision_no
+              WHERE r.supplier_id = ? AND r.period_start = ? AND rev.status = "approved"',
+        );
+        $run->execute([$this->supplierId, self::PERIOD_START]);
+        $current = $run->fetch(\PDO::FETCH_ASSOC);
+        $revision = json_decode($current['result_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        $payslip = $revision['people'][0]['payslip_document'];
+        $lines = array_column($payslip['income_lines'], 'amount_minor_units', 'label');
+        self::assertSame(100 * $compensation, $lines['Náhrada mzdy za svátek']);
+        $derivation = $this->container->get(\MyInvoice\Service\Payroll\Absence\AverageEarningDerivationService::class);
+        $suggestion = $derivation->suggest($this->supplierId, $person['employment_id'], 2026, 4);
+        $months = array_column($suggestion['months'], null, 'period_start');
+        self::assertSame(3_826_100, $months[self::PERIOD_START]['gross_earnings_minor']);
+        self::assertSame(10_560, $months[self::PERIOD_START]['worked_minutes']);
+
+        $commands = $this->container->get(\MyInvoice\Service\Payroll\Run\PayrollRunCommandService::class);
+        $posted = $commands->post($this->supplierId, (int) $current['id'], (int) $current['row_version'], 'holiday-posting', $this->actors[0]);
+        self::assertSame('posted', $posted->run['status']);
+        $report = $this->container->get(\MyInvoice\Service\Payroll\Report\PayrollPostingDetailReportService::class)
+            ->report($this->supplierId, self::PERIOD);
+        $components = array_column(
+            array_filter($report['rows'], static fn (array $row): bool => $row['component_code'] !== null),
+            'amount_minor',
+            'component_code',
+        );
+        self::assertSame(100 * $compensation, $components['NAHRADA_MZDY_SVATEK']);
+        self::assertSame(3_826_100, $components['MZDA_MESICNI_FLOW']);
+        $sheet = $this->container->get(\MyInvoice\Service\Payroll\Document\PayrollSheetSnapshotBuilder::class)
+            ->build($this->supplierId, $person['employee_id'], 2026, $this->actors[0]);
+        self::assertCount(1, $sheet['document']->months);
+        self::assertSame(3_826_100 + 100 * $compensation, $sheet['document']->months[0]->grossMinorUnits);
+
+        $pdo->prepare('UPDATE payroll_module_state SET status = "active", activated_by = ?, activated_at = NOW() WHERE supplier_id = ?')
+            ->execute([$this->actors[0], $this->supplierId]);
+        $payments = $commands->preparePayments(
+            $this->supplierId, (int) $current['id'], (int) $posted->run['row_version'], 'holiday-payments', $this->actors[0],
+        );
+        self::assertSame('payment_ready', $payments->run['status']);
+        $liabilities = $pdo->prepare(
+            'SELECT liability_kind, amount_minor FROM payroll_payment_liabilities WHERE supplier_id = ? AND revision_id = ?',
+        );
+        $liabilities->execute([$this->supplierId, $current['revision_id']]);
+        $rows = $liabilities->fetchAll(\PDO::FETCH_ASSOC);
+        self::assertCount(4, $rows);
+        $amounts = array_column($rows, 'amount_minor', 'liability_kind');
+        self::assertEqualsCanonicalizing(['advance_tax', 'health_insurance', 'net_wage', 'social_insurance'], array_keys($amounts));
+        self::assertSame($payslip['net_minor_units'], (int) $amounts['net_wage']);
+        $closed = $commands->close(
+            $this->supplierId, (int) $current['id'], (int) $payments->run['row_version'], 'holiday-close', $this->actors[0],
+        );
+        self::assertSame('closed', $closed->run['status']);
     }
 
     /**
@@ -263,6 +396,75 @@ final class PayrollJmhzScenarioFlowTest extends TestCase
         self::assertStringContainsString('<form:hodinyNeodpracCelkem>16.000</form:hodinyNeodpracCelkem>', $xml);
         self::assertStringContainsString('<form:hodinyNeodpracNahrada>8.000</form:hodinyNeodpracNahrada>', $xml);
         self::assertStringContainsString('<form:omluvenaNepritomnost>1</form:omluvenaNepritomnost>', $xml);
+    }
+
+    public function testPaidHolidayTimeOffPassesThroughWorkSummaryRunAndJmhzXml(): void
+    {
+        $person = $this->hire('Ilona Sváteční', 'female', '1986-05-05');
+        $this->seedPaidHolidayTimeOffForReporting($person['employment_id']);
+        $response = $this->approveTimeMonth($person['employment_id'], self::PERIOD,
+            self::workdays(self::PERIOD, ['2026-07-24']), ['holiday_time_off_hours' => '8']);
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        $revision = $this->db->pdo()->prepare('SELECT derivation_version, holiday_time_off_millihours, unworked_total_millihours, unworked_paid_millihours FROM payroll_jmhz_work_month_revisions WHERE supplier_id = ? AND employment_id = ?');
+        $revision->execute([$this->supplierId, $person['employment_id']]);
+        $values = $revision->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame('jmhz-work-month.v11', $values['derivation_version']);
+        self::assertSame(8000, (int) $values['holiday_time_off_millihours']);
+        self::assertSame(16000, (int) $values['unworked_total_millihours']);
+        self::assertSame(16000, (int) $values['unworked_paid_millihours']);
+        $this->pay($person, 4_200_000);
+        $xml = $this->submission('paid-holiday-time-off');
+        self::assertStringContainsString('<form:hodinyNeodpracCelkem>16.000</form:hodinyNeodpracCelkem>', $xml);
+        self::assertStringContainsString('<form:hodinyNeodpracNahrada>16.000</form:hodinyNeodpracNahrada>', $xml);
+        self::assertStringContainsString('<form:vylouceneDobyCelkem>0</form:vylouceneDobyCelkem>', $xml);
+        self::assertStringNotContainsString('<form:omluvenaNepritomnost>1</form:omluvenaNepritomnost>', $xml);
+        self::assertStringNotContainsString('holiday_time_off', $xml);
+    }
+
+    /** Již schválený placený titul; vznik a vypořádání nároku kryjí hodinové integrační testy. */
+    private function seedPaidHolidayTimeOffForReporting(int $employmentId): void
+    {
+        $this->db->pdo()->prepare('INSERT INTO payroll_absences
+            (supplier_id, employment_id, absence_type, date_from, date_to, timezone_name, compensation_policy, support_status, status, requested_by)
+            VALUES (?, ?, "holiday_compensatory_time_off", "2026-07-24", "2026-07-24", "Europe/Prague", "hourly_claim", "supported", "approved", ?)')
+            ->execute([$this->supplierId, $employmentId, $this->actors[0]]);
+    }
+
+    public function testManualPaidHolidayTimeOffKeepsUnknownDaysAndPassesJmhzXml(): void
+    {
+        $person = $this->hire('Jitka Sváteční', 'female', '1987-06-05');
+        $this->ensureRegularCalendar($person['employment_id']);
+        $this->seedPaidHolidayTimeOffForReporting($person['employment_id']);
+        // Ruční souhrn vzniká jen u hodinových podmínek; měsíční mzda k němu
+        // přijde pozdější změnou podmínek.
+        $terms = $this->db->pdo()->prepare('SELECT remuneration_type, hourly_rate_minor, remuneration_basis_kind, remuneration_basis, monthly_gross_minor FROM payroll_employment_terms WHERE supplier_id = ? AND employment_id = ?');
+        $terms->execute([$this->supplierId, $person['employment_id']]);
+        $monthlyTerms = $terms->fetch(\PDO::FETCH_ASSOC);
+        $updateTerms = $this->db->pdo()->prepare('UPDATE payroll_employment_terms SET remuneration_type = ?, hourly_rate_minor = ?, remuneration_basis_kind = ?, remuneration_basis = ?, monthly_gross_minor = ? WHERE supplier_id = ? AND employment_id = ?');
+        $updateTerms->execute(['hourly', 20000, 'wage_statement', 'Syntetický výměr', null, $this->supplierId, $person['employment_id']]);
+        $saved = $this->time->saveManualSummary($this->request('POST', '/api/payroll/time/months/2026-07/manual-summary')->withParsedBody([
+            'employment_id' => $person['employment_id'], 'row_version' => $this->timeMonthRowVersion($person['employment_id'], self::PERIOD),
+            'reason' => 'Syntetický doložený měsíční podklad', 'replace_source' => false,
+            'segments' => [['date_from' => '2026-07-01', 'date_to' => '2026-07-31', 'worked_duration_units' => 528000,
+                'overtime_duration_units' => 0, 'worked_days' => null]],
+        ]), new Response(), ['period' => self::PERIOD]);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $updateTerms->execute([...array_values($monthlyTerms), $this->supplierId, $person['employment_id']]);
+        $item = $this->timeMonthItem($person['employment_id'], self::PERIOD);
+        $preview = $item['jmhz_work_summary']['preview'];
+        self::assertSame('jmhz-work-month.v12', $preview['derivation_version']);
+        self::assertSame('8', $preview['suggestions']['holiday_time_off_hours']);
+        $approval = $this->time->approve($this->request('POST', '/api/payroll/time/months/2026-07/approve')->withParsedBody([
+            'employment_id' => $person['employment_id'], 'row_version' => $item['month']['row_version'],
+            'jmhz_work_summary' => ['work_obstacles_occurred' => false] + $preview['suggestions']
+                + ['source_snapshot_sha256' => $preview['source_snapshot_sha256']],
+        ]), new Response(), ['period' => self::PERIOD]);
+        self::assertSame(200, $approval->getStatusCode(), (string) $approval->getBody());
+        $this->pay($person, 4_200_000);
+        $xml = $this->submission('manual-paid-holiday-time-off');
+        self::assertStringContainsString('<form:hodinyNeodpracCelkem>8.000</form:hodinyNeodpracCelkem>', $xml);
+        self::assertStringContainsString('<form:hodinyNeodpracNahrada>8.000</form:hodinyNeodpracNahrada>', $xml);
+        self::assertStringContainsString('<form:odpracovaneDny><form:dnyEvidencniStav>31</form:dnyEvidencniStav></form:odpracovaneDny>', $xml);
     }
 
     public function testSickLeaveBeyondEmployerCompensationWindow(): void
@@ -647,6 +849,274 @@ final class PayrollJmhzScenarioFlowTest extends TestCase
         );
         // Dokud ČSSZ opravu nepřijme, povinnost trvá.
         self::assertSame(1, $listed['body']['open_count']);
+    }
+
+    /**
+     * Osoba vyřazená z mzdového běhu: schválená revize ji nemá, příprava JMHZ
+     * ji sama odloží s důvodem vyřazení, řádné hlášení za ostatní se zmrazí
+     * a po opravné revizi s osobou ji doplní „Doplnit všechny odložené".
+     */
+    public function testRunExcludedPersonIsDeferredFromRegularAndCompletedAfterCorrection(): void
+    {
+        $first = $this->hire('Adam Včasný', 'male', '1980-02-02');
+        $second = $this->hire('Běla Včasná', 'female', '1985-03-03');
+        $excluded = $this->hire('Cyril Vyřazený', 'male', '1990-04-04');
+        foreach ([$first, $second, $excluded] as $person) {
+            $this->approveMonth($person['employment_id'], self::workdays(self::PERIOD));
+            $this->pay($person, 4_000_000);
+        }
+        $run = $this->runs->createRun($this->supplierId, self::PERIOD_START, self::PAYDAY, $this->officeId, $this->actors[0]);
+        $runId = (int) $run['id'];
+        $locked = $this->runs->lockInputs($this->supplierId, $runId, (int) $run['row_version'], 'exclusion-lock', $this->actors[0]);
+        $out = $this->runs->excludeEmployee($this->supplierId, $runId, (int) $locked->run['row_version'], 'exclusion-exclude', $this->actors[0], $excluded['employee_id'], 'Chybí podklady k nemoci, doplatek opravou.');
+        $calculated = $this->runs->calculate($this->supplierId, $runId, (int) $out->run['row_version'], 'exclusion-calc', $this->actors[0]);
+        self::assertSame([], $this->blockingValidations((int) $calculated->revision['id']));
+        $reviewed = $this->runs->review($this->supplierId, $runId, (int) $calculated->run['row_version'], 'exclusion-review', $this->actors[0]);
+        $approved = $this->runs->approve($this->supplierId, $runId, (int) $reviewed->run['row_version'], 'exclusion-approve', $this->actors[0]);
+        $revisionId = (int) $approved->revision['id'];
+
+        $preparation = $this->prepareJmhz($revisionId, 'exclusion');
+        self::assertSame(201, $preparation['status'], CanonicalJson::encode($preparation['body']));
+        $preparationId = (int) $preparation['body']['id'];
+        $listed = $this->listJmhzDeferrals($revisionId);
+        self::assertSame(200, $listed['status']);
+        self::assertCount(1, $listed['body']['deferrals']);
+        $deferral = $listed['body']['deferrals'][0];
+        self::assertSame($excluded['employment_id'], $deferral['employment_id']);
+        self::assertSame('pending', $deferral['state']);
+        self::assertSame('Vyřazena z mzdového běhu: Chybí podklady k nemoci, doplatek opravou.', $deferral['reason']);
+        self::assertSame(['jmhz_payroll_run_excluded'], $deferral['blocker_codes']);
+        $replayed = $this->prepareJmhz($revisionId, 'exclusion-again');
+        self::assertContains($replayed['status'], [200, 201]);
+        self::assertCount(1, $this->listJmhzDeferrals($revisionId)['body']['deferrals'], 'Opakovaná příprava odložení nezdvojí.');
+
+        $tested = $this->dryRunJmhz($preparationId, $this->officeId);
+        self::assertSame('dry_run_valid', $tested['body']['status'], CanonicalJson::encode($tested['body']['controls'] ?? $tested['body']));
+        self::assertSame([$excluded['employment_id']], $tested['body']['deferred']['employment_ids']);
+        $xml = (string) preg_replace('/>\s+</', '><', (string) $tested['body']['xml']);
+        self::assertSame(2, substr_count($xml, '</formularOsoby>'));
+
+        $frozen = $this->freezeJmhzSubmission($preparationId, $this->officeId);
+        self::assertSame(201, $frozen['status'], CanonicalJson::encode($frozen['body']));
+        $regularId = (int) $frozen['body']['submission_id'];
+        $listed = $this->listJmhzDeferrals($revisionId);
+        self::assertSame('omitted', $listed['body']['deferrals'][0]['state']);
+        self::assertSame($regularId, $listed['body']['deferrals'][0]['regular_submission_id']);
+        $this->acceptJmhzSubmission($regularId, 'partially_accepted');
+
+        $corrected = $this->correctPayrollRun($approved->run, 'exclusion-fix', 'Doplatek osoby vyřazené z běhu.');
+        self::assertSame('approved', $corrected->run['status']);
+        self::assertSame(1, (int) $this->scalar(
+            'SELECT COUNT(*) FROM payroll_run_persons WHERE supplier_id = ? AND revision_id = ? AND employee_id = ?',
+            [$this->supplierId, (int) $corrected->revision['id'], $excluded['employee_id']],
+        ));
+        self::assertSame(1, $this->listJmhzDeferrals($revisionId)['body']['completable_count']);
+
+        $completed = $this->completeAllJmhzDeferrals($revisionId);
+        self::assertSame(201, $completed['status'], CanonicalJson::encode($completed['body']));
+        self::assertSame([$excluded['employment_id']], $completed['body']['completed_employment_ids']);
+        $frozenReader = $this->container->get(JmhzFrozenPayloadReader::class);
+        self::assertInstanceOf(JmhzFrozenPayloadReader::class, $frozenReader);
+        $correction = (string) preg_replace(
+            '/>\s+</',
+            '><',
+            $frozenReader->bytes($this->supplierId, 'test', (int) $completed['body']['submissions'][0]['submission_id']),
+        );
+        self::assertStringContainsString('<typPodani>O</typPodani>', $correction);
+        self::assertSame(1, substr_count($correction, '</formularOsoby>'));
+        self::assertStringContainsString('<form:idPpv>' . self::syntheticPpv($excluded['sequence']) . '</form:idPpv>', $correction);
+        $newPreparation = $this->prepareJmhz((int) $corrected->revision['id'], 'exclusion-after-fix');
+        self::assertContains($newPreparation['status'], [200, 201]);
+        self::assertSame(0, (int) $this->scalar(
+            'SELECT COUNT(*) FROM payroll_jmhz_deferrals WHERE supplier_id = ? AND source_revision_id = ?',
+            [$this->supplierId, (int) $corrected->revision['id']],
+        ), 'Opravná revize osobu obsahuje, nová příprava ji neodkládá.');
+    }
+
+    /**
+     * Audit #2: zmrazení v ostrém provozu zastaví dva vztahy bez průměru.
+     * Chyba nabídne odložení všech dotčených; jeden důvod je odloží oba
+     * a řádné hlášení za zbytek se zmrazí.
+     */
+    public function testFreezeBlockerOffersBulkDeferralOfAllAffectedInProduction(): void
+    {
+        $first = $this->hire('Adam Včasný', 'male', '1980-02-02');
+        $late = $this->hire('Cyril Opožděný', 'male', '1990-04-04', withAverage: false);
+        $later = $this->hire('Dana Opožděná', 'female', '1991-05-05', withAverage: false);
+        foreach ([$first, $late, $later] as $person) {
+            $this->approveMonth($person['employment_id'], self::workdays(self::PERIOD));
+            $this->pay($person, 4_000_000);
+        }
+        $run = $this->runPayrollMonth(self::PERIOD_START, self::PAYDAY, $this->officeId, 'bulk-deferral');
+        self::assertNotNull($run['approved']);
+        $revisionId = (int) $run['approved']->revision['id'];
+        $preparation = $this->prepareJmhz($revisionId, 'bulk-deferral', 'production');
+        self::assertSame(201, $preparation['status'], CanonicalJson::encode($preparation['body']));
+        $preparationId = (int) $preparation['body']['id'];
+
+        $blocked = $this->freezeJmhzSubmission($preparationId, $this->officeId, 'production');
+        self::assertSame(409, $blocked['status']);
+        $deferral = $blocked['body']['error']['details']['deferral'] ?? null;
+        self::assertIsArray($deferral, CanonicalJson::encode($blocked['body']));
+        self::assertSame($preparationId, $deferral['preparation_id']);
+        self::assertSame('production', $deferral['environment']);
+        self::assertSame(2, $deferral['count']);
+        self::assertNull($deferral['employment_ids']);
+
+        $deferred = $this->bulkDeferJmhz($preparationId, $this->officeId, 'Průměr doplníme, pošle se opravou.', 'production');
+        self::assertSame(201, $deferred['status'], CanonicalJson::encode($deferred['body']));
+        self::assertSame(
+            [$late['employment_id'], $later['employment_id']],
+            $deferred['body']['employment_ids'],
+        );
+        self::assertCount(2, $deferred['body']['people']);
+        $reasons = $this->scalar(
+            'SELECT COUNT(DISTINCT reason) FROM payroll_jmhz_deferrals WHERE supplier_id = ? AND source_revision_id = ?',
+            [$this->supplierId, $revisionId],
+        );
+        self::assertSame(1, (int) $reasons);
+
+        $frozen = $this->freezeJmhzSubmission($preparationId, $this->officeId, 'production');
+        self::assertSame(201, $frozen['status'], CanonicalJson::encode($frozen['body']));
+
+        $again = $this->bulkDeferJmhz($preparationId, $this->officeId, 'Po zmrazení už nejde.', 'production');
+        self::assertSame(422, $again['status']);
+        self::assertSame('jmhz_deferral_regular_frozen', $again['body']['error']['code']);
+    }
+
+    /**
+     * Audit #15: odložení z revize, kterou řádné hlášení nepoužilo, se po
+     * opravě běhu převezme do nové revize, pokud vztah dál nese nález. Dvě
+     * odložené osoby pak doplní jedno opravné hlášení.
+     */
+    public function testDeferralCarriesOverToNewRevisionAndAllAreCompletedByOneCorrection(): void
+    {
+        $first = $this->hire('Adam Včasný', 'male', '1980-02-02');
+        $late = $this->hire('Cyril Opožděný', 'male', '1990-04-04', withAverage: false);
+        $later = $this->hire('Dana Opožděná', 'female', '1991-05-05', withAverage: false);
+        foreach ([$first, $late, $later] as $person) {
+            $this->approveMonth($person['employment_id'], self::workdays(self::PERIOD));
+            $this->pay($person, 4_000_000);
+        }
+        $run = $this->runPayrollMonth(self::PERIOD_START, self::PAYDAY, $this->officeId, 'carry-deferral');
+        self::assertNotNull($run['approved']);
+        $firstRevisionId = (int) $run['approved']->revision['id'];
+        $preparation = $this->prepareJmhz($firstRevisionId, 'carry-deferral');
+        $deferred = $this->bulkDeferJmhz(
+            (int) $preparation['body']['id'],
+            $this->officeId,
+            'Průměr doplníme, pošle se opravou.',
+        );
+        self::assertSame(201, $deferred['status'], CanonicalJson::encode($deferred['body']));
+
+        $corrected = $this->correctPayrollRun(
+            $run['approved']->run,
+            'carry-deferral-fix',
+            'Oprava běhu před podáním hlášení.',
+        );
+        $revisionId = (int) $corrected->revision['id'];
+        self::assertNotSame($firstRevisionId, $revisionId);
+        $listed = $this->listJmhzDeferrals($revisionId);
+        self::assertSame(2, $listed['body']['carry_over_count']);
+
+        $preparation = $this->prepareJmhz($revisionId, 'carry-deferral-2');
+        self::assertSame(201, $preparation['status'], CanonicalJson::encode($preparation['body']));
+        $preparationId = (int) $preparation['body']['id'];
+        $carried = $this->carryOverJmhzDeferrals($preparationId, $this->officeId);
+        self::assertSame(201, $carried['status'], CanonicalJson::encode($carried['body']));
+        self::assertSame([$late['employment_id'], $later['employment_id']], $carried['body']['employment_ids']);
+        $reason = $this->scalar(
+            'SELECT reason FROM payroll_jmhz_deferrals WHERE supplier_id = ? AND source_revision_id = ? LIMIT 1',
+            [$this->supplierId, $revisionId],
+        );
+        self::assertStringStartsWith('Převzato z revize', (string) $reason);
+        self::assertSame(0, $this->listJmhzDeferrals($revisionId)['body']['carry_over_count']);
+        $replayed = $this->carryOverJmhzDeferrals($preparationId, $this->officeId);
+        self::assertSame(200, $replayed['status']);
+        self::assertFalse($replayed['body']['created']);
+
+        $frozen = $this->freezeJmhzSubmission($preparationId, $this->officeId);
+        self::assertSame(201, $frozen['status'], CanonicalJson::encode($frozen['body']));
+        $regularId = (int) $frozen['body']['submission_id'];
+        $this->acceptJmhzSubmission($regularId, 'partially_accepted');
+
+        $this->createApprovedAverage($late['employment_id'], 3);
+        $this->createApprovedAverage($later['employment_id'], 3);
+        $fixed = $this->correctPayrollRun(
+            $corrected->run,
+            'carry-deferral-complete',
+            'Doplněny průměrné výdělky odložených vztahů.',
+        );
+        self::assertSame('approved', $fixed->run['status']);
+        self::assertSame(2, $this->listJmhzDeferrals($revisionId)['body']['completable_count']);
+
+        $completed = $this->completeAllJmhzDeferrals($revisionId);
+        self::assertSame(201, $completed['status'], CanonicalJson::encode($completed['body']));
+        self::assertCount(1, $completed['body']['submissions']);
+        self::assertSame([$late['employment_id'], $later['employment_id']], $completed['body']['completed_employment_ids']);
+        self::assertSame([], $completed['body']['still_blocked_employment_ids']);
+        $frozenReader = $this->container->get(JmhzFrozenPayloadReader::class);
+        self::assertInstanceOf(JmhzFrozenPayloadReader::class, $frozenReader);
+        $correction = (string) preg_replace(
+            '/>\s+</',
+            '><',
+            $frozenReader->bytes($this->supplierId, 'test', (int) $completed['body']['submissions'][0]['submission_id']),
+        );
+        self::assertSame(2, substr_count($correction, '</formularOsoby>'));
+        $listed = $this->listJmhzDeferrals($revisionId);
+        self::assertSame(0, $listed['body']['completable_count']);
+    }
+
+    /**
+     * Audit #3: odhláška A2 po opravné revizi. Vztah, kterému oprava nic
+     * nezměnila, opravné JMHZ nepotřebuje; u změněného se počítá i řádné
+     * hlášení podané z opravné revize.
+     */
+    public function testA2EvidenceSkipsUnchangedRelationAndCountsRegularReportFromCorrection(): void
+    {
+        $first = $this->hire('Adam Včasný', 'male', '1980-02-02');
+        $late = $this->hire('Cyril Opožděný', 'male', '1990-04-04', withAverage: false);
+        foreach ([$first, $late] as $person) {
+            $this->approveMonth($person['employment_id'], self::workdays(self::PERIOD));
+            $this->pay($person, 4_000_000);
+        }
+        $run = $this->runPayrollMonth(self::PERIOD_START, self::PAYDAY, $this->officeId, 'a2-evidence');
+        self::assertNotNull($run['approved']);
+        $this->createApprovedAverage($late['employment_id'], 3);
+        $corrected = $this->correctPayrollRun($run['approved']->run, 'a2-evidence-fix', 'Doplněn průměr.');
+        $revisionId = (int) $corrected->revision['id'];
+        $this->db->pdo()->prepare(
+            'UPDATE payroll_run_employments SET result_hash = SHA2("zmeneny-vysledek", 256)
+              WHERE supplier_id = ? AND revision_id = ? AND employment_id = ?',
+        )->execute([$this->supplierId, $revisionId, $late['employment_id']]);
+        $evidence = $this->container->get(PayrollRegistrationA2EvidenceRepository::class);
+        self::assertInstanceOf(PayrollRegistrationA2EvidenceRepository::class, $evidence);
+
+        self::assertSame(
+            [],
+            $evidence->correctiveMonths($this->supplierId, 'test', $first['employment_id'], '2026-12-31', 'PPV-FIRST'),
+            'Vztah beze změny opravné JMHZ nepotřebuje.',
+        );
+        $months = $evidence->correctiveMonths($this->supplierId, 'test', $late['employment_id'], '2026-12-31', 'PPV-LATE');
+        self::assertCount(1, $months);
+        self::assertSame('missing', $months[0]['decision']);
+
+        $preparation = $this->prepareJmhz($revisionId, 'a2-evidence');
+        $frozen = $this->freezeJmhzSubmission((int) $preparation['body']['id'], $this->officeId);
+        self::assertSame(201, $frozen['status'], CanonicalJson::encode($frozen['body']));
+        $months = $evidence->correctiveMonths($this->supplierId, 'test', $late['employment_id'], '2026-12-31', 'PPV-LATE');
+        self::assertSame((int) $frozen['body']['submission_id'], $months[0]['submission_id']);
+        self::assertSame('pending', $months[0]['decision']);
+
+        $this->acceptJmhzSubmission((int) $frozen['body']['submission_id']);
+        $corrections = $this->container->get(JmhzContentCorrectionSubmissionService::class);
+        self::assertInstanceOf(JmhzContentCorrectionSubmissionService::class, $corrections);
+        $candidates = $corrections->preparationCandidates(
+            $this->supplierId,
+            'test',
+            (int) $frozen['body']['submission_id'],
+        );
+        self::assertSame($revisionId, $candidates['current_revision_id'], 'Audit #5: prázdný stav ví, z jaké revize připravit.');
     }
 
     /**

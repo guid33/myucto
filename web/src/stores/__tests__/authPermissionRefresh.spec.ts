@@ -8,21 +8,25 @@ import { captureCanonicalDomainLogin, canonicalDomainLoginSessionCsrf } from '@/
 
 const mocks = vi.hoisted(() => ({
   me: vi.fn(),
+  setupStatus: vi.fn(),
   login: vi.fn(),
   domainContext: vi.fn(),
   logout: vi.fn(),
   sessionStatus: vi.fn(),
+  managedSummary: vi.fn(),
 }))
 
 vi.mock('@/api/auth', () => ({
   authApi: {
     me: mocks.me,
+    setupStatus: mocks.setupStatus,
     login: mocks.login,
     domainContext: mocks.domainContext,
     logout: mocks.logout,
     sessionStatus: mocks.sessionStatus,
   },
 }))
+vi.mock('@/api/license', () => ({ licenseApi: { managedSummary: mocks.managedSummary } }))
 
 function session() {
   return {
@@ -56,9 +60,11 @@ describe('obnova oprávnění v auth store', () => {
     rememberTotpEnrollment(null)
     setActivePinia(createPinia())
     mocks.me.mockReset()
+    mocks.setupStatus.mockReset()
     mocks.logout.mockReset()
     mocks.logout.mockResolvedValue(undefined)
     mocks.sessionStatus.mockReset()
+    mocks.managedSummary.mockReset()
     mocks.domainContext.mockReset()
     mocks.domainContext.mockResolvedValue({
       mode: 'canonical',
@@ -68,6 +74,56 @@ describe('obnova oprávnění v auth store', () => {
       supplier_id: null,
       purpose: null,
     })
+  })
+
+  it('v pracovním okně načítá stav instalace souběžně s ověřením firmy a identity', async () => {
+    const auth = useAuthStore()
+    let finishSetup!: (status: unknown) => void
+    mocks.setupStatus.mockReturnValue(new Promise(resolve => { finishSetup = resolve }))
+    mocks.me.mockResolvedValue(session())
+    const boot = auth.bootstrapWorkspace()
+    await flushPromises()
+    expect(mocks.setupStatus).toHaveBeenCalledTimes(1)
+    expect(mocks.domainContext).toHaveBeenCalledTimes(1)
+    expect(mocks.me).toHaveBeenCalledTimes(1)
+    expect(auth.canRead('dashboard')).toBe(true)
+    expect(auth.setupStatus).toBeNull()
+    finishSetup({ needs_setup: false, demo: { enabled: true } })
+    await boot
+    expect(auth.isDemo).toBe(true)
+    expect(mocks.domainContext).toHaveBeenCalledTimes(1)
+  })
+
+  it('převezme nový rozsah mezd v otevřené aplikaci bez nového načtení profilu', async () => {
+    const auth = useAuthStore()
+    const signal = new AbortController().signal
+    mocks.me.mockResolvedValueOnce(session())
+    await auth.refresh()
+    expect(auth.hasPayrollFeatures).toBe(false)
+
+    mocks.managedSummary.mockResolvedValueOnce({ payroll_features: true, payroll_users_licensed: 1 })
+    await auth.refreshManagedLicense(signal)
+
+    expect(mocks.managedSummary).toHaveBeenCalledWith(signal)
+    expect(auth.hasPayrollFeatures).toBe(true)
+    expect(auth.license?.payroll_users_licensed).toBe(1)
+    expect(mocks.me).toHaveBeenCalledOnce()
+  })
+
+  it('po odhlášení zahodí opožděnou odpověď s licencí', async () => {
+    const auth = useAuthStore()
+    mocks.me.mockResolvedValueOnce(session())
+    await auth.refresh()
+    let finish!: (summary: unknown) => void
+    mocks.managedSummary.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const pending = auth.refreshManagedLicense(new AbortController().signal)
+
+    await auth.logout()
+    finish({ payroll_features: true })
+    await pending
+
+    expect(auth.license).toBeNull()
+    expect(auth.hasPayrollFeatures).toBe(false)
   })
 
   it('při opakované pomalé nebo neúspěšné obnově zachová poslední ověřená práva', async () => {
@@ -188,6 +244,19 @@ describe('obnova oprávnění v auth store', () => {
     expect(auth.isAuthenticated).toBe(false)
     expect(auth.canRead('dashboard')).toBe(false)
     expect(useSupplierStore().currentSupplierId).toBe(0)
+  })
+
+  it('s lístkem od poskytovatele pošle jen sso_ticket a druhý faktor, bez e-mailu, hesla a captchy', async () => {
+    mocks.login.mockResolvedValue(session())
+    mocks.me.mockResolvedValue(session())
+    const ticket = 'ab'.repeat(32)
+    await useAuthStore().login('ignored@example.test', 'ignored-password', 'captcha-token', '123456', { ssoTicket: ticket })
+    const payload = mocks.login.mock.calls.at(-1)![0]
+    expect(payload.sso_ticket).toBe(ticket)
+    expect(payload.totp).toBe('123456')
+    expect(payload).not.toHaveProperty('email')
+    expect(payload).not.toHaveProperty('password')
+    expect(payload).not.toHaveProperty('cf_turnstile_response')
   })
 
 })

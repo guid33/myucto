@@ -79,6 +79,11 @@ popisuje [§ 28.12.14](#281214-majetek-v-danove-evidenci).
 **Jak poznáte, že je hotovo:** karta je rovnou ve stavu **V užívání** s historií. Pole historie už nejde po uložení měnit.
 Počáteční daňové oprávky nesmějí přesáhnout vstupní cenu a počáteční účetní oprávky spolu s účetní zbytkovou hodnotou ji také
 nesmějí překročit. Stejná kontrola platí při importu karet.
+Rok, který počáteční účetní oprávky pokrývají celý (měsíce od zařazení až do konce roku), se účetně neodpisuje ani u karty
+s účetními odpisy podle daňových: jeho odpis už je v deníku převzatém z původního programu. Když takový rok daňově odepsaný
+ještě není (karta převzatá s odpisy běžného roku), první další rok srovná účetní oprávky s daňovými (odečte náskok, nebo
+dožene zaostávání), takže se karta na konci plánu odepíše celá. Rok s už zaúčtovaným nebo potvrzeným účetním odpisem se
+tím nemění. U ručně zadaného historického majetku zůstává účetní odpis daňový a zaostávání se nedohání.
 
 ## 28.4 Krok za krokem: zařadit majetek do užívání
 
@@ -94,6 +99,28 @@ nesmějí překročit. Stejná kontrola platí při importu karet.
 Zaškrtávátko vypněte pro **historický majetek**, kde zůstatky na účtech 02x přicházejí počátečními stavy. Pokud by přitom datum
 spadalo do otevřeného období, aplikace upozorní varováním.
 
+### 28.4.1 Hromadně zařadit převzaté karty v konceptu
+
+Převod z jiného programu (POHODA, PREMIER, Money S3, Stereo NX) zakládá karty s počátečním stavem odpisů. Kartu, u které
+něco nezvládl ověřit, nechá ve stavu **Koncept**, i když její odpisy roku už jsou v převzatém deníku (účet 551 s číslem
+dokladu rovným inventárnímu číslu). Koncept se neodpisuje a přiznání DPPO k němu nemá daňový odpis, proto ho kontrola
+**Karty majetku v konceptu bez odpisů na 551** zablokuje.
+
+1. Na stránce **Majetek** zvolte ve filtru **Stav** možnost **Koncepty s převzatými odpisy**. Ze stejného místa vede odkaz
+   z kontroly uzávěrky a tlačítko **Zařadit převzaté karty** u blokující kontroly přiznání DPPO.
+2. Klikněte na **Zařadit převzaté karty**. Náhled ukáže karty účetního období rozdělené do skupin:
+   - **Připraveno** - data karty i převzatý deník souhlasí, karty jsou vybrané.
+   - **Ke kontrole** - převod nechal na kartě poznámku (například neurčený majetkový účet nebo vyřazení v deníku). Poznámku
+     si přečtěte, případně otevřete kartu, a kartu zaškrtněte.
+   - **Nelze zařadit automaticky** - u karty je důvod a odkaz **Otevřít kartu**. Kartu doplňte a zařaďte ručně nebo ji
+     zařaďte znovu tímto dialogem.
+   U každé karty je datum zařazení, počáteční oprávky (počet měsíců a měsíc, do kterého sahají), počáteční daňové odpisy,
+   odpisy roku na 551 v převzatém deníku a daňový odpis roku podle plánu karty.
+3. Klikněte na **Zařadit vybrané**.
+
+**Jak poznáte, že je hotovo:** vybrané karty jsou ve stavu **V užívání** (karta vyřazená v deníku ve stavu **Vyřazeno**),
+filtr je už nezobrazuje a kontrola přiznání DPPO **Karty majetku v konceptu bez odpisů na 551** je v pořádku.
+
 ## 28.5 Krok za krokem: zkontrolovat plán odpisů
 
 1. Otevřete detail karty.
@@ -102,6 +129,11 @@ spadalo do otevřeného období, aplikace upozorní varováním.
 
 **Jak poznáte, že je hotovo:** plán odpovídá očekávání. Než poprvé spustíte hromadné zaúčtování odpisů, projděte si plán u pár karet,
 snadno tak odhalíte špatně zadanou odpisovou skupinu nebo životnost dřív, než se promítne do zaúčtovaných částek.
+
+Rok v plánu je účetní rok období. U firmy s prodlouženým prvním obdobím (například 10. 11. 2026 až 31. 12. 2027, účetní
+rok 2027, viz [Uzávěrka § 72.3](72_Uzaverka.md#723-krok-za-krokem-zalozit-ucetni-obdobi)) má majetek zařazený v tomto období
+první daňový odpis v roce 2027 a za celé období jediný roční daňový odpis. Účetní odpis roku 2027 zahrnuje všechny měsíce
+období od měsíce po zařazení.
 
 U zaúčtovaného roku je dostupná akce **Smazat**. Smazání odstraní zápis z deníku, účetní odpis i potvrzený daňový odpis stejného
 roku, aby šel rok opravit a zaúčtovat znovu. Mazat lze pouze poslední potvrzený rok, v otevřeném období, mimo uzamčenou část
@@ -230,6 +262,9 @@ Typicky když přebíráte čísla účetní, která odpisy počítala mimo prog
 | Upozornění, že nejde o hmotný majetek pro daňové odpisy | Movitý hmotný majetek do 80 000 Kč (§ 26 odst. 2) | Zvažte evidenci jako [Drobný majetek](27_Drobny_majetek.md) |
 | Smazání karty v užívání skončí hláškou | Existují potvrzené nebo zaúčtované odpisy, nebo technická zhodnocení | Odpisy odstraňte odzadu, zrušte přerušení, případně zhodnocení smažte |
 | Odpis nelze ručně přepsat | Odpis by převýšil daňovou zůstatkovou cenu, nebo je rok ve schválené závěrce | Zadejte nižší částku, v uzavřeném roce změna není možná |
+| Převzatá karta je ve skupině **Nelze zařadit automaticky**: deník má odpis až do pozdějšího měsíce, než končí počáteční stav | Modul majetku by měsíce po konci počátečního stavu odepsal podruhé | Na kartě zvyšte **Účetně odepsáno měsíců** a **Účetní odpisy dosud** o odpisy z deníku, pak kartu zařaďte |
+| Převzatá karta nemá datum zařazení, odpisovou skupinu nebo platný účet | Převod údaj nezjistil, nebo účet v účtové osnově chybí či má analytiky | Údaj na kartě doplňte (u účtu s analytikami zvolte analytický účet), pak kartu zařaďte |
+| Převzatá karta má v deníku víc zápisů vyřazení, nebo zápis nevyřazuje celou cenu | Vyřazení nejde z deníku určit jednoznačně | Kartu zařaďte ručně bez zápisu a vyřaďte ji s volbou, že vyřazení je už v deníku |
 
 ## 28.12 Podrobnosti a pravidla
 
@@ -240,7 +275,7 @@ Stránka **Majetek** zobrazuje všechny karty firmy v tabulce se sloupci **Inv. 
 **Účetní ZC**, **Stav** a volitelně (přes výběr sloupců) **Způsob odpisu**, **Odpisová skupina** a **Datum vyřazení**.
 Sloupce zapnete a vypnete přes ikonu výběru sloupců, hustotu řádků přepínačem hustoty. Obojí se pamatuje jako u ostatních seznamů.
 
-Filtrovat lze podle **Stavu** (Koncept, V užívání, Vyřazeno) a fulltextem podle **inventárního čísla nebo názvu**. Filtry si
+Filtrovat lze podle **Stavu** (Koncept, V užívání, Vyřazeno, Koncepty s převzatými odpisy) a fulltextem podle **inventárního čísla nebo názvu**. Filtry si
 můžete uložit jako výchozí pohled (stejný mechanismus uložených filtrů jako jinde v aplikaci). Kliknutí na řádek otevře detail
 karty. Nad tabulkou jsou tlačítka **Export**, **Import**, **Zaúčtovat odpisy**, **Souhrnná karta z účtu**, **Z přijaté faktury**
 a **Nový majetek**.
@@ -277,7 +312,13 @@ dál zaškrtává **první odpisovatel** a pokud jde o vozidlo, i **vozidlo kate
 Pokud je vozidlo M1 bez výjimky a vstupní cena přesahuje 2 000 000 Kč, editor na to upozorní.
 
 Metoda **Mimořádné §30a** je povolená jen pro **bezemisní vozidlo pořízené prvním odpisovatelem mezi 1. 1. 2024 a 31. 12. 2028**,
-jinak editor uložení odmítne s vysvětlením podmínek.
+jinak editor uložení odmítne s vysvětlením podmínek. Karta s mimořádnými odpisy nese **odpisovou skupinu 1 nebo 2** (výchozí 2,
+kam patří bezemisní silniční vozidla); odpisy nemění, určuje jen řádek tabulky B v přiznání k DPPO. U majetku, který se
+neodpisuje, ale nese daňové odpisy převzaté z původního programu, lze skupinu zadat ze stejného důvodu. Chybějící skupinu
+u těchto dvou metod jde doplnit i po prvním daňovém odpisu.
+
+Zaškrtávátko **Fotovoltaika odpisovaná podle § 30b** u hmotného majetku k výrobě elektřiny ze slunečního záření přesune
+daňové odpisy karty v přiznání k DPPO na ř. 9 tabulky B. Odpisy samotné nemění a jde ho změnit kdykoli.
 
 **Účetní odpisy** - sekce se zobrazí jen u odpisovaného majetku (má vybraný účet oprávek): **účetní doba použitelnosti v
 měsících** (povinná, alespoň 1) a **účetní zbytková hodnota** (musí být nezáporná a menší než vstupní cena). Metodu účetního
@@ -317,7 +358,7 @@ Klíčová část detailu je **Plán odpisů** se záložkami **Daňové** a **�
 - **Potvrzeno** (daňová záložka) nebo **Zaúčtováno** (účetní záložka) - rok už má reálný záznam v databázi (u účetní záložky i zápis
   v deníku).
 
-Řádky mohou nést značky **Půlodpis §26/7** (půlodpis v roce vyřazení) a **Přerušeno §26/8** (viz [§ 28.12.9](#28129-preruseni-danoveho-odpisu)).
+Řádky mohou nést značky **Půlodpis §26/7** (půlodpis v roce vyřazení, v období před změnou účetního roku a v částech roku před vstupem do likvidace a po něm) a **Přerušeno §26/8** (viz [§ 28.12.9](#28129-preruseni-danoveho-odpisu)).
 U mimořádných odpisů (§ 30a) a u účetních odpisů se dá řádek roku **rozkliknout** (**Měsíční rozpis**). Pod tabulkou je poznámka
 o znění zákona, ke kterému jsou sazby v systému vedené.
 
@@ -366,10 +407,24 @@ je potřeba načíst aktuální kartu a znovu zkontrolovat náhled.
 
 ### 28.12.5 Zařazení do užívání a mazání karty
 
+**Hromadné zařazení převzatých karet** (viz 28.4.1) zařadí kartu bez zápisu k jejímu datu zařazení, stejně jako ruční
+zařazení historického majetku. Nevytvoří zápis ani odpis: modul majetku odpisuje až měsíce po konci počátečního stavu
+karty, takže měsíce, které nese převzatý deník, se znovu neodpisují. Proto se automaticky nezařadí karta, které převzatý
+deník účtuje odpis po konci počátečního stavu. Upozornění (ne blokace) dostane karta, jejíž počáteční stav sahá dál než
+odpisy v deníku. Zápis s číslem dokladu karty, který připisuje celou cenu karty na její majetkový účet, se bere jako
+vyřazení: karta se po zařazení vyřadí bez zaúčtování a naváže na zápis. Poznámka převodu „ke kontrole" se z popisu
+karty odstraní a spolu s daty karty zůstane v auditu (`asset.taken_over_activated`).
+
+Oprava neurčeného majetkového účtu v **Kontrole dat po převodu** zařadí kartu z POHODY bez zápisu, když neurčený účet byl
+jediný důvod konceptu. Karta s další poznámkou ke kontrole zůstává konceptem. Rozdíl zůstatků proti POHODĚ zapíše převod
+do poznámky karty i tehdy, když je karta konceptem z jiného důvodu.
+
 Kartu lze **smazat** nejen ve stavu Koncept, ale také po chybném zařazení do užívání. U karty v užívání se spolu s kartou atomicky
 smaže i účetní zápis zařazení, takže ji lze založit znovu se správným datem. Smazání je možné jen bez potvrzených nebo zaúčtovaných
 odpisů a bez technických zhodnocení. Případné odpisy je potřeba nejdřív odstranit odzadu a přerušení zrušit. Zápis zařazení musí
-být v otevřeném období a mimo uzamčenou část účetnictví. Vyřazenou kartu je nutné nejdřív vrátit z vyřazení.
+být v otevřeném období a mimo uzamčenou část účetnictví a jeho řádky nesmí být spárované s jiným zápisem v okruhu otevřených
+položek ani rozepsané na doklady v saldokontu (okruh nejdřív zrušte v opisu účtu na záložce **Otevřené položky - párování**).
+Vyřazenou kartu je nutné nejdřív vrátit z vyřazení.
 
 ### 28.12.6 Technické zhodnocení (§ 33)
 
@@ -429,6 +484,15 @@ odpisování se jen posunou).
 Přerušit lze jen rok, po kterém **není potvrzený žádný pozdější** daňový odpis. U zrychlené metody (§ 32) by přerušení zpětně
 posunulo odpisové schéma a znehodnotilo výši odpisu už potvrzeného pozdějšího roku. Pokud takový pozdější rok existuje, aplikace
 přerušení odmítne a je potřeba nejdřív vrátit potvrzení pozdějších let, teprve pak přerušit rok dřívější.
+
+**Vozidlo M1 nad limitem 2 000 000 Kč (§ 30e až 30g ZDP).** Pokud jste u takového vozidla odpisování přerušili, daňová zůstatková
+cena při vyřazení se pro přiznání počítá, **jako by přerušení nebylo** (§ 30g odst. 3 ZDP). Přerušení tak daňovou zůstatkovou cenu
+nezvýší. Příklad: vozidlo za 3 000 000 Kč, skupina 2, rovnoměrně, zařazené v lednu 2024, rok 2025 přerušený, prodané v březnu 2026.
+Plán odpisů končí na 2 336 250 Kč, do přiznání se ale převezme 1 668 750 Kč. Odpis roku prodeje (uplatněná část 222 500 Kč) se
+nemění. Karta ukazuje obě částky u dlaždice **Daňová ZC**, přiznání k dani z příjmů na rozdíl upozorní a podklad daňového základu
+označí zdroj částky **bez přerušení (§ 30g odst. 3)**.
+Pravidlo se nepoužije na ostatní majetek, vozidla do limitu a vozidla s výjimkou z limitu (například sanitní a pohřební vozy nebo
+licencovaná doprava).
 
 ### 28.12.10 Ruční přepis daňového odpisu: důsledky
 

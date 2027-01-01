@@ -84,10 +84,8 @@ final class PayrollRiskySavingsLiabilityMaterializer
                 $target = $targets[$reference] ?? null;
                 $previous = $prior[$reference] ?? null;
                 if ($target !== null && $previous !== null
-                    && ($target['recipient_reference']
-                            !== $previous['recipient_reference']
-                        || $target['target_snapshot']
-                            !== $previous['target_snapshot'])
+                    && $target['recipient_reference']
+                        !== $previous['recipient_reference']
                 ) {
                     throw new \DomainException(
                         'Platební cíl povinného spoření se v opravném řetězci změnil.',
@@ -141,6 +139,18 @@ final class PayrollRiskySavingsLiabilityMaterializer
                     $reference,
                 );
                 if ($existing !== null) {
+                    if (PayrollLiabilityTargetChange::isOnlyChange(
+                        $existing,
+                        self::LIABILITY_KIND,
+                        $direction,
+                        (string) $targetSnapshot['payment_due_on'],
+                        $amount,
+                        $previousId,
+                        $sourceJson,
+                    )) {
+                        $ids[] = $existing['id'];
+                        continue;
+                    }
                     $this->assertReplay(
                         $existing,
                         $direction,
@@ -222,15 +232,14 @@ final class PayrollRiskySavingsLiabilityMaterializer
                 }
             }
             if ($account === null
-                || $account['row_version']
-                    !== $row['institution_account_row_version']
                 || !is_string($row['institution_account_hash'] ?? null)
                 || !hash_equals(
                     $account['bank_account_hash'],
                     $row['institution_account_hash'],
                 )
             ) {
-                throw new \DomainException(
+                throw new PayrollPaymentPreparationException(
+                    'revision_outdated',
                     'Účet penzijní společnosti se po schválení mzdové revize změnil.',
                 );
             }
@@ -298,7 +307,8 @@ final class PayrollRiskySavingsLiabilityMaterializer
             || $account['verified_by'] === null
             || $account['verified_on'] > $dueOn
         ) {
-            throw new \DomainException(
+            throw new PayrollPaymentPreparationException(
+                'institution_account_unverified',
                 'Účet penzijní společnosti nemá úplné a účinné ověření.',
             );
         }
@@ -359,12 +369,13 @@ final class PayrollRiskySavingsLiabilityMaterializer
                     'target_snapshot' => $snapshot,
                 ];
             } elseif ($state[$reference]['recipient_reference']
-                    !== $row['recipient_reference']
-                || $state[$reference]['target_snapshot'] !== $snapshot
+                !== $row['recipient_reference']
             ) {
                 throw new \DomainException(
-                    'Řetězec povinného spoření změnil zmrazený platební cíl.',
+                    'Řetězec povinného spoření změnil uložený platební cíl.',
                 );
+            } else {
+                $state[$reference]['target_snapshot'] = $snapshot;
             }
             $state[$reference]['signed_minor'] += $signed;
             $state[$reference]['latest_id'] = $row['id'];
@@ -394,7 +405,7 @@ final class PayrollRiskySavingsLiabilityMaterializer
             || !hash_equals($existing['idempotency_key_hash'], $idempotencyHash)
         ) {
             throw new \DomainException(
-                'Idempotentní opakování závazku povinného spoření nesouhlasí.',
+                'Opakovaný požadavek závazku povinného spoření nesouhlasí.',
             );
         }
     }

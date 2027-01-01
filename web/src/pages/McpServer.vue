@@ -6,6 +6,9 @@ import { ref, computed, onMounted } from 'vue'
 import { tokensApi, type ApiToken, type ApiLogEntry } from '@/api/tokens'
 import { useToast } from '@/composables/useToast'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import McpConnectionGuide from '@/components/mcp/McpConnectionGuide.vue'
+import McpGrantList from '@/components/mcp/McpGrantList.vue'
+import McpServerAddress from '@/components/mcp/McpServerAddress.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
@@ -54,6 +57,7 @@ interface RemoteGrant {
   revoked_at: string | null
   last_used_at: string | null
   is_active: boolean
+  supplier_blocked?: boolean
 }
 const grants = ref<RemoteGrant[]>([])
 const activeGrants = computed(() => grants.value.filter((grant) => grant.is_active))
@@ -516,39 +520,44 @@ const TOOL_GROUPS = computed(() => [
     title: 'Fakturace a pohledávky',
     tools: 'list_invoices, list_unpaid_invoices, get_invoice, list_invoice_payments, '
       + 'list_purchase_invoices, get_purchase_invoice, create_invoice, issue_invoice, '
-      + 'send_invoice, mark_invoice_paid, send_invoice_reminder',
+      + 'send_invoice, mark_invoice_paid, send_invoice_reminder, list_invoice_items, list_invoice_activity, '
+      + 'list_invoice_archived_pdfs, clone_invoice_drafts_bulk, create_purchase_invoice_stock_receipt',
   },
   {
     title: 'Výkazy práce a materiálu',
     tools: 'get_work_report, add_work_report_entry, add_work_report_material, '
-      + 'remove_work_report_entry, list_projects',
+      + 'remove_work_report_entry, delete_invoice_work_report, list_work_report_billing_templates',
   },
   {
     title: t('mcp_server_page.tool_groups.projects'),
     tools: 'list_projects, get_project, project_stats, project_profitability, '
-      + 'save_project, archive_project, delete_project',
+      + 'save_project, archive_project, delete_project, get_project_dimensions',
   },
   {
     title: t('mcp_server_page.tool_groups.documents'),
     tools: 'list_documents, search_documents, get_document, list_entity_documents, '
-      + 'update_document, link_document, unlink_document',
+      + 'update_document, link_document, unlink_document, download_document_file, list_trashed_documents, '
+      + 'move_document_folder, restore_document, restore_document_folder',
   },
   {
     title: t('mcp_server_page.tool_groups.logbook'),
     tools: 'list_logbook_cars, save_logbook_car, delete_logbook_car, '
       + 'list_logbook_trip_categories, list_logbook_trips, save_logbook_trip, '
       + 'delete_logbook_trip, list_logbook_fuelings, save_logbook_fueling, '
-      + 'delete_logbook_fueling, logbook_summary',
+      + 'delete_logbook_fueling, logbook_summary, list_logbook_odometer_readings, save_logbook_odometer_reading, '
+      + 'list_logbook_odometer_gaps, list_logbook_trip_templates',
   },
   {
     title: 'Daně — jen čtení',
     tools: 'vat_return_preview, vat_trend, vat_drafts_prediction, vat_control_statement_preview, '
-      + 'vat_ledger, vat_summary_report_preview, income_tax_analysis, list_tax_submissions, tax_calendar',
+      + 'vat_ledger, vat_summary_report_preview, income_tax_analysis, list_tax_submissions, tax_calendar, '
+      + 'list_reports_oss_evidence, reconcile_oss_submission, get_submitted_vat_control_evidence',
   },
   {
     title: 'Účetnictví — jen čtení',
     tools: 'list_accounting_periods, trial_balance, balance_sheet, income_statement, general_ledger, '
-      + 'account_statement, saldo, chart_of_accounts, list_journal_entries, get_journal_entry, cash_journal',
+      + 'account_statement, saldo, unsettled_advances, chart_of_accounts, list_journal_entries, get_journal_entry, journal_entry_form, cash_journal, '
+      + 'get_account_card, list_internal_documents, get_accrual_schedule, download_asset_depreciation_card',
   },
   {
     title: 'Statistika a přehledy',
@@ -560,22 +569,37 @@ const TOOL_GROUPS = computed(() => [
   {
     title: 'E-shop a sklad',
     tools: 'search_products, list_products, get_product, get_product_prices, set_product_prices, '
-      + 'list_categories, list_manufacturers, stock_levels, stock_availability, stock_valuation, list_warehouses',
+      + 'list_categories, list_manufacturers, stock_levels, stock_availability, stock_valuation, list_warehouses, '
+      + 'list_stock_sets, list_eshop_product_masters, create_stock_sales_order, create_stock_fulfillment_task',
+  },
+  {
+    title: t('mcp_server_page.tool_groups.bank'),
+    tools: 'list_bank_accounts, list_bank_transactions, find_bank_payments_for_document, '
+      + 'match_bank_payment_to_document, match_bank_payments_batch, list_gopay_clearings',
+  },
+  {
+    title: t('mcp_server_page.tool_groups.property'),
+    tools: 'property_receivable_card, property_receivable_reconciliation, list_property_receivable_parties',
+  },
+  {
+    title: t('mcp_server_page.tool_groups.nonprofit'),
+    tools: 'get_nonprofit_tax_assessment_summary, get_nonprofit_tax_source_summary, nonprofit_tax_assessment_page',
   },
   {
     title: t('mcp_server_page.tool_groups.payroll'),
     tools: 'list_payroll_people, get_payroll_person, change_payroll_salary, list_payroll_components, '
       + 'list_payroll_inputs, create_payroll_input, update_payroll_input, list_payroll_runs, '
-      + 'get_payroll_salary_result, get_payroll_time_month, save_payroll_time_entry, '
+      + 'get_payroll_salary_result, get_payroll_run_results, get_payroll_time_month, save_payroll_time_entry, '
       + 'list_payroll_absences, list_payroll_average_earnings, create_payroll_absence',
   },
   {
     title: 'Odběratelé a ARES',
-    tools: 'search_clients, get_client, create_client, update_client, lookup_company_in_ares',
+    tools: 'search_clients, get_client, create_client, update_client, get_client_dimensions, '
+      + 'lookup_company_in_ares, lookup_vat_id_in_vies, lookup_vat_registry_bank_accounts',
   },
   {
     title: 'Hledání a číselníky',
-    tools: 'search, list_vat_rates, list_suppliers, whoami',
+    tools: 'search, list_vat_rates, list_effective_vat_rates, list_codebooks_units, list_public_holidays, list_suppliers, whoami',
   },
 ])
 
@@ -1171,84 +1195,23 @@ npm install</pre>
         <p v-if="grantsLoading" class="text-sm text-neutral-500">{{ t('mcp_server_page.connection.grants_loading') }}</p>
         <p v-else-if="grantsError" role="alert" class="text-sm text-danger-600">{{ grantsError }}</p>
         <p v-else-if="activeGrants.length === 0" class="text-sm text-neutral-500">{{ t('mcp_server_page.connection.grants_empty') }}</p>
-        <div v-else class="divide-y divide-neutral-200 border border-neutral-200 rounded-md">
-          <div v-for="grant in activeGrants" :key="grant.id" class="flex flex-wrap items-center justify-between gap-3 p-3">
-            <div class="min-w-0">
-              <div class="font-medium text-sm">{{ grant.client_name }}</div>
-              <div v-if="grantsAll" class="text-xs text-neutral-700">
-                {{ t('mcp_server_page.connection.grant_owner') }} {{ grantOwner(grant) }}<span v-if="grant.user_name && grant.user_email" class="text-neutral-500"> · {{ grant.user_email }}</span>
-              </div>
-              <div class="text-xs text-neutral-500">{{ grant.supplier_id === null ? t('mcp_server_page.connection.all_accessible_companies') : (grant.supplier_name || grant.supplier_company) }} · {{ t(grant.scope === 'read' ? 'mcp_server_page.connection.scope_read' : 'mcp_server_page.connection.scope_write') }}</div>
-              <div class="text-xs text-neutral-500">{{ t('mcp_server_page.connection.grant_created') }} {{ fmtTime(grant.created_at) }} · {{ t('mcp_server_page.connection.grant_expires') }} {{ fmtTime(grant.expires_at) }}</div>
+        <McpGrantList v-else :grants="activeGrants" :revoking-id="revokingGrantId"
+          :revoke-label="t('mcp_server_page.connection.grant_revoke')" @revoke="revokeGrant">
+          <template #details="{ grant }">
+            <div v-if="grantsAll" class="text-xs text-neutral-700">
+              {{ t('mcp_server_page.connection.grant_owner') }} {{ grantOwner(grant) }}<span v-if="grant.user_name && grant.user_email" class="text-neutral-500"> · {{ grant.user_email }}</span>
             </div>
-            <button type="button" :disabled="revokingGrantId === grant.id" @click="revokeGrant(grant)"
-              class="cursor-pointer inline-flex items-center gap-2 h-9 px-3 border border-danger-500 text-danger-600 rounded-md text-sm font-medium whitespace-nowrap disabled:opacity-50">
-              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
-              {{ t('mcp_server_page.connection.grant_revoke') }}
-            </button>
-          </div>
-        </div>
+            <div class="text-xs text-neutral-500">{{ grant.supplier_id === null ? t('mcp_server_page.connection.all_accessible_companies') : (grant.supplier_name || grant.supplier_company) }} · {{ t(grant.scope === 'read' ? 'mcp_server_page.connection.scope_read' : 'mcp_server_page.connection.scope_write') }}</div>
+            <div v-if="grant.supplier_blocked" data-grant-supplier-blocked class="text-xs text-warning-600">{{ t('mcp_server_page.connection.grant_supplier_blocked') }}</div>
+            <div class="text-xs text-neutral-500">{{ t('mcp_server_page.connection.grant_created') }} {{ fmtTime(grant.created_at) }} · {{ t('mcp_server_page.connection.grant_expires') }} {{ fmtTime(grant.expires_at) }}</div>
+          </template>
+        </McpGrantList>
       </div>
-      <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5 mb-4">
-        <h2 class="text-lg font-semibold mb-1">{{ t('mcp_server_page.connection.remote_title') }}</h2>
-        <p class="text-sm text-neutral-700 mb-4">{{ t('mcp_server_page.connection.remote_intro') }}</p>
-        <div class="flex flex-wrap items-center gap-3">
-          <div class="min-w-0">
-            <div class="text-xs text-neutral-500 mb-1">{{ t('mcp_server_page.connection.remote_url_label') }}</div>
-            <code class="block px-3 py-2 bg-neutral-100 rounded font-mono text-sm break-all">{{ remoteUrl }}</code>
-          </div>
-          <button type="button" @click="copy(remoteUrl)"
-            class="cursor-pointer inline-flex items-center gap-2 h-9 px-3 bg-primary-600 hover:bg-primary-700 text-white rounded-md text-sm font-medium whitespace-nowrap">
-            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
-            </svg>
-            {{ t('mcp_server_page.connection.copy_url') }}
-          </button>
-        </div>
-        <p class="text-xs text-neutral-500 mt-3">{{ t('mcp_server_page.connection.url_requirement') }}</p>
-      </div>
+      <McpServerAddress class="mb-4" :endpoint="remoteUrl"
+        :description="t('mcp_server_page.connection.remote_intro')"
+        :hint="t('mcp_server_page.connection.url_requirement')" @copy="copy" />
 
-      <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5 mb-4">
-        <h2 class="text-lg font-semibold mb-3">{{ t('mcp_server_page.connection.how_to_title') }}</h2>
-        <ol class="list-decimal pl-5 space-y-2 text-sm text-neutral-700">
-          <li>{{ t('mcp_server_page.connection.step_copy') }}</li>
-          <li>{{ t('mcp_server_page.connection.step_add') }}</li>
-          <li>{{ t('mcp_server_page.connection.step_authorize') }}</li>
-          <li>{{ t('mcp_server_page.connection.step_verify') }}</li>
-        </ol>
-        <p class="mt-3 rounded-md bg-primary-50 border border-primary-600/40 px-3 py-2 text-sm text-primary-700">
-          {{ t('mcp_server_page.connection.no_pat') }}
-        </p>
-      </div>
-
-      <div class="grid gap-4 md:grid-cols-2 mb-4">
-        <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5">
-          <h3 class="font-semibold mb-2">ChatGPT</h3>
-          <ol class="list-decimal pl-5 space-y-2 text-sm text-neutral-700">
-            <li>{{ t('mcp_server_page.connection.chatgpt_1') }}</li>
-            <li>{{ t('mcp_server_page.connection.chatgpt_2') }}</li>
-            <li>{{ t('mcp_server_page.connection.chatgpt_3') }}</li>
-          </ol>
-          <p class="mt-3 rounded-md bg-warning-50 border border-warning-500/40 px-3 py-2 text-sm text-warning-700">
-            {{ t('mcp_server_page.connection.chatgpt_mobile') }}
-          </p>
-        </div>
-        <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5">
-          <h3 class="font-semibold mb-2">{{ t('mcp_server_page.connection.claude_title') }}</h3>
-          <ol class="list-decimal pl-5 space-y-2 text-sm text-neutral-700">
-            <li>{{ t('mcp_server_page.connection.claude_1') }}</li>
-            <li>{{ t('mcp_server_page.connection.claude_2') }}</li>
-            <li>{{ t('mcp_server_page.connection.claude_3') }}</li>
-          </ol>
-          <p class="mt-3 rounded-md bg-success-50 border border-success-500/40 px-3 py-2 text-sm text-success-700">
-            {{ t('mcp_server_page.connection.claude_mobile') }}
-          </p>
-          <a href="https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp"
-            target="_blank" rel="noopener noreferrer" class="mt-2 inline-block text-xs text-primary-600 hover:underline">
-            {{ t('mcp_server_page.connection.provider_guide') }} →
-          </a>
-        </div>
-      </div>
+      <McpConnectionGuide class="mb-4" />
 
       <div class="bg-surface border border-neutral-200 rounded-lg shadow-sm p-5 mb-4 text-sm text-neutral-700">
         <h2 class="text-lg font-semibold mb-2">{{ t('mcp_server_page.connection.permissions_title') }}</h2>

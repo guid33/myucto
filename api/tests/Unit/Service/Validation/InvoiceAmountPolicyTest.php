@@ -36,7 +36,7 @@ final class InvoiceAmountPolicyTest extends TestCase
             ],
         ], [1 => 0.0]);
 
-        self::assertSame('Výsledná částka k úhradě musí být větší než 0. Pro čistě záporný nebo nulový doklad použij dobropis.', $err);
+        self::assertSame('Pro tento doklad musí být částka k úhradě kladná. Pro opravu původní faktury použijte dobropis.', $err);
     }
 
     public function testProformaRejectsNegativeAmountToPayAfterAdvance(): void
@@ -50,7 +50,7 @@ final class InvoiceAmountPolicyTest extends TestCase
             ],
         ], [1 => 0.0]);
 
-        self::assertSame('Výsledná částka k úhradě musí být větší než 0. Pro čistě záporný nebo nulový doklad použij dobropis.', $err);
+        self::assertSame('Pro tento doklad musí být částka k úhradě kladná. Pro opravu původní faktury použijte dobropis.', $err);
     }
 
     public function testCreditNoteCanStayNonPositive(): void
@@ -124,7 +124,7 @@ final class InvoiceAmountPolicyTest extends TestCase
         ], [1 => 0.0]);
 
         // Validní řádek (-1000) sám o sobě = nekladná částka → musí se reportnout.
-        self::assertSame('Výsledná částka k úhradě musí být větší než 0. Pro čistě záporný nebo nulový doklad použij dobropis.', $err);
+        self::assertSame('Pro tento doklad musí být částka k úhradě kladná. Pro opravu původní faktury použijte dobropis.', $err);
     }
 
     public function testAllItemsMalformedSkipsAmountCheck(): void
@@ -225,6 +225,15 @@ final class InvoiceAmountPolicyTest extends TestCase
         self::assertArrayNotHasKey('items.0.quantity', $err);
     }
 
+    public function testInvoiceEditorsCanConvertDescribedZeroQuantityToText(): void
+    {
+        $line = ['description' => 'Nadpis oddílu', 'quantity' => 0, 'unit_price_without_vat' => 0, 'vat_rate_id' => 1];
+        self::assertSame(['items.0.quantity' => ['Řádek bez množství použijte jako textový řádek.']],
+            InvoiceAmountPolicy::validateItem($line, 0, allowText: true));
+        self::assertSame([], InvoiceAmountPolicy::validateItem(['description' => 'Nadpis oddílu', 'item_kind' => 'text'], 0, allowText: true));
+        self::assertSame(['items.0.quantity' => ['Množství nesmí být 0.']], InvoiceAmountPolicy::validateItem($line, 0));
+    }
+
     public function testValidateItemRejectsBothNegative(): void
     {
         $err = InvoiceAmountPolicy::validateItem(
@@ -265,5 +274,20 @@ final class InvoiceAmountPolicyTest extends TestCase
 
         self::assertArrayHasKey('items.2.quantity', $err);
         self::assertArrayHasKey('items.2.unit_price_without_vat', $err);
+    }
+
+    public function testManualLineWithoutPriceIsLeftOutOfTheAmountCheckOtherLinesCount(): void
+    {
+        $line = ['quantity' => 1, 'vat_rate_id' => 1];
+        $validate = static fn (array ...$items): ?string => InvoiceAmountPolicy::validatePositiveAmountToPay(
+            ['invoice_type' => 'invoice', 'items' => $items],
+            [1 => 21.0],
+        );
+        $pending = $line + ['unit_price_without_vat' => 0, 'manual_price' => true];
+
+        self::assertNull($validate($pending), 'Koncept jen s řádky čekajícími na cenu smí být nulový.');
+        self::assertNull($validate($pending, $line + ['unit_price_without_vat' => 100]));
+        self::assertNotNull($validate($pending, $line + ['unit_price_without_vat' => -100]), 'Záporný zbytek příznak nesmí schovat.');
+        self::assertNotNull($validate($line + ['unit_price_without_vat' => -100, 'manual_price' => true]), 'Příznak platí jen u nulové ceny.');
     }
 }

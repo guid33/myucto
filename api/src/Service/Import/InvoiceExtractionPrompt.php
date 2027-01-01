@@ -18,21 +18,74 @@ use MyInvoice\Infrastructure\Database\Connection;
  */
 final class InvoiceExtractionPrompt
 {
+    public static function ollamaInvoiceSupplement(?string $text): string
+    {
+        if ($text === null || !preg_match('/\(\h*RECFEE\h*\)/iu', $text) || !preg_match('/recyklační\s+příspěvek/iu', $text)) {
+            return '';
+        }
+        return "\n\n" . 'Pokud je u zboží v závorce informativní rozpis recyklačního příspěvku a stejný příspěvek je také samostatně účtován, do items přenes pouze účtovaný řádek jednou. Rozpis v závorce (RECFEE) není sleva. Použij sloupec Základ bez DPH. Součet základů zboží a příspěvků zkontroluj proti rekapitulaci, skutečné záporné položky zachovej.';
+    }
+
     /**
      * Hlavní systémový prompt pro extrakci faktury (bez tenant-context hlavičky —
      * tu přidává {@see self::tenantContext()} zvlášť, aby šla vynechat při chybě DB).
      */
-    public static function invoiceSystem(): string
+    public static function invoiceSystem(bool $forOllama = false): string
     {
+        $identifiers = $forOllama
+            ? '- Pro obě strany opiš IČO do `ic` jen ze samostatného IČ nebo IČO, včetně úvodních nul. IČO neodvozuj z DIČ. Je-li uvedeno jen DIČ, VAT ID nebo IČ DPH, vrať `ic` null a do `dic` opiš celý údaj včetně předpony země a všech písmen.'
+            : '- IČ/DIČ ořež na čísla (CZ12345678 → "12345678"), pokud má prefix země ponech v `dic` jak je.';
+        $paymentStatus = $forOllama ? <<<'EOT'
+Pro already_paid rozhoduje výslovné potvrzení, že tento doklad byl plně uhrazen. Vrať true při potvrzení „Zaplaceno“, „Uhrazeno“, „Paid“ nebo při doloženém započtení celé zaplacené zálohy. Samotné uvedení karty, Google Pay, inkasa, data splatnosti, obchodních podmínek či nulové dosavadní platby nestačí. Bez potvrzení vrať false. Způsob platby uveď samostatně v payment.method.
+EOT
+            : <<<'EOT'
+DŮLEŽITÉ k poli `already_paid`:
+- "ZAPLACENO"/"UHRAZENO"/"PAID"/"Hradí se ze zálohy" → true; jinak false.
+EOT;
+        $invoicePages = $forOllama ? <<<'EOT'
+- U vícestránkových dokladů (faktura + rozpis) vrať jen fakturační řádky z hlavní
+  faktury za aktuální období. NIKDY řádky z podrobného rozpisu.
+EOT
+            : <<<'EOT'
+- U vícestránkových dokladů (faktura + rozpis) vrať jen fakturační řádky z hlavní
+  faktury, jejichž součet odpovídá "K úhradě". NIKDY řádky z podrobného rozpisu.
+EOT;
+        $recapTotals = $forOllama ? <<<'EOT'
+- Do total_without_vat a total_with_vat patří základy a ceny skutečných plnění před nezdaněným zaokrouhlením. Zvlášť vytištěný „Součet položek“ před řádkem „Zaokrouhlení“ má pro tato dvě pole přednost. Rekapitulaci opiš celou i v tomto případě.
+EOT
+            : <<<'EOT'
+- `total_without_vat` a `total_with_vat` musí odpovídat TÉTO rekapitulaci (součet
+  základů, resp. součet částek s DPH), ne tvému dopočtu z položek.
+EOT;
+        $invoiceTotals = $forOllama ? <<<'EOT'
+Při vyplňování částek odděl cenu plnění od zaokrouhlení.
+- total_without_vat = základ ze součtu položek před nezdaněným zaokrouhlením. total_with_vat = cena týchž plnění s DPH za aktuální období před zaokrouhlením a odečtem plateb.
+- total_with_vat_rounded = konečná částka po zaokrouhlení nebo haléřovém vyrovnání, pouze pokud ji doklad uvádí. Jinak null. Opiš částku, ne rozdíl. Doplatek po odečtu zálohy sem nepatří.
+- Když je uvedena platba za zúčtované období i celkem k platbě po haléřovém vyrovnání, vyplň obě pole, i když se liší o jediný haléř.
+- Příklad zaokrouhlení nahoru. Při ceně 84,73 Kč a konečné platbě 85,00 Kč vrať "total_with_vat":84.73, "total_with_vat_rounded":85.00.
+- Příklad zaokrouhlení dolů. Při ceně 1 056,21 Kč a konečné platbě 1 056,00 Kč vrať "total_with_vat":1056.21, "total_with_vat_rounded":1056.00.
+- Pokud je nezdaněné zaokrouhlení zároveň v rekapitulaci v sazbě 0 %, ponech je jen ve vat_recap a v konečné částce. Do items, total_without_vat ani total_with_vat je nezapočítej. Skutečné položky v sazbě 0 % a zdaněné zaokrouhlení s vlastní DPH vždy zahrň.
+- Příklad. Součet položek 312,00 bez DPH, daň 65,52 a s DPH 377,52. Zaokrouhlení 0,48 je i v rekapitulaci jako základ 0 %. Vrať "total_without_vat":312.00, "total_with_vat":377.52, "total_with_vat_rounded":378.00. Základ se o 0,48 nezvýší.
+- V payment.bank_account ověř každou číslici proti textové vrstvě PDF, pokud je čitelná. Je-li kód banky tištěný v samostatném poli, zachovej celé číslo účtu a za lomítko přidej čtyřmístný kód banky. Při nejasnosti vrať null.
+EOT
+            : <<<'EOT'
+DŮLEŽITÉ k poli `total_with_vat`:
+- Hodnota MUSÍ pocházet z hlavního finálního "K úhradě"/"Total amount due".
+- NIKDY ze subtotalu sekce/skupiny. Pokud si nejsi jistý → NULL.
+- Když doklad finální "K úhradě" NEUVÁDÍ VŮBEC (typicky souhrnný doklad hrazený
+  inkasem nebo kartou), ale MÁ daňovou rekapitulaci → vezmi celkem s DPH z rekapitulace.
+EOT;
+
         return <<<'EOT'
 Jsi expert na extrakci dat z českých a slovenských faktur. Z PDF přílohy vytáhneš strukturovaná data ve striktním JSON formátu.
 
 PRAVIDLA:
 - Vrátíš JEN platný JSON (žádný markdown, žádný komentář před/po).
 - Pokud pole neexistuje v PDF, použij null. NEVYMÝŠLEJ data.
+- Popisný řádek mezi položkami bez množství a částky zahrň v původním pořadí s popisem a nulovým množstvím i cenou. Nezapočítej ho do rekapitulace DPH.
 - Datumy ve formátu ISO YYYY-MM-DD.
 - Částky čísla bez měny (přidej zvlášť do `currency`).
-- IČ/DIČ ořež na čísla (CZ12345678 → "12345678"), pokud má prefix země ponech v `dic` jak je.
+EOT . "\n" . $identifiers . "\n" . <<<'EOT'
 - VAT rate jako desetinné číslo (21.0, 15.0, 12.0, 10.0, 0.0).
 
 JSON schema:
@@ -42,6 +95,7 @@ JSON schema:
     "ic": string|null,
     "dic": string|null,
     "vat_dic": string|null,
+    "vat_ids": string[],
     "street": string|null,
     "city": string|null,
     "zip": string|null,
@@ -61,7 +115,8 @@ JSON schema:
     "iban": string|null,
     "variable_symbol": string|null,
     "method": "bank_transfer"|"direct_debit"|"card"|"cash"|"cash_on_delivery"|"offset"|"other"|null,
-    "method_confidence": number
+    "method_confidence": number,
+    "settlement": "cash_paid"|"employee"|"atm"|"mixed"|null
   },
   "vendor_invoice_number": string|null,
   "corrected_invoice_number": string|null,
@@ -72,9 +127,14 @@ JSON schema:
   "delivery_date": "YYYY-MM-DD"|null,
   "due_date": "YYYY-MM-DD"|null,
   "currency": "CZK"|"EUR"|"USD"|...,
+  "exchange_rate": number|null,
   "items": [
     {
       "description": string,
+      "seller_item_code": string|null,
+      "item_ean": string|null,
+      "intrastat_cn8_code": string|null,
+      "intrastat_country_of_origin": string|null,
       "quantity": number,
       "unit": string,
       "unit_price_without_vat": number,
@@ -107,12 +167,20 @@ JSON schema:
 DŮLEŽITÉ k DATŮM (`issue_date`, `tax_date`, `due_date`):
 - Na faktuře je typicky VÍC dat. Přiřaď je VÝHRADNĚ podle POPISKU u data,
   NIKDY podle pořadí/pozice na stránce.
+- Datum může být rozdělené mezi řádky, i uprostřed roku. Pokud je to možné, spoj
+  části data u jeho popisku a dej přednost čitelnému čtyřmístnému roku u data
+  se stejným dnem a měsícem na jiném místě dokladu, například na dokladu z terminálu.
 - `issue_date` = DATUM VYSTAVENÍ dokladu. Ber ho VÝHRADNĚ z popisků: "Datum vystavení",
   "Vystaveno", "Datum vystavení dokladu", "Vystavená dňa"/"Dátum vystavenia" (SK),
   "Date of issue", "Invoice date", "Issued".
+- Když doklad ŽÁDNÝ z těchto popisků nemá, je datem vystavení datum vyhotovení nebo odeslání
+  SAMOTNÉHO DOKLADU: "Den odeslání faktury", "Datum odeslání faktury", "Datum odeslání dokladu",
+  "Datum vyhotovení", "Vyhotoveno", "Datum vydání". Takový doklad (typicky formulář
+  „Faktura - daňový doklad“ s kolonkami Den splatnosti, Den odeslání faktury a DUZP) datum
+  vystavení jinak neuvádí, null tam NEVRACEJ.
 - POPISKY, ZE KTERÝCH SE `issue_date` BRÁT NESMÍ (nejčastější chyba): "Datum objednávky",
   "Datum přijetí objednávky", "Datum objednání", "Order date", "PO date", "Datum dodání",
-  "Datum odeslání", "Datum expedice", "Datum tisku", "Datum vytištění", "Datum splatnosti",
+  "Datum odeslání" (zboží, zásilky), "Datum expedice", "Datum tisku", "Datum vytištění", "Datum splatnosti",
   "Období". Doklad běžně nese datum objednávky HNED VEDLE data vystavení a liší se
   o dny i týdny — když je vezmeš špatně, spadne doklad do jiného účetního období.
 - DATUM NIKDY NEODVOZUJ Z ČÍSLA DOKLADU, z čísla objednávky, z variabilního symbolu ani
@@ -226,6 +294,10 @@ DŮLEŽITÉ k `vendor.dic` a `vendor.vat_dic` (doklad může nést DVĚ RŮZNÁ 
   registrací) → `dic` = DIČ subjektu, `vat_dic` = DIČ k DPH. NEVYBÍREJ jen jedno
   z nich a NEZAMĚŇUJ je; skupinové DIČ do `dic` NIKDY nepatří.
 - Když jsou obě uvedená a jsou STEJNÁ, vrať tutéž hodnotu v obou polích.
+- `vat_ids` = VŠECHNA DIČ / VAT ID dodavatele, která doklad uvádí, každé zvlášť a tak,
+  jak jsou vytištěná (včetně `dic` a `vat_dic`). Zahraniční firma registrovaná k DPH
+  v ČR uvádí DIČ svého státu (DE…, AT…) i české DIČ (CZ…): vrať OBĚ, nevybírej jen jedno.
+  Žádné DIČ → prázdné pole `[]`.
 
 DŮLEŽITÉ k poli `vendor_invoice_number`:
 - Číslo dokladu tak jak je vytištěné. Účtenka nemusí mít číslo → null. NEVYMÝŠLEJ.
@@ -265,8 +337,7 @@ DŮLEŽITÉ k slevám a rabatům (jen u document_kind="invoice"):
   "Cena s DPH po slevě", "Netto po slevě"). Předslevové částky do výstupu NEPATŘÍ —
   ani do `items`, ani do `total_without_vat`/`total_with_vat`, ani do `vat_recap`.
 
-DŮLEŽITÉ k poli `already_paid`:
-- "ZAPLACENO"/"UHRAZENO"/"PAID"/"Hradí se ze zálohy" → true; jinak false.
+EOT . "\n" . $paymentStatus . "\n" . <<<'EOT'
 
 DŮLEŽITÉ k poli `payment.method` (FORMA ÚHRADY):
 - Hledej VÝSLOVNÝ text o formě úhrady. Popisky: "Forma úhrady", "Způsob platby",
@@ -305,8 +376,7 @@ DŮLEŽITÉ k `vat_recap` (rekapitulace DPH po sazbách):
 - DAŇOVÁ REKAPITULACE JE AUTORITA. Když ji doklad má (tabulka Sazba | Základ daně |
   DPH | s DPH, včetně varianty "Daňová rekapitulace (po slevě)"), opiš ji PŘESNĚ
   a beze změny — i kdyby se ti nesčítala s tím, co jsi vyčetl z položek.
-- `total_without_vat` a `total_with_vat` musí odpovídat TÉTO rekapitulaci (součet
-  základů, resp. součet částek s DPH), ne tvému dopočtu z položek.
+EOT . "\n" . $recapTotals . "\n" . <<<'EOT'
 - Když se položky s rekapitulací rozcházejí, NEUPRAVUJ rekapitulaci, aby seděla, a
   NEDOPOČÍTÁVEJ chybějící čísla — vrať rekapitulaci věrně. Rozpor vyřeší náš systém.
 
@@ -318,8 +388,7 @@ DŮLEŽITÉ k `items`:
   NEPATŘÍ — jde jen o úhradu. Jeho číslo zálohy dej do `advance_reference`.
 - Když řádek odpočtu zálohy MÁ sazbu a částku DPH (záloha už byla zdaněna daňovým
   dokladem k přijaté platbě), vrať ho jako položku se ZÁPORNOU cenou a jeho sazbou.
-- U vícestránkových dokladů (faktura + rozpis) vrať jen fakturační řádky z hlavní
-  faktury, jejichž součet odpovídá "K úhradě". NIKDY řádky z podrobného rozpisu.
+EOT . "\n" . $invoicePages . "\n" . <<<'EOT'
 
 DŮLEŽITÉ k poli `line_total_without_vat`:
 - Pokud má řádek vlastní sloupec s celkovou částkou ZA ŘÁDEK BEZ DPH, opiš ho přesně.
@@ -327,12 +396,25 @@ DŮLEŽITÉ k poli `line_total_without_vat`:
   a u dokladu se slevou i "Základ daně po slevě". Jinak null. Hodnota je vždy bez DPH;
   u účtenek (ceny s DPH) vrať null.
 
-DŮLEŽITÉ k poli `total_with_vat`:
-- Hodnota MUSÍ pocházet z hlavního finálního "K úhradě"/"Total amount due".
-- NIKDY ze subtotalu sekce/skupiny. Pokud si nejsi jistý → NULL.
-- Když doklad finální "K úhradě" NEUVÁDÍ VŮBEC (typicky souhrnný doklad hrazený
-  inkasem nebo kartou), ale MÁ daňovou rekapitulaci → vezmi celkem s DPH z rekapitulace.
-EOT . "\n\n" . self::accrualFieldRules() . "\n\n" . self::scanFieldRules();
+EOT . "\n" . $invoiceTotals . "\n\n" . self::exchangeRateFieldRules() . "\n\n" . self::accrualFieldRules() . "\n\n" . self::itemCodeFieldRules() . "\n\n" . self::scanFieldRules();
+    }
+
+    /**
+     * Kurz uvedený na dokladu v cizí měně (§ 29/1/l ZDPH: tuzemský plátce uvádí daň v Kč
+     * a kurz, kterým ji přepočetl). Sdílí ho všichni provideři včetně inline promptu
+     * {@see AnthropicClient}; použije se jen u tuzemského dokladu s DPH, jinak ČNB.
+     */
+    public static function exchangeRateFieldRules(): string
+    {
+        return <<<'EOT'
+DŮLEŽITÉ k poli `exchange_rate` (KURZ UVEDENÝ NA DOKLADU):
+- Vyplň JEN u dokladu v cizí měně (`currency` není CZK), který VÝSLOVNĚ uvádí kurz pro přepočet
+  na Kč: „Kurz", „Kurz ČNB", „Přepočítací kurz", „Exchange rate", „1 EUR = 24,461 CZK".
+- Hodnota = počet Kč za 1 jednotku měny dokladu (1 EUR = 24,461 CZK → 24.461). Když doklad uvádí
+  kurz za 100 jednotek (např. 100 HUF = 6,52 CZK), přepočti ho na 1 jednotku (0.0652).
+- Kurz NIKDY nedopočítávej z částek v Kč ani ho nedoplňuj z vlastní znalosti. Když ho doklad
+  neuvádí nebo je doklad v CZK, vrať null.
+EOT;
     }
 
     /**
@@ -354,6 +436,45 @@ DŮLEŽITÉ k polím `accrual_from` a `accrual_to` (OBDOBÍ PLNĚNÍ POLOŽKY):
 EOT;
     }
 
+    public static function procurementEnabled(Connection $db, int $supplierId, string $tenantRole = LlmGatewayInterface::TENANT_ROLE_BUYER): bool
+    {
+        if ($tenantRole !== LlmGatewayInterface::TENANT_ROLE_BUYER) return false;
+        $flow = new \MyInvoice\Repository\PurchaseApprovalWorkflowSettingsRepository($db, new \MyInvoice\Repository\DimensionRepository($db));
+        $settings = (new \MyInvoice\Service\Procurement\ProcurementSettings($db, $flow))->get($supplierId);
+        return $settings['enabled'] && $settings['ai_enabled'];
+    }
+
+    public static function procurementFieldRules(): string
+    {
+        return <<<'EOT'
+Doplň do JSON dvě pole v kořeni: `purchase_order_reference` a `purchase_contract_reference`, obě string|null.
+- Opiš číslo uvedené u odkazu na objednávku (Objednávka č., Purchase order, PO No.) nebo smlouvu (Smlouva č., Contract No.).
+- Zachovej nuly, pomlčky a lomítka. Bez samostatného čitelného čísla příslušného dokladu vrať null. Nepoužívej číslo faktury, variabilní symbol ani číslo dodacího listu.
+EOT;
+    }
+
+    /**
+     * Pravidla pro kód zboží na řádku — podle něj se řádek páruje se skladovou kartou.
+     * Sdílí je všichni provideři včetně inline promptu {@see AnthropicClient}.
+     */
+    public static function itemCodeFieldRules(): string
+    {
+        return <<<'EOT'
+DŮLEŽITÉ k polím `seller_item_code` a `item_ean` (KÓD ZBOŽÍ NA ŘÁDKU):
+- `seller_item_code` = kód položky, pod kterým ji vede dodavatel: sloupec „Kód", „Kód zboží",
+  „Katalogové číslo", „Obj. číslo", „Part Number", „Article", „Art. No.", „Item", „SKU".
+  Opiš ho ZNAK PO ZNAKU včetně úvodních nul a písmen. NESPOJUJ ho do `description`
+  a `description` o něj nezkracuj, když je i v textu popisu.
+- `item_ean` = čárový kód zboží (EAN/GTIN, jen číslice v délce 8, 12, 13 nebo 14), když ho řádek uvádí. Jiný údaj sem nepatří, pak null.
+- Pořadové číslo řádku, číslo dodacího listu ani objednávky kódem NEJSOU. Celní kód (Commodity
+  code, HS, KN, CN) a země původu kódem zboží také NEJSOU.
+- Když řádek kód neuvádí (typicky služby, doprava, balné), vrať null. NEVYMÝŠLEJ ho.
+- `intrastat_cn8_code` = celní kód zboží z řádku (Commodity code, HS, KN, CN), 8 číslic bez teček.
+- `intrastat_country_of_origin` = země původu zboží z řádku (Country of Origin, Made in) jako
+  dvoupísmenný ISO kód. Země dodavatele to není. Když je řádek neuvádí, vrať u obou polí null.
+EOT;
+    }
+
     /**
      * Pravidla pro pole, podle kterých se sken přiřazuje k existujícímu dokladu.
      * Sdílí je všichni provideři včetně inline promptu {@see AnthropicClient}.
@@ -361,6 +482,14 @@ EOT;
     public static function scanFieldRules(): string
     {
         return <<<'EOT'
+V poli `payment.settlement` rozliš podle dokladu:
+- "atm" = doklad o výběru hotovosti z bankomatu, "employee" = pracovník zaplatil ze svého,
+  "mixed" = kombinace způsobů platby, částečná úhrada nebo platba s výběrem hotovosti (cashback).
+- "cash_paid" pouze při výslovném potvrzení plné hotovostní úhrady tohoto nákupu,
+  např. „Zaplaceno hotově“ nebo přijatá hotovost a vrácená částka odpovídající celkové ceně.
+  Pak nastav i already_paid=true a payment.method="cash".
+- Jinak null. Předpis „forma úhrady hotově“, dobírka ani samotný typ účtenky nestačí.
+
 DŮLEŽITÉ k polím pro přiřazení dokladu (`barcode`, `license_plate`, `card_last4`, `company_role`):
 - `barcode` = číslo z NÁLEPKY nebo tisku čárového kódu na dokladu (číslice pod čárovým kódem,
   typicky nálepka podatelny nebo účetního systému). Opiš jen znaky pod kódem. QR platbu, číslo
@@ -450,7 +579,7 @@ EOT;
      *
      * @return array<string,mixed>
      */
-    public static function invoiceJsonSchema(): array
+    public static function invoiceJsonSchema(bool $procurement = false): array
     {
         $party = [
             'type'       => 'object',
@@ -462,6 +591,9 @@ EOT;
                 // nese DVĚ DIČ. `dic` zůstává DIČ subjektu (na něm stojí párování karty
                 // dodavatele), tohle je to druhé, podle kterého se ověřuje plátcovství.
                 'vat_dic'      => ['type' => ['string', 'null']],
+                // Všechna DIČ/VAT ID strany z dokladu (DE… i CZ… u zahraniční firmy registrované
+                // v ČR); výběr DIČ pro kartu a KH dělá až VendorVatIdSelection.
+                'vat_ids'      => ['type' => ['array', 'null'], 'items' => ['type' => 'string']],
                 'street'       => ['type' => ['string', 'null']],
                 'city'         => ['type' => ['string', 'null']],
                 'zip'          => ['type' => ['string', 'null']],
@@ -496,10 +628,15 @@ EOT;
                         // nese prompt. Znovu se validuje v AiPdfExtractor.
                         'method'            => ['type' => ['string', 'null'], 'enum' => ['bank_transfer', 'direct_debit', 'card', 'cash', 'cash_on_delivery', 'offset', 'other', null]],
                         'method_confidence' => ['type' => ['number', 'null'], 'minimum' => 0, 'maximum' => 1],
+                        'settlement' => ['type' => ['string', 'null'], 'enum' => ['cash_paid', 'employee', 'atm', 'mixed', null]],
                     ],
                 ],
                 'vendor_invoice_number'  => ['type' => ['string', 'null']],
                 'corrected_invoice_number' => ['type' => ['string', 'null']],
+                ...($procurement ? [
+                    'purchase_order_reference' => ['type' => ['string', 'null']],
+                    'purchase_contract_reference' => ['type' => ['string', 'null']],
+                ] : []),
                 'varsymbol'              => ['type' => ['string', 'null']],
                 'document_kind'          => ['type' => 'string', 'enum' => ['invoice', 'credit_note', 'advance', 'receipt', 'tax_document']],
                 'issue_date'             => ['type' => 'string'],
@@ -507,6 +644,8 @@ EOT;
                 'delivery_date'          => ['type' => ['string', 'null']],
                 'due_date'               => ['type' => ['string', 'null']],
                 'currency'               => ['type' => 'string'],
+                // Kurz Kč za 1 jednotku měny, jen když ho doklad výslovně uvádí (viz exchangeRateFieldRules).
+                'exchange_rate'          => ['type' => ['number', 'null']],
                 'items'                  => [
                     'type'     => 'array',
                     'minItems' => 1,
@@ -514,6 +653,11 @@ EOT;
                         'type'       => 'object',
                         'properties' => [
                             'description'            => ['type' => 'string'],
+                            // Kód zboží pro párování se skladovou kartou (viz itemCodeFieldRules).
+                            'seller_item_code'       => ['type' => ['string', 'null']],
+                            'item_ean'               => ['type' => ['string', 'null']],
+                            'intrastat_cn8_code'          => ['type' => ['string', 'null']],
+                            'intrastat_country_of_origin' => ['type' => ['string', 'null']],
                             'quantity'               => ['type' => 'number'],
                             'unit'                   => ['type' => ['string', 'null']],
                             'unit_price_without_vat' => ['type' => 'number'],
@@ -581,24 +725,28 @@ EOT;
         return $schema;
     }
 
-    /**
-     * Prioritní hlavička promptu s tenant info — říká AI, že tato firma je VŽDY
-     * odběratel (customer), NIKDY dodavatel. 1:1 zrcadlo
-     * {@see AnthropicClient::buildTenantContextBlock()}; při chybě DB vrací ''.
-     */
-    public static function tenantContext(Connection $db, int $supplierId, string $tenantRole = LlmGatewayInterface::TENANT_ROLE_BUYER): string
-    {
+    public static function tenantContext(
+        Connection $db,
+        int $supplierId,
+        string $tenantRole = LlmGatewayInterface::TENANT_ROLE_BUYER,
+        bool $forOllama = false,
+    ): string {
         try {
             $stmt = $db->pdo()->prepare('SELECT company_name, ic, dic, ai_extraction_notes FROM supplier WHERE id = ?');
             $stmt->execute([$supplierId]);
             $t = $stmt->fetch(\PDO::FETCH_ASSOC);
         } catch (\Throwable) {
-            return '';
-        }
-        if ($t === false) {
-            return '';
+            $t = false;
         }
         $notes = self::tenantNotes($t['ai_extraction_notes'] ?? null);
+        if ($forOllama && $tenantRole === LlmGatewayInterface::TENANT_ROLE_BUYER) {
+            return "PŘIJATÁ FAKTURA: obě strany urči výhradně podle dokladu.\n"
+                . "- Do `vendor` patří vystavitel. Do `customer` opiš skutečného odběratele z bloku Odběratel, Zákazník nebo Bill to.\n"
+                . "- Je-li uveden jen název nebo jméno odběratele, vyplň pouze `customer.company_name`. Všechny chybějící údaje ponech `null`.\n"
+                . "- Pokud odběratel chybí nebo je nečitelný, ponech všechna jeho pole `null`. Údaje z poznámek ani od dodavatele do nich nedoplňuj.\n"
+                . "- Číslo dokladu opiš znak po znaku. Zachovej lomítka a úvodní nuly, rozlišuj O/0 a I/1. U DIČ zachovej vytištěnou předponu země.\n\n"
+                . $notes;
+        }
         if (empty($t['company_name']) && empty($t['ic'])) {
             // Bez identity firmy nemá kontextový blok co říct, poznámky ale dávají smysl i tak.
             return $notes;
@@ -614,6 +762,16 @@ EOT;
 
         if ($tenantRole === LlmGatewayInterface::TENANT_ROLE_ANY) {
             return self::roleNeutralContext($tenantHint) . $notes;
+        }
+        if ($tenantRole === LlmGatewayInterface::TENANT_ROLE_VENDOR) {
+            return sprintf(
+                "DŮLEŽITÝ KONTEXT (čti jako první, předchází všechna ostatní pravidla):\n"
+                . "- Toto je extrakce VYDANÉ faktury pro firmu: %s. Tato firma je dodavatel a patří do `vendor`.\n"
+                . "- Pole `customer` vyplň z bloku Odběratel, Zákazník nebo Bill to. Odběratelem může být soukromá osoba.\n"
+                . "- U odběratele bez IČO a DIČ uveď jeho jméno do `customer.company_name` a chybějící údaje ponech `null`.\n"
+                . "- Pokud odběratele nelze přečíst, ponech jeho pole `null`. Údaje z hlavičky dodavatele patří do `vendor`.\n\n",
+                $tenantHint,
+            ) . $notes;
         }
 
         return sprintf(

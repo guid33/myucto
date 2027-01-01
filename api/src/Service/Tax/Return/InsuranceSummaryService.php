@@ -23,6 +23,7 @@ final class InsuranceSummaryService
         private readonly TaxConstantsRepository $constants,
         private readonly SocialInsuranceCalculator $social,
         private readonly HealthInsuranceCalculator $health,
+        private readonly DpfoReturnCalculator $dpfoCalc = new DpfoReturnCalculator(),
     ) {}
 
     /**
@@ -45,6 +46,14 @@ final class InsuranceSummaryService
         $isSecondary = !empty($profile['is_secondary']);
         $months = (array) ($profile['osvc_months'] ?? []);
 
+        // Nová záloha z přehledu se platí v NÁSLEDUJÍCÍM roce, takže její minimum a maximum
+        // jsou z konstant roku + 1 (přehled 2026 → minimální záloha 5 281 Kč podle 2027).
+        try {
+            $advanceConstants = $this->constants->forExactYear($year + 1);
+        } catch (\OutOfRangeException) {
+            $advanceConstants = null;
+        }
+
         $socialAdvances = max(0.0, (float) ($inputs['social_paid_advances'] ?? 0));
         $healthAdvances = max(0.0, (float) ($inputs['health_paid_advances'] ?? 0));
 
@@ -56,8 +65,19 @@ final class InsuranceSummaryService
             isset($profile['sickness_monthly_base']) ? (int) $profile['sickness_monthly_base'] : null,
             $c,
             $months,
+            $advanceConstants,
         );
-        $health = $this->health->compute($taxBase7, $isSecondary, $healthAdvances, $c, $months);
+        $health = $this->health->compute($taxBase7, $isSecondary, $healthAdvances, $c, $months, $advanceConstants);
+
+        // Oddíl H přehledu ČSSZ (OSVC26 ř. 39 a 40): povinnost podat přiznání ze stejného
+        // výpočtu jako DPFO ({@see DpfoFilingDuty}, § 38g odst. 1 ZDP, i s příjmy § 6, § 8–§ 10
+        // z uložených vstupů přiznání). Finalizované DPFO v MyÚčtu se podává jako XML pro EPO,
+        // tedy elektronicky, a lhůta pro přiznání se tím prodlužuje (§ 136 odst. 2 DŘ).
+        $dpfo = $this->dpfoCalc->compute($data, Section10Codebook::mergeLegacyAggregate($inputs), $profile, $c);
+        $taxReturn = [
+            'required' => (bool) ($dpfo['filing_duty'] ?? true),
+            'electronic' => $row !== null && ($row['status'] ?? '') === 'final',
+        ];
 
         $warnings = $data['warnings'];
         if ($taxBase7 <= 0) {
@@ -71,6 +91,7 @@ final class InsuranceSummaryService
             'months' => $months,
             'social' => $social,
             'health' => $health,
+            'tax_return' => $taxReturn,
             'deadlines' => $this->deadlines($year, (array) ($c['filing_deadlines'] ?? [])),
             'rates' => [
                 'social' => (float) ($c['social_rate'] ?? 0.292),

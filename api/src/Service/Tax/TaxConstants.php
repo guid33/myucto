@@ -26,6 +26,13 @@ use MyInvoice\Service\Payroll\Ruleset\PayrollRulesetVersion;
  *  - min. roční vyměřovací základ: soc. hlavní 30 % (2024) / 35 % (2025) / 35 % (2026, z. 90/2026 Sb.
  *    místo původních 40 %) prům. mzdy, zdravotní 50 % prům. mzdy × 12
  *
+ * Ročník 2027 ověřen k 2026-11-03 proti znění zákonů účinnému od 1. 1. 2027
+ * (ZDP, ZDPH, z. č. 589/1992, 592/1992 a 155/1995 Sb.) a nař. vlády č. 177/2026 Sb.
+ * (průměrná mzda 51 663 Kč); jednotlivé klíče nesou citaci u hodnoty, celý ročník
+ * včetně {@see self::eetOffTerms()} a {@see self::salesEvidenceCreditTerms()} znovu
+ * ověřen 2026-12-20. Od ročníku 2027 musí mít každý klíč uvedený zdroj (hlídá
+ * `TaxConstantsSourceCitationTest`).
+ *
  * Ročníky 2019–2023 slouží importu historického účetnictví. Ověřeny k 2026-09 dle
  * NV o minimální mzdě a o VVZ, ČSSZ (rozhodné částky, minimální zálohy), MF/GFŘ
  * (paušální daň, slevy) a znění ZDP/ZDPH platného v daném roce. Rok před 2019
@@ -53,7 +60,12 @@ final class TaxConstants
      * Roky, pro které existuje mzdový ruleset ({@see CzechPayrollRulesets}).
      * Pro ně je zdrojem mzdových hodnot ruleset, ne {@see self::TABLE}.
      */
-    private const RULESET_YEARS = [2025, 2026];
+    private const RULESET_YEARS = [2025, 2026, 2027];
+
+    public static function hasPayrollRuleset(int $year): bool
+    {
+        return in_array($year, self::RULESET_YEARS, true);
+    }
 
     /**
      * Zástupná hodnota v {@see self::TABLE} pro klíč, jehož číslo drží mzdový
@@ -83,6 +95,60 @@ final class TaxConstants
             return self::withDerived(self::TABLE[$year], $year);
         }
         throw new \OutOfRangeException('Pro rok ' . $year . ' nejsou ověřené daňové konstanty.');
+    }
+
+    /**
+     * Přirážka zprošťující povinnosti evidovat tržby (EET OFF), zákon č. 180/2026 Sb.,
+     * část druhá, účinnost 1. 1. 2027: přirážka 1 400 Kč měsíčně (§ 38lk odst. 8 ZDP)
+     * zvyšuje zálohu prvního pásma (§ 38lk odst. 7 písm. a)); přihlásit se může poplatník,
+     * jehož příjmy ze samostatné činnosti v předchozím období nepřesáhly 1 000 000 Kč
+     * (§ 2b odst. 1 písm. a) a odst. 2 písm. a)).
+     *
+     * @return array{monthly_surcharge:int,prior_income_limit:int}|null
+     */
+    public static function eetOffTerms(int $year): ?array
+    {
+        return $year === 2027
+            ? ['monthly_surcharge' => 1400, 'prior_income_limit' => 1000000]
+            : null;
+    }
+
+    /**
+     * Sleva na evidenci tržeb, § 35ba odst. 1 písm. h) a § 35be ZDP ve znění zák.
+     * č. 180/2026 Sb., účinnost 1. 1. 2027: nejvýše 5 000 Kč (§ 35be odst. 1 písm. a)),
+     * jinak kladný rozdíl 15 % dílčího základu podle § 7 a základní slevy na poplatníka
+     * (písm. b) a c)). Výpočet drží {@see EetTaxSettlement::salesEvidenceCredit()}.
+     *
+     * @return array{max_credit:int,section7_base_rate:float}|null
+     */
+    public static function salesEvidenceCreditTerms(int $year): ?array
+    {
+        return $year === 2027
+            ? ['max_credit' => 5000, 'section7_base_rate' => 0.15]
+            : null;
+    }
+
+    /**
+     * Roční sleva na studenta, § 35ba odst. 1 písm. f) a § 35bc odst. 1 ZDP ve znění zák.
+     * č. 180/2026 Sb., účinnost 1. 1. 2027: 4 020 Kč (dvanáctina 335 Kč za měsíc, § 35ba
+     * odst. 3). Částku drží mzdový ruleset daně z příjmů (`credit.student.monthly`,
+     * {@see \MyInvoice\Service\Payroll\IncomeTax\StudentTaxCredit::RULESET_KEY}), ze kterého
+     * ji bere i roční zúčtování mezd — jeden zdroj pro mzdy i DPFO. Rok bez rulesetu nebo
+     * ruleset bez klíče slevu nezná (`null`).
+     */
+    public static function studentCreditAnnual(int $year): ?int
+    {
+        if (!self::hasPayrollRuleset($year)) {
+            return null;
+        }
+        $version = CzechPayrollRulesets::provider()->forDate(PayrollRulesetDomain::IncomeTax, sprintf('%04d-01-01', $year));
+        $key = \MyInvoice\Service\Payroll\IncomeTax\StudentTaxCredit::RULESET_KEY;
+        $parameter = $version->parameters[$key] ?? null;
+        if ($parameter === null || $parameter->type !== 'money_minor' || !is_int($parameter->value)) {
+            return null;
+        }
+
+        return intdiv($parameter->value * 12, 100);
     }
 
     /**
@@ -214,7 +280,7 @@ final class TaxConstants
         }
 
         $cache[$year] = null;
-        if (!in_array($year, self::RULESET_YEARS, true)) {
+        if (!self::hasPayrollRuleset($year)) {
             return null;
         }
 
@@ -337,7 +403,7 @@ final class TaxConstants
         }
 
         $cache[$year] = null;
-        if (in_array($year, self::RULESET_YEARS, true)) {
+        if (self::hasPayrollRuleset($year)) {
             $ruleset = CzechPayrollRulesets::provider()->forDate(
                 PayrollRulesetDomain::IncomeTax,
                 sprintf('%04d-01-01', $year),
@@ -456,7 +522,7 @@ final class TaxConstants
         // 1 000 000 Kč za 12 měsíců, čtvrtletní období DPH do obratu 10 mil. Kč,
         // snížené sazby DPH 15 % a 10 % (klíč `vat_rate_reduced` nese první z nich).
         //
-        // Klíče pro instituty zavedené později (§ 46 odst. 1 písm. f) a § 74b ZDPH,
+        // Klíče pro instituty zavedené později (§ 46 odst. 1 písm. i) a § 74b ZDPH,
         // lhůta § 94 v pracovních dnech — vše od 2025) nesou hodnotu roku 2024 jen kvůli
         // úplnosti sady. Konzumenti je pro starší ročníky nepoužijí: registrační služba
         // vrací `applicable = false` (limity se rovnají) a korekce se dělají v běžném období.
@@ -961,7 +1027,7 @@ final class TaxConstants
                 'small' => ['assets_net' => 100000000, 'net_turnover' => 200000000, 'employees' => 50],
                 'medium' => ['assets_net' => 500000000, 'net_turnover' => 1000000000, 'employees' => 250],
             ],
-            'filing_deadlines' => ['dpfo_paper' => '04-01', 'dpfo_electronic' => '05-02', 'advisor' => '07-01', 'insurance_electronic' => '06-02', 'insurance_advisor' => '08-01', 'health_advance_day' => 8, 'tax_advance_day' => 15],
+            'filing_deadlines' => ['dpfo_paper' => '04-01', 'dpfo_electronic' => '05-02', 'advisor' => '07-01', 'insurance_electronic' => '06-02', 'insurance_advisor' => '08-03', 'health_advance_day' => 8, 'tax_advance_day' => 15],
             'rounding_base_po' => 1000,
             'rounding_base_fo' => 100,
         ],
@@ -1183,12 +1249,12 @@ final class TaxConstants
             'bad_debt_provision_8c_months' => 12,
             'bad_debt_provision_8c_limit' => 30000,
             'receivable_limitation_warning_months' => 36,
-            // § 46 odst. 1 písm. f) ZDPH — malá nedobytná pohledávka (věřitelská oprava
+            // § 46 odst. 1 písm. i) ZDPH — malá nedobytná pohledávka (věřitelská oprava
             // základu daně): limit vč. daně, roční strop na dlužníka, lhůta po splatnosti.
             'bad_debt_small_receivable_limit' => 10000,
             'bad_debt_small_receivable_debtor_year_limit' => 20000,
             'bad_debt_small_receivable_months' => 6,
-            // § 23 odst. 3 písm. a) bod 12 ZDP — neuhrazený dluh se připočte k základu
+            // § 23 odst. 3 písm. a) bod 11 ZDP — neuhrazený dluh se připočte k základu
             // daně po tomto počtu měsíců od splatnosti.
             'unpaid_liability_aging_months' => 30,
             // § 38a odst. 5 ZDP — podíl příjmů ze závislé činnosti na základu daně: od
@@ -1336,7 +1402,7 @@ final class TaxConstants
             'social_assessment_pct' => 0.55, // sociální: 55 % zisku
             'health_assessment_pct' => 0.50, // zdravotní: 50 % zisku
             'social_min_base_main'      => 195540, // 35 % × 46 557 × 12
-            'social_min_base_secondary' => 61476,  // min. roční zákl. vedlejší činnost
+            'social_min_base_secondary' => 61464,  // 5 122 × 12 (11 % × 46 557 nahoru; pokyny ČSSZ k Přehledu OSVČ 2025, ř. 27)
             'social_max_base'           => 2234736, // 48 × průměrná mzda (§15a z. 589/1992 Sb.)
             // Rozhodná částka (daňový základ / zisk) pro povinnou účast na důchodovém
             // pojištění u vedlejší SVČ — pod ní se sociální pojištění neplatí (ČSSZ).
@@ -1385,12 +1451,12 @@ final class TaxConstants
             'bad_debt_provision_8c_months' => 12,
             'bad_debt_provision_8c_limit' => 30000,
             'receivable_limitation_warning_months' => 36,
-            // § 46 odst. 1 písm. f) ZDPH — malá nedobytná pohledávka (věřitelská oprava
+            // § 46 odst. 1 písm. i) ZDPH — malá nedobytná pohledávka (věřitelská oprava
             // základu daně): limit vč. daně, roční strop na dlužníka, lhůta po splatnosti.
             'bad_debt_small_receivable_limit' => 10000,
             'bad_debt_small_receivable_debtor_year_limit' => 20000,
             'bad_debt_small_receivable_months' => 6,
-            // § 23 odst. 3 písm. a) bod 12 ZDP — neuhrazený dluh se připočte k základu
+            // § 23 odst. 3 písm. a) bod 11 ZDP — neuhrazený dluh se připočte k základu
             // daně po tomto počtu měsíců od splatnosti.
             'unpaid_liability_aging_months' => 30,
             // § 38a odst. 5 ZDP — podíl příjmů ze závislé činnosti na základu daně: od
@@ -1488,7 +1554,7 @@ final class TaxConstants
                 'small' => ['assets_net' => 120000000, 'net_turnover' => 240000000, 'employees' => 50],
                 'medium' => ['assets_net' => 600000000, 'net_turnover' => 1200000000, 'employees' => 250],
             ],
-            'filing_deadlines' => ['dpfo_paper' => '04-01', 'dpfo_electronic' => '05-02', 'advisor' => '07-01', 'insurance_electronic' => '06-02', 'insurance_advisor' => '08-01', 'health_advance_day' => 8, 'tax_advance_day' => 15],
+            'filing_deadlines' => ['dpfo_paper' => '04-01', 'dpfo_electronic' => '05-02', 'advisor' => '07-01', 'insurance_electronic' => '06-04', 'insurance_advisor' => '08-01', 'health_advance_day' => 8, 'tax_advance_day' => 15],
             // Zaokrouhlení základu daně: PO dolů na celé tisíce, FO dolů na sta Kč
             'rounding_base_po' => 1000,
             'rounding_base_fo' => 100,
@@ -1552,7 +1618,7 @@ final class TaxConstants
             // minimum § 5b odst. 2 písm. a) za CELÝ rok 2026, i když zálohy do června šly
             // ze 40 %: 17 138,45 → 17 139 × 12.
             'social_min_base_main'      => 205668,
-            'social_min_base_secondary' => 64644,  // min. roční zákl. vedlejší činnost
+            'social_min_base_secondary' => 64644,  // 5 387 × 12 (11 % × 48 967 nahoru)
             'social_max_base'           => 2350416, // 48 × průměrná mzda (§15a z. 589/1992 Sb.)
             'social_secondary_participation_threshold' => 117521, // 2026 (ČSSZ)
             'health_min_base'           => 293802, // 50 % × 48 967 × 12
@@ -1593,14 +1659,16 @@ final class TaxConstants
             'bad_debt_provision_8a_50pct_months' => 18,
             'bad_debt_provision_8a_100pct_months' => 30,
             'bad_debt_provision_8c_months' => 12,
-            'bad_debt_provision_8c_limit' => 30000,
+            // § 8c písm. b) a d) ZoR ve znění zák. č. 360/2025 Sb. (účinnost 1. 1. 2026, bez přechodného
+            // ustanovení): limit pohledávky i souhrnu za dlužníka a období 50 000 Kč (do 2025 30 000 Kč).
+            'bad_debt_provision_8c_limit' => 50000,
             'receivable_limitation_warning_months' => 36,
-            // § 46 odst. 1 písm. f) ZDPH — malá nedobytná pohledávka (věřitelská oprava
+            // § 46 odst. 1 písm. i) ZDPH — malá nedobytná pohledávka (věřitelská oprava
             // základu daně): limit vč. daně, roční strop na dlužníka, lhůta po splatnosti.
             'bad_debt_small_receivable_limit' => 10000,
             'bad_debt_small_receivable_debtor_year_limit' => 20000,
             'bad_debt_small_receivable_months' => 6,
-            // § 23 odst. 3 písm. a) bod 12 ZDP — neuhrazený dluh se připočte k základu
+            // § 23 odst. 3 písm. a) bod 11 ZDP — neuhrazený dluh se připočte k základu
             // daně po tomto počtu měsíců od splatnosti.
             'unpaid_liability_aging_months' => 30,
             // § 38a odst. 5 ZDP — podíl příjmů ze závislé činnosti na základu daně: od
@@ -1680,8 +1748,260 @@ final class TaxConstants
                 'small' => ['assets_net' => 120000000, 'net_turnover' => 240000000, 'employees' => 50],
                 'medium' => ['assets_net' => 600000000, 'net_turnover' => 1200000000, 'employees' => 250],
             ],
-            'filing_deadlines' => ['dpfo_paper' => '04-01', 'dpfo_electronic' => '05-02', 'advisor' => '07-01', 'insurance_electronic' => '06-02', 'insurance_advisor' => '08-01', 'health_advance_day' => 8, 'tax_advance_day' => 15],
+            // Přehled OSVČ za 2026 se podává do měsíce po lhůtě pro elektronické přiznání
+            // (§ 15 odst. 1 z. č. 589/1992 Sb.): ta v roce 2027 připadá na po 3. 5. (1. a 2. 5.
+            // víkend), takže přehled do 3. 6. 2027 (Zadání pro programátory OSVC26, ř. 40).
+            // S daňovým poradcem 1. 8. 2027 je neděle → 2. 8. 2027 (posun na pracovní den).
+            'filing_deadlines' => ['dpfo_paper' => '04-01', 'dpfo_electronic' => '05-02', 'advisor' => '07-01', 'insurance_electronic' => '06-03', 'insurance_advisor' => '08-01', 'health_advance_day' => 8, 'tax_advance_day' => 15],
             'rounding_base_po' => 1000,
+            'rounding_base_fo' => 100,
+        ],
+        2027 => [
+            // Každý klíč nese zdroj. Bez jiné poznámky jde o znění účinné od 1. 1. 2027
+            // (zakonyprolidi.cz/cs/<rok>-<číslo>/zneni-20270101), hodnota ověřena 2026-12-20.
+            // Zkratky: ZDP = z. č. 586/1992 Sb., ZDPH = z. č. 235/2004 Sb., DŘ = z. č. 280/2009 Sb.,
+            // ZoR = z. č. 593/1992 Sb., ZPSZ = z. č. 589/1992 Sb., ZPVZP = z. č. 592/1992 Sb.
+            // Ročník sady (metadata, bez zákonného zdroje).
+            'year' => 2027,
+            // Paušální záloha § 38lk ZDP = záloha na daň (odst. 7: 100 / 4 963 / 9 320 Kč)
+            // + záloha na důchodové pojištění + záloha na zdravotní pojištění.
+            // 1. pásmo: vyměřovací základ § 14 odst. 3 písm. a) z. č. 589/1992 Sb. je nejnižší
+            // měsíční VZ podle odst. 5 (35 % × 51 663 = 18 082,05 → 18 083 Kč, odst. 13)
+            // zvýšený o 15 % = 20 795,45 → 20 796 Kč; 29,2 % = 6 072,43 → 6 073 Kč.
+            // Zdravotní záloha je 13,5 % z dvanáctiny minimálního VZ § 3a odst. 2 a 5 písm. a)
+            // z. č. 592/1992 Sb. (50 % × 51 663 = 25 831,50 Kč) = 3 487,25 → 3 488 Kč.
+            // 100 + 6 073 + 3 488 = 9 661 Kč. Finanční správa potvrdila částky
+            // všech tří pásem 3. 12. 2026:
+            // https://financnisprava.gov.cz/cs/financni-sprava/media-a-verejnost/tiskove-zpravy-gfr/tiskove-zpravy-2026/pausalni-dan-2027-nove-zalohy-a-moznost-eet-off
+            // 2. a 3. pásmo mají vyměřovací základy pevně v zákoně (§ 14 odst. 3 písm. b), c)
+            // z. č. 589/1992 Sb.: 28 050 / 42 900 Kč, § 3a odst. 5 z. č. 592/1992 Sb.:
+            // 319 200 / 470 400 Kč ročně), proto se nemění.
+            'pausal_monthly' => [
+                ['from' => '2027-01-01', 'band1' => 9661, 'band2' => 16745, 'band3' => 27139],
+            ],
+            // § 2a odst. 5 ZDP: rozhodné příjmy pásem podle podílu příjmů s paušálem 80 / 60 %
+            // (1. pásmo 1 / 1,5 / 2 mil., 2. pásmo 1,5 / 2 mil., 3. pásmo 2 mil. Kč).
+            'band_ceilings' => [
+                30 => ['band1' => 1000000, 'band2' => 1500000, 'band3' => 2000000],
+                40 => ['band1' => 1000000, 'band2' => 1500000, 'band3' => 2000000],
+                60 => ['band1' => 1500000, 'band2' => 2000000, 'band3' => 2000000],
+                80 => ['band1' => 2000000, 'band2' => 2000000, 'band3' => 2000000],
+            ],
+            // § 35ba odst. 1 písm. a) ZDP: základní sleva 30 840 Kč.
+            'credit_taxpayer' => 30840,
+            // § 35bb odst. 1 ZDP: sleva na manžela 24 840 Kč.
+            'credit_spouse'   => 24840,
+            // § 35ba odst. 1 písm. c), d) a e) ZDP: 2 520 / 5 040 / 16 140 Kč.
+            'credit_disability_12' => 2520,
+            'credit_disability_3'  => 5040,
+            'credit_ztpp'          => 16140,
+            // § 35c odst. 1 ZDP: 15 204 / 22 320 / 27 840 Kč ročně.
+            'child_credits'   => [15204, 22320, 27840],
+            // § 35c odst. 3 věta druhá ZDP: daňový bonus jen je-li alespoň 100 Kč.
+            'child_bonus_min' => 100,
+            // Mzdové hodnoty drží pro rok 2027 mzdový ruleset (CzechPayrollRulesets2027,
+            // zdroj u každého parametru) a doplní je {@see self::withDerived()}.
+            'minimum_wage' => self::FROM_PAYROLL_RULESET,
+            'payroll' => self::FROM_PAYROLL_RULESET,
+            'advance_tax_high_threshold' => self::FROM_PAYROLL_RULESET,
+
+            // § 35c odst. 4 ZDP — šestinásobek minimální mzdy 24 900 Kč (sdělení MPSV
+            // č. 171/2026 Sb.).
+            'child_bonus_min_income' => 149400,
+            // § 35bb odst. 2 písm. b) ZDP: vlastní příjem manžela nejvýš 68 000 Kč.
+            'spouse_income_limit' => 68000,
+            // § 35bb odst. 2 písm. a) ZDP: dítě, které nedovršilo 3 let.
+            'spouse_child_max_age' => 3,
+            // § 26 odst. 2 písm. a) ZDP: hmotný majetek se vstupní cenou vyšší než 80 000 Kč.
+            'fixed_asset_limit' => 80000,
+            // § 38g odst. 1 a 2 ZDP ve znění zák. č. 180/2026 Sb. (§ 30 body 21 a 22),
+            // poprvé za zdaňovací období 2027: 100 000 Kč a 40 000 Kč.
+            'filing_duty_income_limit' => 100000,
+            'filing_duty_other_income_limit' => 40000,
+            // § 16a odst. 1 ZDP: sazba pro samostatný základ daně 15 %.
+            'separate_base_rate' => 0.15,
+            // § 23 odst. 14 ZDP: zásoby a pohledávky při přechodu na účetnictví postupně
+            // po 9 následujících zdaňovacích období.
+            'transition_receivables_max_years' => 9,
+            // § 34 odst. 1 ZDP: ztráta v 5 obdobích následujících.
+            'tax_loss_carry_years' => 5,
+            // § 20 odst. 7 ZDP ve znění od 1. 1. 2027 — 30 %, 300 000 / 1 000 000 Kč
+            // a u vysokých škol a v. v. i. 1 000 000 / 3 000 000 Kč, beze změny.
+            ...self::NONPROFIT_REDUCTION_V1,
+            // § 34 odst. 1 ZDP: zpětně ve 2 obdobích, souhrnně nejvýš 30 000 000 Kč.
+            'tax_loss_carryback_years' => 2,
+            'tax_loss_carryback_limit' => 30000000,
+            // § 16 odst. 1 ZDP: 15 % do 36násobku průměrné mzdy, 23 % nad něj.
+            'tax_rate_low'        => 0.15,
+            'tax_rate_high'       => 0.23,
+            'tax_high_threshold'  => 1859868, // 36× průměrné mzdy 2027 (51 663), § 16 odst. 1 ZDP
+            // § 7 odst. 1 písm. e) bod 1 ZPSZ: OSVČ 29,2 %.
+            'social_rate'         => 0.292,
+            // § 2 odst. 1 ZPVZP: 13,5 %.
+            'health_rate'         => 0.135,
+            // § 5b odst. 1 ZPSZ: od roku 2024 55 % daňového základu.
+            'social_assessment_pct' => 0.55,
+            // § 3a odst. 1 ZPVZP: 50 % daňového základu.
+            'health_assessment_pct' => 0.50,
+            // § 14 odst. 5 věta první a odst. 13 z. č. 589/1992 Sb.: 35 % × 51 663 =
+            // 18 082,05 → 18 083 Kč měsíčně, ročně × 12.
+            'social_min_base_main'      => 216996,
+            // § 14 odst. 5 věta třetí: 11 % × 51 663 = 5 682,93 → 5 683 Kč × 12.
+            'social_min_base_secondary' => 68196,
+            'social_max_base'           => 2479824, // 48 × průměrná mzda (§15a z. 589/1992 Sb.)
+            // § 10 odst. 2 z. č. 155/1995 Sb.: 2,4 × (48 900 × 1,0565 = 51 662,85)
+            // = 123 990,84 → nahoru 123 991 Kč (počítá se z nezaokrouhleného součinu).
+            'social_secondary_participation_threshold' => 123991,
+            'health_min_base'           => 309978, // 12 × 50 % × 51 663 (§ 3a odst. 2 z. č. 592/1992 Sb.)
+            // § 7 odst. 7 písm. a) až d) ZDP: stropy 1 600 000 / 1 200 000 / 600 000 / 800 000 Kč.
+            'expense_caps' => [30 => 600000, 40 => 800000, 60 => 1200000, 80 => 1600000],
+            // § 15 odst. 4 ZDP: úroky za domácnost nejvýš 150 000 Kč.
+            'mortgage_cap' => 150000,
+            // Čl. IV body 3 a 4 zák. č. 386/2020 Sb.: bytová potřeba obstaraná před 1. 1. 2021
+            // se řídí dosavadním § 15 odst. 3 a 4 ZDP (300 000 Kč).
+            'mortgage_cap_pre2021' => 300000,
+            'mortgage_pre2021_cutoff' => '2020-12-31',
+            // § 15 odst. 6 ZDP: produkty spoření na stáří a pojištění dlouhodobé péče
+            // v úhrnu nejvýš 48 000 Kč.
+            'pension_cap'  => 48000,
+            // § 6 odst. 1 a odst. 2 písm. b) ZDPH: obrat 2 000 000 / 2 536 500 Kč.
+            'vat_limit_low'  => 2000000,
+            'vat_limit_high' => 2536500,
+            // § 47 odst. 1 písm. a) ZDPH: základní sazba 21 %.
+            'vat_rate_standard' => 21.0,
+            // NV č. 351/2013 Sb., § 2 odst. 1 (znění od 1. 1. 2026, platné i k 1. 1. 2027):
+            // repo sazba ČNB zvýšená o 8 procentních bodů.
+            'penalty_repo_surcharge_points' => 8.0,
+            // § 99a odst. 1 písm. a) ZDPH: čtvrtletní období při obratu do 15 000 000 Kč.
+            'vat_quarterly_turnover_limit' => 15000000,
+            // § 47 odst. 1 písm. b) ZDPH: snížená sazba 12 %.
+            'vat_rate_reduced'  => 12.0,
+            // Zákon hranici neobsahuje: oddíly A.4/A.5 a B.2/B.3 kontrolního hlášení dělí
+            // pokyny k formuláři podle vyhl. č. 457/2020 Sb. (limit 10 000 Kč vč. daně),
+            // metodická informace FS:
+            // https://financnisprava.gov.cz/assets/cs/prilohy/d-seznam-dani/Metodicka_informace_k_vyplneni_KH_20240101.pdf
+            'kh_item_threshold' => 10000,
+            // § 4 odst. 1 z. č. 254/2004 Sb. (znění od 1. 7. 2017, beze změny k 1. 1. 2027): 270 000 Kč.
+            'cash_payment_limit' => 270000,
+            // § 76 odst. 5 ZDPH: koeficient 95 % a vyšší se považuje za 100 %.
+            'vat_coefficient_full_threshold_pct' => 95,
+            // § 8 odst. 2 písm. c) a odst. 3, § 10i odst. 3 písm. c) ZDPH: 10 000 EUR.
+            'oss_threshold_eur' => 10000,
+            // § 8a odst. 1 písm. a) a b) ZoR (znění od 1. 1. 2026, platné k 1. 1. 2027):
+            // 50 % po 18 měsících, 100 % po 30 měsících po splatnosti.
+            'bad_debt_provision_8a_50pct_months' => 18,
+            'bad_debt_provision_8a_100pct_months' => 30,
+            // § 8c písm. c) ZoR: nejméně 12 měsíců po splatnosti.
+            'bad_debt_provision_8c_months' => 12,
+            // § 8c písm. b) a d) ZoR ve znění zák. č. 360/2025 Sb. (účinnost 1. 1. 2026, bez přechodného
+            // ustanovení): limit pohledávky i souhrnu za dlužníka a období 50 000 Kč (do 2025 30 000 Kč).
+            'bad_debt_provision_8c_limit' => 50000,
+            // § 629 odst. 1 z. č. 89/2012 Sb.: promlčecí lhůta tři roky (varování aplikace).
+            'receivable_limitation_warning_months' => 36,
+            // § 46 odst. 1 písm. i) ZDPH ve znění zák. č. 180/2026 Sb. (účinnost 1. 1. 2027):
+            // pohledávka nejvýš 20 000 Kč vč. daně, aspoň 3 měsíce po splatnosti, souhrn
+            // za dlužníka nejvýš 100 000 Kč za kalendářní rok. Podle § 33 bodu 2 zák.
+            // č. 180/2026 Sb. platí pro opravy uplatněné za období od 1. 1. 2027 u plnění
+            // uskutečněných od 1. 1. 2025 — rozhoduje tedy rok opravy, ne rok plnění.
+            'bad_debt_small_receivable_limit' => 20000,
+            'bad_debt_small_receivable_debtor_year_limit' => 100000,
+            'bad_debt_small_receivable_months' => 3,
+            // § 23 odst. 3 písm. a) bod 11 ZDP: neuhrazený dluh po 30 měsících od splatnosti.
+            'unpaid_liability_aging_months' => 30,
+            // § 38a odst. 5 ZDP: dílčí základ § 6 aspoň 50 % = zálohy se neplatí,
+            // 15 % až méně než 50 % = poloviční zálohy.
+            'advance_employment_exempt_share' => 0.50,
+            'advance_employment_half_share' => 0.15,
+            // § 74b odst. 3 ZDPH ve znění zák. č. 180/2026 Sb. (§ 32 bod 10), účinné od
+            // 1. 1. 2027: třetí kalendářní měsíc po měsíci splatnosti. Pro plnění před tímto
+            // datem vybírá Section74bService dosavadní lhůtu podle § 33 bodu 1 téže novely.
+            's74b_aging_months' => 3,
+            // § 79 odst. 1 písm. a) ZDPH: 12 po sobě jdoucích měsíců přede dnem registrace.
+            's79_claim_window_months' => 12,
+            // § 78 odst. 3 ZDPH: 5 let, u staveb, jednotek a pozemků 10 let.
+            'vat_adjustment_period_years' => [5, 10],
+            // § 78a odst. 3 ZDPH: úprava jen při rozdílu větším než 10 procentních bodů.
+            'vat_adjustment_tolerance_points' => 10,
+            // § 148 odst. 1 DŘ (znění od 1. 1. 2026, platné k 1. 1. 2027): 3 roky.
+            'assessment_period_years' => 3,
+            // § 30 odst. 1 ZDPH: zjednodušený doklad do 10 000 Kč.
+            'simplified_document_limit_with_vat' => 10000,
+            // § 110f odst. 2 písm. a) ZDPH: evidence OSS 10 let od konce roku plnění.
+            'oss_evidence_retention_years' => 10,
+            // § 94 odst. 1 ZDPH: přihláška do 10 pracovních dnů.
+            'vat_registration_application_deadline_working_days' => 10,
+            // § 21 odst. 1 ZDP: 21 %.
+            'corporate_tax_rate' => 0.21,
+            // § 36 odst. 1 písm. a) ZDP: zvláštní sazba 15 %.
+            'withholding_rate'   => 0.15,
+            // `dpp_withholding_limit` drží mzdový ruleset (`dpp.withholding.threshold`
+            // 12 500 Kč). Od 2027 už to není hranice srážky, ale samostatného základu
+            // zálohy (§ 6 odst. 4 ZDP ve znění zák. č. 360/2025 Sb.); legacy výpočet
+            // takový měsíc odmítne ({@see \MyInvoice\Service\Accounting\Payroll\WithholdingTaxCalculator}).
+            // § 7 odst. 6 ZDP: příspěvek autora od téhož plátce do 10 000 Kč měsíčně.
+            'author_fee_withholding_limit' => 10000,
+            // § 7 odst. 1 písm. e) bod 2 ZPSZ: nemocenské pojištění OSVČ 2,7 %.
+            'sickness_rate'             => 0.027,
+            // § 5b odst. 4 z. č. 589/1992 Sb.: dvojnásobek rozhodného příjmu 5 000 Kč
+            // (sdělení MPSV č. 186/2026 Sb.).
+            'sickness_min_monthly_base' => 10000,
+            // Drží mzdový ruleset (CzechPayrollRulesets2027, sdělení MPSV č. 186/2026 Sb.).
+            'sickness_participation_threshold' => self::FROM_PAYROLL_RULESET,
+            // § 15 odst. 1 a § 20 odst. 8 ZDP: 15 % (FO) a 10 % (PO). Zvýšený strop 30 %
+            // prodloužil zák. č. 24/2025 Sb. jen pro FO za roky 2022 až 2026 a pro PO za
+            // období končící do 28. 2. 2027. Hospodářský rok PO končící v lednu nebo únoru
+            // 2027 ještě 30 % má; tahle kalendářní sada ho nerozliší.
+            'donation_cap_po_pct' => 0.10,
+            'donation_cap_fo_pct' => 0.15,
+            // § 15 odst. 1 ZDP: úhrn přesáhne 2 % základu daně nebo činí alespoň 1 000 Kč.
+            'donation_min_fo'     => 1000,
+            'donation_min_fo_pct' => 0.02,
+            // § 20 odst. 8 ZDP: bezúplatné plnění alespoň 2 000 Kč.
+            'donation_min_po' => 2000,
+            // § 35 odst. 1 písm. a) a b) ZDP: 18 000 / 60 000 Kč.
+            'disabled_employee_credit'        => 18000,
+            'disabled_employee_credit_severe' => 60000,
+            // § 38a odst. 2 písm. a), odst. 3 a 4 ZDP: do 30 000 Kč nic, do 150 000 Kč 40 %
+            // pololetně (6. a 12. měsíc), nad 150 000 Kč 1/4 čtvrtletně (3., 6., 9., 12. měsíc).
+            'advance_threshold_low'  => 30000,
+            'advance_threshold_high' => 150000,
+            'advance_semiannual_rate' => 0.40,
+            'advance_quarterly_rate' => 0.25,
+            // § 146 odst. 2 DŘ: záloha na daň se zaokrouhluje na celé stokoruny nahoru.
+            'advance_rounding_step' => 100,
+            // § 38a odst. 3 a 4 ZDP (splatnost do 15. dne uvedených měsíců).
+            'advance_semiannual_months' => [6, 12],
+            'advance_quarterly_months' => [3, 6, 9, 12],
+            // § 30e odst. 2 ZDP: částka omezení výdajů u vozidla M1 2 000 000 Kč.
+            'm1_depreciation_limit' => 2000000,
+            // § 30a odst. 1 ZDP: bezemisní vozidlo pořízené 1. 1. 2024 až 31. 12. 2028,
+            // 24 měsíců, za prvních 12 měsíců 60 %.
+            'extraordinary_depreciation' => ['eligible_from' => '2024-01-01', 'eligible_to' => '2028-12-31', 'total_months' => 24, 'phase1_months' => 12, 'phase1_share' => 0.60],
+            // § 31 odst. 1 písm. a) až d) ZDP (tabulky sazeb).
+            'depreciation_straight_rates' => [
+                'basic' => [1 => [20.0,40.0,33.3], 2 => [11.0,22.25,20.0], 3 => [5.5,10.5,10.0], 4 => [2.15,5.15,5.0], 5 => [1.4,3.4,3.4], 6 => [1.02,2.02,2.0]],
+                'p20' => [1 => [40.0,30.0,33.3], 2 => [31.0,17.25,20.0], 3 => [24.4,8.4,10.0]],
+                'p15' => [1 => [35.0,32.5,33.3], 2 => [26.0,18.5,20.0], 3 => [19.0,9.0,10.0]],
+                'p10' => [1 => [30.0,35.0,33.3], 2 => [21.0,19.75,20.0], 3 => [15.4,9.4,10.0]],
+            ],
+            // § 32 odst. 1 ZDP (koeficienty pro zrychlené odpisování).
+            'depreciation_accelerated_coefficients' => [1 => [3,4,3], 2 => [5,6,5], 3 => [10,11,10], 4 => [20,21,20], 5 => [30,31,30], 6 => [50,51,50]],
+            // § 1b odst. 1 až 3 z. č. 563/1991 Sb. (znění od 1. 1. 2026, platné k 1. 1. 2027).
+            'entity_category_thresholds' => [
+                'micro' => ['assets_net' => 11000000, 'net_turnover' => 22000000, 'employees' => 10],
+                'small' => ['assets_net' => 120000000, 'net_turnover' => 240000000, 'employees' => 50],
+                'medium' => ['assets_net' => 600000000, 'net_turnover' => 1200000000, 'employees' => 250],
+            ],
+            // Lhůty pro podání za rok 2027 (v roce 2028), posun víkendu a svátku § 33 odst. 4 DŘ
+            // dělá CzechWorkingDays: § 136 odst. 1 a 2 DŘ (3 / 4 / 6 měsíce: 1. 4., 1. 5. → 2. 5.,
+            // 1. 7.); přehledy do měsíce od uplynutí lhůty pro přiznání (§ 15 odst. 1 ZPSZ,
+            // § 24 odst. 2 ZPVZP); zálohy zdravotní do 8. dne (§ 7 odst. 2 ZPVZP), zálohy daně
+            // do 15. dne (§ 38a odst. 3 a 4 ZDP). S poradcem 1. 7. 2028 je sobota → 3. 7. 2028,
+            // přehledy proto do 3. 8. 2028, ne 1. 8.
+            'filing_deadlines' => ['dpfo_paper' => '04-01', 'dpfo_electronic' => '05-02', 'advisor' => '07-01', 'insurance_electronic' => '06-02', 'insurance_advisor' => '08-03', 'health_advance_day' => 8, 'tax_advance_day' => 15],
+            // § 21 odst. 1 ZDP: PO na celé tisíce Kč dolů.
+            'rounding_base_po' => 1000,
+            // § 16 odst. 2 ZDP: FO na celá sta Kč dolů.
             'rounding_base_fo' => 100,
         ],
     ];

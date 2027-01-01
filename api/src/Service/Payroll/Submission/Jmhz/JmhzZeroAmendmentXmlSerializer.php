@@ -58,7 +58,10 @@ final class JmhzZeroAmendmentXmlSerializer
         'f:pojisteni/f:pojisteniZamestnanec/f:socialniPojisteni',
         'f:pojisteni/f:pojisteniZamestnavatel/f:socialniPojisteni',
         'f:prijem/f:dan/f:zakladDane',
-        'f:mzda//*',
+        // Průměrný hodinový výdělek (10345) není příjem: souhrnnou ani pojistnou
+        // část nemění a anulační formulář ho stejně vykazuje nulou. Formulář
+        // rodičovské dovolené ho nese z rozhodného období.
+        'f:mzda//*[not(ancestor-or-self::f:vydelek)]',
     ];
 
     /**
@@ -476,7 +479,7 @@ final class JmhzZeroAmendmentXmlSerializer
         if ($result === false) {
             throw new JmhzXmlException(
                 'jmhz_submission_components_unreadable',
-                'Součásti zmrazeného podání nelze načíst.',
+                'Součásti uloženého podání nelze načíst.',
             );
         }
         $nodes = [];
@@ -537,7 +540,7 @@ final class JmhzZeroAmendmentXmlSerializer
         if (!$loaded) {
             throw new JmhzXmlException(
                 'jmhz_submission_frozen_payload_invalid',
-                'Zmrazenou datovou větu podání nelze přečíst.',
+                'Uloženou datovou větu podání nelze přečíst.',
             );
         }
         $xpath = new DOMXPath($dom);

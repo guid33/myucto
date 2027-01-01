@@ -19,7 +19,7 @@ use MyInvoice\Support\Sql\PurchaseSettledExpr;
  * závazku za společníkem (355 / 365). Protistranou tedy není jiný doklad (to řeší
  * {@see OffsetService} pro dvojice FV↔PF), ale JEDEN účet, který si účetní zvolí.
  * Posting rules `payment.receivable.settlement` / `payment.payable.settlement`
- * dávají jen PŘEDVOLBU protiúčtu do UI — závazný je účet z požadavku.
+ * dávají předvolbu protiúčtu do UI a výchozí saldokonto pro doklad bez předpisu.
  *
  * Kontace:
  *   vydaná faktura  → <zvolený účet> MD / 311 D   (zálohová proforma → 324)
@@ -51,6 +51,7 @@ final class InvoiceSettlementService
         private readonly PurchaseInvoiceRepository $purchaseInvoices,
         private readonly PostingRuleRepository $rules,
         private readonly ChartOfAccountsRepository $accounts,
+        private readonly FxSettlementPosting $settlementPosting,
     ) {}
 
     /**
@@ -119,7 +120,10 @@ final class InvoiceSettlementService
             // Protiúčet nesmí být tatáž strana, kterou zápočet uzavírá — vznikl by
             // zápis "311 MD / 311 D", který nic nevyrovná.
             $docAccount = $doc['doc_account'];
-            if ($accountCode === $docAccount || str_starts_with($accountCode, $docAccount . '.')) {
+            if (SaldoAccountMatch::belongsTo($accountCode, $docAccount)
+                || $this->posting->redirectedAccountCode($supplierId, $accountCode, $settledOn)
+                    === $this->posting->redirectedAccountCode($supplierId, $docAccount, $settledOn)
+            ) {
                 throw new SettlementException(
                     'account_same_as_document',
                     'Protiúčet nemůže být tentýž účet, na kterém doklad visí (' . $docAccount . ').',
@@ -408,26 +412,26 @@ final class InvoiceSettlementService
      */
     private function documentAccount(int $supplierId, string $docType, int $docId): string
     {
-        if ($docType === 'invoice') {
-            $isProforma = $this->repo->invoiceIsProforma($supplierId, $docId);
-            return $isProforma
-                ? $this->ruleAccount($supplierId, 'advance.received.collection', 'credit', '324')
-                : $this->ruleAccount($supplierId, 'payment.receivable.settlement', 'credit', '311');
-        }
-        $isAdvance = $this->repo->purchaseIsAdvance($supplierId, $docId);
-        return $isAdvance
-            ? $this->ruleAccount($supplierId, 'advance.paid.payment', 'debit', '314')
-            : $this->purchasePayable($supplierId, $docId);
+        $isAdvance = $docType === 'invoice'
+            ? $this->repo->invoiceIsProforma($supplierId, $docId)
+            : $this->repo->purchaseIsAdvance($supplierId, $docId);
+        return $this->settlementAccount($supplierId, $docType, $docId, $isAdvance);
     }
 
-    /** Závazek přijatého dokladu, na kterém doklad vznikl ({@see PurchasePayableAccount::forPayment}). */
-    private function purchasePayable(int $supplierId, int $docId): string
+    private function settlementAccount(int $supplierId, string $docType, int $docId, bool $isAdvance): string
     {
-        return (new PurchasePayableAccount($this->db))->forPayment(
-            $supplierId,
-            $docId,
-            $this->ruleAccount($supplierId, 'payment.payable.settlement', 'debit', '321'),
-        );
+        if ($docType === 'invoice') {
+            if ($isAdvance) {
+                return $this->ruleAccount($supplierId, 'advance.received.collection', 'credit', '324');
+            }
+            $fallback = $this->ruleAccount($supplierId, 'payment.receivable.settlement', 'credit', '311');
+        } else {
+            if ($isAdvance) {
+                return (new AdvancePaidAccount($this->db, $this->rules))->forPayment($supplierId, $docId);
+            }
+            $fallback = $this->ruleAccount($supplierId, 'payment.payable.settlement', 'debit', '321');
+        }
+        return $this->settlementPosting->saldoAccountOrFallback($supplierId, $docType, $docId, $fallback);
     }
 
     /** @return array<string,mixed> */
@@ -448,7 +452,9 @@ final class InvoiceSettlementService
     }
 
     /**
-     * Kontrola vydané faktury + účet, na kterém pohledávka visí.
+     * Kontrola vydané faktury + účet, na kterém pohledávka visí. Vydaná strana
+     * má jen korunový zápis. FX varianta potřebuje doložit ocenění zvoleného
+     * protiúčtu, protože zápočet nemá částku ani kurz bankovní úhrady.
      *
      * @return array{number:string, doc_account:string, counter_account:string}
      */
@@ -458,6 +464,7 @@ final class InvoiceSettlementService
         if ($inv === null) {
             throw new SettlementException('doc_not_found', 'Faktura nenalezena.', 404);
         }
+        self::assertNotCreditNote($inv['kind']);
         if (in_array($inv['status'], ['draft', 'cancelled'], true)) {
             throw new SettlementException('doc_not_payable', 'Zápočet lze provést jen u vystavené faktury.');
         }
@@ -470,10 +477,7 @@ final class InvoiceSettlementService
                 sprintf('Částka zápočtu (%.2f Kč) převyšuje zbytek k úhradě (%.2f Kč).', $amount, $inv['remaining']),
             );
         }
-        // Zálohová proforma visí na přijatých zálohách (324), běžná faktura na 311.
-        $counter = $inv['kind'] === 'proforma'
-            ? $this->ruleAccount($supplierId, 'advance.received.collection', 'credit', '324')
-            : $this->ruleAccount($supplierId, 'payment.receivable.settlement', 'credit', '311');
+        $counter = $this->settlementAccount($supplierId, 'invoice', $docId, $inv['kind'] === 'proforma');
         return ['number' => $inv['number'], 'doc_account' => $counter, 'counter_account' => $counter];
     }
 
@@ -488,6 +492,7 @@ final class InvoiceSettlementService
         if ($pf === null) {
             throw new SettlementException('doc_not_found', 'Přijatá faktura nenalezena.', 404);
         }
+        self::assertNotCreditNote($pf['kind']);
         // Zbytek k úhradě zamčený `FOR UPDATE` (viz lockPurchase) — dvě souběžné žádosti
         // o zápočet téhož dokladu se serializují a druhá vidí zbytek už snížený první.
         $remaining = round((float) $pf['remaining'], 2);
@@ -525,10 +530,7 @@ final class InvoiceSettlementService
                 sprintf('Částka zápočtu (%.2f %s) převyšuje zbytek k úhradě (%.2f %s).', $amount, $currency, $remaining, $currency),
             );
         }
-        // Zálohová PF visí na poskytnutých zálohách (314), běžná na svém závazku (321, 325 …).
-        $counter = $pf['kind'] === 'advance'
-            ? $this->ruleAccount($supplierId, 'advance.paid.payment', 'debit', '314')
-            : $this->purchasePayable($supplierId, $docId);
+        $counter = $this->settlementAccount($supplierId, 'purchase_invoice', $docId, $pf['kind'] === 'advance');
         return [
             'number'          => $pf['number'],
             'doc_account'     => $counter,
@@ -591,6 +593,25 @@ final class InvoiceSettlementService
             $payable,
             ['account_code' => $accountCode, 'side' => 'credit', 'amount' => $czk],
         ];
+    }
+
+    /**
+     * Dobropis se zápočtem proti účtu nevyrovnává. Kontace {@see buildLines()} uzavírá
+     * pohledávku (účet MD / 311 D) nebo závazek (321 MD / účet D), dobropis ale saldo
+     * snižuje opačně: přijatý dobropis je pohledávka za dodavatelem (321 MD), vydaný
+     * závazek vůči odběrateli (311 D). Zápis by saldo zdvojil místo vyrovnání, u kladně
+     * zadaného dobropisu, který zbytkem vypadá jako faktura, i bez varování. Dobropis
+     * se vyrovná zápočtem s fakturou ({@see \MyInvoice\Service\Invoice\CreditNoteOffsetService})
+     * nebo vrácením peněz.
+     */
+    private static function assertNotCreditNote(string $kind): void
+    {
+        if ($kind === 'credit_note') {
+            throw new SettlementException(
+                'credit_note_not_supported',
+                'Dobropis nelze vyrovnat zápočtem proti účtu. Započtěte ho s fakturou téhož partnera, nebo ho vraťte penězi.',
+            );
+        }
     }
 
     private function ruleAccount(int $supplierId, string $ruleKey, string $side, string $fallback): string

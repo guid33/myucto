@@ -101,6 +101,15 @@ final readonly class DeductionAgreementTerms
         };
     }
 
+    public static function remainingLimitMinor(?int $limit, int $withheld, int $takenOver): ?int
+    {
+        if ($withheld < 0 || $takenOver < 0 || ($limit !== null && $limit < 0)) {
+            throw new \InvalidArgumentException('Limit ani dosavadní srážky nesmí být záporné.');
+        }
+
+        return $limit === null ? null : max(0, $limit - $withheld - $takenOver);
+    }
+
     public static function isStatutory(string $legalBasis): bool
     {
         return $legalBasis !== 'agreement';
@@ -216,7 +225,7 @@ final readonly class DeductionAgreementTerms
             throw new \InvalidArgumentException(
                 'Pořadí dobrovolné srážky musí být mezi '
                 . self::PRIORITY_FLOOR . ' a ' . self::PRIORITY_CEILING
-                . ' — nižší pásmo patří zákonným a exekučním srážkám.',
+                . '; nižší pásmo patří zákonným a exekučním srážkám.',
             );
         }
 
@@ -277,7 +286,7 @@ final readonly class DeductionAgreementTerms
         if (self::isStatutory($legalBasis)) {
             if ($deliveredOn === null) {
                 throw new \InvalidArgumentException(
-                    'U srážky podle § 147 odst. 1 zákoníku práce vyplňte den zahájení srážek —'
+                    'U srážky podle § 147 odst. 1 zákoníku práce vyplňte den zahájení srážek;'
                     . ' určuje pořadí srážky vůči exekucím a dohodám.',
                 );
             }

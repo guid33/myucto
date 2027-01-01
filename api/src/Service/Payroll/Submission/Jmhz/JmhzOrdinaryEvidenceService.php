@@ -108,7 +108,8 @@ final readonly class JmhzOrdinaryEvidenceService
         $scopes = [];
         foreach ($this->frozenScopes($source) as $scope) {
             $term = $scope['term'];
-            unset($scope['term']);
+            $optionalShifts = $scope['risk_shifts_optional'] ?? false;
+            unset($scope['term'], $scope['risk_shifts_optional']);
             $stored = $confirmed[$scope['employment_id']] ?? null;
             if (is_array($stored)) {
                 try {
@@ -150,6 +151,7 @@ final readonly class JmhzOrdinaryEvidenceService
                 $scopes[] = $scope + [
                     'confirmed' => false,
                     'resolution' => 'automatic_on_preparation',
+                    ...($optionalShifts ? ['risk_shifts_optional' => true] : []),
                     'attention_code' => null,
                     'attention_message' => null,
                 ];
@@ -170,7 +172,7 @@ final readonly class JmhzOrdinaryEvidenceService
      * Pracovní vztahy zmrazené v revizi — rozsah, za který se evidence potvrzuje.
      *
      * @param array<string,mixed> $source
-     * @return list<array{employee_id:int,employment_id:int,employee_name:string,term:array<string,mixed>}>
+     * @return list<array{employee_id:int,employment_id:int,employee_name:string,risk_shifts_optional:bool,term:array<string,mixed>}>
      */
     private function frozenScopes(array $source): array
     {
@@ -209,8 +211,17 @@ final readonly class JmhzOrdinaryEvidenceService
                 if ($employmentId <= 0) {
                     continue;
                 }
+                $values = $entry['time_month']['jmhz_work_summary']['values'] ?? [];
                 $scopes[] = [
                     'employee_id' => $employeeId,
+                    'risk_shifts_optional' => ($term['social_employer_rate_category'] ?? null) === 'risk_employment'
+                        && is_string($revision['period_start'] ?? null)
+                        && JmhzSpecVersion::forPeriodStart($revision['period_start']) === JmhzSpecVersion::V2027
+                        && is_array($values)
+                        && Xml2027\Jmhz2027DocumentContract::riskShiftCountAllowed(
+                            Xml2027\Jmhz2027DocumentContract::RISK_SHIFT_CODE,
+                            JmhzReportedWorkHours::reported($values, true)['worked_millihours'] ?? 0,
+                        ),
                     'employment_id' => $employmentId,
                     'employee_name' => $name,
                     'term' => is_array($term) && !array_is_list($term) ? $term : [],
@@ -278,6 +289,7 @@ final readonly class JmhzOrdinaryEvidenceService
         string $sourceKind,
         ?array $ozpWage = null,
         ?int $riskShiftCount = null,
+        bool $knownAbsent = false,
     ): array {
         if ($supplierId <= 0 || $revisionId <= 0 || $confirmedBy <= 0 || $employmentId <= 0) {
             throw new \InvalidArgumentException('Firma, revize, vztah a potvrzující uživatel musí být kladná čísla.');
@@ -318,6 +330,7 @@ final readonly class JmhzOrdinaryEvidenceService
             $sourceKind,
             $ozpWage,
             $riskShiftCount,
+            $knownAbsent,
         ): array {
             $source = $lockedSource ?? $this->repository->lockSource($supplierId, $revisionId);
             if ($source === null) {
@@ -360,10 +373,10 @@ final readonly class JmhzOrdinaryEvidenceService
                     || ($claim['employee_id'] ?? null) !== $employeeId
                     || ($claim['employment_id'] ?? null) !== $employmentId
                 ) {
-                    throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_idempotency_scope_mismatch', 'Idempotentní opakování má jiný rozsah.');
+                    throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_idempotency_scope_mismatch', 'Opakovaný požadavek má jiný rozsah.');
                 }
                 if (!hash_equals((string) ($claim['confirmation_fingerprint'] ?? ''), $confirmationFingerprint)) {
-                    throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_idempotency_payload_mismatch', 'Idempotentní opakování má jiný obsah.');
+                    throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_idempotency_payload_mismatch', 'Opakovaný požadavek má jiný obsah.');
                 }
                 $snapshotId = $claim['evidence_snapshot_id'] ?? null;
                 if (!is_int($snapshotId)) {
@@ -409,7 +422,7 @@ final readonly class JmhzOrdinaryEvidenceService
                 'source_revision_id' => $revisionId,
                 'source_manifest_sha256' => $manifestHash,
             ]));
-            $existing = $this->repository->findByScopeForUpdate(
+            $existing = $knownAbsent ? null : $this->repository->findByScopeForUpdate(
                 $supplierId,
                 $revisionId,
                 $employeeId,
@@ -520,6 +533,7 @@ final readonly class JmhzOrdinaryEvidenceService
                             null,
                             null,
                             'derived_from_frozen_payroll_sources',
+                            knownAbsent: true,
                         );
                     } catch (JmhzOrdinaryEvidenceException $exception) {
                         if (!in_array($exception->validationCode, [
@@ -610,7 +624,7 @@ final readonly class JmhzOrdinaryEvidenceService
         if (!is_string($manifestJson) || !is_string($manifestHash)
             || !hash_equals($manifestHash, hash('sha256', $manifestJson))
         ) {
-            throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_hash_mismatch', 'Otisk manifestu ordinary evidence nesouhlasí.');
+            throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_hash_mismatch', 'Otisk soupisu ordinary evidence nesouhlasí.');
         }
         $manifest = json_decode($manifestJson, true, flags: JSON_THROW_ON_ERROR);
         if (!is_array($manifest) || array_is_list($manifest)
@@ -620,7 +634,7 @@ final readonly class JmhzOrdinaryEvidenceService
             || ($manifest['snapshot_fingerprint'] ?? null) !== ($stored['snapshot_fingerprint'] ?? null)
             || ($stored['schema_reference'] ?? null) !== JmhzOrdinaryEvidenceSnapshot::SCHEMA_REFERENCE
         ) {
-            throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_hash_mismatch', 'Manifest ordinary evidence není kanonický nebo úplný.');
+            throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_hash_mismatch', 'Soupis ordinary evidence není kanonický nebo úplný.');
         }
         $scope = $manifest['scope'] ?? null;
         if (!is_array($scope) || array_is_list($scope)
@@ -647,7 +661,7 @@ final readonly class JmhzOrdinaryEvidenceService
             (string) $stored['snapshot_fingerprint'],
             $this->sensitiveData->keyedFingerprint($plaintext, 'jmhz-ordinary-evidence', (int) $stored['supplier_id']),
         )) {
-            throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_hash_mismatch', 'Citlivý ordinary snapshot má jiný otisk.');
+            throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_hash_mismatch', 'Citlivý ordinary podklad má jiný otisk.');
         }
         $payload = json_decode($plaintext, true, flags: JSON_THROW_ON_ERROR);
         if (!is_array($payload) || array_is_list($payload)
@@ -657,7 +671,7 @@ final readonly class JmhzOrdinaryEvidenceService
             || CanonicalJson::encode($payload['specification'] ?? null) !== CanonicalJson::encode($manifest['specification'] ?? null)
             || CanonicalJson::encode($payload['source_revision'] ?? null) !== CanonicalJson::encode($manifest['source_revision'] ?? null)
         ) {
-            throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_hash_mismatch', 'Citlivý ordinary snapshot neodpovídá manifestu.');
+            throw new JmhzOrdinaryEvidenceException('jmhz_ordinary_evidence_hash_mismatch', 'Citlivý ordinary podklad neodpovídá soupisu.');
         }
         return $payload;
     }

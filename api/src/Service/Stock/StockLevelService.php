@@ -25,7 +25,10 @@ use PDO;
  */
 final class StockLevelService
 {
-    public function __construct(private readonly Connection $db) {}
+    public function __construct(
+        private readonly Connection $db,
+        private readonly StockCommitmentService $commitments,
+    ) {}
 
     /**
      * Materializuje (INSERT IGNORE) a zamkne (SELECT … FOR UPDATE) řádky stavů pro
@@ -33,7 +36,7 @@ final class StockLevelService
      * Vrací mapu aktuálních stavů klíčovanou `"warehouse_id:stock_item_id"`.
      *
      * @param list<array{warehouse_id:int,stock_item_id:int}> $pairs
-     * @return array<string,array{qtyT:int,valueC:int}>
+     * @return array<string,array{qtyT:int,valueC:int,quarantineT:int}>
      */
     public function lockLevels(int $supplierId, array $pairs): array
     {
@@ -79,7 +82,7 @@ final class StockLevelService
             $args[]  = $p['warehouse_id'];
             $args[]  = $p['stock_item_id'];
         }
-        $sql = 'SELECT warehouse_id, stock_item_id, qty, value_total FROM stock_levels '
+        $sql = 'SELECT warehouse_id, stock_item_id, qty, value_total, quarantine_qty FROM stock_levels '
              . 'WHERE supplier_id = ? AND (' . implode(' OR ', $where) . ') '
              . 'ORDER BY warehouse_id ASC, stock_item_id ASC FOR UPDATE';
         $stmt = $pdo->prepare($sql);
@@ -91,6 +94,7 @@ final class StockLevelService
             $out[$key] = [
                 'qtyT'   => StockValuation::qtyToT((string) $row['qty']),
                 'valueC' => StockValuation::valueToC((string) $row['value_total']),
+                'quarantineT' => StockValuation::qtyToT((string) $row['quarantine_qty']),
             ];
         }
         return $out;
@@ -233,6 +237,26 @@ final class StockLevelService
         return $this->currentForUpdate($supplierId, $warehouseId, $stockItemId);
     }
 
+    public function changeQuarantine(int $supplierId, int $warehouseId, int $stockItemId, int $deltaT): void
+    {
+        $pairs = [['warehouse_id' => $warehouseId, 'stock_item_id' => $stockItemId]];
+        $key = $warehouseId . ':' . $stockItemId;
+        $level = $this->lockLevels($supplierId, $pairs)[$key];
+        if ($deltaT > 0) {
+            $committedT = $this->commitments->committedForPairs($supplierId, $pairs)[$key] ?? 0;
+            if ($deltaT > $level['qtyT'] - $level['quarantineT'] - $committedT) {
+                throw new StockException('stock_quarantine_balance', 'Na skladě chybí volné množství pro tuto karanténu.', 409);
+            }
+        }
+        $stmt = $this->db->pdo()->prepare('UPDATE stock_levels SET quarantine_qty = quarantine_qty + ?
+            WHERE supplier_id = ? AND warehouse_id = ? AND stock_item_id = ? AND quarantine_qty + ? BETWEEN 0 AND qty');
+        $amount = StockValuation::tToDecimal($deltaT);
+        $stmt->execute([$amount, $supplierId, $warehouseId, $stockItemId, $amount]);
+        if ($stmt->rowCount() !== 1) {
+            throw new StockException('stock_quarantine_balance', 'Na skladě chybí volné množství pro tuto karanténu.', 409);
+        }
+    }
+
     private function persist(int $supplierId, int $warehouseId, int $stockItemId, int $qtyT, int $valueC, int $avgMicro): void
     {
         // INSERT IGNORE zajistil existenci řádku v lockLevels; UPDATE je bezpečný.
@@ -242,13 +266,18 @@ final class StockLevelService
             . 'VALUES (?, ?, ?, ?, ?, ?) '
             . 'ON DUPLICATE KEY UPDATE qty = VALUES(qty), value_total = VALUES(value_total), avg_unit_cost = VALUES(avg_unit_cost)'
         );
-        $stmt->execute([
-            $supplierId,
-            $warehouseId,
-            $stockItemId,
-            StockValuation::tToDecimal($qtyT),
-            StockValuation::cToDecimal($valueC),
-            StockValuation::microToDecimal($avgMicro),
-        ]);
+        try {
+            $stmt->execute([
+                $supplierId,
+                $warehouseId,
+                $stockItemId,
+                StockValuation::tToDecimal($qtyT),
+                StockValuation::cToDecimal($valueC),
+                StockValuation::microToDecimal($avgMicro),
+            ]);
+        } catch (\PDOException $error) {
+            if (!str_contains($error->getMessage(), 'chk_stock_quarantine')) throw $error;
+            throw new StockException('stock_quarantine_balance', 'Část zásoby je v karanténě. Ověřte případy ve Skladu v sestavě Dodání a reklamace.', 409);
+        }
     }
 }

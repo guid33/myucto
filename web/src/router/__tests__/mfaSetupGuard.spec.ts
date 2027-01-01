@@ -79,6 +79,23 @@ describe('router guard vynuceného nastavení MFA', () => {
     sessionStorage.clear()
   })
 
+  it('návrat do mobilní aplikace přenese přes vynucené nastavení MFA, jiný cíl ne', async () => {
+    signIn({ must_setup_mfa: true })
+    const target = `/api/auth/mobile/authorize?${new URLSearchParams({
+      provider: 'google', state: 'a'.repeat(64), code_challenge: 'c'.repeat(43), redirect_uri: 'myucto://oauth/callback',
+    })}`
+    const mobile = resolveTarget({ path: '/oauth/continue', query: { target } })
+    expect(await authorizationGuard(mobile)).toEqual({ name: 'setup-mfa', query: { return_to: mobile.fullPath } })
+    const foreign = resolveTarget({ path: '/oauth/continue', query: { target: target.replace('myucto', 'https') } })
+    expect(await authorizationGuard(foreign)).toEqual({ name: 'setup-mfa' })
+  })
+
+  it('po nastavení MFA zachová firmu a zařízení z odkazu na pokladnu', async () => {
+    signIn({ must_setup_mfa: true })
+    const pos = resolveTarget('/pos?supplier_id=7&device_id=13')
+    expect(await authorizationGuard(pos)).toEqual({ name: 'setup-mfa', query: { return_to: pos.fullPath } })
+  })
+
   it('pustí účet s must_setup_mfa na setup-mfa a nevrátí ho domů', async () => {
     signIn({ must_setup_mfa: true })
 
@@ -208,10 +225,22 @@ describe('router guard vynuceného nastavení MFA', () => {
     },
   )
 
+  it.each(['client', 'staff'])('šablony účtování jsou pro %s dostupné podle čtecího práva Ceníku i se skladem', async roleType => {
+    const auth = signIn({ role: { type: roleType } })
+    for (const stockEnabled of [false, true]) {
+      useSupplierStore().setAvailable([{ id: 7, accounting_mode: 'double_entry', stock_enabled: stockEnabled }] as never, 7)
+      for (const level of [0, 1, 2] as const) {
+        auth.permissions = { price_list: level }
+        const result = await authorizationGuard(resolveTarget({ name: 'admin-work-report-billing-templates' }))
+        expect(result === true).toBe(level > 0)
+      }
+    }
+  })
+
   it.each(['client', 'staff'])('opens operational settings for independent %s grants and denies read/revocation', async (roleType) => {
     const auth = signIn({ role: { type: roleType } })
     useSupplierStore().setAvailable([{ id: 7, accounting_mode: 'double_entry', stock_enabled: false }] as never, 7)
-    for (const permission of ['settings.email_profiles', 'settings.email_templates', 'settings.branding', 'settings.payment_qr']) {
+    for (const permission of ['settings.email_profiles', 'settings.email_templates', 'settings.branding', 'settings.payment_qr', 'settings.invoice_defaults']) {
       auth.permissions = { [permission]: 2 }
       await expect(authorizationGuard(resolveTarget({ name: 'portal-company-settings' }))).resolves.toBe(true)
       auth.permissions = { [permission]: 1, 'settings.company': 2 }

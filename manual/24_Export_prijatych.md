@@ -15,7 +15,7 @@
 
 | Kdy | Co udělat | Kde v aplikaci |
 |---|---|---|
-| po uzávěrce měsíce | Stáhnout všechny přijaté faktury za měsíc nebo čtvrtletí | `Nákup → Export`, postup v [§ 24.3](#243-krok-za-krokem-hromadny-export-za-obdobi) |
+| po uzávěrce měsíce | Stáhnout všechny přijaté faktury za měsíc nebo čtvrtletí | `Nákup → Import a export → Export faktur`, postup v [§ 24.3](#243-krok-za-krokem-hromadny-export-za-obdobi) |
 | u jednoho dokladu | Stáhnout jednu fakturu jako PDF, ISDOC nebo Pohoda XML | detail přijaté faktury, nabídka **…**, postup v [§ 24.4](#244-krok-za-krokem-export-jedne-faktury) |
 
 ## 24.2 Než začnete
@@ -27,7 +27,7 @@
 
 ## 24.3 Krok za krokem: hromadný export za období
 
-1. Otevřete `Nákup → Export` (stránka **Export přijatých**).
+1. Otevřete `Nákup → Import a export → Export faktur`. Pokud nemáte oprávnění k importu, otevřete přímo **Export**.
 2. V části **Formát** vyberte jednu z voleb: **PDF ZIP**, **ISDOC**, **Pohoda XML** nebo **CSV tabulka**.
 3. V části **Období** přepněte mezi **Měsíc** a **Čtvrtletí**. U měsíce zvolte měsíc,
    u čtvrtletí zvolte **Čtvrtletí** (Q1 až Q4) a **Rok**. Předvyplněný je poslední uplynulý měsíc.
@@ -58,6 +58,8 @@ Co které volby udělají:
 
 **Jak poznáte, že je hotovo:** prohlížeč stáhne PDF nebo XML soubor s číslem faktury.
 
+Stranu s předkontací a úhradami, která se přikládá ke skenu, vytisknete v nabídce **…** volbou **Účetní doklad (PDF)**. Viz [Účetní doklad k dokladu](52_Ucetni_denik.md#52101-krok-za-krokem-ucetni-doklad-k-dokladu-pdf).
+
 ## 24.5 Když něco nejde
 
 <!-- cols: 34 33 33 -->
@@ -80,7 +82,7 @@ z dat v MyÚčto.cz. Originál od dodavatele je referenční dokument."*
 
 ### 24.6.2 ISDOC XML
 
-Export je ve standardu ISDOC 6.0, kompatibilním s Pohodou, Money S3, iDokladem
+Export je ve standardu ISDOC 6.0.2, kompatibilním s Pohodou, Money S3, iDokladem
 a dalšími. Používá se **inverze rolí**: v ISDOC přijaté faktury je *dodavatel*
 původní vendor a *zákazník* je vaše firma (opak vystavené faktury).
 Platební údaje obsahují evidovaný bankovní účet dodavatele a variabilní symbol.
@@ -94,7 +96,8 @@ faktury v MyÚčtu (například `PF2607002`) zůstává oddělené v
 ### 24.6.3 Pohoda XML
 
 Pohoda dataPack XML pro import do účetního programu Pohoda. Směr dokladu je
-přijatý (`<pur:purchase>` místo `<inv:invoice>`). V Pohodě soubor otevřete přes
+přijatý: element `<inv:invoice>` obsahuje typ přijatého dokladu
+v `invoiceType` (`received*`). V Pohodě soubor otevřete přes
 `Soubor → Datová komunikace → XML import`.
 
 ### 24.6.4 Pravidla hromadného exportu

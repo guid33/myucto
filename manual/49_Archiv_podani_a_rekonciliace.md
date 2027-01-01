@@ -11,6 +11,13 @@ uložený v MyÚčtu není sám o sobě důkazem, že byl přijat finanční spr
 Související výpočty jsou popsány v kapitolách [Výkazy DPH](41_Vykazy_DPH.md),
 [Souhrnné hlášení](44_Souhrnne_hlaseni.md) a [Daň z příjmů](43_Dan_z_prijmu.md).
 
+V daňovém archivu rozbalte **Ověřit XML pro EPO** a vyberte jedno XML do 16 MiB. Limit počítá i s navýšením velikosti po převodu příloh do Base64.
+Server MyÚčta rozpozná písemnost a zkontroluje ji podle místního schématu XSD.
+Výsledek uvádí verzi, datum schématu a případné chyby s číslem řádku.
+Při neznámé písemnosti se kontrola neprovede. Soubor se nearchivuje a neodesílá
+Finanční správě. Úspěšná kontrola nezaručuje věcnou správnost, vhodnost pro
+dané období ani možnost sestavení nebo podání téže písemnosti v MyÚčtu.
+
 ## 49.1 Kdy to potřebujete
 
 - Máte vygenerované XML výkazu a chcete ho podat na Daňový portál.
@@ -40,7 +47,8 @@ Související výpočty jsou popsány v kapitolách [Výkazy DPH](41_Vykazy_DPH.
 Účetní může připravit XML a vlastní podání přenechat klientovi. Správce v **Systém → Role a oprávnění**
 u vlastní role typu **client** povolí čtení **Připravená podání DPH, KH a SH** (`reports.submissions`).
 Výchozí klientská role zůstává bez přístupu. Přístup platí i na klientské doméně a vždy jen pro vybranou
-firmu, ke které je klient přiřazen.
+firmu, ke které je klient přiřazen. Stejné právo lze dát i interní roli; bez modulu **Daně a výkazy** pak
+pracuje s archivem ve stejném rozsahu jako klient a nastavení podání nespravuje.
 
 Samotné čtení dovoluje prohlížet archiv přiznání k DPH, kontrolních a souhrnných hlášení, stáhnout
 jejich připravené XML a přiložená potvrzení a zobrazit platební údaje DPH včetně QR platby.
@@ -75,7 +83,7 @@ Asistované podání předvyplní formulář na portálu MOJE daně. Odeslání 
 **Jak poznáte, že je hotovo:** Snapshot má stav podaný, u něj je podací číslo a nahraná dodejka.
 
 > [!TIP]
-> Pro vizuální kontrolu můžete předvyplněný formulář EPO nejdřív jen otevřít a zavřít bez odeslání. Otevřená asistovaná relace ale do svého vypršení blokuje přímé ostré odeslání (viz [§ 49.9.8](#4998-zkusebni-prostredi-pro-vyvoj)).
+> Formulář EPO můžete otevřít jen pro kontrolu a zavřít bez odeslání. U stejného záznamu v archivu pak můžete rovnou zvolit **Odeslat datovou schránkou** nebo po úspěšném testu **Podepsat a podat** certifikátem. Na vypršení odkazu nečekáte. Obě cesty použijí původní XML z archivu. Ruční úpravy provedené pouze na portálu se do něj nepřenesou. Pokud jste podání na portálu už odeslali, doložte ho v archivu a znovu je neposílejte.
 
 > [!WARNING]
 > **OSS přiznání (OSSEI1) se přes EPO podat nedá, žádnou z obou cest.** Portál písemnost rozpozná, ale odmítne ji s tím, že musíte být přihlášeni v samostatné aplikaci **MOSS/OSS**. Přímé podepsané podání míří na týž endpoint jako asistované předání, takže dopadne stejně, jen po zbytečném odemčení klíče. MyÚčto proto u OSS snapshotu nenabízí ani asistované předání, ani přímé podání (a obě cesty odmítá i přes API). Stáhněte XML a nahrajte ho v aplikaci MOSS/OSS na Daňovém portálu, viz [Kde se OSS přiznání podává](45_OSS.md#451014-kde-se-oss-priznani-podava).
@@ -109,7 +117,7 @@ Přímý režim vytvoří uznávaný elektronický podpis ZAREP, provede test of
 
 Přiznání k DPH, kontrolní hlášení, souhrnné hlášení a přiznání k dani z příjmů (DPPO, DPFO) můžete místo přes EPO poslat datovou zprávou z datové schránky firmy. Do zprávy jde přesně archivovaný XML snapshot, stejný jako pro EPO. Podpis ani ZAREP nejsou potřeba, totožnost dokládá odeslání z vaší schránky.
 
-1. Zkontrolujte, kam se podání pošle. V nastavení stránky `Daně → EPO podání a archív` je část **Datové schránky finančního úřadu** se čtyřmi řádky: DPH, kontrolní hlášení, souhrnné hlášení a DPPO/DPFO. Výchozí je schránka krajského finančního úřadu podle **Kódu finančního úřadu** v nastavení firmy, u kódu 13 Specializovaný finanční úřad. Pro kterýkoli řádek můžete vybrat jinou schránku z číselníku příjemců.
+1. Zkontrolujte, kam se podání pošle. V nastavení stránky `Daně → EPO podání a archív` je část **Datové schránky finančního úřadu** se čtyřmi řádky: DPH, kontrolní hlášení, souhrnné hlášení a DPPO/DPFO. Výchozí je schránka krajského finančního úřadu podle **Finančního úřadu** vybraného v nastavení firmy, u kódu 13 Specializovaný finanční úřad. Pro kterýkoli řádek můžete vybrat jinou schránku z číselníku příjemců.
 2. U validního snapshotu (**XSD · OK**), který ještě nebyl podaný, klikněte na **Odeslat datovou schránkou**.
 3. V dialogu zkontrolujte finanční úřad a ID jeho schránky, věc zprávy a přílohu. Výchozí cíl se bere z kódu finančního úřadu zapsaného v samotném XML. Když vybraná schránka patří jinému úřadu, než kterému je XML adresované, dialog na to upozorní.
 4. Zvolte způsob přihlášení k datové schránce: **Odesílací brána**, **Mobilní klíč**, **Jméno a heslo**, nebo **Systémový certifikát**. Jednotlivé způsoby popisuje kapitola [Datová schránka](97_Datova_schranka.md). Jméno a heslo se nikam neukládá.
@@ -137,6 +145,63 @@ Použijte po asistovaném podání, po podání mimo aplikaci nebo když dodejka
 
 > [!TIP]
 > Pro každý formulář archivujte trojici **odeslané XML + potvrzení + stručné vysvětlení ručních změn**. Při kontrole nebo dalším dodatečném podání pak lze přesně doložit, z jakého stavu se vycházelo.
+
+### 49.6.1 Stáhněte odeslané přiznání a doručenku
+
+Použijte, když potřebujete podané přiznání k DPH, kontrolní nebo souhrnné hlášení v PDF, třeba pro klienta, banku nebo do šanonu.
+
+1. Otevřete `Daně → EPO podání a archív` a detail podání.
+2. V liště akcí klikněte na **Stáhnout PDF**. PDF se sestaví z uloženého XML, které bylo podáno, ne z dnešních dokladů. Pozdější změny dokladů v něm proto nejsou.
+3. Na začátku PDF je oddíl **Potvrzení o podání**: podací číslo, čas podání a seznam uložených dokladů o podání. Následují identifikační údaje a řádky přiznání, u kontrolního hlášení oddíly A a B se všemi doklady a kontrolní řádky C.
+4. Originály doručenek stáhnete v části **Soubory a důkazy** tlačítkem **Stáhnout**: podepsanou dodejku EPO (P7S) a její čitelný přepis, PDF potvrzení z portálu EPO nebo doručenku datové zprávy (ZFO).
+
+Panel **Doklad o podání** v detailu řekne, jestli je doručenka uložená. Když není, uvede proč:
+
+- podání ještě není označené jako podané,
+- datová zpráva odešla, ale doručenka ze schránky zatím není přiložená,
+- podání bylo označené jako podané ručně, bez doručenky. Typicky se podávalo mimo MyÚčto, například přímo v portálu EPO. Potvrzení z EPO (P7S nebo PDF) pak doplňte podle [§ 49.6](#496-krok-za-krokem-dolozte-podani) a v příštím stažení PDF už bude.
+
+**Jak poznáte, že je hotovo:** Stažené PDF má v hlavičce stejné období, typ podání a otisk XML jako záznam v archivu a v oddílu **Potvrzení o podání** podací číslo.
+
+### 49.6.2 Zapište podání mimo MyÚčto
+
+Použijte, když přiznání k DPH, kontrolní nebo souhrnná hlášení podával předchozí program nebo jste je podali přímo na portálu EPO a v archivu MyÚčta k nim nic není. Typicky po převodu firmy v průběhu roku. Bez zápisu kontrola přiznání k dani z příjmů hlásí chybějící přiznání k DPH a MyÚčto taková období nechrání jako podaná.
+
+1. Otevřete `Daně → EPO podání a archív` a klikněte na **Zapsat podání mimo MyÚčto**. Z kontroly **DPH přiznání podána** u přiznání k dani z příjmů se formulář otevře tlačítkem **Zapsat podání mimo MyÚčto** rovnou s rozsahem chybějících období.
+2. Zaškrtněte výkazy (přiznání k DPH, kontrolní hlášení, souhrnné hlášení), zvolte měsíční nebo čtvrtletní období a rozsah **Od měsíce** a **Do měsíce**.
+3. **Datum podání** je nepovinné. Zadané datum platí pro všechna období a musí být po konci posledního z nich. Bez data se u každého období uloží jeho zákonný termín (25. den následujícího měsíce, posunutý na pracovní den).
+4. Do **Poznámky** napište, kde a kdy se podávalo (například „podáno z programu Money S3"). Poznámka se uloží k podání i do auditní stopy.
+5. Je-li zaškrtnuté přiznání k DPH, zkontrolujte tabulku **Vyrovnání DPH** (viz níže) a případně doplňte **Daň z EPO**.
+6. Klikněte na **Zapsat jako podané**.
+
+Období, které už v archivu podané je, ani období, které ještě neskončilo, se nezapíše; přehled po uložení je vypíše. Zapsaná podání jsou v archivu bez XML s podacím odkazem „Podáno mimo MyÚčto: …". Doklady s datem v těchto obdobích se uzamknou stejně jako po podání z MyÚčta a změna podaného období jde jen opravným nebo dodatečným přiznáním. Dodatečné přiznání k takovému období MyÚčto nesestaví, protože chybí původní XML.
+
+#### Vyrovnání DPH při zápisu
+
+U firem v podvojném účetnictví ukáže formulář pro každé skončené období přiznání k DPH, zda a jak vyrovnat daň z účtů `343.100`/`343.200` na zúčtovací účet `343.900` ([§ 41.13.6](41_Vykazy_DPH.md#41136-prevod-dph-na-zuctovaci-ucet)). Předchozí program mohl DPH vyrovnat sám a druhé vyrovnání by daň zdvojilo, proto se nic nezaúčtuje automaticky.
+
+<!-- cols: 26 74 -->
+| Sloupec | Význam |
+|---|---|
+| **Daň podle MyÚčta** | vlastní daň (kladná) nebo nadměrný odpočet (záporný) z přiznání, které by sestavilo MyÚčto |
+| **Nevyrovnaný zůstatek 343** | zůstatek účtů daně kromě `343.900` ke konci období, včetně starších období |
+| **Nalezené vyrovnání** | zápisy v deníku, které už daň převedly: řádek na `343.900` nebo převod mezi účty 343, od začátku období do konce druhého měsíce po něm (bez banky a uzávěrky). Převzatý zápis nese název programu. Odkaz otevře zápis v deníku. |
+| **Co se zaúčtuje** | doporučení a částka, která se převede |
+| **Daň z EPO** | nepovinná částka z podaného přiznání (kladná vlastní daň, záporný nadměrný odpočet) |
+| **Vyrovnat** | zaškrtávátko; předvybraná jsou jen období, která aplikace doporučuje zaúčtovat |
+
+<!-- cols: 26 74 -->
+| Doporučení | Co dál |
+|---|---|
+| **Zaúčtovat vyrovnání** / **Přepočítat vyrovnání** | Po zápisu podání se zaúčtuje zúčtovací doklad ke konci období, ještě než se období uzamkne. Období s převzatým deníkem, ve kterém se vyrovnání nenašlo, není předvybrané, ale zaškrtnout ho jde. |
+| **Už vyrovnáno** | Vyrovnání je v deníku uvnitř období (vlastní nebo převzaté); odkaz otevře zápis. |
+| **Vyrovnáno jinde, nezaúčtuje se** | Vyrovnání leží po konci období, typicky k datu podání nebo úhrady v předchozím programu. Aplikace ho nezaúčtuje ani při zaškrtnutí. |
+| **Ke kontrole** | Vyrovnání v deníku je, ale na účtech daně zbývá částka. Tlačítka otevřou kartu účtu a ruční zápis předvyplněný zbývající částkou. |
+| **Zamčené období** / **Uzavřené účetní období** | Zaúčtovat nejde; nález převezme kontrola uzávěrky ([§ 72.10](72_Uzaverka.md#7210-krok-za-krokem-mesicni-kontrola)). |
+
+Vyrovnání smí zaúčtovat jen role s právem účtovat. Bez něj se podání zapíše a nevyrovnané období ohlásí kontrola uzávěrky. Částka vyrovnání vychází z obratu deníku za období, ne z částky z EPO. Liší-li se daň z EPO od daně podle MyÚčta o víc než 1 Kč, formulář to ukáže s odkazem na přiznání za období, kde jsou i doklady změněné po podání. Daň z EPO se uloží k podání a slouží jako částka k úhradě v platebních údajích, takže platba DPH za takové období jde spárovat. Pokud se data mezi náhledem a zápisem změní (přibude doklad, posune se zámek), zápis se odmítne a formulář načte nový náhled.
+
+**Jak poznáte, že je hotovo:** V archivu jsou zapsaná podání se stavem **Podáno** a kontrola **DPH přiznání podána** u přiznání k dani z příjmů je splněná.
 
 ## 49.7 Krok za krokem: rekonciliace
 
@@ -172,6 +237,8 @@ Rekonciliace odpovídá na otázku: „Shoduje se dnešní výpočet MyÚčta s 
 | Snapshot nejde smazat | Snapshot je označený jako podaný, má podací číslo, doručenku, nebo běží zadržení podle § 32 ZoÚ | Viz [§ 49.9.3](#4993-kdy-jde-snapshot-smazat) |
 | Tlačítko **Pokračovat do EPO** zmizelo | Odkaz je jednorázový, byl použitý, uplynulo 20 minut, nebo se XML změnilo | Klikněte na **Vytvořit nový odkaz EPO** |
 | Nahrané XML se liší od snapshotu | Podání se v EPO upravovalo a archiv už neodpovídá tomu, co bylo podáno | Aplikace vypíše počet rozdílných údajů, případně upozorní na jiný formulář. Ověřte podané hodnoty. |
+| Tlačítko **Stáhnout PDF** chybí | PDF podání je jen u přiznání k DPH, kontrolního a souhrnného hlášení, nebo chybí oprávnění exportovat výkazy | U ostatních výkazů stáhněte XML, případně požádejte správce o oprávnění |
+| V PDF chybí doručenka | Podání se dokládalo ručně bez potvrzení, typicky po podání v portálu EPO mimo MyÚčto | Nahrajte potvrzení z EPO podle [§ 49.6](#496-krok-za-krokem-dolozte-podani) a PDF stáhněte znovu |
 | U tištěného PDF se nepředvyplnilo číslo | Skenované PDF bez textové vrstvy se jen archivuje | Nahrajte dodejku P7S |
 | Pokus je ve stavu **Výsledek je nejistý** | Přerušené spojení nebo dodejka nepotvrzená kryptograficky | Postup v upozornění v [§ 49.4](#494-krok-za-krokem-prime-podani-pres-epo-api) |
 | Aplikace certifikát nepřijme | Chybí šifrovací klíč, soukromý klíč v PFX, nebo jde o certifikát pro pečeť či o QSCD | Viz [§ 49.9.5](#4995-jak-ziskat-vhodny-certifikat) a [§ 49.9.6](#4996-zabezpeceni-certifikatu) |
@@ -225,7 +292,10 @@ Mazání blokuje jen to, co prokazatelně odešlo:
 
 Nad obdobím, na kterém běží zadržení podle § 32 ZoÚ (daňová kontrola, odvolání,
 soudní spor), se snapshoty nemažou vůbec. Mazání není cesta, jak se zbavit
-podkladu, který správce daně prověřuje.
+podkladu, který správce daně prověřuje. U hospodářského a prodlouženého roku
+platí zadržení pro celé účetní období, i když jeho část spadá do jiného
+kalendářního roku. Zadržení uvolníte na stránce `Nástroje → Retenční lhůty`
+([§ 73.8](73_Ucetni_nastroje.md#738-krok-za-krokem-retencni-lhuty-a-zadrzeni-skartace)).
 
 Smazání zachytí auditní log včetně toho, co spolu se snapshotem zmizelo (pokusy,
 vazby na důkazní dokumenty). Samotné dokumenty v modulu **Dokumenty** zůstávají.
@@ -270,7 +340,8 @@ podklady. Na rekonstrukci i neúspěšnou kontrolu XML aplikace upozorní, expor
 dokončí.
 
 U DPHDP3, KH a souhrnného hlášení je archivovaný soubor technickým obrazem
-vygenerovaného výkazu. Před odesláním vždy porovnejte období, typ podání,
+vygenerovaného výkazu. Z něj se skládá i **PDF podání** ([§ 49.6.1](#4961-stahnete-odeslane-priznani-a-dorucenku)),
+takže tisk odpovídá podanému XML. Před odesláním vždy porovnejte období, typ podání,
 identifikační údaje a součty s náhledem a související kontrolní sestavou.
 
 ### 49.9.5 Jak získat vhodný certifikát
@@ -424,8 +495,9 @@ prostředí uloženému u pokusu. Zkušební prostředí může být dočasně n
 servisu nebo aktualizaci. Technické struktury a rozhraní popisuje
 [dokumentace MOJE daně](https://mojedane.gov.cz/pmd/dokumentace).
 
-Otevřená asistovaná relace neblokuje neúčinný datový test, ale do svého vypršení
-blokuje skutečné odeslání proti duplicitě. Testovací podepsaný balíček je uložen
+Po kontrole formuláře v EPO lze ihned spustit datový test a po jeho úspěšném
+dokončení podat stejné XML certifikátem. Pokud vás aplikace vyzve, potvrďte,
+že jste formulář přes odkaz neodeslali. Testovací podepsaný balíček je uložen
 jen šifrovaně a nelze jej stáhnout ani znovu použít mimo řízený tok. Kontrolní
 hlášení DPH MyÚčto před podpisem automaticky vloží jako jediný XML soubor do ZIP
 archivu, jak vyžaduje rozhraní Finanční správy; zdrojový XML snapshot i jeho
@@ -491,7 +563,7 @@ formuláře EPO.
 
 ### 49.9.10 Rekonciliace proti skutečně podanému XML
 
-**DPPO.** U DPPO lze importovat podané **DPPDP9 XML** a porovnat je s výpočtem
+**DPPO.** U DPPO lze importovat podané **XML DPPDP9 nebo DPPD10** a porovnat je s výpočtem
 stejného roku. Systém nejprve tvrdě ověří rok a typ formuláře. Poté zobrazí rozdíly
 po řádcích, včetně částek, které vznikly ruční úpravou nebo odlišným zaokrouhlením.
 Importovaný soubor výpočet nepřepisuje, slouží jako nezávislý podklad k vysvětlení
@@ -535,6 +607,38 @@ portálu.
 Před vytvořením další varianty vždy určujte poslední účinné podání podle potvrzení
 správce daně, ne podle nejnovějšího souboru v archivu. Vygenerovaný, ale
 neodeslaný soubor se poslední známou daní nestává.
+
+#### Které přiznání k dani z příjmů lze odeslat
+
+Archiv uchovává všechna stažená XML, i ta, která přiznání mezitím překonalo. Přes EPO ani datovou schránku proto odejde jen XML, které odpovídá aktuálnímu uzamčenému přiznání svého druhu (řádné, opravné, dodatečné č. N). Totéž XML po odemčení a novém uzamčení projde, pokud se jeho obsah nezměnil.
+
+Aplikace odeslání odmítne, když:
+
+- přiznání je znovu odemčené nebo má novější obsah: přiznání uzamkněte, stáhněte nové XML a odešlete to,
+- za stejný rok už je podané pozdější opravné nebo dodatečné přiznání,
+- stejný druh přiznání už je podaný s jiným obsahem: podejte opravné, po lhůtě dodatečné přiznání. Znovu uzamčené opravné přiznání smí nahradit dřív podané opravné,
+- totéž XML už je podané z jiného záznamu archivu, nebo se právě odesílá či má jeho odeslání nejistý výsledek,
+- za stejný rok se právě odesílá pozdější opravné nebo dodatečné přiznání, nebo má jeho odeslání nejistý výsledek. Úřadu by jinak mohlo dřívější přiznání dojít až po něm. Když se potvrdí, že pozdější podané nebylo, dřívější odeslat půjde.
+
+Za odesílanou se považuje i zpráva, která po odeslání bránou čeká v datové schránce na schválení. Zrušit ve frontě ji nejde. Kdo odeslání zahájil, vrátí se k ní v detailu podání tlačítkem **Pokračovat ke schválení**. Když ji v datové schránce zamítnete, zařaďte přiznání k odeslání znovu. Když její platnost vyprší dřív, než se do aplikace vrátíte, aplikace neví, jestli jste ji schválili, a výsledek je nejistý.
+
+Nejistou datovou zprávu nejdřív nechte dohledat tlačítkem **Dohledat, jestli odešlo** ve frontě datové schránky ([§ 97.6](97_Datova_schranka.md)). Dohledání potřebuje uložený přístup ke stejné schránce nebo systémový certifikát firmy, u zprávy odeslané bránou jen systémový certifikát. Když ho nemáte, zkontrolujte odeslané zprávy přímo v datové schránce. Když mezi nimi zpráva je, stáhněte si její doručenku a nahrajte ji v detailu podání. Není-li zpráva mezi nimi, zvolte v archivu u podání **Zpráva neodešla**. Akce vyžaduje nové ověření identity, výslovné potvrzení a poznámku a zapíše se do auditu. Nejde použít, pokud aplikace zná číslo odeslané zprávy nebo zpráva ještě může odejít. U odesílací brány proto počkejte, až platnost zprávy v datové schránce vyprší. Zprávu, která uvázla při odesílání, uzavřete stejně po 15 minutách. Když se později ukáže, že zpráva odešla, nahrajte k ní doručenku v detailu podání. Stejně postupujte, když jste zprávu ve frontě zrušili a přiznání poslali ručně. Aplikace pak přiznání označí jako podané.
+
+Za podané se považuje přiznání s podacím číslem, s ručně zapsaným podáním, s potvrzením EPO nebo s ID odeslané datové zprávy. Odmítnuté, zrušené a zkušební podání novému odeslání nebrání. Podání, které už odešlo jinou cestou, zapíšete vždy, i když je přiznání mezitím odemčené.
+
+U přiznání převedeného z jiné instalace se historie verzí nepřenáší. Odeslat proto jde jen naposledy stažené XML. Aplikaci chybí i to? Vraťte přiznání do rozpracovaného stavu, znovu ho uzamkněte a stáhněte nové XML.
+
+Starší záznam může být označený jako podaný, i když jste ho nepodali. Aplikace ho znovu neodešle. Podejte XML na daňovém portálu. Když aplikace nemá o podání žádný důkaz (podací číslo, potvrzení ani odeslanou datovou zprávu), můžete také stáhnout XML znovu a odeslat nový záznam.
+
+Otevřený odkaz do EPO u jiného záznamu odeslání nebrání, protože aplikace nepozná, zda jste podání na portálu dokončili. Pokud ano, nejdřív ho označte jako podané.
+
+**Jak pokračovat, když odeslání z aplikace není dostupné**
+
+1. V detailu přiznání vyberte **Stáhnout XML**. S oprávněním k exportu získáte přesně uložený soubor i při nejistém výsledku, po podání nebo po změně přiznání.
+2. Ověřte, že máte správnou verzi a že dosavadní pokus neodešel ani nečeká na zpracování. Před opětovným otevřením uloženého odkazu do EPO aplikace ověří jeho platnost a podání dalších kopií. Již otevřený formulář na portálu nemůže zavřít.
+3. Zvolte **Načíst XML na portálu MOJE daně**, nahrajte soubor, zkontrolujte údaje a dokončete podání. V archivu potom podání zaznamenejte a přiložte potvrzení.
+
+Pokud jste podali opravné přiznání, následně jiné opravné přiznání a teď se vracíte k původním hodnotám, znovu finalizujte aktuální opravu a stáhněte nové XML. Aplikace rozliší novou opravu od kopie posledního podání podle doloženého pořadí a času podání.
 
 ### 49.9.12 Co systém nenahrazuje
 

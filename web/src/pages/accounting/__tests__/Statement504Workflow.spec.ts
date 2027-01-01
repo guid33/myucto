@@ -1,8 +1,10 @@
 import { beforeEach, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { mount } from '@vue/test-utils'
 import { ref } from 'vue'
 
 const m = vi.hoisted(() => ({ balance: vi.fn(), income: vi.fn(), accounts: vi.fn() }))
+vi.mock('@/composables/useUserPrefs', () => ({ ensurePrefsLoaded: async () => undefined }))
+vi.mock('@/composables/useStatementLayout', () => ({ useStatementLayout: () => ({ layout: { value: 'side' } }) }))
 vi.mock('@/api/accounting', () => ({
   isStatement504: (value: { accounting_framework?: string }) => value.accounting_framework === 'cz_504',
   accountingApi: { listPeriods: async () => [{ id: 1, fiscal_year: 2099, starts_on: '2098-07-01', ends_on: '2099-06-30', status: 'open' }],
@@ -15,6 +17,9 @@ vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: vi.fn() }) 
 vi.mock('@/composables/useAccrualSpread', () => ({
   useAccrualSpread: () => ({ enabled: ref(false), restore: () => Promise.resolve(), set: vi.fn(), param: () => ({}) }),
 }))
+vi.mock('@/composables/useInventoryValuation', () => ({
+  useInventoryValuation: () => ({ enabled: ref(false), restore: () => Promise.resolve(), set: vi.fn(), param: () => ({}) }),
+}))
 vi.mock('@/composables/useFormat', () => ({ formatMoney: (value: number | null) => value === null ? '' : String(value), formatDate: (value: string) => value }))
 
 import BalanceSheet from '../BalanceSheet.vue'
@@ -23,7 +28,7 @@ import IncomeStatement from '../IncomeStatement.vue'
 const base = { accounting_framework: 'cz_504', version_code: 'vyhl504-2002/2016', as_of: '2099-06-30', scope: 'full',
   period: { id: 1, fiscal_year: 2099, starts_on: '2098-07-01', ends_on: '2099-06-30' },
   entity: { name: 'Synthetic association', ico: '', address: '', prepared_at: '' } }
-const stubs = { ActivationBanner: true, DimensionReportFilter: true, DimensionReportLinks: true, DateInput: true, EmptyState: true, YearEndTaxEstimate: true }
+const stubs = { ActivationBanner: true, DimensionReportFilter: true, DimensionReportFilters: true, DimensionReportLinks: true, DateInput: true, EmptyState: true, YearEndTaxEstimate: true }
 
 beforeEach(() => {
   m.balance.mockResolvedValue({ ...base, statement_type: 'balance_sheet',
@@ -35,7 +40,7 @@ beforeEach(() => {
 
 it('routes the actual balance page to signed start/end columns without 500 gross fields', async () => {
   const w = mount(BalanceSheet, { global: { stubs } })
-  await flushPromises()
+  await vi.waitFor(() => w.get('[data-test="statement-504"]'))
   const table = w.get('[data-test="statement-504"]')
   expect(table.text()).toContain('-250')
   expect(table.text()).toContain('1500')
@@ -47,7 +52,7 @@ it('routes the actual balance page to signed start/end columns without 500 gross
 
 it('routes the actual income page to all three activity columns and preserves a loss', async () => {
   const w = mount(IncomeStatement, { global: { stubs } })
-  await flushPromises()
+  await vi.waitFor(() => w.get('[data-test="statement-504"]'))
   const table = w.get('[data-test="statement-504"]')
   expect(table.text()).toContain('accounting.statement504.main')
   expect(table.text()).toContain('accounting.statement504.economic')
@@ -62,7 +67,7 @@ it.each([BalanceSheet, IncomeStatement])('rounds a negative 504 half-thousand co
   m.income.mockResolvedValue({ ...base, statement_type: 'income_statement',
     rows: [{ row_code: 'UT.63', display_code: 'D.', label: 'Synthetic loss', main: -2500, economic: 0, total: -2500 }], checks: {} })
   const w = mount(page, { global: { stubs } })
-  await flushPromises()
+  await vi.waitFor(() => w.get('[data-test="statement-504"]'))
   await w.findAll('button').find(button => button.text() === 'reports.unit_thousands')!.trigger('click')
   const row = w.get('[data-test="statement-504"]').findAll('tr').find(row => row.text().includes('Synthetic loss'))!
   expect(row.findAll('td').at(-1)!.text()).toBe('-3')
@@ -75,7 +80,7 @@ it('shows separate current and deferred components and reconciles rounded amount
       components: [{ key: 'current_tax', label: 'Synthetic current tax', main: 0, economic: 500.01, total: 500.01 },
         { key: 'deferred_tax', label: 'Synthetic deferred tax', main: 0, economic: 500.01, total: 500.01 }] }], checks: {} })
   const w = mount(IncomeStatement, { global: { stubs } })
-  await flushPromises()
+  await vi.waitFor(() => w.get('[data-test="statement-504"]'))
   const table = w.get('[data-test="statement-504"]')
   expect(table.text()).toContain('Synthetic current tax')
   expect(table.text()).toContain('Synthetic deferred tax')

@@ -7,6 +7,12 @@ namespace MyInvoice\Service\Report;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\PurchaseInvoiceRepository;
 use MyInvoice\Service\Accounting\TakenOverRecord;
+use MyInvoice\Service\Invoice\TakenOverPayment;
+use MyInvoice\Service\Stock\Tax\StockTaxVat;
+use MyInvoice\Service\Stock\Tax\StockTaxVatReview;
+use MyInvoice\Service\Vat\CounterpartyDic;
+use MyInvoice\Service\Vat\DocumentCounterpartyDicService;
+use MyInvoice\Service\Vat\VatStatusService;
 
 /**
  * Křížová kontrola DPHDP3 ↔ KH ↔ SH ↔ obrat účtu 343 (audit 2026-07, C8').
@@ -37,17 +43,18 @@ final class VatCrossCheckService
      * chybějící/přebývající doklad se projeví řádově výš.
      */
     private const ACCOUNT_343_TOLERANCE = 1.0;
+    private const STOCK_REVIEW_TIMING = 'timing_stock_vat_review';
 
-    /** @var array<string, list<array<string,mixed>>> Memo KH sekcí per období (volá se 2×). */
+    /** @var array<string, array{invoices:list<array<string,mixed>>, corrections_without_dic:list<array<string,mixed>>}> Memo KH sekcí per období (volá se vícekrát). */
     private array $khSectionsMemo = [];
 
     public function __construct(
         private readonly DphPriznaniBuilder $dph,
         private readonly KontrolniHlaseniBuilder $kh,
         private readonly SouhrnneHlaseniBuilder $shv,
-        private readonly VatClassificationMapper $mapper,
         private readonly VatLedgerService $ledger,
         private readonly Connection $db,
+        private readonly DocumentCounterpartyDicService $documentDic,
     ) {}
 
     /**
@@ -57,7 +64,7 @@ final class VatCrossCheckService
      * nejsou všechny doklady zaúčtované).
      *
      * Tvar dokladu v `documents`: invoice_id, doc_number, source, declared, counter,
-     * difference — kontrola 4 navíc plní reason ENUM('timing_73','value_mismatch',
+     * difference — kontrola 4 navíc plní reason ENUM('timing_73','timing_stock_vat_review','value_mismatch',
      * 'missing_entry','extra_entry') + claim_period/entry_date/received_at a nález nese
      * `explained` (kontroly 1–3 tyto klíče neplní).
      *
@@ -81,8 +88,14 @@ final class VatCrossCheckService
         $findings = array_merge($findings, $this->pendingApprovalFindings($supplierId, $start, $end));
         $findings = array_merge($findings, $this->checkDraftAdvanceTaxDocuments($supplierId, $start, $end));
         $findings = array_merge($findings, $this->checkReverseChargeDomesticCodes($rows));
-        $findings = array_merge($findings, $this->checkDomesticVsKh($supplierId, $year, $month, $period, $rows));
-        $findings = array_merge($findings, $this->checkReverseChargeVsKh($supplierId, $year, $month, $period, $rows));
+        // Kontrolní hlášení podává jen plátce (§ 101c ZDPH). Identifikovaná osoba ani
+        // neplátce ho za období bez plátcovství nepodávají, smír přiznání s KH je tam
+        // bezpředmětný a nesmí blokovat podání přiznání.
+        if (VatStatusService::payerDuring($this->db->pdo(), $supplierId, $start, $end)) {
+            $findings = array_merge($findings, $this->checkCounterpartyDic($supplierId, $year, $month, $period));
+            $findings = array_merge($findings, $this->checkDomesticVsKh($supplierId, $year, $month, $period, $rows));
+            $findings = array_merge($findings, $this->checkReverseChargeVsKh($supplierId, $year, $month, $period, $rows));
+        }
         $findings = array_merge($findings, $this->checkEuSuppliesVsSh($supplierId, $year, $month, $period, $rows));
         $findings = array_merge($findings, $this->checkAccount343($supplierId, $year, $month, $period, $start, $end, $rows));
 
@@ -100,6 +113,204 @@ final class VatCrossCheckService
         $period = $this->resolvePeriod($supplierId, $period);
         [$start, $end] = self::periodBounds($year, $month, $period);
         return $this->pendingApprovalFindings($supplierId, $start, $end);
+    }
+
+    /**
+     * Kontroly, které potřebuje kontrolní hlášení: doklady ve schvalování a DIČ protistrany
+     * tuzemských oddílů. Tytéž nálezy vrací i {@see check()}.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function khCheck(int $supplierId, int $year, int $month, ?string $period = null): array
+    {
+        $period = $this->resolvePeriod($supplierId, $period);
+        [$start, $end] = self::periodBounds($year, $month, $period);
+
+        return array_merge(
+            $this->pendingApprovalFindings($supplierId, $start, $end),
+            $this->checkCounterpartyDic($supplierId, $year, $month, $period),
+        );
+    }
+
+    /**
+     * DIČ protistrany tuzemského plnění (KH A.4/A.5, B.2/B.3, DAP ř. 1/2 a 40/41), které
+     * není platné české DIČ ({@see CounterpartyDic::issue()}). KH z něj oříznutím prefixu
+     * vyrobilo neplatné české DIČ a nikdo to neviděl; builder ho dnes do věty nepustí
+     * ({@see CounterpartyDic::khDic()}) a doklad skončí v A.5/B.3, proto ho kontrola musí
+     * vyjmenovat.
+     *
+     * Přijatý doklad s českou daní od dodavatele s cizím DIČ je vždy vada (kdo účtuje
+     * českou DPH, má české DIČ): nález blokuje podání. U vydaného dokladu je cizí DIČ
+     * odběratele běžné (zahraniční firma bez registrace v ČR patří do A.5), proto je to jen
+     * informace; neplatný tvar českého DIČ blokuje na obou stranách. Pokladní doklady mají
+     * vlastní kontrolu DIČ při uložení.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function checkCounterpartyDic(int $supplierId, int $year, int $month, string $period): array
+    {
+        $sections = ['sale' => [], 'purchase' => []];
+        foreach ($this->khInvoiceSections($supplierId, $year, $month, $period) as $row) {
+            $source = (string) ($row['source'] ?? '');
+            if (!isset($sections[$source]) || ($row['document_kind'] ?? null) === 'cash'
+                || !in_array($row['section'] ?? null, ['A.4', 'A.5', 'B.2', 'B.3'], true)) {
+                continue;
+            }
+            $sections[$source][(int) $row['invoice_id']] = (string) $row['section'];
+        }
+        // Vybraná oprava bez platného DIČ v KH chybí úplně (ani v A.5/B.3), má vlastní nález.
+        $corrections = $this->khSections($supplierId, $year, $month, $period)['corrections_without_dic'];
+        foreach ($corrections as $row) {
+            if (($row['document_kind'] ?? null) !== 'cash') {
+                unset($sections[$row['source']][(int) $row['invoice_id']]);
+            }
+        }
+        $states = [
+            'purchase' => $this->documentDic->purchaseStates($supplierId, array_keys($sections['purchase'])),
+            'sale'     => $this->documentDic->saleStates($supplierId, array_keys($sections['sale'])),
+        ];
+
+        $blocking = [];
+        $info = [];
+        $checksum = [];
+        foreach ($states as $source => $bySource) {
+            foreach ($bySource as $id => $state) {
+                if ($state['issue'] === null && !empty($state['checksum_invalid'])) {
+                    // Doklad v KH zůstává pod svým DIČ (nic se nevyřazuje), jen se upozorní.
+                    $checksum[] = ['issue' => CounterpartyDic::CHECKSUM] + $state + [
+                        'blocked'    => $state['can_take_card'] ? $this->documentDic->blockedFor($supplierId, $source, $id) : null,
+                        'section'    => $sections[$source][$id] ?? null,
+                        'declared'   => 0.0,
+                        'counter'    => 0.0,
+                        'difference' => 0.0,
+                    ];
+                    continue;
+                }
+                if ($state['issue'] === null) {
+                    continue;
+                }
+                $doc = $state + [
+                    // Jen u dokladů s nabídkou převzetí z karty (jsou to jednotky, ne celé období).
+                    'blocked'    => $state['can_take_card'] ? $this->documentDic->blockedFor($supplierId, $source, $id) : null,
+                    'section'    => $sections[$source][$id] ?? null,
+                    'declared'   => 0.0,
+                    'counter'    => 0.0,
+                    'difference' => 0.0,
+                ];
+                if ($source === 'sale' && $state['issue'] !== CounterpartyDic::INVALID_FORMAT) {
+                    $info[] = $doc;
+                } else {
+                    $blocking[] = $doc;
+                }
+            }
+        }
+
+        $findings = [];
+        if ($corrections !== []) {
+            $findings[] = [
+                'check'      => 'counterparty_dic_correction_missing',
+                'label'      => 'Vybrané opravy bez platného českého DIČ protistrany',
+                'severity'   => 'mismatch',
+                'blocking'   => true,
+                'declared'   => null,
+                'counter'    => null,
+                'difference' => 0.0,
+                'documents'  => $this->correctionDocuments($supplierId, $corrections),
+                'note'       => 'Opravy s příznakem P, A, F nebo S a přijaté opravy s příznakem L patří do KH A.4 nebo B.2 '
+                    . 's českým DIČ protistrany. Bez něj v kontrolním hlášení chybí. Doplňte DIČ na kartě partnera '
+                    . 'a na dokladu ho převezměte z karty (detail dokladu, Převzít údaje z karty).',
+            ];
+        }
+        if ($blocking !== []) {
+            $findings[] = [
+                'check'      => 'counterparty_dic_invalid',
+                'label'      => 'Tuzemské plnění s DIČ protistrany, které není platné české DIČ',
+                'severity'   => 'mismatch',
+                'blocking'   => true,
+                'declared'   => null,
+                'counter'    => null,
+                'difference' => 0.0,
+                'documents'  => $blocking,
+                'note'       => 'Doklady s českou DPH nesou DIČ jiného státu nebo české DIČ v neplatném tvaru. '
+                    . 'V kontrolním hlášení by protistrana měla neplatné DIČ, proto jsou doklady uvedené bez DIČ '
+                    . 'v souhrnném řádku A.5/B.3. Dodavatel, který účtuje českou DPH, má české DIČ: opravte DIČ '
+                    . 'na kartě partnera a na dokladu ho převezměte z karty (detail dokladu, Převzít údaje z karty).',
+            ];
+        }
+        if ($checksum !== []) {
+            $findings[] = [
+                'check'      => 'counterparty_dic_checksum',
+                'label'      => 'DIČ protistrany s chybnou kontrolní číslicí',
+                'severity'   => 'info',
+                'blocking'   => false,
+                'declared'   => null,
+                'counter'    => null,
+                'difference' => 0.0,
+                'documents'  => $checksum,
+                'note'       => 'České DIČ má správný počet číslic, ale nesedí kontrolní číslice (u právnické osoby '
+                    . 'IČO, u fyzické osoby rodné číslo). EPO kontrolní hlášení s takovým DIČ odmítne kritickou chybou '
+                    . '„Chybný formát DIČ". Ověřte DIČ partnera (ARES, registr plátců DPH), opravte ho na kartě '
+                    . 'a na dokladu ho převezměte z karty.',
+            ];
+        }
+        if ($info !== []) {
+            $findings[] = [
+                'check'      => 'counterparty_dic_foreign_customer',
+                'label'      => 'Tuzemské plnění pro odběratele s cizím DIČ',
+                'severity'   => 'info',
+                'blocking'   => false,
+                'declared'   => null,
+                'counter'    => null,
+                'difference' => 0.0,
+                'documents'  => $info,
+                'note'       => 'Odběratel má DIČ jiného státu, proto je plnění v kontrolním hlášení v A.5 bez DIČ. '
+                    . 'Pokud je odběratel registrovaný k DPH v ČR, doplňte jeho české DIČ na kartu a na dokladu '
+                    . 'ho převezměte z karty, plnění pak půjde do A.4.',
+            ];
+        }
+
+        return $findings;
+    }
+
+    /**
+     * Doklady vybraných oprav bez platného DIČ, každý jednou. `issue` = `missing`, když DIČ chybí úplně.
+     *
+     * @param list<array<string,mixed>> $corrections
+     * @return list<array<string,mixed>>
+     */
+    private function correctionDocuments(int $supplierId, array $corrections): array
+    {
+        $ids = ['sale' => [], 'purchase' => []];
+        foreach ($corrections as $row) {
+            if (($row['document_kind'] ?? null) !== 'cash') {
+                $ids[$row['source']][] = (int) $row['invoice_id'];
+            }
+        }
+        $states = [
+            'sale'     => $this->documentDic->saleStates($supplierId, $ids['sale']),
+            'purchase' => $this->documentDic->purchaseStates($supplierId, $ids['purchase']),
+        ];
+        $documents = [];
+        foreach ($corrections as $row) {
+            $source = (string) $row['source'];
+            $id = (int) $row['invoice_id'];
+            $cash = ($row['document_kind'] ?? null) === 'cash';
+            $state = $cash ? [] : ($states[$source][$id] ?? []);
+            $documents[($cash ? 'cash' : $source) . ':' . $id] = ['issue' => $state['issue'] ?? 'missing'] + $state + [
+                'invoice_id'   => $id,
+                'source'       => $source,
+                'doc_number'   => $row['varsymbol'] ?? $row['vendor_invoice_number'] ?? null,
+                'tax_date'     => $row['tax_date'] ?? null,
+                'partner_name' => $row['counterparty_name'] ?? null,
+                'document_dic' => ($row['counterparty_dic'] ?? $row['client_dic'] ?? $row['vendor_dic'] ?? '') ?: null,
+                'blocked'      => ($state['can_take_card'] ?? false) ? $this->documentDic->blockedFor($supplierId, $source, $id) : null,
+                'section'      => $row['excluded_section'],
+                'declared'     => 0.0,
+                'counter'      => 0.0,
+                'difference'   => 0.0,
+            ] + ($cash ? ['doc_type' => 'cash'] : []);
+        }
+        return array_values($documents);
     }
 
     /**
@@ -265,6 +476,8 @@ final class VatCrossCheckService
         $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
 
         // Platby proformy, ke kterým nevznikl vůbec žádný živý DDKP ani finální doklad.
+        // Platba, ze které daň přiznal původní program (úhrada minulého roku z POHODY, platby
+        // převzaté z Money S3), DDKP v MyÚčtu nemá a mít nebude.
         $missing = $this->db->pdo()->prepare(
             "SELECT p.id, p.varsymbol, 'missing' AS invoice_type,
                     SUM(ip.amount) AS total_with_vat, MIN(ip.paid_on) AS tax_date
@@ -274,6 +487,7 @@ final class VatCrossCheckService
                 AND p.invoice_type = 'proforma'
                 AND p.reverse_charge = 0
                 AND ip.paid_on BETWEEN ? AND ?
+                AND NOT " . TakenOverPayment::isTaxDeclaredByOriginSql('ip') . "
                 AND NOT EXISTS (
                     SELECT 1 FROM invoices c
                      WHERE c.supplier_id = p.supplier_id
@@ -361,14 +575,18 @@ final class VatCrossCheckService
                 . "\0" . ($r['code'] ?? '')
                 . "\0" . (empty($r['is_reverse_charge']) ? '0' : '1')
                 . (empty($r['classification_reverse_charge']) ? '0' : '1')
-                . (empty($r['rc_self_assessed_vat']) ? '0' : '1');
+                . (empty($r['rc_self_assessed_vat']) ? '0' : '1')
+                . (empty($r['vat_deduction_none']) ? '0' : '1')
+                . (empty($r['zero_rate_outside_return']) ? '0' : '1');
             if (!isset($groups[$key])) {
                 $groups[$key] = array_intersect_key($r, self::GROUP_FIELDS);
                 $groups[$key]['base_czk'] = 0.0;
                 $groups[$key]['vat_czk'] = 0.0;
+                $groups[$key]['deduction_vat_czk'] = 0.0;
             }
             $groups[$key]['base_czk'] += (float) $r['base_czk'];
             $groups[$key]['vat_czk']  += (float) $r['vat_czk'];
+            $groups[$key]['deduction_vat_czk'] += (float) ($r['deduction_vat_czk'] ?? $r['vat_czk']);
         }
         return array_values($groups);
     }
@@ -379,8 +597,9 @@ final class VatCrossCheckService
         'doc_number' => true, 'vendor_invoice_number' => true, 'tax_date' => true,
         'counterparty_name' => true, 'counterparty_dic' => true,
         'country_iso2' => true, 'country_is_eu' => true,
-        'dphdp3_line' => true, 'code' => true,
+        'dphdp3_line' => true, 'code' => true, 'zero_rate_outside_return' => true,
         'is_reverse_charge' => true, 'classification_reverse_charge' => true, 'rc_self_assessed_vat' => true,
+        'vat_deduction_none' => true,
     ];
 
     /** Má aspoň jeden nález blokovat stažení (nenulový tvrdý rozdíl)? */
@@ -641,16 +860,15 @@ final class VatCrossCheckService
         }
         $booked343Net = round($booked343Net, 2); // D − MD = daň k odvodu
 
-        // Daň z přiznání: EXAKTNÍ výstup−vstup z téhož deníku (443 se účtuje z týchž částek
-        // jako DPH evidence → bezztrátové srovnání; zaokrouhlené přiznání ukážeme pro kontext).
-        $dphResult = $this->dph->build($supplierId, $year, $month, $period);
-        $byLine = $dphResult['summary']['lines'] ?? [];
-        $exact = $this->mapper->dphSummaryTotals($byLine);
-        $exactNet = round((float) $exact['due'], 2);
-        $declaredNet = round((float) ($dphResult['summary']['tax_due'] ?? 0.0), 2); // Veta6 dan_zocelk − odp_zocelk
+        $summary = $this->dph->build($supplierId, $year, $month, $period)['summary'];
+        $exactNet = (float) $summary['accounting_vat_net'];
+        $declaredNet = (float) $summary['tax_due'];
 
         $difference = round($booked343Net - $exactNet, 2);
-        if (abs($difference) <= self::ACCOUNT_343_TOLERANCE) {
+        $corrections = $this->ledger->stockSection77Corrections($supplierId, $start, $end);
+        $hasReview = in_array('stock_section77_restoration', array_column($corrections, 'kind'), true)
+            || array_any(array_keys($booked), static fn (string $key): bool => str_starts_with($key, StockTaxVatReview::SOURCE_TYPE . ':'));
+        if (abs($difference) <= self::ACCOUNT_343_TOLERANCE && !$hasReview) {
             return [];
         }
 
@@ -662,43 +880,52 @@ final class VatCrossCheckService
         // nepřesný) — končí jako value_mismatch; bezpečný směr: kontrola blokuje,
         // nikdy tiše nepropustí. Blokuje i jakýkoli věcný (ne-timing) rozdíl dokladu
         // nad toleranci, i kdyby se rozdíly v součtu vynetovaly.
-        $dd = $this->drillDown343($supplierId, $accountId, $start, $end, $rows, $booked);
+        $dd = $this->drillDown343($supplierId, $accountId, $start, $end, $rows, $booked, $corrections);
         $unexplained = round($difference - $dd['explained'], 2);
         $hasMaterialMismatch = false;
         foreach ($dd['documents'] as $doc) {
-            if ($doc['reason'] !== 'timing_73' && abs((float) $doc['difference']) > self::ACCOUNT_343_TOLERANCE) {
+            if (!self::is343Timing($doc['reason']) && (abs((float) $doc['difference']) > self::ACCOUNT_343_TOLERANCE
+                || $doc['stock_review'])) {
                 $hasMaterialMismatch = true;
                 break;
             }
         }
         $blocking = abs($unexplained) > self::ACCOUNT_343_TOLERANCE || $hasMaterialMismatch;
+        if (!$blocking && $dd['documents'] === []) return [];
+
+        foreach ($dd['documents'] as &$document) {
+            unset($document['stock_review']);
+        }
+        unset($document);
+        $timingLabel = $hasReview ? 'Časové rozdíly odpočtu včetně obnovení odpočtu u zásob (§ 77)' : 'Časové posuny odpočtu podle § 73 ZDPH';
 
         if (!$blocking) {
             $note = sprintf(
-                'Rozdíl %s Kč je vysvětlen časovým posunem odpočtu podle § 73 ZDPH (viz doklady) '
-                    . '— přiznání je věcně správně a rozdíl se v následujícím období přirozeně otočí. '
-                    . 'Stažení není blokováno.',
+                '%s vysvětlují rozdíl %s Kč (viz doklady). Stažení není blokováno.',
+                $timingLabel,
                 number_format($difference, 2, ',', ' '),
             );
         } elseif (abs($unexplained) > self::ACCOUNT_343_TOLERANCE) {
             $note = sprintf(
                 'Zaúčtovaný obrat účtu 343 (%s Kč) se neshoduje s daní z přiznání (%s Kč, přiznáno %s Kč). '
                     . 'Zkontrolujte, zda jsou zaúčtované všechny DPH doklady a zda účtování DPH odpovídá klasifikaci. '
-                    . 'Časové posuny § 73 vysvětlují %s Kč, nevysvětlený zbytek %s Kč — zkontrolujte doklady v rozpisu.',
+                    . '%s vysvětlují %s Kč, nevysvětlený zbytek %s Kč. Zkontrolujte doklady v rozpisu.',
                 number_format($booked343Net, 2, ',', ' '),
                 number_format($exactNet, 2, ',', ' '),
                 number_format($declaredNet, 2, ',', ' '),
+                $timingLabel,
                 number_format($dd['explained'], 2, ',', ' '),
                 number_format($unexplained, 2, ',', ' '),
             );
         } else {
             $note = sprintf(
                 'Zaúčtovaný obrat účtu 343 (%s Kč) se neshoduje s daní z přiznání (%s Kč, přiznáno %s Kč). '
-                    . 'Věcné rozdíly dokladů se v součtu vynetovaly (časové posuny § 73 vysvětlují %s Kč), '
-                    . 'ale rozpis obsahuje rozdíly mimo § 73 — zkontrolujte doklady v rozpisu.',
+                    . 'Věcné rozdíly dokladů se v součtu vynetovaly nebo jsou v toleranci celkového obratu. '
+                    . '%s vysvětlují %s Kč. Zkontrolujte zbývající doklady v rozpisu.',
                 number_format($booked343Net, 2, ',', ' '),
                 number_format($exactNet, 2, ',', ' '),
                 number_format($declaredNet, 2, ',', ' '),
+                $timingLabel,
                 number_format($dd['explained'], 2, ',', ' '),
             );
         }
@@ -717,6 +944,11 @@ final class VatCrossCheckService
         ]];
     }
 
+    private static function is343Timing(string $reason): bool
+    {
+        return in_array($reason, ['timing_73', self::STOCK_REVIEW_TIMING], true);
+    }
+
     /**
      * Per-doklad drill-down rozdílu 343 ↔ přiznání + klasifikace důvodů.
      *
@@ -729,9 +961,19 @@ final class VatCrossCheckService
      *        per doklad (bez úhrad/vratek DPH) — TÝŽ, ze kterého je spočítán headline
      * @return array{documents: list<array<string,mixed>>, explained: float}
      */
-    private function drillDown343(int $supplierId, int $accountId, string $start, string $end, array $rows, array $booked): array
+    private function drillDown343(int $supplierId, int $accountId, string $start, string $end, array $rows, array $booked, array $corrections): array
     {
         [$declared, $docNo] = $this->declared343ByDoc($rows);
+        $stockEntries = [];
+        $reviewIds = [];
+        foreach ($corrections as $correction) {
+            $restoration = $correction['kind'] === 'stock_section77_restoration';
+            if ($correction['vat_journal_entry_id'] === null && !$restoration) continue;
+            $key = ($restoration ? StockTaxVatReview::SOURCE_TYPE : StockTaxVat::SOURCE_TYPE) . ':' . $correction['id'];
+            $declared[$key] = -(float) $correction['amount'];
+            $docNo[$key] = $correction['label'];
+            $stockEntries[$key] = (int) $correction['vat_journal_entry_id'];
+        }
 
         $keys = array_unique(array_merge(array_keys($booked), array_keys($declared)));
         sort($keys);
@@ -751,6 +993,7 @@ final class VatCrossCheckService
             }
             $diffs[$k] = ['booked' => $b, 'declared' => $d, 'diff' => $diff];
             [$type, $id] = array_pad(explode(':', (string) $k, 2), 2, '0');
+            if ($type === StockTaxVatReview::SOURCE_TYPE) $reviewIds[] = (int) $id;
             if (abs($d) <= self::EPS && abs($b) > self::EPS) {
                 if ($type === 'purchase_invoice') {
                     $bookedOnlyPurchase[] = (int) $id;
@@ -765,13 +1008,18 @@ final class VatCrossCheckService
         }
 
         $claimIds = $bookedOnlyPurchase;
+        $cashClaimIds = $bookedOnlyCash;
         foreach ($declaredOnly as $k) {
             [$type, $id] = array_pad(explode(':', (string) $k, 2), 2, '0');
             if ($type === 'purchase_invoice') {
                 $claimIds[] = (int) $id;
+            } elseif ($type === 'cash') {
+                $cashClaimIds[] = (int) $id;
             }
         }
         $claimInfo = $this->ledger->purchaseClaimInfo($supplierId, $claimIds);
+        $cashClaim = $this->ledger->cashClaimInfo($supplierId, $cashClaimIds);
+        $reviews = $this->ledger->stockSection77Restorations($supplierId, $reviewIds);
         $outside = $this->entry343Outside($supplierId, $accountId, $declaredOnly, $start, $end);
         $saleNo = $this->docNumbersByIds($supplierId, 'invoices', 'varsymbol', $bookedOnlySale);
         $cashNo = $this->docNumbersByIds($supplierId, 'cash_documents', 'doc_number', $bookedOnlyCash);
@@ -788,11 +1036,33 @@ final class VatCrossCheckService
             $entryDate = null;
             $receivedAt = null;
             $number = $docNo[$k] ?? null;
+            $isStockReview = $type === StockTaxVatReview::SOURCE_TYPE;
 
-            if (abs($v['declared']) <= self::EPS && abs($v['booked']) > self::EPS) {
+            if ($isStockReview) {
+                $review = $reviews[$id] ?? null;
+                $journal = $booked[$k] ?? $outside[$k] ?? null;
+                if ($review !== null) {
+                    $stockEntries[$k] = (int) $review['journal_entry_id'];
+                    $number = $review['doc_number'];
+                } elseif (isset($booked[$k]['review_entry_id'])) {
+                    $stockEntries[$k] = $booked[$k]['review_entry_id'];
+                }
+                if ($review !== null && $journal !== null && $journal['live']
+                    && $journal['entry_date'] >= $review['reviewed_on']
+                    && abs($journal['net'] + (float) $review['approved_amount']) < self::EPS
+                    && (($review['original_vat_on'] >= $start && $review['original_vat_on'] <= $end)
+                        !== ($journal['entry_date'] >= $start && $journal['entry_date'] <= $end))) {
+                    $reason = self::STOCK_REVIEW_TIMING;
+                    $claimPeriod = substr($review['original_vat_on'], 0, 7);
+                    $entryDate = $journal['entry_date'];
+                } elseif ($journal === null) {
+                    $reason = 'missing_entry';
+                }
+            } elseif (abs($v['declared']) <= self::EPS && abs($v['booked']) > self::EPS) {
                 // Deník ano, přiznání ne. timing_73 smí dostat JEN doklad, který v claim
                 // období reálně vstoupí do přiznání — tj. splní tytéž filtry jako
-                // fetchPurchases (status, advance, nárok na odpočet). Poměrný nárok § 75
+                // fetchPurchases (status, advance, nárok na odpočet); výdajový pokladní
+                // doklad viz větev 'cash' níže. Poměrný nárok § 75
                 // timing nedostane nikdy (procento krácení je per doklad). Krácený nárok
                 // § 76 ano: evidence nese plnou daň (ř. 40k/41k) stejně jako předpis 343
                 // a koeficient se uplatní až souhrnně na ř. 52, takže posun je přesný.
@@ -816,16 +1086,40 @@ final class VatCrossCheckService
                     $number ??= $saleNo[$id] ?? null;
                 } elseif ($type === 'cash') {
                     $number ??= $cashNo[$id] ?? null;
+                    // Výdajový pokladní doklad je přijaté plnění jako přijatá faktura: zápis
+                    // 343 k datu účetního případu, odpočet až v období daňového data dokladu
+                    // (§ 73, typicky účtenka proplacená později). timing_73 jen když evidence
+                    // DPH doklad zařadí do jiného období a jeho příspěvek k dani tam odpovídá
+                    // zaúčtovanému netu. Zařazení i příspěvek určuje VatLedgerService
+                    // (cashClaimInfo), ne vlastní kopie filtrů.
+                    $cinfo = $cashClaim[$id] ?? null;
+                    if ($cinfo !== null
+                        && $cinfo['doc_type'] === 'out'
+                        && !$cinfo['proportional']
+                        && ($cinfo['claim_date'] > $end || $cinfo['claim_date'] < $start)
+                        && abs($cinfo['tax_contribution'] - $v['booked']) <= self::ACCOUNT_343_TOLERANCE
+                    ) {
+                        $reason = 'timing_73';
+                        $claimPeriod = substr($cinfo['claim_date'], 0, 7);
+                    }
                 }
             } elseif (abs($v['booked']) <= self::EPS && abs($v['declared']) > self::EPS) {
                 // Přiznání ano, deník v období ne. Zrcadlový timing_73 náleží JEN přijatému
-                // dokladu s plným nárokem, jehož živý net mimo období odpovídá přiznanému
-                // příspěvku — sale/cash zápis v jiném období není § 73 posun a odlišná
-                // částka je věcný rozdíl.
+                // plnění s plným nárokem (přijatá faktura nebo výdajový pokladní doklad),
+                // jehož živý net mimo období odpovídá přiznanému příspěvku. Zápis vydané
+                // faktury nebo příjmového pokladního dokladu (tržby) v jiném období není
+                // § 73 posun a odlišná částka je věcný rozdíl.
                 if (isset($outside[$k])) {
-                    $info = $type === 'purchase_invoice' ? ($claimInfo[$id] ?? null) : null;
-                    $isTiming = $info !== null
-                        && $info['vat_deduction'] !== 'proportional'
+                    if ($type === 'purchase_invoice') {
+                        $info = $claimInfo[$id] ?? null;
+                        $fullClaim = $info !== null && $info['vat_deduction'] !== 'proportional';
+                    } elseif ($type === 'cash') {
+                        $cinfo = $cashClaim[$id] ?? null;
+                        $fullClaim = $cinfo !== null && $cinfo['doc_type'] === 'out' && !$cinfo['proportional'];
+                    } else {
+                        $fullClaim = false;
+                    }
+                    $isTiming = $fullClaim
                         && abs($outside[$k]['net'] - $v['declared']) <= self::ACCOUNT_343_TOLERANCE;
                     if ($isTiming) {
                         $reason = 'timing_73';
@@ -838,15 +1132,15 @@ final class VatCrossCheckService
                 }
             }
 
-            if ($reason === 'timing_73') {
+            if (self::is343Timing($reason)) {
                 $explained = round($explained + $v['diff'], 2);
             }
 
             $documents[] = [
-                'invoice_id'   => $id,
-                'doc_type'     => $type === 'manual' ? 'journal_entry' : $type,
+                'invoice_id'   => $stockEntries[$k] ?? $id,
+                'doc_type'     => $type === 'manual' || isset($stockEntries[$k]) ? 'journal_entry' : $type,
                 'doc_number'   => $number,
-                'source'       => $sourceMap[$type] ?? $type,
+                'source'       => isset($stockEntries[$k]) ? 'manual' : ($sourceMap[$type] ?? $type),
                 'declared'     => $v['declared'],
                 'counter'      => $v['booked'],
                 'difference'   => $v['diff'],
@@ -854,6 +1148,7 @@ final class VatCrossCheckService
                 'claim_period' => $claimPeriod,
                 'entry_date'   => $entryDate,
                 'received_at'  => $receivedAt,
+                'stock_review' => $isStockReview,
             ];
         }
 
@@ -896,15 +1191,12 @@ final class VatCrossCheckService
      * accountTurnovers (posted_at NOT NULL, bez filtru reversed_by — storno páry se vynetují,
      * entry_date BETWEEN, analytiky přes parent_id) PLUS níže popsané vyloučení úhrad/vratek DPH.
      *
-     * VYLOUČENÍ ÚHRAD/VRATEK DPH: zápis z banky/pokladny (source_type IN ('bank','cash')),
-     * jehož 343 řádek stojí VÝHRADNĚ proti peněžnímu účtu (211/221/261) a NEobsahuje žádnou
-     * jinou (základovou/nákladovou/výnosovou) protistranu, je vypořádání JIŽ PŘIZNANÉ daně
-     * minulého období na FÚ (nebo vratka nadměrného odpočtu) — pohybuje 343, ale není plněním
-     * období a v přiznání za období nemá protějšek. Kdyby se do obratu započítal, kontrola by
-     * hlásila falešný „nevysvětlený rozdíl" ve výši úhrady a zablokovala stažení. Podmínka
-     * NOT EXISTS (jiná než 343/peněžní protistrana) záměrně NEVYLUČUJE reálné pokladní DPH
-     * doklady (211/6xx/343) ani DPH z bankovních poplatků (568/343/221) — ty základovou/
-     * nákladovou stranu mají, takže zůstávají a dál se řádně smiřují.
+     * VYLOUČENÍ ÚHRAD/VRATEK DPH ({@see Vat343Turnover::settlementLineSql()}, sdílené s kontrolou
+     * 343 po dimenzích): úhrada daně finančnímu úřadu nebo vratka nadměrného odpočtu pohybuje
+     * 343, ale není plněním období a v přiznání za období nemá protějšek. Kdyby se do obratu
+     * započítala, kontrola by hlásila falešný „nevysvětlený rozdíl" ve výši úhrady a zablokovala
+     * stažení. Reálné pokladní DPH doklady (211/6xx/343) ani DPH z bankovních poplatků
+     * (568/343/221) se nevylučují — ty základovou/nákladovou stranu mají a dál se smiřují.
      *
      * @return array<string, array{net:float, entry_date:string}>
      *         klíč "{source_type}:{source_id}" | "manual:{entry_id}" (zápis bez zdroje)
@@ -912,13 +1204,25 @@ final class VatCrossCheckService
     private function booked343ByDoc(int $supplierId, int $accountId, string $start, string $end): array
     {
         $docKey = TakenOverRecord::journalDocumentKeySql('e');
+        $reviewJoin = '';
+        $reviewLive = '0';
+        $reviewEntryId = 'NULL';
+        if ($this->db->hasTable('stock_tax_vat_reviews')) {
+            $reviewJoin = 'LEFT JOIN stock_tax_vat_reviews vtr ON vtr.supplier_id=e.supplier_id AND vtr.journal_entry_id=e.id AND vtr.approved_at IS NOT NULL';
+            $docKey = "COALESCE(CONCAT('" . StockTaxVatReview::SOURCE_TYPE . ":', vtr.id), {$docKey})";
+            $reviewLive = 'MAX(vtr.id IS NOT NULL AND ' . StockTaxVatReview::liveJournalSql() . ')';
+            $reviewEntryId = 'MAX(IF(vtr.id IS NOT NULL, e.id, NULL))';
+        }
         $stmt = $this->db->pdo()->prepare(
             "SELECT {$docKey} AS doc_key,
                     MIN(e.entry_date) AS entry_date,
+                    {$reviewLive} AS review_live,
+                    {$reviewEntryId} AS review_entry_id,
                     SUM(CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END) AS net
                FROM journal_entry_lines l
                JOIN journal_entries e    ON e.id = l.entry_id
                JOIN chart_of_accounts ca ON ca.id = l.account_id
+               {$reviewJoin}
               WHERE l.supplier_id = ? AND e.posted_at IS NOT NULL
                 AND (l.account_id = ? OR ca.parent_id = ?)
                 AND e.entry_date BETWEEN ? AND ?
@@ -932,25 +1236,9 @@ final class VatCrossCheckService
                 -- uzávěrkový zápis padne jen do Q4, takže dřívější volání za jedno období
                 -- na něj většinou nenarazilo. Je to přitom stejný druh výjimky jako
                 -- vyloučení úhrad DPH níž — jen na něj nikdo nepomyslel.
-                AND e.source_type NOT IN ('closing', 'opening')
-                AND NOT (
-                    e.source_type IN ('bank', 'cash')
-                    AND EXISTS (
-                        SELECT 1 FROM journal_entry_lines ml
-                          JOIN chart_of_accounts mca ON mca.id = ml.account_id
-                         WHERE ml.entry_id = e.id
-                           AND (mca.account_code LIKE '211%' OR mca.account_code LIKE '221%' OR mca.account_code LIKE '261%')
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1 FROM journal_entry_lines ol
-                          JOIN chart_of_accounts oca ON oca.id = ol.account_id
-                         WHERE ol.entry_id = e.id
-                           AND oca.account_code NOT LIKE '343%'
-                           AND oca.account_code NOT LIKE '211%'
-                           AND oca.account_code NOT LIKE '221%'
-                           AND oca.account_code NOT LIKE '261%'
-                    )
-                )
+                AND NOT " . Vat343Turnover::bookTransferSql('e') . "
+                -- Úhrada vlastní daně finančnímu úřadu nebo vratka odpočtu (Vat343Turnover).
+                AND NOT " . Vat343Turnover::settlementLineSql('l', 'e') . "
               GROUP BY doc_key
              HAVING ABS(net) > 0.004"
         );
@@ -960,6 +1248,8 @@ final class VatCrossCheckService
             $out[(string) $r['doc_key']] = [
                 'net'        => round((float) $r['net'], 2),
                 'entry_date' => substr((string) $r['entry_date'], 0, 10),
+                'live'       => (bool) $r['review_live'],
+                'review_entry_id' => $r['review_entry_id'] === null ? null : (int) $r['review_entry_id'],
             ];
         }
         return $out;
@@ -967,8 +1257,9 @@ final class VatCrossCheckService
 
     /**
      * Příspěvek dokladu k dani z přiznání (výstup − vstup), týž klíč jako booked343ByDoc.
-     * sale → +vat_czk; purchase → −vat_czk; purchase RC samovyměření → 0 (výstup i vstup
-     * se vyruší — shodně s předpisem MD 343 / D 343). Mapování klíče = countUnpostedDphDocs:
+     * sale → +vat_czk; purchase → −vat_czk; purchase RC samovyměření → výstup − zrcadlový
+     * odpočet (plný nárok 0, bez nároku +vat_czk, § 75 jen nekrácená část — shodně
+     * s předpisem 343 v PostingService::reverseChargeVatSplit()). Mapování klíče = countUnpostedDphDocs:
      * document_kind='cash' → 'cash', sale → 'invoice', jinak 'purchase_invoice'.
      *
      * @param list<array<string,mixed>> $rows
@@ -987,7 +1278,17 @@ final class VatCrossCheckService
             if ($r['source'] === 'sale') {
                 $contribution = (float) $r['vat_czk'];
             } elseif (VatLedgerService::isSelfAssessedRow($r)) {
-                $contribution = 0.0;
+                // Shodně s VatClassificationMapper::projectDphLines(): bez nároku (§ 72/4)
+                // přiznání zrcadlový odpočet ř. 43/44 potlačí, takže zbývá jen daň na výstupu.
+                // U poměrného nároku § 75 jde do odpočtu jen deduction_vat_czk. Řádek bez
+                // řádku přiznání do přiznání nevstupuje vůbec.
+                if (($r['dphdp3_line'] ?? null) === null) {
+                    $contribution = 0.0;
+                } elseif (!empty($r['vat_deduction_none'])) {
+                    $contribution = (float) $r['vat_czk'];
+                } else {
+                    $contribution = (float) $r['vat_czk'] - (float) ($r['deduction_vat_czk'] ?? $r['vat_czk']);
+                }
             } else {
                 $contribution = -(float) $r['vat_czk'];
             }
@@ -1025,7 +1326,10 @@ final class VatCrossCheckService
             [$type, $id] = array_pad(explode(':', $k, 2), 2, '0');
             $idsByType[$type][(int) $id] = (int) $id;
         }
+        $reviewIds = $idsByType[StockTaxVatReview::SOURCE_TYPE] ?? [];
+        unset($idsByType[StockTaxVatReview::SOURCE_TYPE]);
         [$directWhere, $directParams] = self::typedIdFilter('e.source_type', 'e.source_id', $idsByType);
+        $directWhere = $directWhere === '' ? '0' : $directWhere;
         [$ownedWhere, $ownedParams] = self::typedIdFilter('jdp.doc_type', 'jdp.doc_id',
             array_intersect_key($idsByType, array_flip(['invoice', 'purchase_invoice'])));
         $owned = $ownedParams === [] ? '' : "
@@ -1033,21 +1337,29 @@ final class VatCrossCheckService
                  SELECT jdp.entry_id, CONCAT(jdp.doc_type, ':', jdp.doc_id)
                    FROM journal_document_postings jdp FORCE INDEX (uq_jdp_doc_entry)
                   WHERE jdp.supplier_id = ? AND ({$ownedWhere})";
+        $reviews = '';
+        if ($reviewIds !== []) {
+            $marks = implode(',', array_fill(0, count($reviewIds), '?'));
+            $reviews = " UNION ALL SELECT vtr.journal_entry_id, CONCAT('" . StockTaxVatReview::SOURCE_TYPE . ":', vtr.id)
+                FROM stock_tax_vat_reviews vtr WHERE vtr.supplier_id=? AND vtr.id IN ($marks) AND vtr.approved_at IS NOT NULL";
+        }
         $params = array_merge(
             [$supplierId],
             $directParams,
             $ownedParams === [] ? [] : [$supplierId, ...$ownedParams],
+            $reviewIds === [] ? [] : [$supplierId, ...array_values($reviewIds)],
             [$supplierId, $accountId, $accountId, $start, $end],
         );
         $stmt = $this->db->pdo()->prepare(
             "SELECT STRAIGHT_JOIN k.doc_key,
                     MIN(e.entry_date) AS entry_date,
+                    MIN(e.source_type IN ('manual','other_item')) AS review_live,
                     SUM(CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END) AS net
                FROM (SELECT e.id AS entry_id, CONCAT(e.source_type, ':', e.source_id) AS doc_key
                        FROM journal_entries e FORCE INDEX (idx_je_supplier_source)
                        LEFT JOIN journal_document_postings own FORCE INDEX (uq_jdp_entry)
                               ON own.supplier_id = e.supplier_id AND own.entry_id = e.id
-                      WHERE e.supplier_id = ? AND ({$directWhere}) AND own.entry_id IS NULL{$owned}
+                      WHERE e.supplier_id = ? AND ({$directWhere}) AND own.entry_id IS NULL{$owned}{$reviews}
                     ) k
                JOIN journal_entries e    ON e.supplier_id = ? AND e.id = k.entry_id
                JOIN journal_entry_lines l ON l.entry_id = e.id AND l.supplier_id = e.supplier_id
@@ -1066,6 +1378,7 @@ final class VatCrossCheckService
             $out[(string) $r['doc_key']] = [
                 'entry_date' => substr((string) $r['entry_date'], 0, 10),
                 'net'        => round((float) $r['net'], 2),
+                'live'       => (bool) $r['review_live'],
             ];
         }
         return $out;
@@ -1190,8 +1503,14 @@ final class VatCrossCheckService
      */
     private function khInvoiceSections(int $supplierId, int $year, int $month, string $period): array
     {
+        return $this->khSections($supplierId, $year, $month, $period)['invoices'];
+    }
+
+    /** @return array{invoices:list<array<string,mixed>>, corrections_without_dic:list<array<string,mixed>>} */
+    private function khSections(int $supplierId, int $year, int $month, string $period): array
+    {
         $key = "{$supplierId}|{$year}|{$month}|{$period}";
-        return $this->khSectionsMemo[$key] ??= $this->kh->invoiceSections($supplierId, $year, $month, $period);
+        return $this->khSectionsMemo[$key] ??= $this->kh->crossCheckSections($supplierId, $year, $month, $period);
     }
 
     /**

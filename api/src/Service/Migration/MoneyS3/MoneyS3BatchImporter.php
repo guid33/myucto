@@ -15,6 +15,8 @@ use MyInvoice\Service\Migration\Shared\MigrationBatchActor;
 use MyInvoice\Service\Migration\Shared\MigrationBatchRunner;
 use MyInvoice\Service\Migration\Shared\MigrationCompanyIdentity;
 use MyInvoice\Service\Migration\Shared\MigrationCompanyResolver;
+use MyInvoice\Service\Migration\Shared\MigrationImportRights;
+use MyInvoice\Service\Migration\Shared\MigrationTargetAuthorization;
 use MyInvoice\Service\Migration\Shared\ReconciliationCriteria;
 use MyInvoice\Service\Tax\Return\TaxReturnException;
 
@@ -75,6 +77,9 @@ final class MoneyS3BatchImporter
      * @param list<array{filing:FiledDppoFiling,xml:string,file?:string}> $filings podaná přiznání dávky (všech firem)
      * @param (callable(string,int,int):void)|null $progress průběh kroků převodu
      * @param (callable():bool)|null $cancel požádal uživatel o zrušení?
+     * @param (callable(?int):(array{code:string,rights:list<string>}|null))|null $authorizeTarget ověření
+     *        oprávnění v cílové firmě (null = nová firma) těsně před prvním zápisem; vrací důvod
+     *        odmítnutí, null = smí. Bez něj (příkazová řádka) rozhoduje jen `$actor`.
      * @return array{status:string,target_supplier_id:?int,company_action:?string,from_year:?int,run_id:?int,summary:array<string,mixed>,error:?string}
      */
     public function importCompany(
@@ -86,6 +91,7 @@ final class MoneyS3BatchImporter
         ?int $jobId = null,
         ?callable $progress = null,
         ?callable $cancel = null,
+        ?callable $authorizeTarget = null,
     ): array {
         self::removeTree($workDir);
         try {
@@ -96,15 +102,20 @@ final class MoneyS3BatchImporter
             if ($ico === '') {
                 throw new MoneyS3Exception('agenda_ico_missing', 'Záloha nenese IČO firmy, dávka ji k firmě nepřiřadí. Převeďte ji průvodcem jedné firmy.');
             }
-            if ($agenda->taxRecordsOnly()) {
-                // Agenda vede v Money jen daňovou evidenci → převod nemá co převést, skončit chybou
-                // ještě před založením firmy.
-                throw new MoneyS3Exception('tax_records_not_supported', AgendaInfo::TEXT_TAX_RECORDS_NOT_SUPPORTED);
+            $conflict = $agenda->taxRecordsAfterDoubleEntry();
+            if ($conflict !== null) {
+                // Převod by firmu přepnul do podvojného účetnictví i pro roky daňové evidence.
+                throw new MoneyS3Exception('tax_records_after_double_entry', AgendaInfo::textTaxRecordsAfterDoubleEntry($conflict));
             }
 
             $existing = $this->companies->findExisting($ico, $actor->allowedSupplierIds);
             if ($existing['access'] === MigrationCompanyResolver::ACCESS_FORBIDDEN) {
-                throw new MoneyS3Exception('company_forbidden', "Firma s IČO {$ico} už v MyÚčtu je, ale nemáte k ní přístup. Převod do ní musí spustit její účetní.");
+                if ($options->existing === MoneyS3BatchOptions::EXISTING_SKIP) {
+                    return self::result(MigrationBatchRunner::SKIPPED, null, 'skipped', null, null,
+                        $summary + ['note' => 'Firma už v MyÚčtu je a nemáte do ní oprávnění zapisovat, dávka ji podle volby přeskočila.'], null);
+                }
+                return self::denied($summary, $ico, MigrationTargetAuthorization::TARGET_FORBIDDEN,
+                    array_keys(MigrationImportRights::inTarget($options->isDryRun(), $options->closeHistory)));
             }
             if ($existing['access'] === MigrationCompanyResolver::ACCESS_AMBIGUOUS) {
                 throw new MoneyS3Exception('company_ambiguous', "V MyÚčtu je víc firem s IČO {$ico}. Zálohu převeďte průvodcem jedné firmy v té správné.");
@@ -122,26 +133,33 @@ final class MoneyS3BatchImporter
             if ($targetId === null && !$actor->canCreate) {
                 throw new MoneyS3Exception('create_forbidden', "Firma s IČO {$ico} v MyÚčtu není a zakládat firmy nemáte oprávnění.");
             }
+            // Práva zafixovaná při spuštění dávky mohla mezitím zaniknout (odebraná role,
+            // členství, deaktivace): poslední slovo má ověření nad aktuálním stavem.
+            $denial = $authorizeTarget !== null ? $authorizeTarget($targetId) : null;
+            if ($denial !== null) {
+                return self::denied($summary, $ico, $denial['code'], $denial['rights']);
+            }
 
+            $nonprofit = !$agenda->taxRecordsOnly() && $backup->hasNonprofitChart();
             $perYear = FiledDppoFiling::latestPerYear($filings, $ico, static fn (array $e): string => (string) ($e['file'] ?? ''));
-            $fromYear = $this->fromYear($backup, $options, $targetId);
+            $fromYear = $this->fromYear($backup, $options, $targetId, $relink);
             $summary['from_year_auto'] = $options->fromYear === MoneyS3BatchOptions::FROM_YEAR_AUTO;
-            $summary['filings_available'] = array_keys($perYear);
+            $summary['filings_available'] = []; // rok podání určí až převedená období
 
             $dryRun = $options->isDryRun();
             $pdo = $this->db->pdo();
-            $savepoint = $dryRun && $pdo->inTransaction();
-            if ($savepoint) {
-                $pdo->exec('SAVEPOINT money_s3_batch_dry_run');
-            } elseif ($dryRun) {
+            if ($dryRun) {
+                if ($pdo->inTransaction()) {
+                    throw new \LogicException('Dávková zkouška Money S3 vyžaduje vlastní transakci.');
+                }
                 $pdo->beginTransaction();
             }
             try {
                 $action = 'existing';
                 if ($targetId === null) {
-                    $identity = $this->identity($ico, $agenda, $backup, $perYear, $options);
+                    $identity = $this->identity($ico, $agenda, $backup, $perYear, $options, $nonprofit);
                     $summary['identity'] = $identity->toArray();
-                    $targetId = $this->companies->create($identity, $actor->userId, $actor->assignCreator, $options->useRegistry);
+                    $targetId = $this->companies->create($identity, $actor->userId, $actor->assignCreator, $options->useRegistry, $nonprofit);
                     $action = 'created';
                 }
                 if ($options->groupId !== null && !$relink) {
@@ -161,6 +179,8 @@ final class MoneyS3BatchImporter
                     $options->disposalYearTax,
                     false,
                     $relink,
+                    is_int($options->toYear) ? $options->toYear : null,
+                    $options->openingOnlyNext,
                 );
                 [$protocol, $runId] = $this->runImport($targetId, $actor->userId, $backup, $lzPath, $agenda, $importOptions, $jobId, $progress, $cancel);
                 $result = $protocol->toArray();
@@ -172,11 +192,29 @@ final class MoneyS3BatchImporter
                 $summary['converted'] = $converted && $status !== MigrationBatchRunner::CANCELLED;
 
                 $notices = [];
-                if (!$dryRun && $summary['converted']) {
-                    if ($options->takeOverFilings && $perYear !== [] && !$relink) {
-                        [$summary['filings'], $filingWarnings] = $this->takeOverFilings($targetId, $actor->userId, $perYear);
-                        $notices = array_merge($notices, $filingWarnings);
+                if ($summary['converted'] && $options->takeOverFilings && !$relink) {
+                    // Rok podání určují až převedená období; zkouška převezme podání stejně jako ostrý převod
+                    // a všechno vrátí zpět s celou transakcí.
+                    // Odmítnuté období nemá rok v aplikaci, proto je jen v upozorněních pod jménem souboru.
+                    [$byYear, $failed, $periodNotices] = $this->filed->latestPerYear($targetId, $filings, $ico, static fn (array $e): string => (string) ($e['file'] ?? ''));
+                    foreach ($failed as ['entry' => $entry, 'reason' => $reason]) {
+                        $notices[] = trim('Přiznání DPPO ' . ($entry['file'] ?? '')) . ' se nepřevezme: ' . $reason;
                     }
+                    foreach ($periodNotices as $year => $notice) {
+                        $notices[] = "Přiznání DPPO {$year}: {$notice}";
+                    }
+                    [$taken, $filingWarnings] = $this->takeOverFilings($targetId, $actor->userId, $byYear);
+                    $notices = array_merge($notices, $filingWarnings);
+                    $summary['filings_available'] = $dryRun
+                        ? array_column(array_filter($taken, static fn (array $f): bool => $f['status'] === 'created'), 'year')
+                        : array_keys($byYear);
+                    if (!$dryRun) {
+                        $summary['filings'] = $taken;
+                    }
+                } elseif (!$summary['converted'] && $options->takeOverFilings && !$relink && array_any($filings, static fn (array $e): bool => $e['filing']->belongsTo($ico))) {
+                    $notices[] = 'Přiložená přiznání DPPO se nepřevzala, protože převod firmy nedoběhl.';
+                }
+                if (!$dryRun && $summary['converted']) {
                     if ($profile !== null) {
                         $notices = array_merge($notices, $this->profiles->restore($targetId, $profile));
                     }
@@ -200,9 +238,7 @@ final class MoneyS3BatchImporter
                 return self::result($status, $dryRun && $action === 'created' ? null : $targetId, $action, $fromYear,
                     $dryRun ? null : $runId, $summary, $error);
             } finally {
-                if ($savepoint) {
-                    $pdo->exec('ROLLBACK TO SAVEPOINT money_s3_batch_dry_run');
-                } elseif ($dryRun && $pdo->inTransaction()) {
+                if ($dryRun && $pdo->inTransaction()) {
                     $pdo->rollBack();
                 }
             }
@@ -233,7 +269,10 @@ final class MoneyS3BatchImporter
                 'backup_sha256' => (string) hash_file('sha256', $lzPath),
             ], $userId > 0 ? $userId : null);
             try {
-                $protocol = $this->importer->run($supplierId, $userId, $backup, $options, $runId, $progress, $cancel, $agenda);
+                $protocol = $this->importer->run(
+                    $supplierId, $userId, $backup, $options, $runId, $progress, $cancel, $agenda,
+                    callerRollsBackPreview: $options->isDryRun(),
+                );
             } catch (\Throwable $e) {
                 $this->runs->finishRun($runId, $supplierId, 'failed', ['mode' => $options->mode, 'status' => 'failed', 'failure' => 'unexpected', 'error' => 'Převod selhal na neočekávané chybě.', 'steps' => []]);
                 throw $e;
@@ -247,11 +286,24 @@ final class MoneyS3BatchImporter
     }
 
     /** Rok = label účetního období firmy; nově zakládaná firma vede kalendářní rok. */
-    private function fromYear(Ms3Backup $backup, MoneyS3BatchOptions $options, ?int $targetId): ?int
+    private function fromYear(Ms3Backup $backup, MoneyS3BatchOptions $options, ?int $targetId, bool $relink): ?int
     {
         if ($options->fromYear === MoneyS3BatchOptions::FROM_YEAR_AUTO) {
             $calendar = $targetId !== null ? $this->journal->companyCalendar($targetId) : null;
-            return JournalImporter::suggestedFromYear($this->journal->chainBreaks($backup, new ImportOptions(), $calendar));
+            // Navazování se posuzuje jen v převáděných letech: rok za horní hranicí (rok, který
+            // firma už účtuje v MyÚčtu) volbu „od roku" neposune.
+            $toYear = is_int($options->toYear) ? $options->toYear
+                : ($targetId !== null ? $this->importer->effectiveToYear($targetId, $backup, new ImportOptions(relinkOnly: $relink)) : null);
+            if ($toYear === null && $options->openingOnlyNext && !$relink) {
+                // Rok jen s počátečními stavy do navazování nepatří: při rozdílu proti předchozímu
+                // roku by na něj padlo „od roku" a převod by ho převzal celý. Bez dvou roků zálohy
+                // zastaví převod kontrola před převodem (opening_only_empty).
+                $toYear = MoneyS3Importer::openingOnlyToYear($this->journal->plan($backup, new ImportOptions(), $calendar));
+                if ($toYear === null) {
+                    return null;
+                }
+            }
+            return JournalImporter::suggestedFromYear($this->journal->chainBreaks($backup, new ImportOptions(toYear: $toYear), $calendar));
         }
         return is_int($options->fromYear) ? $options->fromYear : null;
     }
@@ -259,7 +311,7 @@ final class MoneyS3BatchImporter
     /**
      * @param array<int,array{filing:FiledDppoFiling}> $perYear
      */
-    private function identity(string $ico, AgendaInfo $agenda, Ms3Backup $backup, array $perYear, MoneyS3BatchOptions $options): MigrationCompanyIdentity
+    private function identity(string $ico, AgendaInfo $agenda, Ms3Backup $backup, array $perYear, MoneyS3BatchOptions $options, bool $nonprofit): MigrationCompanyIdentity
     {
         $latest = $perYear !== [] ? $perYear[array_key_last($perYear)]['filing'] : null;
         $registry = $options->useRegistry ? $this->companies->lookupRegistry($ico, $agenda->dic !== '' ? $agenda->dic : (string) $latest?->dic) : ['ares' => null, 'vat_payer' => null];
@@ -269,7 +321,7 @@ final class MoneyS3BatchImporter
             $latest,
             $registry['ares'],
             $registry['vat_payer'],
-            $registry['vat_payer'] === null ? self::journalUsesVat($backup) : null,
+            $registry['vat_payer'] === null && !$nonprofit ? self::journalUsesVat($backup) : null,
             FiledDppoFiling::firstPeriodStart($perYear),
         );
     }
@@ -279,7 +331,7 @@ final class MoneyS3BatchImporter
      * na uplatnění v dalších). Existující rozpracované přiznání se nepřepisuje, finální
      * se nemění nikdy ({@see FiledDppoImporter::apply()}).
      *
-     * @param array<int,array{filing:FiledDppoFiling,xml:string}> $perYear
+     * @param array<int,array{filing:FiledDppoFiling,xml:string}> $perYear podání podle roku v aplikaci
      * @return array{0:list<array<string,mixed>>,1:list<string>} převzetí po letech a upozornění
      */
     private function takeOverFilings(int $supplierId, int $userId, array $perYear): array
@@ -297,6 +349,14 @@ final class MoneyS3BatchImporter
                     'losses' => $r['losses'] ?? null,
                     'notices' => array_values((array) ($r['notices'] ?? [])),
                 ];
+                foreach ((array) ($r['notices'] ?? []) as $notice) {
+                    if (str_starts_with($notice, FiledDppoImporter::ALREADY_TAKEN) || str_starts_with($notice, FiledDppoImporter::LOSS_NOT_COVERED)) {
+                        $warnings[] = "Přiznání DPPO {$year}: {$notice}";
+                    }
+                }
+                if (($r['status'] ?? '') === 'kept') {
+                    $warnings[] = "Přiznání DPPO {$year}: rozpracované přiznání už existuje, převzetí ho nemění.";
+                }
                 if ((int) ($r['input_mismatches'] ?? 0) > 0) {
                     $warnings[] = sprintf('Přiznání DPPO %d: po převzetí se liší %d řádků ze vstupů, zkontrolujte ho v Daních.', $year, (int) $r['input_mismatches']);
                 }
@@ -373,6 +433,24 @@ final class MoneyS3BatchImporter
             }
         }
         return false;
+    }
+
+    /**
+     * Položka bez oprávnění k zápisu: nic se nezapíše a protokol dávky řekne, která práva
+     * chybí ({@see MigrationTargetAuthorization}); ostatní firmy dávky běží dál.
+     *
+     * @param array<string,mixed> $summary
+     * @param list<string> $rights
+     * @return array{status:string,target_supplier_id:?int,company_action:?string,from_year:?int,run_id:?int,summary:array<string,mixed>,error:?string}
+     */
+    private static function denied(array $summary, string $ico, string $code, array $rights): array
+    {
+        $error = $code === MigrationTargetAuthorization::CREATE_FORBIDDEN
+            ? "Firma s IČO {$ico} v MyÚčtu není a zakládat firmy nemáte oprávnění."
+            : "Do firmy s IČO {$ico} nemáte oprávnění zapisovat převod (chybí přístup k firmě nebo role s právy: "
+                . implode(', ', $rights) . '). Požádejte správce firmy o přidělení role a dávku spusťte znovu.';
+        return self::result(MigrationBatchRunner::FAILED, null, null, null, null,
+            $summary + ['access_denied' => ['code' => $code, 'rights' => $rights]], $error);
     }
 
     /**

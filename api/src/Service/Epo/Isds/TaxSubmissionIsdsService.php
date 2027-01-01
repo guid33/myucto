@@ -8,9 +8,11 @@ use MyInvoice\Repository\Submission\SubmissionOutboxRepository;
 use MyInvoice\Repository\TaxSubmissionEpoRepository;
 use MyInvoice\Repository\TaxSubmissionRepository;
 use MyInvoice\Service\Epo\TaxSubmissionDocumentService;
+use MyInvoice\Service\Report\VatAnnualFilingGuard;
 use MyInvoice\Service\Submission\Channel\Isds\IsdsTransportAvailabilityResolver;
 use MyInvoice\Service\Submission\Channel\SubmissionChannelException;
 use MyInvoice\Service\Submission\SubmissionOutboxService;
+use MyInvoice\Service\Tax\Return\IncomeTaxSubmissionGate;
 
 /**
  * Zařazení archivovaného daňového podání (DPH, KH, SH, DPPO, DPFO) do obecné
@@ -49,7 +51,7 @@ final readonly class TaxSubmissionIsdsService
         private SubmissionOutboxService $outbox,
         private SubmissionOutboxRepository $outboxRows,
         private TaxSubmissionDocumentService $documents,
-        private \MyInvoice\Service\Tax\Return\AccountingDecreeService $accountingDecrees,
+        private IncomeTaxSubmissionGate $incomeTaxFiling,
         private ?IsdsTransportAvailabilityResolver $transportAvailability = null,
     ) {}
 
@@ -69,7 +71,7 @@ final readonly class TaxSubmissionIsdsService
             throw new SubmissionChannelException('not_found', 'Podání nebylo nalezeno.', 404);
         }
         try {
-            $this->accountingDecrees->assertDppoSubmissionSupported($supplierId, $submission, true);
+            $this->incomeTaxFiling->assertReady($supplierId, $submission);
         } catch (\MyInvoice\Service\Tax\Return\TaxReturnException $e) {
             throw new SubmissionChannelException($e->errorCode, $e->getMessage(), $e->httpStatus);
         }
@@ -79,7 +81,7 @@ final readonly class TaxSubmissionIsdsService
         if (in_array((string) $submission['status'], ['submitted', 'accepted'], true)) {
             throw new SubmissionChannelException(
                 'already_submitted',
-                'Tento XML snapshot už je označený jako podaný.',
+                IncomeTaxSubmissionGate::alreadyMarkedMessage($formCode, 'Tento XML snapshot už je označený jako podaný.'),
                 409,
             );
         }
@@ -106,8 +108,11 @@ final readonly class TaxSubmissionIsdsService
                 409,
             );
         }
+        if (!(new VatAnnualFilingGuard($this->submissions))->isCurrent($supplierId, $submission)) {
+            throw new SubmissionChannelException(VatAnnualFilingGuard::ERROR_CODE, VatAnnualFilingGuard::ERROR_MESSAGE, 409);
+        }
         $this->epo->expireAttempts($submissionId, $supplierId);
-        if ($this->epo->activeAttempt($submissionId, $supplierId, self::ENVIRONMENT) !== null) {
+        if ($this->epo->blocksIsds($submissionId, $supplierId)) {
             throw new SubmissionChannelException(
                 'epo_attempt_active',
                 'Tento snapshot má rozpracované nebo potvrzené podání přes EPO. Jedno podání'
@@ -122,20 +127,23 @@ final readonly class TaxSubmissionIsdsService
 
         $subject = $this->subject($submission);
         $waiting = $this->waitingFor($supplierId, $submissionId, (int) $recipient['id']);
-        $enqueued = $waiting !== null
-            ? ['row' => $waiting, 'created' => false]
-            : $this->outbox->enqueue(
-                $supplierId,
-                self::ENVIRONMENT,
-                self::CHANNEL,
-                strtoupper($formCode),
-                self::ARTIFACT_KIND,
-                $submissionId,
-                (int) $recipient['id'],
-                $subject,
-                $userId,
-                $generation,
-            );
+        $enqueue = fn (int $generation): array => $this->outbox->enqueue(
+            $supplierId,
+            self::ENVIRONMENT,
+            self::CHANNEL,
+            strtoupper($formCode),
+            self::ARTIFACT_KIND,
+            $submissionId,
+            (int) $recipient['id'],
+            $subject,
+            $userId,
+            $generation,
+        );
+        $enqueued = $waiting !== null ? ['row' => $waiting, 'created' => false] : $enqueue($generation);
+        // Smazaná zrušená zpráva sníží pořadí a vrátila by se uzavřená. Přiznání z ní po neúspěchu brány odeslat nejde.
+        while (IncomeTaxSubmissionGate::covers($formCode) && in_array((string) $enqueued['row']['dispatch_state'], ['failed', 'cancelled'], true)) {
+            $enqueued = $enqueue(++$generation);
+        }
         $row = $enqueued['row'];
 
         // Zdrojové XML do Dokumentů ke složce podání, stejně jako u předání do EPO.

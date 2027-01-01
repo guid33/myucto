@@ -20,7 +20,10 @@ final class DeferredTax504Service
     {
         $pdo = $this->db->pdo();
         $own = !$pdo->inTransaction();
-        if ($own) $pdo->exec('START TRANSACTION READ ONLY');
+        // Ne READ ONLY: otisk podkladů daňového posouzení ({@see DeferredTax504Repository::sourceHash()})
+        // čte podklady aktuálním čtením se zámkem období a v transakci READ ONLY ho MariaDB odmítne
+        // (1792). Transakce se na konci vždy vrací, takže čtení nic nezapíše.
+        if ($own) $pdo->exec('START TRANSACTION');
         try {
             $period = $this->periods->findById($supplierId, $periodId);
             $this->assertFramework($supplierId, $period, false);
@@ -50,7 +53,10 @@ final class DeferredTax504Service
         $pdo = $this->db->pdo();
         if ($currentRead && !$pdo->inTransaction()) throw new \LogicException('Current deferred closing check requires caller transaction.');
         $own = !$pdo->inTransaction();
-        if ($own) $pdo->exec('START TRANSACTION READ ONLY');
+        // Ne READ ONLY: otisk podkladů daňového posouzení ({@see DeferredTax504Repository::sourceHash()})
+        // čte podklady aktuálním čtením se zámkem období a v transakci READ ONLY ho MariaDB odmítne
+        // (1792). Transakce se na konci vždy vrací, takže čtení nic nezapíše.
+        if ($own) $pdo->exec('START TRANSACTION');
         try {
             if ($currentRead) (new \MyInvoice\Service\Accounting\Dimension\SystemDimensionWritePolicy($this->db))->lockContext($supplierId);
             $period = $currentRead ? $this->periods->findForUpdate($periodId, $supplierId) : $this->periods->findById($supplierId, $periodId);
@@ -71,7 +77,7 @@ final class DeferredTax504Service
             $this->assertFramework($supplierId, $period, true);
             if ($period['status'] !== 'closing') throw new ClosingException('period_not_closing', 'Období není ve stavu uzavírání.', 409);
             if ((int) $period['row_version'] !== $expectedVersion) throw new ClosingException('version_conflict', 'Stav období se změnil. Obnovte uzávěrku.', 409);
-            if (!is_string($body['source_hash'] ?? null) || !hash_equals($body['source_hash'], DeferredTax504Repository::sourceHash($this->db, $supplierId, $periodId, true))) throw DeferredTax504Repository::changed();
+            if (!DeferredTax504Repository::sourceHashMatches($this->db, $body['source_hash'] ?? null, $supplierId, $periodId, true)) throw DeferredTax504Repository::changed();
             $assessment = DeferredTax504Builder::assessment($body);
             if (!$assessment['enabled']) throw new ClosingException('deferred_tax_method_required', 'Před účtováním výslovně zvolte vlastní metodu odložené daně.', 422);
             \MyInvoice\Service\Accounting\FrameworkOperationPolicy::assertAllowed(new AccountingRoleProfile(AccountingFrameworkService::CZ_504), 'deferred_tax', $body);

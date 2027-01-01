@@ -7,7 +7,10 @@ namespace MyInvoice\Tests\Integration\Migration;
 use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\PremierImportRepository;
+use MyInvoice\Service\Currency\CnbYearRateSource;
 use MyInvoice\Service\Migration\MoneyS3\ImportProtocol;
+use MyInvoice\Service\Migration\Shared\MigrationExchangeRates;
+use MyInvoice\Tests\Support\FakeCnbYearRateSource;
 use MyInvoice\Service\Migration\Premier\DocumentLinker;
 use MyInvoice\Service\Migration\Premier\PremierBackup;
 use MyInvoice\Service\Migration\Premier\PremierContext;
@@ -19,8 +22,10 @@ use MyInvoice\Service\Migration\Premier\PremierVat;
 use MyInvoice\Service\Accounting\Reports\SaldoService;
 use MyInvoice\Service\Report\DphPriznaniBuilder;
 use MyInvoice\Tests\Fixtures\Premier\SyntheticPremierBackup;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use MyInvoice\Tests\Support\SyntheticCnbRates;
 
 /**
  * Převod syntetické zálohy PREMIER (iCAB) do firmy v MyÚčtu rok po roku - celý řetěz nad
@@ -31,6 +36,7 @@ use PHPUnit\Framework\TestCase;
 #[Group('integration')]
 final class PremierImportTest extends TestCase
 {
+    use SyntheticCnbRates;
     private Connection $db;
     private PremierImporter $importer;
     private PremierReconciler $reconciler;
@@ -51,6 +57,7 @@ final class PremierImportTest extends TestCase
         }
         try {
             $container = Bootstrap::buildContainer();
+            $this->useSyntheticCnbRates($container);
             $this->db = $container->get(Connection::class);
             $this->importer = $container->get(PremierImporter::class);
             $this->reconciler = $container->get(PremierReconciler::class);
@@ -79,6 +86,9 @@ final class PremierImportTest extends TestCase
 
     protected function tearDown(): void
     {
+        if (isset($this->db) && !$this->db->pdo()->inTransaction()) {
+            $this->purgeSyntheticCnbRates($this->db);
+        }
         if (isset($this->db) && $this->inTx) {
             $pdo = $this->db->pdo();
             if ($pdo->inTransaction()) {
@@ -386,15 +396,22 @@ final class PremierImportTest extends TestCase
      * Přeplatek bankovní úhrady jedné faktury, který interní doklad přeúčtoval na jinou
      * fakturu, je platbou té druhé - jinak by zůstala v saldu otevřená, přestože 311 je na nule.
      */
-    public function testPaymentReassignedByInternalDocumentPaysTheOtherInvoice(): void
+    #[DataProvider('reassignedPaymentSources')]
+    public function testPaymentReassignedByInternalDocumentPaysTheOtherInvoice(bool $cash, bool $sameDay): void
     {
         $supplierId = $this->supplier();
-        $backup = $this->backup(false, ['payment_reassigned' => true]);
+        $backup = $this->backup(false, ['payment_reassigned' => true, 'payment_reassigned_cash' => $cash, 'payment_reassigned_same_day' => $sameDay]);
         $protocol = $this->importer->run($supplierId, $this->userId, $backup, SyntheticPremierBackup::YEAR1, false);
         self::assertFalse($protocol->hasErrors(), $this->explain($protocol));
-        $payments = "SELECT i.varsymbol, p.amount, t.source_ref FROM invoice_payments p JOIN invoices i ON i.id = p.invoice_id
-                       LEFT JOIN bank_transactions t ON t.id = p.bank_transaction_id WHERE p.supplier_id = ? ORDER BY i.varsymbol, p.id";
-        $expected = [['250001', '12100.00', 'BV 2 #14'], ['250009', '1210.00', 'BV 9 #96']];
+        $payments = "SELECT i.varsymbol, p.amount, p.source, p.paid_on, COALESCE(t.source_ref, c.doc_number)
+                       FROM invoice_payments p JOIN invoices i ON i.id = p.invoice_id
+                       LEFT JOIN bank_transactions t ON t.id = p.bank_transaction_id
+                       LEFT JOIN cash_documents c ON c.invoice_payment_id = p.id AND c.supplier_id = p.supplier_id
+                      WHERE p.supplier_id = ? ORDER BY i.varsymbol, p.id";
+        $expected = [
+            ['250001', '12100.00', $cash ? 'cash' : 'bank', '2025-02-20', $cash ? 'PP2/2025' : 'BV 2 #14'],
+            ['250009', '1210.00', 'bank', $sameDay ? '2025-02-20' : '2025-03-10', 'BV 9 #96'],
+        ];
         self::assertSame($expected, $this->fetch($payments, $supplierId));
         $saldo = $this->saldo311($supplierId, SyntheticPremierBackup::YEAR1);
         self::assertSame([0.0, 0.0], [round((float) $saldo['gl_balance'], 2), round((float) $saldo['open_items_total'], 2)],
@@ -403,6 +420,15 @@ final class PremierImportTest extends TestCase
         $again = $this->importer->run($supplierId, $this->userId, $backup, SyntheticPremierBackup::YEAR1, false);
         self::assertFalse($again->hasErrors(), $this->explain($again));
         self::assertSame($expected, $this->fetch($payments, $supplierId), 'Opakovaný převod přeúčtovanou platbu nezdvojí.');
+    }
+
+    /** @return iterable<string,array{bool,bool}> */
+    public static function reassignedPaymentSources(): iterable
+    {
+        yield 'banka' => [false, false];
+        // Lexikografické bank|id před cash|id nesmí přesunout přeplatek na starší úhradu.
+        yield 'pokladna před bankou' => [true, false];
+        yield 'pokladna před bankou ve stejný den' => [true, true];
     }
 
     /**
@@ -456,6 +482,17 @@ final class PremierImportTest extends TestCase
             json_encode($saldo['partners'], JSON_UNESCAPED_UNICODE));
         $this->importer->run($supplierId, $this->userId, $backup, SyntheticPremierBackup::YEAR1, false);
         self::assertSame([['PF250013/2025', 'PF250012/2025', '1000.00']], $this->fetch($deductions, $supplierId));
+
+        // Balíček podkladů: převedená záloha je zaplacená, dokud její úhradu nikdo nezruší.
+        $container = Bootstrap::buildContainer();
+        $container->set(Connection::class, $this->db);
+        $payments = $container->get(\MyInvoice\Service\Accounting\Reports\JournalDocumentPaymentsService::class);
+        $ids = array_column($this->fetch("SELECT varsymbol, id FROM purchase_invoices WHERE supplier_id = ? AND varsymbol IN ('PF250012/2025', 'PF250013/2025')", $supplierId), 1, 0);
+        $column = static fn (): array => array_values($payments->build($supplierId,
+            [['doc_kind' => 'purchase_invoice', 'doc_id' => (int) $ids['PF250013/2025'], 'our_no' => '']], ['purchase_invoices' => true], 'Firma')['columns'][0]);
+        self::assertSame(['Uhrazeno', 'Souhrn z evidované úhrady'], $column());
+        $this->db->pdo()->prepare('DELETE FROM payment_matches WHERE supplier_id = ? AND purchase_invoice_id = ?')->execute([$supplierId, $ids['PF250012/2025']]);
+        self::assertStringStartsWith('Úhrada zálohy není v MyÚčtu evidovaná', $column()[0]);
     }
 
     /**
@@ -641,10 +678,40 @@ final class PremierImportTest extends TestCase
     }
 
     /**
-     * Doklad v EUR se převezme v měně a kurzu z PREMIER, jen když částky položek v EUR kurzem
-     * dají přesně Kč ze zaúčtování. Firma bez eura v číselníku měn převezme tentýž export
+     * Doklad v EUR se převezme v měně a kurzu z PREMIER a uloží korunové částky ze zdroje.
+     * Firma bez eura v číselníku měn převezme tentýž export
      * v Kč (jak to bylo dřív) - přiznání DPH, KH, OSS podání i deník obou firem se shodují.
      */
+    /**
+     * Záloha s doklady v EUR: bez kurzů ČNB (ČNB nedostupná) převod nezačne a nic nezapíše,
+     * s dostupnou ČNB doplní kurzy sám a pokrytí uvede v protokolu.
+     */
+    public function testForeignBackupNeedsCnbRatesBeforeImport(): void
+    {
+        $backup = $this->backup(true, ['oss_eur' => true, 'eur_exact' => true]);
+        self::assertContains('EUR', PremierImporter::backupCurrencies($backup));
+        $this->db->pdo()->exec("DELETE FROM exchange_rates WHERE currency_code IN ('EUR', 'USD', 'JPY') AND rate_date >= '2024-01-01'");
+        $supplierId = $this->supplier();
+        $result = $this->importerWith(new FakeCnbYearRateSource(fail: true))->run($supplierId, $this->userId, $backup, SyntheticPremierBackup::YEAR1, true)->toArray();
+        self::assertSame('preflight', $result['failure']);
+        self::assertContains(MigrationExchangeRates::CODE_MISSING, array_column($result['steps'][0]['messages'], 'code'));
+        self::assertSame(0, $this->rows('journal_entries', $supplierId, '1 = 1'));
+
+        $source = new FakeCnbYearRateSource();
+        $result = $this->importerWith($source)->run($supplierId, $this->userId, $backup, SyntheticPremierBackup::YEAR1, true)->toArray();
+        self::assertNotSame('preflight', $result['failure'] ?? null);
+        self::assertNotSame([], $source->calls);
+        self::assertContains(MigrationExchangeRates::CODE_COVERAGE, array_column($result['steps'][0]['messages'], 'code'));
+    }
+
+    private function importerWith(FakeCnbYearRateSource $source): PremierImporter
+    {
+        $container = Bootstrap::buildContainer();
+        $container->set(Connection::class, $this->db);
+        $container->set(CnbYearRateSource::class, $source);
+        return $container->get(PremierImporter::class);
+    }
+
     public function testForeignCurrencyDocumentsAreTakenOverInTheirCurrencyWithIdenticalReturns(): void
     {
         $container = Bootstrap::buildContainer();
@@ -670,6 +737,9 @@ final class PremierImportTest extends TestCase
 
         $header = 'SELECT c.code, d.exchange_rate, d.total_without_vat, d.total_vat, d.total_with_vat FROM %s d JOIN currencies c ON c.id = d.currency_id WHERE d.supplier_id = ? AND d.varsymbol = ?';
         self::assertSame([['EUR', '25.120000', '140.00', '29.40', '169.40']], $this->fetch(sprintf($header, 'invoices'), $foreign, false, [SyntheticPremierBackup::EUR_DOCUMENT]));
+        self::assertSame([['3516.80', '738.53', '4255.33']], $this->fetch(
+            'SELECT import_total_without_vat_czk, import_total_vat_czk, import_total_with_vat_czk FROM invoices WHERE supplier_id = ? AND varsymbol = ?',
+            $foreign, false, [SyntheticPremierBackup::EUR_DOCUMENT]));
         self::assertSame([['EUR', '25.000000', '40.00', '9.20', '49.20']], $this->fetch(sprintf($header, 'invoices'), $foreign, false, [SyntheticPremierBackup::OSS_DOCUMENT]));
         self::assertSame([['40.00', '9.20']], $this->fetch('SELECT it.oss_taxable_amount_return, it.oss_vat_amount_return FROM invoices i JOIN invoice_items it ON it.invoice_id = i.id WHERE i.supplier_id = ? AND i.varsymbol = ?', $foreign, false, [SyntheticPremierBackup::OSS_DOCUMENT]));
         // PF 250004: haléřový rozdíl kurzu dorovnaný na položku - kurzem nevyjde, zůstává v Kč.

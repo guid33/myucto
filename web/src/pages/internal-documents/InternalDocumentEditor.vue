@@ -1,8 +1,14 @@
 <script setup lang="ts">
+import DensityToggle from '@/components/ui/DensityToggle.vue'
+import { useDocumentDensity } from '@/composables/useDocumentDensity'
+import DocumentFieldHint from '@/components/documents/DocumentFieldHint.vue'
+import DocumentTipDismiss from '@/components/documents/DocumentTipDismiss.vue'
+import { useDocumentWorkEditor } from '@/composables/useDocumentWorkEditor'
 import { computed, nextTick, onMounted, reactive, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
-import { accountingApi, type ChartAccount, type CostCenter, type LinkCandidate, type LinkableDocType } from '@/api/accounting'
+import { accountingApi, type ChartAccount, type CostCenter, type EntryFormHistoryRow, type LinkCandidate, type LinkableDocType } from '@/api/accounting'
+import { apiErrorText, entryFormAt } from '@/utils/entryForm'
 import type { Client } from '@/api/clients'
 import {
   internalDocumentsApi, INTERNAL_DOCUMENT_KINDS,
@@ -16,6 +22,7 @@ import { useDemoMode } from '@/composables/useDemoMode'
 import { useDimensions } from '@/composables/useDimensions'
 import { formatMoney } from '@/composables/useFormat'
 import { appIsoDate } from '@/utils/date'
+import { documentCloneSource } from '@/utils/documentClone'
 import {
   autoBalanceAmount, autoBalanceIndex, balancingLine, emptyLine, isBalanced, lineTotals, resolvedLines,
   type DraftLine,
@@ -26,6 +33,8 @@ import ClientSearchSelect from '@/components/ui/ClientSearchSelect.vue'
 import ChartAccountSelect from '@/components/accounting/ChartAccountSelect.vue'
 import DocumentLinkPicker from '@/components/accounting/DocumentLinkPicker.vue'
 import DimensionFields from '@/components/dimensions/DimensionFields.vue'
+import NumberSeriesSelect from '@/components/numberSeries/NumberSeriesSelect.vue'
+import { journalSourceLabel } from '@/utils/codeLabel'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -38,6 +47,8 @@ const pageId = useId()
 
 const editId = computed(() => Number(route.params.id || 0))
 const isEdit = computed(() => editId.value > 0)
+const copyFrom = computed(() => isEdit.value ? undefined : documentCloneSource(route.query.copy_from))
+const cloneReady = ref(false)
 const canPost = computed(() => auth.canWrite('accounting.journal.post'))
 const loading = ref(false)
 const saving = ref(false)
@@ -45,6 +56,10 @@ const error = ref('')
 const accounts = ref<ChartAccount[]>([])
 const costCenters = ref<CostCenter[]>([])
 const activeTemplate = ref<string | null>(null)
+// Firma s jednoduchým zápisem k datu účetního případu: server řádky rozdělí na dvojice (1 : N),
+// zápis M : N odmítne kódem `pairing_required`; jinak se nic nemění.
+const entryFormHistory = ref<EntryFormHistoryRow[]>([])
+const isSingleForm = computed(() => entryFormAt(entryFormHistory.value, form.entry_date || form.document_date) === 'single')
 
 const today = appIsoDate()
 const form = reactive({
@@ -141,13 +156,15 @@ function removeLink(index: number) {
 }
 
 function docTypeLabel(type: string): string {
-  const key = `accounting.journal.source.${type}`
-  const value = t(key)
-  return value === key ? type : value
+  return journalSourceLabel(t, type)
 }
+
+// Řada z číselníku. undefined = beze změny, null = výchozí řada interních dokladů.
+const numberSeriesId = ref<number | null | undefined>(undefined)
 
 function payload(): InternalDocumentPayload {
   return {
+    number_series_id: numberSeriesId.value,
     kind: form.kind,
     title: form.title.trim(),
     document_date: form.document_date,
@@ -173,7 +190,7 @@ function payload(): InternalDocumentPayload {
 }
 
 function errorMessage(e: any): string {
-  return e?.response?.data?.error?.message || t('common.error')
+  return apiErrorText(e, t)
 }
 
 /**
@@ -181,10 +198,11 @@ function errorMessage(e: any): string {
  *   doklad jde uložit jen jako koncept.
  */
 async function save(post = false) {
-  if (saving.value || blockDemoMutation()) return
+  if (loading.value || saving.value || (copyFrom.value && !cloneReady.value) || blockDemoMutation()) return
+  if (copyFrom.value) post = false
   error.value = ''
   if (!form.title.trim() || !form.document_date) { error.value = t('internal_documents.validation_required'); return }
-  const body = payload()
+  const body = { ...payload(), ...(copyFrom.value ? { cloned_from_id: copyFrom.value } : {}) }
   if (body.lines.some(line => !line.account_code || !(line.amount > 0))) { error.value = t('internal_documents.lines_incomplete'); return }
   if (post && !balanced.value) { error.value = t('internal_documents.not_balanced'); return }
   saving.value = true
@@ -198,11 +216,15 @@ async function save(post = false) {
     } else {
       toast.success(t('internal_documents.saved_draft'))
     }
+    if (workEditor.saved(id)) return
     await router.push({ name: 'accounting-internal-document-detail', params: { id } })
   } catch (e: any) {
     error.value = errorMessage(e)
     // Koncept už uložený, jen se nezaúčtoval: další pokus musí jít jako úprava.
-    if (post && id > 0 && !isEdit.value) await router.replace({ name: 'accounting-internal-document-edit', params: { id } })
+    if (post && id > 0 && !isEdit.value) {
+      workEditor.markSaved()
+      await router.replace({ name: 'accounting-internal-document-edit', params: { id } })
+    }
   } finally {
     saving.value = false
   }
@@ -228,6 +250,7 @@ async function load() {
     const requests: Promise<unknown>[] = [
       accountingApi.listAccounts().then(value => { accounts.value = value }).catch(() => { accounts.value = [] }),
       accountingApi.listCostCenters().then(value => { costCenters.value = value }).catch(() => { costCenters.value = [] }),
+      accountingApi.getEntryForm().then(value => { entryFormHistory.value = value.history }).catch(() => { entryFormHistory.value = [] }),
     ]
     if (isEdit.value) {
       requests.push(internalDocumentsApi.get(editId.value).then(doc => {
@@ -236,6 +259,7 @@ async function load() {
           return
         }
         form.kind = doc.kind
+        numberSeriesId.value = doc.document_no ? undefined : (doc.number_series_id ?? undefined)
         form.title = doc.title
         form.document_date = doc.document_date
         form.entry_date = doc.entry_date
@@ -253,7 +277,26 @@ async function load() {
             dimensions: { ...(line.dimensions ?? {}) },
           }))
           : [emptyLine('debit'), emptyLine('credit')]
-        links.value = doc.document_links.map(link => ({ ...link, label: `${docTypeLabel(link.doc_type)} #${link.doc_id}` }))
+        links.value = doc.document_links.map(link => ({ ...link, label: `${docTypeLabel(link.doc_type)} ${link.doc_title || `#${link.doc_id}`}` }))
+      }))
+    } else if (copyFrom.value) {
+      const sourceId = copyFrom.value
+      cloneReady.value = false
+      requests.push(internalDocumentsApi.clonePreview(sourceId).then(doc => {
+        if (copyFrom.value !== sourceId) return
+        form.kind = doc.kind
+        form.title = doc.title
+        form.document_date = doc.document_date
+        form.entry_date = doc.entry_date
+        form.partner_id = doc.partner_id
+        form.partner_name = doc.partner_name || ''
+        form.note = doc.note || ''
+        lines.value = doc.lines.length ? doc.lines.map(line => ({
+          ...line, amount: Number(line.amount), cost_center: line.cost_center || '', dimensions: { ...line.dimensions },
+        })) : [emptyLine('debit'), emptyLine('credit')]
+        links.value = []
+        numberSeriesId.value = undefined
+        cloneReady.value = true
       }))
     } else {
       const template = INTERNAL_DOCUMENT_TEMPLATES.find(tpl => tpl.key === route.query.template)
@@ -268,24 +311,39 @@ async function load() {
 }
 
 onMounted(load)
+watch(copyFrom, id => {
+  if (id) void load()
+})
+const workEditor = useDocumentWorkEditor({
+  ready: () => !loading.value,
+  state: () => ({ form, lines: lines.value, links: links.value, series: numberSeriesId.value }),
+  busy: () => saving.value,
+  saveAndNew: () => save(false),
+})
+const { control: densityControl, density: documentDensity, compact: compactDensity } = useDocumentDensity('internal-editor')
+const tipDismissed = ref(false)
 </script>
 
 <template>
-  <div @keydown="onKeydown">
+  <div :data-document-density="documentDensity" @keydown="onKeydown">
     <div class="mb-4 flex flex-wrap items-start justify-between gap-3">
       <div>
         <RouterLink :to="isEdit ? { name: 'accounting-internal-document-detail', params: { id: editId } } : { name: 'accounting-internal-documents' }"
           class="text-sm text-primary-700 hover:underline">← {{ t('internal_documents.back') }}</RouterLink>
         <h1 class="mt-1 text-2xl font-semibold">{{ t(isEdit ? 'internal_documents.edit' : 'internal_documents.quick_entry') }}</h1>
-        <p class="mt-0.5 text-sm text-neutral-500">{{ t('internal_documents.form_hint') }}</p>
+        <div v-if="!compactDensity || !tipDismissed" class="flex flex-wrap items-center gap-1">
+          <p class="mt-0.5 text-sm text-neutral-500">{{ t('internal_documents.form_hint') }}</p>
+          <DocumentTipDismiss v-if="compactDensity" @dismiss="tipDismissed = true" />
+        </div>
       </div>
+      <DensityToggle :ctrl="densityControl" document-appearance data-test="document-density-toggle" />
     </div>
 
     <div v-if="loading" class="py-12 text-center text-sm text-neutral-500">{{ t('common.loading') }}</div>
     <form v-else class="max-w-5xl space-y-4" @submit.prevent="save(false)">
       <section v-if="!isEdit" class="rounded-lg border border-neutral-200 bg-surface p-4" data-test="templates">
         <h2 class="mb-1 font-semibold">{{ t('internal_documents.templates_title') }}</h2>
-        <p class="mb-3 text-sm text-neutral-500">{{ t('internal_documents.templates_hint') }}</p>
+        <DocumentFieldHint class="mb-3 text-sm text-neutral-500">{{ t('internal_documents.templates_hint') }}</DocumentFieldHint>
         <div class="flex flex-wrap gap-2">
           <button v-for="tpl in INTERNAL_DOCUMENT_TEMPLATES" :key="tpl.key" type="button" :data-test="`template-${tpl.key}`"
             :aria-pressed="activeTemplate === tpl.key" :title="t(`internal_documents.templates.${tpl.key}.hint`)"
@@ -296,38 +354,40 @@ onMounted(load)
         </div>
       </section>
 
-      <section class="rounded-lg border border-neutral-200 bg-surface p-4">
+      <section data-density-card class="rounded-lg border border-neutral-200 bg-surface p-4">
         <h2 class="mb-4 font-semibold">{{ t('internal_documents.details') }}</h2>
-        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <label class="text-sm font-medium lg:col-span-3">{{ t('internal_documents.item') }}
+        <div data-density-grid class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <label data-density-field data-density-wide class="text-sm font-medium lg:col-span-3">{{ t('internal_documents.item') }}
             <input v-model="form.title" required maxlength="255" data-test="title" class="mt-1 block h-9 w-full rounded-md border border-neutral-300 bg-surface px-2" />
           </label>
-          <label class="text-sm font-medium">{{ t('internal_documents.kind_label') }}
+          <label data-density-field class="text-sm font-medium">{{ t('internal_documents.kind_label') }}
             <select v-model="form.kind" data-test="kind" class="mt-1 block h-9 w-full rounded-md border border-neutral-300 bg-surface px-2">
               <option v-for="k in INTERNAL_DOCUMENT_KINDS" :key="k" :value="k">{{ t(`internal_documents.kind.${k}`) }}</option>
             </select>
           </label>
-          <label class="text-sm font-medium">{{ t('internal_documents.document_date') }}
-            <DateInput v-model="form.document_date" class="mt-1 block h-9 w-full rounded-md border border-neutral-300 px-2" />
+          <NumberSeriesSelect class="text-sm font-medium" :scope="{ module: 'internal-documents' }" v-model="numberSeriesId" />
+          <label data-density-field class="text-sm font-medium">{{ t('internal_documents.document_date') }}
+            <DateInput data-density-control v-model="form.document_date" class="mt-1 block h-9 w-full rounded-md border border-neutral-300 px-2" />
           </label>
-          <label class="text-sm font-medium">{{ t('internal_documents.entry_date') }}
-            <DateInput v-model="form.entry_date" class="mt-1 block h-9 w-full rounded-md border border-neutral-300 px-2" @update:model-value="entryDateTouched = true" />
+          <label data-density-field class="text-sm font-medium">{{ t('internal_documents.entry_date') }}
+            <DateInput data-density-control v-model="form.entry_date" class="mt-1 block h-9 w-full rounded-md border border-neutral-300 px-2" @update:model-value="entryDateTouched = true" />
           </label>
           <div class="text-sm font-medium sm:col-span-2">
             <span>{{ t('internal_documents.partner_directory') }}</span>
             <ClientSearchSelect v-model="form.partner_id" :selected-label="form.partner_name" class="mt-1 block" @selected="onPartnerSelected" />
           </div>
-          <label class="text-sm font-medium sm:col-span-2 lg:col-span-4">{{ t('internal_documents.partner') }}
+          <label data-density-field data-density-wide class="text-sm font-medium sm:col-span-2 lg:col-span-4">{{ t('internal_documents.partner') }}
             <input v-model="form.partner_name" maxlength="190" class="mt-1 block h-9 w-full rounded-md border border-neutral-300 bg-surface px-2" @input="onPartnerNameInput" />
           </label>
         </div>
       </section>
 
-      <section class="rounded-lg border border-neutral-200 bg-surface p-4" data-test="lines">
+      <section data-density-card class="rounded-lg border border-neutral-200 bg-surface p-4" data-test="lines">
         <div class="mb-3 flex flex-wrap items-start justify-between gap-2">
           <div>
             <h2 class="font-semibold">{{ t('internal_documents.lines') }}</h2>
             <p class="mt-0.5 text-sm text-neutral-500">{{ t('internal_documents.lines_hint') }}</p>
+            <p v-if="isSingleForm" class="mt-1 text-sm text-primary-700" data-test="single-form-hint">{{ t('accounting.pairs.internal.hint') }}</p>
           </div>
           <div class="flex flex-wrap gap-2">
             <button type="button" :disabled="!canBalance" data-test="balance" :class="[btnOutlineSm('neutral'), 'whitespace-nowrap']" @click="balance">
@@ -392,7 +452,7 @@ onMounted(load)
         </div>
       </section>
 
-      <section class="rounded-lg border border-neutral-200 bg-surface p-4">
+      <section data-density-card class="rounded-lg border border-neutral-200 bg-surface p-4">
         <h2 class="mb-1 font-semibold">{{ t('internal_documents.links_title') }}</h2>
         <p class="mb-3 text-sm text-neutral-500">{{ t(activeTemplate === 'offset' ? 'internal_documents.links_hint_offset' : 'internal_documents.links_hint') }}</p>
         <ul v-if="links.length" class="mb-2 divide-y divide-neutral-200 rounded-lg border border-neutral-200">
@@ -412,7 +472,7 @@ onMounted(load)
         <DocumentLinkPicker :excluded="pickedKeys" :types="linkTypes" @select="addLink" />
       </section>
 
-      <section class="rounded-lg border border-neutral-200 bg-surface p-4">
+      <section data-density-card class="rounded-lg border border-neutral-200 bg-surface p-4">
         <label class="text-sm font-medium">{{ t('internal_documents.note') }}
           <textarea v-model="form.note" rows="3" maxlength="10000" class="mt-1 block w-full rounded-md border border-neutral-300 bg-surface p-2" />
         </label>
@@ -422,7 +482,7 @@ onMounted(load)
       <p v-if="error" class="text-sm text-danger-600" role="alert" data-test="error">{{ error }}</p>
 
       <div class="flex flex-wrap gap-2">
-        <button v-if="canPost" type="button" :disabled="saving || !balanced" data-test="save-post" :class="btnFilled('success')" @click="save(true)">
+        <button v-if="canPost && !copyFrom" type="button" :disabled="saving || !balanced" data-test="save-post" :class="btnFilled('success')" @click="save(true)">
           <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.check" /></svg>
           {{ saving ? t('common.saving') : t('internal_documents.save_and_post') }}
         </button>

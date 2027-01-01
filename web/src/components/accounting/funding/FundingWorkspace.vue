@@ -12,7 +12,8 @@ import { formatDate } from '@/composables/useFormat'
 import { fundingApi as api, type FundingChoices, type FundingConfirmation, type FundingOverview, type FundingPolicy, type FundingPreview, type FundingSource } from '@/api/nonprofitFunding'
 import type { AccountingPeriod } from '@/api/accounting'
 import { fundingCents } from './fundingMoney'
-const props = defineProps<{ supplier: number; canManage: boolean }>()
+import FundingPackageDialog from './FundingPackageDialog.vue'
+const props = defineProps<{ supplier: number; canManage: boolean; embedded?: boolean }>()
 const { t, locale } = useI18n()
 const overview = ref<FundingOverview | null>(null), periods = ref<AccountingPeriod[]>([]), period = ref(0), choices = ref<FundingChoices | null>(null)
 const draft = ref<FundingPolicy | null>(null), sourceKey = ref(''), editing = ref(false), providerLabel = ref(''), search = ref(''), budget = ref(''), reason = ref('')
@@ -22,6 +23,8 @@ const busy = ref(false), error = ref(''), notice = ref(''), preview = ref<Fundin
 let alive = true, generation = 0, formRevision = 0
 const openPeriods = computed(() => periods.value.filter(p => p.status === 'open' || p.status === 'closing'))
 const chosenPeriod = computed(() => periods.value.find(p => p.id === period.value))
+/** Potvrzené posouzení, které server za aktuální nepovažuje, by jeho stránka sama ukázala jako hotové. */
+const taxReview = computed(() => ({ name: 'accounting-nonprofit-tax', params: { id: period.value }, query: choices.value?.period.id === period.value && !choices.value.assessment_current ? { verify: '1' } : {} }))
 const selectedSource = computed(() => choices.value?.sources.find(s => s.anchor === draft.value?.source_anchor))
 const policy = computed<FundingPolicy | null>(() => {
  const d = draft.value, amount = fundingCents(budget.value)
@@ -38,12 +41,11 @@ function setActivities(values: string[]) { if (draft.value) draft.value.activity
 function setAccounts(values: string[]) { if (draft.value) draft.value.account_prefixes = [...values] }
 function range(from: string, to: string) { return `${formatDate(from)} – ${formatDate(to)}` }
 function money(cents: number | null) { return cents === null ? t('nonprofitFunding.unknown') : new Intl.NumberFormat(locale.value, { style: 'currency', currency: 'CZK' }).format(cents / 100) }
-function message(e: unknown) {
- const response = (e as { response?: { status?: number; data?: { error?: { message?: string } } } }).response
- return response?.status === 409 ? t('nonprofitFunding.stale') : response?.data?.error?.message || t('nonprofitFunding.error')
-}
+type RequestError = { response?: { status?: number; data?: { error?: { message?: string } } } }
+function serverMessage(e: unknown) { return (e as RequestError).response?.data?.error?.message || t('nonprofitFunding.error') }
+function message(e: unknown) { return (e as RequestError).response?.status === 409 ? t('nonprofitFunding.stale') : serverMessage(e) }
 async function reload() {
- const ticket = ++generation; busy.value = true; error.value = ''; invalidate(); draft.value = null; choices.value = null
+ const ticket = ++generation; busy.value = true; error.value = ''; downloadError.value = null; invalidate(); draft.value = null; choices.value = null
  try {
   const [data, available] = await Promise.all([api.read(props.supplier), api.periods(props.supplier)])
   if (!alive || ticket !== generation) return
@@ -104,15 +106,26 @@ async function confirm() {
   else { uncertain.value = true; error.value = t('nonprofitFunding.uncertain') }
  } finally { if (alive && ticket === generation) busy.value = false }
 }
+// Soupiska dokladů zdroje (XLSX, #356); chyba se ukáže u zdroje, kterého se týká.
+const downloading = ref(''), downloadError = ref<{ key: string; text: string } | null>(null)
+async function downloadDocuments(source: FundingSource) {
+ if (downloading.value) return
+ downloading.value = source.source_key; downloadError.value = null
+ try { await api.documentList(props.supplier, source.source_key) }
+ catch (e) { downloadError.value = { key: source.source_key, text: serverMessage(e) } }
+ finally { downloading.value = '' }
+}
+/** Zdroj, ke kterému je otevřený balíček podkladů (ZIP, #356). */
+const packageSource = ref<FundingSource | null>(null)
 const actions = computed<ActionItem[]>(() => [{ key: 'new', label: t('nonprofitFunding.new'), icon: 'plus', tier: 'primary', variant: 'primary', show: props.canManage, disabled: busy.value || !openPeriods.value.length, run: () => { void create() } }, { key: 'reload', label: t('nonprofitFunding.reload'), icon: 'cycle', disabled: busy.value, run: () => { void reload() } }])
 const reviewActions = computed<ActionItem[]>(() => [{ key: 'preview', label: t('nonprofitFunding.preview'), icon: 'eye', tier: 'primary', variant: 'primary', disabled: busy.value || !policy.value || !reason.value.trim() || !props.canManage || !openPeriods.value.some(p => p.id === period.value), run: () => { void review() } }])
 const confirmActions = computed<ActionItem[]>(() => [{ key: 'confirm', label: t('nonprofitFunding.confirm'), icon: 'check', tier: 'primary', variant: 'success', disabled: busy.value || !acknowledged.value || !props.canManage, run: () => { void confirm() } }, { key: 'cancel', label: t('nonprofitFunding.cancel'), icon: 'x', disabled: busy.value, run: invalidate }])
-watch(() => props.supplier, () => { generation++; void reload() })
+watch(() => props.supplier, () => { packageSource.value = null; generation++; void reload() })
 onMounted(() => { void reload() })
 </script>
 <template>
  <div class="space-y-5">
-  <h1 class="text-xl font-semibold">{{ t('nonprofitFunding.title') }}</h1>
+  <h1 v-if="!embedded" class="text-xl font-semibold">{{ t('nonprofitFunding.title') }}</h1>
   <p class="text-sm text-neutral-500">{{ t('nonprofitFunding.help') }}</p>
   <p v-if="!canManage" role="status" class="text-sm text-neutral-500" data-section="readonly">{{ t('nonprofitFunding.readOnly') }}</p>
   <p v-if="error" role="alert" class="rounded border border-danger-300 p-3" data-section="workspace-error">{{ error }}</p>
@@ -120,7 +133,7 @@ onMounted(() => { void reload() })
   <ActionBar :actions="actions" />
   <p v-if="overview && !overview.complete" role="status" class="rounded border border-warning-300 p-3">{{ t('nonprofitFunding.incomplete') }}</p>
   <label :class="[formLabel, 'max-w-lg']">{{ t('nonprofitFunding.period') }}<select v-model.number="period" :class="input" :disabled="busy || !!preview" data-field="period" @change="draft && loadChoices()"><option :value="0">{{ t('nonprofitFunding.choose') }}</option><option v-for="p in periods" :key="p.id" :value="p.id">{{ range(p.starts_on, p.ends_on) }} · {{ t(`nonprofitFunding.period_${p.status}`) }}</option></select></label>
-  <RouterLink v-if="period" :to="{ name: 'accounting-nonprofit-tax', params: { id: period } }" :class="btnOutline('neutral')"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path :d="ICONS.doc" /></svg>{{ t('nonprofitFunding.taxReview') }}</RouterLink>
+  <RouterLink v-if="period" :to="taxReview" :class="btnOutline('neutral')"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path :d="ICONS.doc" /></svg>{{ t('nonprofitFunding.taxReview') }}</RouterLink>
   <section v-if="draft" class="space-y-4 rounded-lg border bg-surface p-4">
    <h2 class="font-semibold">{{ t(editing ? 'nonprofitFunding.edit' : 'nonprofitFunding.new') }}</h2>
    <p v-if="choices && !choices.assessment_current && !editing" class="text-warning-700">{{ t('nonprofitFunding.assessmentRequired') }}</p>
@@ -148,12 +161,14 @@ onMounted(() => { void reload() })
   <p v-if="loading" role="status" class="text-sm text-neutral-500" data-section="loading">{{ t('common.loading') }}</p>
   <p v-else-if="overview && !overview.sources.length && !busy" class="rounded border p-5 text-neutral-500" data-section="empty">{{ t('nonprofitFunding.empty') }}</p>
   <article v-for="source in overview?.sources || []" :key="source.source_key" class="space-y-3 rounded-lg border bg-surface p-4" data-section="report">
-   <div class="flex flex-wrap items-center justify-between gap-3"><h2 class="font-semibold">{{ source.revision.policy.title }}</h2><span class="rounded px-2 py-1 text-sm" :class="source.source_current ? 'bg-success-50 text-success-700' : 'bg-warning-50 text-warning-700'">{{ t(source.source_current ? 'nonprofitFunding.current' : 'nonprofitFunding.reviewRequired') }}</span><button v-if="canManage" :class="btnOutline('neutral')" :disabled="busy || !!preview || !openPeriods.length" data-action="edit" @click="edit(source)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path :d="ICONS.edit" /></svg>{{ t('nonprofitFunding.edit') }}</button></div>
+   <div class="flex flex-wrap items-center justify-between gap-3"><h2 class="font-semibold">{{ source.revision.policy.title }}</h2><span class="rounded px-2 py-1 text-sm" :class="source.source_current ? 'bg-success-50 text-success-700' : 'bg-warning-50 text-warning-700'">{{ t(source.source_current ? 'nonprofitFunding.current' : 'nonprofitFunding.reviewRequired') }}</span><div class="flex flex-wrap gap-2"><button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" :disabled="busy || !!downloading" data-action="document-list" @click="downloadDocuments(source)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path :d="ICONS.clipboardCheck" /></svg>{{ t('accounting.journal.document_list') }}</button><button type="button" :class="btnOutline('neutral')" class="whitespace-nowrap" :disabled="busy" data-action="document-package" @click="packageSource = source"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path :d="ICONS.archive" /></svg>{{ t('nonprofitFunding.package') }}</button><button v-if="canManage" :class="btnOutline('neutral')" :disabled="busy || !!preview || !openPeriods.length" data-action="edit" @click="edit(source)"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path :d="ICONS.edit" /></svg>{{ t('nonprofitFunding.edit') }}</button></div></div>
+   <p v-if="downloadError?.key === source.source_key" role="alert" class="rounded border border-danger-300 p-3 text-sm" data-section="document-list-error">{{ downloadError.text }}</p>
    <p>{{ t(`nonprofitFunding.kind_${source.revision.policy.kind}`) }} · {{ source.revision.basis.provider.company_name || [source.revision.basis.provider.first_name, source.revision.basis.provider.last_name].filter(Boolean).join(' ') }}</p><p v-if="source.revision.basis.provider.ic" class="text-sm">{{ t('nonprofitFunding.providerId') }}: {{ source.revision.basis.provider.ic }}</p><p class="text-sm text-neutral-500">{{ [source.revision.basis.provider.street, source.revision.basis.provider.zip, source.revision.basis.provider.city].filter(Boolean).join(', ') }}</p><p>{{ source.revision.policy.purpose }}</p><p class="text-sm text-neutral-500">{{ range(source.revision.policy.valid_from, source.revision.policy.valid_to) }} · {{ source.revision.policy.account_prefixes.join(', ') }}</p>
    <dl class="grid gap-3 sm:grid-cols-4"><div><dt>{{ t('nonprofitFunding.recognized') }}</dt><dd>{{ money(source.recognized_cents) }}</dd></div><div><dt>{{ t('nonprofitFunding.budget') }}</dt><dd>{{ money(source.budget_cents) }}</dd></div><div><dt>{{ t('nonprofitFunding.used') }}</dt><dd>{{ money(source.drawdown_cents) }}</dd></div><div><dt>{{ t('nonprofitFunding.remaining') }}</dt><dd>{{ money(source.budget_remaining_cents) }}</dd></div></dl>
    <p v-if="source.revision.policy.kind === 'gift'" class="text-sm">{{ t(Object.values(source.revision.basis.source_rows).find(r => r.id === source.revision.policy.source_anchor)?.decision.facts?.claim_exemption ? 'nonprofitFunding.giftExempt' : 'nonprofitFunding.giftTaxable') }}</p>
    <p v-for="row in source.revision.policy.kind === 'gift' ? Object.values(source.revision.basis.source_rows) : []" :key="row.id" class="text-sm">{{ t('nonprofitFunding.giftSource') }}: {{ formatDate(row.date) }} · {{ row.account_code }} · {{ money(row.amount_cents) }}</p>
    <details><summary class="cursor-pointer">{{ t('nonprofitFunding.useDetails') }}</summary><p v-if="!source.uses.length" class="py-2">{{ t('nonprofitFunding.noUse') }}</p><div v-for="use in source.uses" :key="`${use.assessment_id}:${use.cost.id}`" class="space-y-1 border-t py-3"><p>{{ formatDate(use.cost.date) }} · {{ use.cost.account_code }} · {{ money(use.amount_cents) }}</p><p>{{ use.evidence }}</p><p v-if="!use.current" class="text-warning-700">{{ t('nonprofitFunding.useReview') }}</p></div></details>
   </article>
+  <FundingPackageDialog v-if="packageSource" :title="packageSource.revision.policy.title" :launch="o => api.startPackage(supplier, packageSource!.source_key, o)" @close="packageSource = null" />
  </div>
 </template>

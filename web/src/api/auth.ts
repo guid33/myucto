@@ -23,6 +23,17 @@ export interface User {
    * lze přeskočit — na rozdíl od `must_setup_mfa` nic neblokuje.
    */
   should_offer_mfa?: boolean
+  /** Čím vznikla aktuální session (`password`, `passkey`, `totp`, `recovery`, `oidc:…`). */
+  auth_method?: string | null
+  /** Nepoužité záložní kódy; `null` u účtu bez MFA. */
+  recovery_codes_remaining?: number | null
+  /** Účet s MFA má nejvýš tři nepoužité záložní kódy (včetně žádného). */
+  recovery_codes_low?: boolean
+  /**
+   * Session vznikla přihlášením záložním kódem. `factor_restored` = uživatel si
+   * od té doby zřídil nový přístupový klíč nebo TOTP.
+   */
+  recovery_login?: { at: string | null; factor_restored: boolean } | null
 }
 
 export interface RoleSummary {
@@ -52,18 +63,31 @@ export interface SupplierBrief {
   oss_enabled: boolean
   /** 'fo' = OSVČ (fyzická osoba), 'po' = s.r.o. (právnická osoba), null = nenastaveno. */
   taxpayer_type: 'fo' | 'po' | null
+  default_hourly_rate?: number
   default_payment_due_days: number
   default_payment_due_unit: 'days' | 'month'
   /** Výchozí režim cen u nových faktur (false = bez DPH, true = ceny s DPH). */
   default_prices_include_vat: boolean
   /** Výchozí zaokrouhlení nových faktur (migrace 2031); `undefined` = starší backend. */
   default_rounding_mode?: InvoiceRoundingMode
+  payment_gateway_name?: string | null
   /** Vyúčtování s výsledkem k vyplacení (migrace 1937): editor povolí zápornou fakturu. */
   allow_refund_invoices: boolean
+  /** Výkazy práce (rozpracované koncepty) na úvodní stránce, výchozí zapnuto. */
+  dashboard_work_reports?: boolean
+  /** Interní štítky na fakturách a šablonách pravidelné fakturace (migrace 2349), výchozí vypnuto. */
+  tags_enabled?: boolean
+  /** Interní poznámka vydané faktury (#389), výchozí vypnuto. */
+  invoice_internal_note_enabled?: boolean
+  /** Našeptávač dříve použitých popisů položek v editoru vystavené faktury (migrace 2480), výchozí vypnuto. */
+  invoice_item_description_suggest?: boolean
   /** Rozpis slevy z ceníkové ceny na PDF (migrace 2035); editor podle ní ukáže u řádku pole „Sleva %". */
+  work_report_display_options?: import('./invoices').WorkReportDisplayOptions
   invoice_pdf_show_line_discount?: boolean
   /** Výchozí „netisknout odběratele" na zjednodušeném dokladu (migrace 2037). */
   simplified_hide_customer_default?: boolean
+  /** Zjednodušený doklad nejde vystavit s bankovním převodem (migrace 2538). */
+  simplified_no_bank_transfer?: boolean
   /**
    * Výchozí poznámka pod položkami na nových dokladech (#79, migrace 1855) — editor
    * ji předvyplní podle jazyka dokladu. Chodí přes `/me`, protože editor faktury běží
@@ -87,6 +111,10 @@ export interface SupplierBrief {
   fiscal_year_start_month?: number
   /** Skladová evidence (Epic SKLAD) — gate sekce Sklad v menu + editorů. Funguje nezávisle na accounting_mode. */
   stock_enabled?: boolean
+  stock_fifo_from?: string | null
+  stock_fifo_accounting_from?: string | null
+  /** Konec ochranné lhůty MyEET jen pro čtení (unix čas); `null` = firma v lhůtě není. */
+  myeet_readonly_until?: number | null
   /** Firma → Dimenze zapnuté (opt-in, migrace 1860) — bez něj se dimenze nikde neukazují. */
   dimensions_enabled?: boolean
   /**
@@ -99,9 +127,20 @@ export interface SupplierBrief {
   payroll_enabled?: boolean
 }
 
+export interface SsoProvider {
+  id: string
+  label: string
+  /**
+   * Plné přihlášení včetně MFA u poskytovatele (Entra ID): smí potvrzovat citlivé
+   * operace a firma ho může vynutit. Ostatní poskytovatelé jsou jen první faktor.
+   */
+  strong?: boolean
+}
+
 export interface SetupStatus {
   needs_setup: boolean
   version: string
+  payroll_module_available?: boolean
   overdue_includes_today?: boolean
   /**
    * Spravovaná instalace — konfiguraci drží provozovatel, ne uživatel. Zamyká
@@ -117,6 +156,15 @@ export interface SetupStatus {
     password: string
   }
   passwordless_login_enabled: boolean
+  /** Poskytovatelé identity (OpenID Connect); prázdné = přihlášení přes organizaci vypnuté. */
+  sso_providers?: SsoProvider[]
+  /**
+   * Poskytovatel povinný pro celou instalaci. Heslo, passkey ani TOTP se pak
+   * nepoužívají pro nikoho; citlivé operace ověřuje jen účet organizace.
+   */
+  sso_required_provider?: string | null
+  /** Ohlášení plánované údržby. `undefined` = starší backend bez pole. */
+  maintenance_notices?: import('@/api/maintenanceNotice').MaintenanceNotice[]
   captcha: {
     provider: 'turnstile' | 'none'
     site_key: string
@@ -138,8 +186,10 @@ export interface DomainContext {
 }
 
 export interface LoginPayload {
-  email: string
-  password: string
+  email?: string
+  password?: string
+  /** Lístek z návratu od poskytovatele, který je jen prvním faktorem; nahrazuje e-mail a heslo. */
+  sso_ticket?: string
   totp?: string
   email_otp?: string
   /** Záložní jednorázový kód — break-glass při ztraceném silném faktoru. */
@@ -156,6 +206,11 @@ export interface RecoveryCodeStatus {
   generated_at: string | null
   low: boolean
   batch_size: number
+  /** Přihlášení záložním kódem za posledních `recent_window_days` dní. */
+  recent_recovery_logins?: { count: number; last_at: string | null }
+  recent_window_days?: number
+  /** Klíč nepoužitý déle než tolik dní při přihlašování kódy UI označí jako zřejmě nefunkční. */
+  stale_passkey_days?: number
 }
 
 export interface WebAuthnFlow {
@@ -198,6 +253,11 @@ export interface AuthSessionContract {
 }
 
 export interface MeResponse extends AuthSessionContract {
+  /**
+   * Sezení z poskytovatele, který nahrazuje celé přihlášení (Entra ID), a jeho
+   * pevné vypršení. Po něm se přihlášení tiše obnoví (security/ssoRenewal.ts).
+   */
+  sso_session?: { provider: string; expires_at: string } | null
   current_supplier_id: number
   suppliers: SupplierBrief[]
   permissions: Record<string, 0 | 1 | 2>
@@ -208,6 +268,22 @@ export interface MeResponse extends AuthSessionContract {
   submission_test_environment_allowed?: boolean
   /** Je na instalaci zapnutá web faktura (veřejný odkaz na fakturu)? */
   invoice_public_links_enabled?: boolean
+  /** Je na instalaci zapnuté tlačítko Uložit a zaúčtovat v editorech faktur? */
+  save_and_post_enabled?: boolean
+  /** Je na instalaci zapnutý automatický export do Pohody e-mailem účetní? */
+  scheduled_pohoda_export_enabled?: boolean
+  myeet_company_blocked?: boolean
+  myeet_renewal_companies?: MyeetRenewalCompany[]
+  payroll_module_available?: boolean
+  stock_module_available?: boolean
+  cross_supplier_copy_available?: boolean
+}
+
+export interface MyeetRenewalCompany {
+  id: number
+  name: string
+  ic: string
+  expired: boolean
 }
 
 export interface DomainLoginStart {
@@ -394,10 +470,13 @@ export const authApi = {
       cf_turnstile_response: captchaToken,
     }).then(r => r.data),
 
-  passkeyLoginVerify: (flowToken: string, credential: Record<string, any>) =>
+  // `ssoTicket`: přihlášení přes Google, Apple či Seznam dokončené passkey;
+  // server lístek po vydání sezení spotřebuje.
+  passkeyLoginVerify: (flowToken: string, credential: Record<string, any>, ssoTicket?: string) =>
     api.post<AuthSessionContract>('/auth/webauthn/login/verify', {
       flow_token: flowToken,
       credential,
+      ...(ssoTicket ? { sso_ticket: ssoTicket } : {}),
     }).then(r => r.data),
 
   sessionStatus: () =>
@@ -469,10 +548,12 @@ export const authApi = {
 
   logout: (csrf?: string) => api.post('/auth/logout', undefined, csrfHeaders(csrf)).then(() => undefined),
 
-  me: () => api.get<MeResponse>('/auth/me').then((r) => {
+  me: (suppressLoginRedirect = false) => api.get<MeResponse>('/auth/me', { suppressLoginRedirect }).then((r) => {
     setCsrfToken(r.data.csrf_token)
     return r.data
   }),
+
+  renewMyeetSubscription: (supplierId: number) => api.post<{ data: { url: string } }>('/auth/myeet/renew', { supplier_id: supplierId }).then(r => r.data.data.url),
 
   changePassword: (current: string, next: string) =>
     api.post('/auth/change-password', {

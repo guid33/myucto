@@ -8,6 +8,7 @@ use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollAnnualDocumentRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Payroll\AnnualSettlement\AnnualSettlementResult;
+use MyInvoice\Service\Payroll\PayrollChildReference;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 use MyInvoice\Service\Payroll\Security\PayrollRevealPurpose;
 use MyInvoice\Service\Payroll\Security\PayrollSensitiveData;
@@ -76,7 +77,7 @@ final class AnnualSettlementSnapshotBuilder
     ): array {
         if (!$this->db->pdo()->inTransaction()) {
             throw new \LogicException(
-                'Snapshot ročního zúčtování vyžaduje aktivní transakci.',
+                'Podklad ročního zúčtování vyžaduje aktivní transakci.',
             );
         }
         if (!$result->performed) {
@@ -374,13 +375,13 @@ final class AnnualSettlementSnapshotBuilder
     private static function object(mixed $value, string $field): array
     {
         if (!is_array($value) || array_is_list($value)) {
-            throw new \DomainException("Snapshot ročního zúčtování: {$field} není objekt.");
+            throw new \DomainException("Podklad ročního zúčtování: {$field} není objekt.");
         }
 
         $result = [];
         foreach ($value as $key => $item) {
             if (!is_string($key)) {
-                throw new \DomainException("Snapshot ročního zúčtování: {$field} má neplatný klíč.");
+                throw new \DomainException("Podklad ročního zúčtování: {$field} má neplatný klíč.");
             }
             $result[$key] = $item;
         }
@@ -583,11 +584,23 @@ final class AnnualSettlementSnapshotBuilder
             }
             $row['birth_number'] = null;
             $row['ztp_p_months_mask'] = self::yesNoMask($ztpMonths);
-            $row['order_months_mask'] = self::orderMask($claimedMonths, $order);
+            $orderByMonth = $creditClaimed ? ($row['order_by_month'] ?? []) : [];
+            if ($orderByMonth !== []
+                && (!is_array($orderByMonth) || array_keys($orderByMonth) !== $claimedMonths)
+            ) {
+                throw new \DomainException(
+                    'Roční zúčtování nemá přesné pořadí dítěte po měsících.',
+                );
+            }
+            $row['order_months_mask'] = self::orderMask($claimedMonths, $order, $orderByMonth);
             $row['other_household_caregiver'] = $hasOtherCaregiver;
             $row['other_household_caregivers'] = $caregivers;
             $result[] = $row;
         }
+        // Roční JMHZ uvádí děti v pořadí nároku, i když je zúčtování uložilo jinak.
+        usort($result, static fn (array $a, array $b): int => PayrollChildReference::compareByClaimOrder(
+            (int) $a['order'], (string) $a['child_reference'], (int) $b['order'], (string) $b['child_reference'],
+        ));
 
         return $result;
     }
@@ -595,7 +608,7 @@ final class AnnualSettlementSnapshotBuilder
     private static function stringValue(mixed $value, string $field): string
     {
         if (!is_string($value)) {
-            throw new \DomainException("Snapshot ročního zúčtování: {$field} není text.");
+            throw new \DomainException("Podklad ročního zúčtování: {$field} není text.");
         }
 
         return $value;
@@ -609,7 +622,7 @@ final class AnnualSettlementSnapshotBuilder
         if (is_string($value) && preg_match('/^[1-9][0-9]*$/D', $value) === 1) {
             return (int) $value;
         }
-        throw new \DomainException("Snapshot ročního zúčtování: {$field} není kladné celé číslo.");
+        throw new \DomainException("Podklad ročního zúčtování: {$field} není kladné celé číslo.");
     }
 
     private static function integerValue(mixed $value, string $field): int
@@ -620,7 +633,7 @@ final class AnnualSettlementSnapshotBuilder
         if (is_string($value) && preg_match('/^-?[0-9]+$/D', $value) === 1) {
             return (int) $value;
         }
-        throw new \DomainException("Snapshot ročního zúčtování: {$field} není celé číslo.");
+        throw new \DomainException("Podklad ročního zúčtování: {$field} není celé číslo.");
     }
 
     /** @return list<int> */
@@ -652,14 +665,18 @@ final class AnnualSettlementSnapshotBuilder
         ));
     }
 
-    /** @param list<int> $months */
-    private static function orderMask(array $months, int $order): string
+    /**
+     * @param list<int> $months
+     * @param array<int,int> $orderByMonth jen při změně pořadí během roku
+     */
+    private static function orderMask(array $months, int $order, array $orderByMonth): string
     {
         $set = array_fill_keys($months, true);
-        $value = (string) min(3, $order);
 
         return implode('', array_map(
-            static fn (int $month): string => isset($set[$month]) ? $value : 'N',
+            static fn (int $month): string => isset($set[$month])
+                ? (string) min(3, $orderByMonth[$month] ?? $order)
+                : 'N',
             range(1, 12),
         ));
     }
@@ -759,9 +776,7 @@ final class AnnualSettlementSnapshotBuilder
         }
         foreach (['name', 'ic', 'street', 'zip', 'city'] as $field) {
             if (!is_string($row[$field] ?? null) || trim((string) $row[$field]) === '') {
-                throw new \DomainException(
-                    "Zaměstnavatel nemá pro roční zúčtování vyplněné pole {$field}.",
-                );
+                throw new PayrollDocumentEmployerDataMissingException(PayrollDocumentEmployerSnapshotProvider::missingFieldMessage($field, 'roční zúčtování'));
             }
         }
 

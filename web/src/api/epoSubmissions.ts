@@ -1,6 +1,7 @@
 import { requestSupplierId } from '@/workspace/supplierContext'
 import { api } from './client'
 import type { OutboxSubmission } from './dataBox'
+import type { VatClearingApplied, VatClearingPreview } from './vatClearing'
 
 export type SubmissionStatus = 'draft' | 'generated' | 'downloaded' | 'submitted' | 'accepted' | 'rejected'
 export type ValidationStatus = 'passed' | 'failed' | 'skipped'
@@ -141,6 +142,19 @@ export interface EpoArtifact {
   created_at: string
 }
 
+/** Výkazy, u kterých server umí PDF podání (TaxSubmissionPrintout::FORM_CODES). */
+export const PRINTABLE_SUBMISSION_FORMS = ['dphdp3', 'dphkh1', 'dphshv'] as const
+
+/** Uložené doklady o podání, nebo proč chybí (TaxSubmissionReceiptEvidence). */
+export interface TaxSubmissionReceiptEvidence {
+  available: boolean
+  reason: 'not_submitted' | 'isds_receipt_pending' | 'submitted_outside' | null
+  reason_label: string | null
+  reference: string | null
+  submitted_at: string | null
+  items: Array<{ artifact_id: number; kind: string; label: string; name: string }>
+}
+
 export interface TaxSubmission {
   id: number
   form_code: string
@@ -160,6 +174,8 @@ export interface TaxSubmission {
   notes: string | null
   attempts: EpoAttempt[]
   artifacts: EpoArtifact[]
+  /** Vrací seznam a detail podání; odpovědi akcí ho nést nemusí. */
+  receipt_evidence?: TaxSubmissionReceiptEvidence
   /** Smazatelnost počítá backend — UI jen zrcadlí to, co brána skutečně udělá. */
   deletable: boolean
   delete_blocker: SubmissionDeleteBlocker | null
@@ -181,6 +197,15 @@ export type TaxIsdsDispatchState =
 
 export interface TaxIsdsDispatch {
   id: number
+  row_version: number
+  /** Zprávu jde po ověření uzavřít jako neodeslanou. Rozhoduje server. */
+  not_sent_resolvable: boolean
+  /** Zpráva čeká v datové schránce na schválení a jde se k ní vrátit. */
+  gateway_resumable: boolean
+  /** Kdo odeslání bránou zahájil. Jen ten se ke zprávě může vrátit. */
+  gateway_user_id: number | null
+  confirmed_at?: string | null
+  sent_at_required?: boolean
   dispatch_state: TaxIsdsDispatchState
   dispatch_mode: string | null
   recipient_id: number | null
@@ -463,7 +488,61 @@ function sid(): string {
   return value && /^\d+$/.test(value) ? value : ''
 }
 
+export interface ExternalVatFilingPayload {
+  forms: string[]
+  periodicity: 'monthly' | 'quarterly'
+  from: string
+  to: string
+  filed_on?: string
+  note: string
+  /** Klíč období ('2026-03', '2026-Q1') → vyrovnat DPH (jen podle náhledu). */
+  clearing?: Record<string, boolean>
+  /** Klíč období → daň z EPO (+ vlastní daň, − nadměrný odpočet). */
+  declared?: Record<string, number>
+  preview_hash?: string
+}
+
+export interface ExternalVatDeclaredResult {
+  period_key: string
+  declared_tax: number
+  tax_due: number | null
+  difference: number | null
+  warning: boolean
+  submission_id: number
+}
+
+interface ExternalVatFilingPeriod {
+  form_code: string
+  period_year: number
+  period_month: number | null
+  period_quarter: number | null
+}
+
+export interface ExternalVatFilingResult {
+  created: (ExternalVatFilingPeriod & { id: number; submitted_at: string })[]
+  skipped: (ExternalVatFilingPeriod & { reason: 'already_filed' | 'not_finished' })[]
+  locked_until: string | null
+  clearing: VatClearingApplied[]
+  declared: ExternalVatDeclaredResult[]
+}
+
+export type EpoXmlCheck = {
+  status: 'passed' | 'failed' | 'unsupported' | 'invalid_xml'
+  code: string | null
+  errors: string[]
+  title?: string
+  version?: string
+  date?: string
+}
+
 export const epoSubmissionsApi = {
+  checkXml: (file: File) => {
+    const data = new FormData()
+    data.append('file', file, file.name)
+    return api.post<EpoXmlCheck>('/reports/submissions/check-xml', data, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }).then(r => r.data)
+  },
   list: (params: TaxSubmissionListParams = {}) =>
     api.get<TaxSubmissionListResponse>('/reports/submissions', {
       params: {
@@ -481,6 +560,9 @@ export const epoSubmissionsApi = {
 
   updateSettings: (settings: EpoSettingsInput) =>
     api.put<EpoSettings>('/reports/submissions/settings', settings).then(r => r.data),
+
+  checkHandoff: (id: number, attemptId: number) =>
+    api.post<{ ready: boolean }>(`/reports/submissions/${id}/epo-handoff-check`, { attempt_id: attemptId }).then(r => r.data),
 
   handoff: (id: number, replaceActive = false) =>
     api.post<HandoffResult>(`/reports/submissions/${id}/epo-handoff`, {
@@ -609,6 +691,15 @@ export const epoSubmissionsApi = {
     }).then(r => r.data)
   },
 
+  /** Přiznání a hlášení DPH podaná mimo MyÚčto za rozsah období (ExternalVatFilingService). */
+  /** Náhled vyrovnání DPH po obdobích k zápisu podání mimo MyÚčto. */
+  previewExternal: (params: { forms: string[]; periodicity: 'monthly' | 'quarterly'; from: string; to: string }) =>
+    api.get<VatClearingPreview>('/reports/submissions/external/preview', {
+      params: { forms: params.forms.join(','), periodicity: params.periodicity, from: params.from, to: params.to },
+    }).then(r => r.data),
+  recordExternal: (payload: ExternalVatFilingPayload) =>
+    api.post<ExternalVatFilingResult>('/reports/submissions/external', payload).then(r => r.data),
+
   markSubmitted: (id: number, submittedAt: string, submissionRef: string) =>
     api.post<TaxSubmission>(`/reports/submissions/${id}/submit`, {
       submitted_at: submittedAt,
@@ -640,6 +731,16 @@ export const epoSubmissionsApi = {
   enqueueIsds: (id: number) =>
     api.post<TaxIsdsEnqueueResult>(`/reports/submissions/${id}/isds`, {}).then(r => r.data),
 
+  /** Uzavře zprávu s neznámým výsledkem (`not_sent_resolvable`), kterou uživatel v odeslaných zprávách nenašel. */
+  resolveIsdsNotSent: (id: number, dispatch: Pick<TaxIsdsDispatch, 'id' | 'row_version'>, note: string, proof: EpoStepUpProof) =>
+    api.post<TaxSubmission>(`/reports/submissions/${id}/isds-resolve-not-sent`, {
+      outbox_id: dispatch.id,
+      row_version: dispatch.row_version,
+      verified_not_sent: true,
+      note,
+      ...stepUpProofBody(proof),
+    }).then(r => r.data),
+
   /** Zruší zprávu ve frontě (jen stav `ready`, jinak 409 `isds_dispatch_not_cancellable`). */
   cancelIsds: (id: number) =>
     api.post<TaxSubmission>(`/reports/submissions/${id}/isds-cancel`, {}).then(r => r.data),
@@ -669,6 +770,14 @@ export const epoSubmissionsApi = {
     if (supplierId) params.set('supplier_id', supplierId)
     const query = params.toString()
     return `/api/reports/submissions/${id}/xml${query ? `?${query}` : ''}`
+  },
+
+  pdfUrl: (id: number) => {
+    const params = new URLSearchParams()
+    const supplierId = sid()
+    if (supplierId) params.set('supplier_id', supplierId)
+    const query = params.toString()
+    return `/api/reports/submissions/${id}/pdf${query ? `?${query}` : ''}`
   },
 
   artifactDownloadUrl: (submissionId: number, artifactId: number) => {

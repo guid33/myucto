@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Report;
 
 use MyInvoice\Service\Accounting\AccountingPeriodStatus;
+use MyInvoice\Service\Accounting\Closing\ClosingSourceId;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\AccountingPeriodRepository;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Accounting\Reports\FinancialStatementService;
 use MyInvoice\Service\Accounting\Reports\StatementMetrics;
 use MyInvoice\Service\Accounting\Reports\TrialBalanceService;
+use MyInvoice\Service\Tax\Return\JournalTaxOrigin;
 
 /**
  * Křížové kontroly (vrstva L4 auditního plánu) — totéž číslo spočítané DVĚMA
@@ -59,19 +62,23 @@ final class CrossCheckSuite
     {
         $period = $this->periods->findByYear($supplierId, $year);
         if ($period === null) {
-            return [$this->skip('period', 'Účetní období ' . $year, 'období v systému neexistuje')];
+            return [$this->skip('period', 'Účetní období ' . FiscalPeriodKey::label($year), 'období v systému neexistuje')];
         }
 
-        $results = $this->vatChecksForYear($supplierId, $year);
+        // DPH a prodej majetku se kontrolují za kalendářní rok. Druhé období téhož roku by je jen zopakovalo.
+        $calendarYear = FiscalPeriodKey::year($year);
+        $results = FiscalPeriodKey::isPart($year) ? [] : $this->vatChecksForYear($supplierId, $calendarYear);
         // Nezávisí na uzávěrce (porovnává evidenci majetku s doklady, ne účty), proto
         // ještě před bránou uzavřeného období.
-        $results[] = $this->assetSalesVsCoefficientExclusion($supplierId, $year);
+        if (!FiscalPeriodKey::isPart($year)) {
+            $results[] = $this->assetSalesVsCoefficientExclusion($supplierId, $calendarYear);
+        }
 
         $status = (string) ($period['status'] ?? '');
         if (!AccountingPeriodStatus::isClosed($status)) {
             $results[] = $this->skip(
                 'accounting',
-                'Účetní křížové kontroly ' . $year,
+                'Účetní křížové kontroly ' . FiscalPeriodKey::label($year),
                 'období je ve stavu "' . $status . '" — před uzávěrkou nejsou výsledkové účty vynulované',
             );
             return $results;
@@ -80,8 +87,11 @@ final class CrossCheckSuite
         $periodId = (int) $period['id'];
         $scope = 'full';
 
-        $balance = $this->statements->balanceSheet($supplierId, $periodId, null, $scope);
-        $income  = $this->statements->incomeStatement($supplierId, $periodId, null, $scope);
+        // Výkazy ke konci období, stejně jako hlavní kniha a předvaha níže (od–do celého
+        // období). Výchozí den výkazu by u období uzavřeného před 31. 12. byl jinak dnešek.
+        $endsOn = (string) $period['ends_on'];
+        $balance = $this->statements->balanceSheet($supplierId, $periodId, $endsOn, $scope);
+        $income  = $this->statements->incomeStatement($supplierId, $periodId, $endsOn, $scope);
         $tb      = $this->trialBalance->build($supplierId, $periodId, null, null);
 
         $results[] = $this->compare(
@@ -129,7 +139,7 @@ final class CrossCheckSuite
         $stmt = $this->db->pdo()->prepare(
             "SELECT fiscal_year FROM accounting_periods
               WHERE supplier_id = ? AND status IN (" . AccountingPeriodStatus::closedSqlList() . ")
-           ORDER BY fiscal_year"
+           ORDER BY starts_on"
         );
         $stmt->execute([$supplierId]);
 
@@ -337,12 +347,15 @@ final class CrossCheckSuite
 
     /**
      * VH nezávisle na výkazech: Σ výnosů (tř. 6) − Σ nákladů (tř. 5) přímo z deníku,
-     * BEZ uzávěrkových zápisů (ty výsledkovky vynulují převodem na 710).
+     * BEZ uzávěrkových zápisů (ty výsledkovky vynulují převodem na 710). Skladové sloty
+     * kroku „Zásoby" nesou týž source_type 'closing', ale jsou reálnou změnou stavu zásob
+     * a výsledovka je započítává. Uzávěrka se proto vylučuje stejně jako ve výkazu a v DPPO
+     * ({@see JournalTaxOrigin::includedSql()}), jinak kontrola hlásí rozdíl ve výši změny zásob.
      */
     private function profitFromLedger(int $supplierId, string $from, string $to): float
     {
         $stmt = $this->db->pdo()->prepare(
-            "SELECT ROUND(
+            "WITH RECURSIVE " . JournalTaxOrigin::cte($supplierId) . " SELECT ROUND(
                       SUM(CASE WHEN a.account_code LIKE '6%'
                                THEN (CASE WHEN l.side = 'credit' THEN l.signed_amount ELSE -l.signed_amount END)
                                ELSE 0 END)
@@ -352,12 +365,13 @@ final class CrossCheckSuite
                FROM journal_entries e
                JOIN journal_entry_lines l ON l.entry_id = e.id
                JOIN chart_of_accounts a ON a.id = l.account_id
+               " . JournalTaxOrigin::join() . "
               WHERE e.supplier_id = ?
                 AND e.entry_date BETWEEN ? AND ?
                 AND e.posted_at IS NOT NULL
-                AND e.source_type <> 'closing'"
+                AND " . JournalTaxOrigin::includedSql()
         );
-        $stmt->execute([$supplierId, $from, $to]);
+        $stmt->execute([$supplierId, $from, $to, ClosingSourceId::STOCK_SLOT_BASE]);
 
         return (float) ($stmt->fetchColumn() ?: 0.0);
     }

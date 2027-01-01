@@ -9,6 +9,7 @@
  */
 import { ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import {
   accountingApi,
   type AccountingPeriod,
@@ -28,15 +29,18 @@ import ActionBar, { type ActionItem } from '@/components/ui/ActionBar.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { btnFilled, btnOutline, btnIconSm, ICONS } from '@/components/ui/buttonStyles'
 import { useAuthStore } from '@/stores/auth'
+import { fiscalPeriodLabel, fiscalPeriodYear } from '@/utils/accountingPeriod'
 
 const { t } = useI18n()
 const toast = useToast()
 const auth = useAuthStore()
+const route = useRoute()
 const canWrite = computed(() => auth.canWrite('accounting'))
 
 const TYPES: { key: StatementOverrideType; label: string }[] = [
   { key: 'balance_sheet', label: 'accounting.statements.mapping.tab_balance_sheet' },
   { key: 'income_statement', label: 'accounting.statements.mapping.tab_income_statement' },
+  { key: 'income_statement_purpose', label: 'accounting.statements.mapping.tab_income_statement_purpose' },
 ]
 const CONDITIONS: StatementBalanceCondition[] = ['any', 'debit', 'credit']
 
@@ -77,7 +81,7 @@ function keyOf(o: StatementOverride): string {
 }
 
 /** Účetní období editoru — tabulka účtů ukazuje výjimky platné v něm. */
-const year = computed<number | null>(() => overview.value?.period.fiscal_year ?? null)
+const year = computed<number | null>(() => overview.value ? fiscalPeriodYear(overview.value.period.fiscal_year) : null)
 
 function validIn(o: StatementOverride): boolean {
   const y = year.value
@@ -163,6 +167,8 @@ function groupSize(prefix: string): number {
 
 async function loadPeriods() {
   periods.value = await accountingApi.listPeriods()
+  const requested = Number(route.query.period_id)
+  if (periods.value.some(p => p.id === requested)) periodId.value = requested
   if (periods.value.length > 0 && !periodId.value) {
     periodId.value = periods.value[0].id
   }
@@ -271,7 +277,29 @@ const filteredAccounts = computed(() => {
 })
 
 /** Výjimky na prefix, který v osnově není účtem (zadané přes API nebo převzaté z návrhu). */
-const orphans = computed(() => draft.value.filter(o => validIn(o) && !accountCodes.value.has(o.account_prefix)))
+const orphans = computed(() => draft.value.filter((o, i) => validIn(o)
+  && (!accountCodes.value.has(o.account_prefix) || activeIndex(o.account_prefix) !== i)))
+
+type OneSided = NonNullable<StatementOverrideOverview['one_sided']>[number]
+
+function yearsLabel(from: number | null, to: number | null): string {
+  if (from == null && to == null) return t('accounting.statements.mapping.validity_always')
+  if (from == null) return `${t('accounting.statements.mapping.validity_to')} ${to}`
+  if (to == null) return `${t('accounting.statements.mapping.validity_from')} ${from}`
+  return from === to ? String(from) : `${from}–${to}`
+}
+
+/** Jiné založené období, ve kterém straně chybí výjimka; v něm jde neúplná sada opravit rovnou v tabulce. */
+function gapPeriod(gap: OneSided): AccountingPeriod | undefined {
+  const inGap = (y: number) => (gap.valid_from_year == null || y >= gap.valid_from_year) && (gap.valid_to_year == null || y <= gap.valid_to_year)
+  if (year.value !== null && inGap(year.value)) return undefined
+  return periods.value.find(p => inGap(fiscalPeriodYear(p.fiscal_year)))
+}
+
+function openPeriod(id: number) {
+  periodId.value = id
+  void load()
+}
 
 async function runPreview() {
   if (!periodId.value) return
@@ -448,14 +476,16 @@ const actions = computed<ActionItem[]>(() => [
   {
     key: 'suggest', label: t('accounting.statements.mapping.action_suggest'), icon: 'doc',
     tier: !dirty.value && hasFiledReturn.value ? 'primary' : 'secondary', variant: 'primary',
-    show: canWrite.value, disabled: !hasFiledReturn.value || suggesting.value || loading.value,
+    show: canWrite.value && statementType.value !== 'income_statement_purpose',
+    disabled: !hasFiledReturn.value || suggesting.value || loading.value,
     disabledReason: t('accounting.statements.mapping.suggest_disabled'),
     loading: suggesting.value, run: () => { void suggestFromFiled() },
   },
   {
     key: 'suggest-upload', label: t('accounting.statements.mapping.action_suggest_upload'), icon: 'upload',
     tier: 'overflow', variant: 'neutral',
-    show: canWrite.value, disabled: suggesting.value || loading.value || !periodId.value,
+    show: canWrite.value && statementType.value !== 'income_statement_purpose',
+    disabled: suggesting.value || loading.value || !periodId.value,
     run: pickFile,
   },
   {
@@ -466,6 +496,8 @@ const actions = computed<ActionItem[]>(() => [
 ])
 
 onMounted(async () => {
+  const requestedType = TYPES.find(type => type.key === route.query.statement_type)
+  if (requestedType) statementType.value = requestedType.key
   try {
     await loadPeriods()
     await load()
@@ -484,7 +516,7 @@ onMounted(async () => {
       </div>
       <div class="flex items-center gap-2 flex-wrap">
         <select v-model.number="periodId" data-test="period" class="h-9 px-3 border border-neutral-300 rounded-md bg-surface text-sm" @change="load">
-          <option v-for="p in periods" :key="p.id" :value="p.id">{{ p.fiscal_year }}</option>
+          <option v-for="p in periods" :key="p.id" :value="p.id">{{ fiscalPeriodLabel(p.fiscal_year) }}</option>
         </select>
         <ActionBar :actions="actions" />
       </div>
@@ -511,6 +543,21 @@ onMounted(async () => {
       <span v-if="overview" class="text-xs text-neutral-500">{{ overview.version.version_code }} · {{ overview.as_of }}</span>
     </div>
 
+    <!-- Uložené výjimky, se kterými se výkaz některých let nesestaví -->
+    <div v-if="!loading && overview?.one_sided?.length" class="bg-danger-50 border border-danger-500/40 rounded-lg p-4 mb-4 text-sm" data-test="one-sided">
+      <p class="font-medium text-danger-700">{{ t('accounting.statements.mapping.one_sided_title') }}</p>
+      <ul class="mt-1 space-y-1">
+        <li v-for="gap in overview.one_sided" :key="`${gap.account_prefix}|${gap.missing_side}|${gap.valid_from_year ?? ''}`" class="flex flex-wrap items-center gap-2">
+          <span>{{ t(`accounting.statements.mapping.one_sided_${gap.missing_side}`, { account: gap.account_prefix, years: yearsLabel(gap.valid_from_year, gap.valid_to_year) }) }}</span>
+          <button v-if="gapPeriod(gap)" type="button" :class="btnOutline('primary')" data-test="one-sided-open" @click="openPeriod(gapPeriod(gap)!.id)">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.eye" /></svg>
+            {{ t('accounting.statements.mapping.one_sided_open', { year: fiscalPeriodLabel(gapPeriod(gap)!.fiscal_year) }) }}
+          </button>
+        </li>
+      </ul>
+      <p class="mt-2 text-neutral-700">{{ t('accounting.statements.mapping.one_sided_hint') }}</p>
+    </div>
+
     <!-- Návrhy z podaného přiznání -->
     <div v-if="suggestions" class="bg-surface border border-neutral-200 rounded-lg shadow-sm mb-4" data-test="suggestions">
       <div class="px-4 py-2 bg-neutral-50 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-2">
@@ -519,6 +566,7 @@ onMounted(async () => {
           <p class="text-xs text-neutral-500 mt-0.5">
             {{ t(suggestions.source.type === 'filed_return' ? 'accounting.statements.mapping.suggestions_source_filed' : 'accounting.statements.mapping.suggestions_source_upload', { year: suggestions.year }) }}
           </p>
+          <p v-if="suggestions.period_notice" class="text-xs text-warning-700 mt-0.5" data-test="suggestions-period-notice">{{ suggestions.period_notice }}</p>
         </div>
         <button v-if="canWrite && (visibleSuggestions.length > 0 || priorSuggestions.length > 0)" type="button" data-test="apply-suggestions"
                 :class="btnFilled('primary')" :disabled="selected.size === 0" @click="applySuggestions">
@@ -605,6 +653,9 @@ onMounted(async () => {
       <p v-if="preview.balanced_after === false" class="px-4 py-2 text-sm text-danger-700 bg-danger-50">
         {{ t('accounting.statements.mapping.preview_unbalanced') }}
       </p>
+      <p v-if="preview.before_unavailable" class="px-4 py-2 text-sm text-warning-700 bg-warning-50" data-test="preview-before-unavailable">
+        {{ t('accounting.statements.mapping.preview_before_unavailable') }}
+      </p>
       <p v-if="preview.rows.length === 0" class="px-4 py-3 text-sm text-neutral-600">{{ t('accounting.statements.mapping.preview_empty') }}</p>
       <div v-else class="overflow-x-auto">
         <table class="w-full text-xs">
@@ -621,9 +672,9 @@ onMounted(async () => {
               <td class="px-4 py-1" :style="{ paddingLeft: `${1 + (r.level - 1) * 0.75}rem` }">
                 <span class="font-mono text-neutral-500">{{ r.display_code }}</span> {{ r.label }}
               </td>
-              <td class="px-2 py-1 text-right font-mono whitespace-nowrap">{{ formatMoney(r.before) }}</td>
+              <td class="px-2 py-1 text-right font-mono whitespace-nowrap">{{ preview.before_unavailable ? '' : formatMoney(r.before) }}</td>
               <td class="px-2 py-1 text-right font-mono whitespace-nowrap">{{ formatMoney(r.after) }}</td>
-              <td class="px-4 py-1 text-right font-mono whitespace-nowrap" :class="r.delta > 0 ? 'text-success-700' : 'text-danger-700'">{{ formatMoney(r.delta) }}</td>
+              <td class="px-4 py-1 text-right font-mono whitespace-nowrap" :class="r.delta > 0 ? 'text-success-700' : 'text-danger-700'">{{ preview.before_unavailable ? '' : formatMoney(r.delta) }}</td>
             </tr>
           </tbody>
         </table>
@@ -818,26 +869,26 @@ onMounted(async () => {
             </span>
             <select :value="o.balance_condition" :disabled="!canWrite"
                     class="h-8 px-2 border border-neutral-300 rounded-md bg-surface text-xs"
-                    @change="setField(o.account_prefix, { balance_condition: ($event.target as HTMLSelectElement).value as StatementBalanceCondition })">
+                    @change="setOtherField(o, { balance_condition: ($event.target as HTMLSelectElement).value as StatementBalanceCondition })">
               <option v-for="c in CONDITIONS" :key="c" :value="c">{{ t(`accounting.statements.mapping.condition_${c}`) }}</option>
             </select>
             <input type="text" maxlength="255" :value="o.note ?? ''" :disabled="!canWrite"
                    :placeholder="t('accounting.statements.mapping.note_placeholder')"
                    class="h-8 px-2 border border-neutral-300 rounded-md bg-surface text-xs flex-1 min-w-[12rem]"
-                   @change="setField(o.account_prefix, { note: ($event.target as HTMLInputElement).value || null })" />
+                   @change="setOtherField(o, { note: ($event.target as HTMLInputElement).value || null })" />
             <span class="flex items-center gap-1">
               <input type="number" min="1900" max="2999" step="1" :value="o.valid_from_year ?? ''" :disabled="!canWrite"
                      :placeholder="t('accounting.statements.mapping.validity_from')" :aria-label="t('accounting.statements.mapping.validity_from')"
                      class="h-8 w-20 px-1.5 border border-neutral-300 rounded-md bg-surface text-xs"
-                     @change="setField(o.account_prefix, { valid_from_year: parseYear(($event.target as HTMLInputElement).value) })" />
+                     @change="setOtherField(o, { valid_from_year: parseYear(($event.target as HTMLInputElement).value) })" />
               <span class="text-neutral-400">–</span>
               <input type="number" min="1900" max="2999" step="1" :value="o.valid_to_year ?? ''" :disabled="!canWrite"
                      :placeholder="t('accounting.statements.mapping.validity_to')" :aria-label="t('accounting.statements.mapping.validity_to')"
                      class="h-8 w-20 px-1.5 border border-neutral-300 rounded-md bg-surface text-xs"
-                     @change="setField(o.account_prefix, { valid_to_year: parseYear(($event.target as HTMLInputElement).value) })" />
+                     @change="setOtherField(o, { valid_to_year: parseYear(($event.target as HTMLInputElement).value) })" />
             </span>
             <button v-if="canWrite" type="button" :class="btnIconSm('danger')" :title="t('accounting.statements.mapping.remove')"
-                    :aria-label="t('accounting.statements.mapping.remove')" @click="removeOverride(o.account_prefix)">
+                    :aria-label="t('accounting.statements.mapping.remove')" @click="removeOther(o)">
               <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" :d="ICONS.trash" /></svg>
             </button>
           </li>
@@ -857,6 +908,12 @@ onMounted(async () => {
               <span v-if="o.target === 'correction'" class="text-neutral-500">({{ t('accounting.statements.mapping.target_correction') }})</span>
               <span v-if="o.note" class="text-neutral-500 italic"> · {{ o.note }}</span>
             </span>
+            <select :value="o.balance_condition" :disabled="!canWrite" data-test="other-condition"
+                    :aria-label="t('accounting.statements.mapping.col_condition')"
+                    class="h-8 px-2 border border-neutral-300 rounded-md bg-surface text-xs"
+                    @change="setOtherField(o, { balance_condition: ($event.target as HTMLSelectElement).value as StatementBalanceCondition })">
+              <option v-for="c in CONDITIONS" :key="c" :value="c">{{ t(`accounting.statements.mapping.condition_${c}`) }}</option>
+            </select>
             <span class="flex items-center gap-1">
               <input type="number" min="1900" max="2999" step="1" :value="o.valid_from_year ?? ''" :disabled="!canWrite"
                      :placeholder="t('accounting.statements.mapping.validity_from')" :aria-label="t('accounting.statements.mapping.validity_from')"

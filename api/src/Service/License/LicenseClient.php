@@ -336,12 +336,13 @@ final class LicenseClient
     }
 
     /** @return array<string,mixed> */
-    public function annualSwitch(string $licenseKey, string $instanceId, string $quoteToken): array
+    public function annualSwitch(string $licenseKey, string $instanceId, string $quoteToken, bool $checkout = false): array
     {
         return $this->post('/api/license/period', [
             'license_key' => $licenseKey,
             'instance_id' => $instanceId,
             'quote_token' => $quoteToken,
+            'checkout'    => $checkout,
         ], self::CHARGE_TIMEOUT);
     }
 
@@ -352,7 +353,7 @@ final class LicenseClient
         bool $enabled,
         int $employeesActive,
         int $usersActive,
-        int $employeesTarget,
+        ?int $employeesTarget,
         int $usersTarget,
     ): array {
         return $this->post('/api/license/payroll/quote', [
@@ -373,7 +374,7 @@ final class LicenseClient
         bool $enabled,
         int $employeesActive,
         int $usersActive,
-        int $employeesTarget,
+        ?int $employeesTarget,
         int $usersTarget,
         string $quoteToken,
     ): array {
@@ -411,13 +412,22 @@ final class LicenseClient
     }
 
     /** @return array<string,mixed> */
-    public function changeStatus(string $licenseKey, string $instanceId, string $orderId): array
+    public function paidCapacityChanged(string $licenseKey, string $instanceId, array $capacity): array
     {
         return $this->post('/api/license/change-status', [
             'license_key' => $licenseKey,
             'instance_id' => $instanceId,
-            'order_id'    => $orderId,
+            'capacity_probe' => $capacity,
         ]);
+    }
+
+    /** @return array<string,mixed> */
+    public function changeStatus(string $licenseKey, string $instanceId, ?string $orderId): array
+    {
+        return $this->post('/api/license/change-status', [
+            'license_key' => $licenseKey,
+            'instance_id' => $instanceId,
+        ] + ($orderId === null ? ['payroll_retry' => true] : ['order_id' => $orderId]));
     }
 
     /**

@@ -741,21 +741,28 @@ final class ShoptetOrderImportService
         if ($ic !== null) {
             $stmt = $this->db->pdo()->prepare(
                 "SELECT id FROM clients WHERE supplier_id = ? AND archived_at IS NULL
-                    AND LPAD(REGEXP_REPLACE(ic, '[^0-9]', ''), 8, '0') = ? LIMIT 1"
+                    AND " . \MyInvoice\Support\CompanyIdNormalizer::icSql('ic') . " = ? LIMIT 1"
             );
             $stmt->execute([$supplierId, $ic]);
             $id = $stmt->fetchColumn();
-            return $id !== false ? (int) $id : null;
+            if ($id !== false) {
+                return (int) $id;
+            }
         }
+        // IČO bez karty hledání podle DIČ nezablokuje; karta s jiným IČO se nespáruje.
         $dic = \MyInvoice\Support\CompanyIdNormalizer::dic((string) ($billing['vat_id'] ?? ''));
         if ($dic !== null) {
             $stmt = $this->db->pdo()->prepare(
                 "SELECT id FROM clients WHERE supplier_id = ? AND archived_at IS NULL
-                    AND UPPER(REGEXP_REPLACE(dic, '[^A-Za-z0-9]', '')) = ? LIMIT 1"
+                    AND UPPER(REGEXP_REPLACE(dic, '[^A-Za-z0-9]', '')) = ?"
+                    . ($ic !== null ? " AND (ic IS NULL OR TRIM(ic) = '')" : '') . " LIMIT 1"
             );
             $stmt->execute([$supplierId, $dic]);
             $id = $stmt->fetchColumn();
             return $id !== false ? (int) $id : null;
+        }
+        if ($ic !== null) {
+            return null;
         }
         $email = trim((string) ($order['email'] ?? ''));
         if ($email !== '') {
@@ -848,7 +855,7 @@ final class ShoptetOrderImportService
         if ($id === false) {
             throw new ShoptetImportException(
                 'shoptet_currency_missing',
-                sprintf('Měna %s není ve firmě aktivní. Přidejte ji v Nastavení → Měny a import opakujte.', strtoupper($code)),
+                sprintf('Měna %s není ve firmě aktivní. Přidejte ji v Peníze → Bankovní účty v části Měny + bankovní účty a import opakujte.', strtoupper($code)),
             );
         }
 

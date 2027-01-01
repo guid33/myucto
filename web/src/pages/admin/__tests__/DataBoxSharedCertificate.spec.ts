@@ -53,7 +53,7 @@ vi.mock('vue-router', async (importOriginal) => ({
   useRouter: () => ({ replace: vi.fn() }),
 }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'cs' }, t: (key: string) => key }) }))
-vi.mock('@/composables/useFormat', () => ({ formatUtcDateTime: (value: string) => value }))
+vi.mock('@/composables/useFormat', () => ({ formatDateTime: (value: string) => value, formatUtcDateTime: (value: string) => value }))
 vi.mock('@/api/errors', () => ({ apiErrorMessage: (e: unknown) => String(e) }))
 vi.mock('@/composables/useToast', () => ({
   useToast: () => ({ success: m.toastSuccess, error: m.toastError, info: m.toastInfo }),
@@ -61,6 +61,8 @@ vi.mock('@/composables/useToast', () => ({
 vi.mock('@/stores/supplier', () => ({
   useSupplierStore: () => ({ currentSupplier: { company_name: 'Testovací firma' } }),
 }))
+
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ canRead: () => false, submissionTestEnvironmentAllowed: false }) }))
 
 import DataBox from '../DataBox.vue'
 
@@ -152,7 +154,7 @@ async function fillIdentification(wrapper: Awaited<ReturnType<typeof mountPage>>
 }
 
 async function save(wrapper: Awaited<ReturnType<typeof mountPage>>) {
-  const button = wrapper.findAll('button').find(b => b.text().includes('common.save'))
+  const button = wrapper.findAll('button').find(b => b.text().includes('databox.access.saveCertificate'))
   await button!.trigger('click')
   await flushPromises()
 }

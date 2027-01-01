@@ -22,7 +22,7 @@ Kapitolu otevřete, když:
 ## 60.3 Krok za krokem: kontrola saldokonta k rozvahovému dni
 
 1. Otevřete `Účetnictví → Saldokonto`.
-2. V poli **Období** zvolte účetní období a v poli **Rozvahový den** datum. Bez data se použije dřívější z posledního dne období a dneška.
+2. V poli **Období** zvolte účetní období a v poli **Rozvahový den** datum. Bez data se u uzavřeného období použije jeho poslední den, u otevřeného dřívější z posledního dne období a dneška.
 3. V poli **Účet** zvolte **Vše (311/321/314/324/315/325)**, nebo jeden účet.
 4. Podívejte se na konfrontační pruh: **Zůstatek účtu (hlavní kniha)**, **Σ otevřených položek** a **Rozdíl**.
 5. Je-li rozdíl nulový, účet je v pořádku. Nenulový rozdíl řešte podle [§ 60.4](#604-krok-za-krokem-dohledani-rozdilu).
@@ -74,18 +74,29 @@ Když partner na pohledávkové straně (311, 315) i závazkové straně (321, 3
 
 ### Vyrovnání zálohy konečnou fakturou
 
-Záloha na **314** nebo **324** zůstává otevřená, přestože ji konečná faktura v hlavní knize odečetla: vyúčtování energií odečítá víc měsíčních záloh najednou, nájem čerpá kauci po částech, nebo faktura nemá zálohu navázanou. Zálohu nevyrovnává zápis v deníku, ale konečná faktura, takže ji přiřadíte faktuře:
+Záloha na **314** nebo **324** zůstává otevřená, přestože ji konečná faktura v hlavní knize odečetla: vyúčtování energií odečítá víc měsíčních záloh najednou, nájem čerpá kauci po částech, nebo faktura nemá zálohu navázanou. Zálohu běžně nevyrovnává zápis v deníku, ale konečná faktura, takže ji přiřadíte faktuře (zálohu vyrovnanou ručním zápisem viz [Vyrovnání zálohy interním dokladem](#vyrovnani-zalohy-internim-dokladem)):
 
 1. U otevřené zálohy klikněte na **Vyrovnat**. Víc záloh jednoho partnera na jednom účtu označte zaškrtávátky a klikněte na **Vyrovnat označené**.
 2. Dialog nabídne konečné faktury téhož partnera zaúčtované do rozvahového dne, které mají na zálohovém účtu odpočet zálohy (přijatá faktura na straně Dal 314, vydaná na straně MD 324, včetně analytik). Sloupec **Nepřiřazeno** ukazuje část odpočtu, kterou ještě nečerpá jiná záloha. Nahoře jsou faktury s odpočtem rovným zbytku zálohy, s číslem zálohy v textu faktury a vystavené po záloze. Jediná shoda částky je předvyplněná.
 3. U jedné zálohy můžete vybrat víc faktur a upravit částky. U víc záloh vyberete jednu fakturu a její odpočet rozdělíte mezi zálohy.
 4. Klikněte na **Vyrovnat čerpáním**. Záloha je vyrovnaná ode dne zaúčtování faktury a **Rozdíl** klesne o čerpanou částku. Hlavní kniha ani předvaha se nemění.
 
-Čerpání zadané v saldokontu zrušíte v dialogu **Vyrovnat** u seznamu **Čerpání zálohy**. Čerpání převzaté z převodu z jiného programu je označené **z převodu** a v saldokontu se neruší. Faktura navázaná na zálohu přímo na dokladu (vyúčtovací faktura k zálohové faktuře, konečná faktura z proformy) přiřazuje svůj odpočet té záloze do výše její částky; jiné záloze se nabídne jen přebytek odpočtu nad ní.
+Čerpání zadané v saldokontu zrušíte v dialogu **Vyrovnat** u seznamu **Čerpání zálohy**. Čerpání převzaté z převodu z jiného programu je označené **z převodu** a v saldokontu se neruší. Čerpání vystavené faktury, která odečítá víc záloh (viz [§ 15.4.2](15_Faktura_editor.md#1542-cerpat-zalohy-na-fakture-vic-zaloh-i-postupne-po-milnicich)), je označené **odpočet na faktuře**: faktura ho nese v odpočtových řádcích, v saldokontu se neruší a změní ho jen oprava faktury. Faktura navázaná na zálohu přímo na dokladu (vyúčtovací faktura k zálohové faktuře, konečná faktura z proformy) přiřazuje svůj odpočet té záloze do výše její částky; jiné záloze se nabídne jen přebytek odpočtu nad ní.
 
 Záloha čerpaná v saldokontu se už nedá propojit s fakturou na dokladu (ani vystavit konečnou fakturu z proformy) a faktura, která zálohu čerpá, se nedá propojit s další zálohou: vazba by čerpání zdvojila. Zbytek takové zálohy vyrovnejte v saldokontu. Mimo saldokonto se čerpaná záloha chová jako vyúčtovaná (nepočítá se do pohledávek ani nákladů).
 
 Když se konečná faktura po čerpání přeúčtuje s menším odpočtem zálohy (nebo převod zapsal čerpání nad rámec zápisu), ukáže blok účtu varování s fakturou a přečerpanou částkou. Čerpání pak upravte v dialogu **Vyrovnat**, nebo opravte zaúčtování faktury.
+
+### Vyrovnání zálohy interním dokladem
+
+Některou zálohu v hlavní knize nevyrovnala konečná faktura, ale ruční zápis: vrácení přijaté zálohy zaúčtované interním dokladem **324 MD / 221 Dal** (odchozí platbu nejde spárovat s proformou), nebo záloha placená fakturou (předpis přijaté faktury s debetem na 314), kterou vyrovnalo přeúčtování **321 MD / 314 Dal**. Takovou zálohu přiřadíte řádku zápisu:
+
+1. U otevřené zálohy klikněte na **Vyrovnat**.
+2. V dialogu klikněte na **Vyrovnat interním dokladem**. Nemá-li partner konečnou fakturu k čerpání, je tlačítko hlavní akcí dialogu.
+3. Dialog nabídne volné ruční zápisy na zálohovém účtu (včetně analytik) do rozvahového dne na straně, která zálohu snižuje: u přijaté zálohy na 324 strana MD, u poskytnuté zálohy na 314 strana Dal. Na 314 jde takto vyrovnat jen přijatý doklad, na 324 jen vydaný.
+4. Vyberte zápis, případně upravte částku, a klikněte na **Vyrovnat**. Záloha je vyrovnaná ke dni zápisu a **Rozdíl** klesne o přiřazenou částku. Hlavní kniha ani předvaha se nemění.
+
+Přiřazení zrušíte v témže dialogu u seznamu **Už přiřazené zápisy**.
 
 ### Položka ze zůstatku bez dokladu
 
@@ -104,7 +115,7 @@ Tlačítko **Navrhnout párování** projde otevřené doklady k rozvahovému dn
 Na účtech 314 a 324 návrh páruje zálohy s konečnými fakturami téhož partnera: číslo zálohy je v popisu řádku nebo v textu zápisu faktury, nepřiřazený odpočet právě jedné faktury se rovná zbytku zálohy, nebo u pravidelných záloh stejné výše leží mezi zálohou a další zálohou partnera jediná faktura a její odpočet se rovná zbytku zálohy. Faktura, kterou by návrhy přečerpaly, se nenavrhne.
 
 > [!NOTE]
-> Čerpání zálohy se vejde do zbytku zálohy i do nepřiřazeného odpočtu faktury. Zálohu v cizí měně čerpáním v saldokontu nevyrovnáte. Faktura zaúčtovaná v uzavřeném období čerpá zálohu jen po potvrzení správce; čerpání změní saldokonto ode dne zaúčtování faktury, hlavní kniha zůstane beze změny.
+> Čerpání zálohy se vejde do zbytku zálohy i do nepřiřazeného odpočtu faktury. Zálohu v cizí měně čerpáním v saldokontu nevyrovnáte. Přijatou zálohu v cizí měně čerpejte propojením s konečnými fakturami ([§ 23.11.16](23_Prijate_faktury.md#231116-propojeni-zalohy-s-vyuctovaci-fakturou-proti-dvojimu-zapocteni)), kurzový rozdíl každého čerpání se zaúčtuje s fakturou. Faktura zaúčtovaná v uzavřeném období čerpá zálohu jen po potvrzení správce; čerpání změní saldokonto ode dne zaúčtování faktury, hlavní kniha zůstane beze změny.
 
 > [!NOTE]
 > Přiřadit lze jen ruční (interní) zápis v Kč na účtech 311, 321, 315 a 325, ne zaúčtování dokladu, storno ani zápis, který doklad vyrovnává už vazbou na doklad. Doklad v cizí měně vyrovnejte kurzovým zápisem nebo zápočtem. Zápis v uzavřeném období přiřadí jen správce po potvrzení; přiřazení změní saldokonto k jeho konci, hlavní kniha zůstane beze změny. Kontrola uzávěrky počítá přiřazení stejně jako saldokonto. Zápis s přiřazením nejde smazat a přeúčtování nesmí přiřazený řádek změnit (účet, stranu, pořadí) ani snížit pod přiřazenou částku; nejdřív přiřazení zrušte. Zápis se zápočtem převzatým z jiného programu se nepřiřazuje, zápočet už saldokonto počítá.
@@ -126,8 +137,8 @@ Na účtech 314 a 324 návrh páruje zálohy s konečnými fakturami téhož par
 
 ### 60.6.1 Období a účty
 
-Vyberte účetní období a **Rozvahový den**. Bez data se použije dřívější z
-posledního dne období a dneška. Rozvahový den smí ležet i mimo vybrané
+Vyberte účetní období a **Rozvahový den**. Bez data se u uzavřeného období použije
+jeho poslední den, u otevřeného dřívější z posledního dne období a dneška. Rozvahový den smí ležet i mimo vybrané
 období - třeba když chcete z otevřeného roku nahlédnout na 31. 12. loňska
 (i uzavřeného/schváleného), abyste porovnali počáteční stav nového roku.
 Sestava si skutečné období k datu dohledá sama a spočítá se k němu správně;
@@ -177,7 +188,10 @@ se konfrontují v zaúčtované Kč hodnotě; obrazovka současně ukáže půvo
 
 Ostatní pohledávky a závazky se do sestavy dostanou až po zaúčtování. Sestava
 bere jejich skutečný zápis na účtu a při částečné úhradě odečte jen platby,
-které jsou k rozvahovému dni zaúčtované na stejný saldokontní účet. Storno a
+které jsou k rozvahovému dni zaúčtované na stejný saldokontní účet. Úhradu,
+kterou převod z jiného programu převzal jako uhrazenou mimo banku a pokladnu
+(například zápočtem nebo interním dokladem), odečte stejně jako detail položky,
+a to k jakémukoli dni, protože datum nenese. Storno a
 přeúčtování se projeví od dne příslušného účetního zápisu. Koncepty a
 potvrzené položky v daňové evidenci sem nepatří.
 
@@ -191,10 +205,16 @@ zaúčtovanou platbu a její následné čerpání:
   také pro samostatný daňový doklad k platbě použitý jako záloha při nákupu bez
   samostatné zálohové faktury,
 - na **324** je přijatá platba vydané proformy snížena o daňový doklad k
-  přijaté platbě a o vyúčtovací fakturu,
+  přijaté platbě a o vyúčtovací fakturu. Záloha přijatá před otevřením knih
+  (proforma převzatá z počátečních stavů, viz
+  [Záloha přijatá před otevřením knih](15_Faktura_editor.md#zaloha-prijata-pred-otevrenim-knih))
+  je otevřená proti otevíracímu zápisu: platbou je její úhrada z doby před otevřením knih
+  a sníží ji daň převzatého daňového dokladu k platbě a vyúčtovací faktura,
 - na obou účtech snižuje zálohu i čerpání konečnou fakturou zadané v saldokontu
   nebo převzaté z převodu (jedna faktura může čerpat víc záloh a jedna záloha
-  víc faktur), a to ode dne zaúčtování faktury.
+  víc faktur), a to ode dne zaúčtování faktury,
+- na obou účtech snižuje zálohu i řádek ručního zápisu přiřazený záloze v saldokontu
+  (vrácení zálohy, přeúčtování), a to ode dne zápisu.
 
 Plně zúčtovaná záloha proto zmizí z otevřených položek, její historické
 účetní pohyby však zůstanou v deníku.
@@ -254,7 +274,78 @@ se ukládá ke každému uživateli.
 > ruční či kurzový zápis pokračujte proklikem do opisu účtu v
 > [Hlavní knize](55_Hlavni_kniha.md).
 
-## 60.7 Související kapitoly
+## 60.7 Nevyúčtované zálohy
+
+Sestava `Účetnictví → Nevyúčtované zálohy` ukazuje k vybranému dni zálohy, které ještě
+nevyúčtovala konečná faktura. Na rozdíl od saldokonta pracuje s doklady, takže ji najdete
+i v daňové evidenci (`Daňová evidence → Nevyúčtované zálohy`). Do sestavy se dostanete také
+odkazem **Nevyúčtované zálohy k datu** pod účtem 324 nebo 314 v saldokontu; sestava pak
+převezme stejné datum.
+
+### 60.7.1 Krok za krokem
+
+1. Otevřete `Účetnictví → Nevyúčtované zálohy`.
+2. Záložkou zvolte **Vydané zálohy** (proformy vydané odběratelům, účet 324) nebo
+   **Přijaté zálohy** (zálohy zaplacené dodavatelům, účet 314).
+3. V poli **K datu** zvolte rozhodný den. Sestava počítá jen zálohy vystavené do tohoto dne,
+   úhrady, daňové doklady k přijaté platbě (DDKP) a konečné faktury s datem do tohoto dne.
+   Koncepty a stornované doklady se nepočítají.
+4. Seznam zúžíte filtrem **Odběratel** nebo **Dodavatel**, **Měna** a **Stáří od (dní)**.
+   Stáří se počítá od první úhrady zálohy, u neuhrazené od data vystavení.
+5. Výchozí seznam obsahuje uhrazené zálohy, ze kterých ještě něco zbývá. Přepínač
+   **Včetně neuhrazených záloh** přidá i neuhrazené zálohy, které zatím žádná konečná faktura
+   nenahradila.
+6. Sloupce řadíte kliknutím na záhlaví. Číslo zálohy, DDKP i konečné faktury jsou odkazy na
+   detail dokladu, odkaz **Faktury partnera** otevře seznam faktur odběratele nebo dodavatele.
+7. Tlačítkem **CSV** nebo **XLSX** stáhnete celou sestavu se stejnými filtry, včetně součtů
+   po měnách a srovnání s účtem.
+
+### 60.7.2 Jak sestavu číst
+
+| Sloupec | Význam |
+|---|---|
+| **Částka** | celková částka zálohy |
+| **Uhrazeno** | úhrady zálohy k datu a datum první úhrady |
+| **DDKP** | daňové doklady k přijaté platbě vystavené k záloze |
+| **Čerpáno ve fakturách** | součet odpočtů zálohy v konečných fakturách k datu a jejich čísla |
+| **Zbývá** | uhrazená část, kterou ještě žádná faktura nevyúčtovala; u zálohy s DDKP i s rozpadem na základ a DPH |
+
+Do čerpání se počítají všechny způsoby vyúčtování: záporný řádek zálohy na faktuře
+z proformy, řádek **Odečíst zálohu** na faktuře, která čerpá víc záloh nebo zálohu postupně po
+milnících ([§ 15.4.2](15_Faktura_editor.md#1542-cerpat-zalohy-na-fakture-vic-zaloh-i-postupne-po-milnicich)),
+úhrada zálohou v hlavičce faktury k záloze, spárování přijaté zálohy s vyúčtovací fakturou
+([§ 23.8](23_Prijate_faktury.md#238-krok-za-krokem-sparovat-zalohu-s-vyuctovaci-fakturou)) a čerpání
+zadané v saldokontu nebo převzaté z převodu
+([§ 60.4](#vyrovnani-zalohy-konecnou-fakturou)). V podvojném účetnictví platí čerpání ze
+saldokonta od zaúčtování konečné faktury.
+
+Součty pod filtry jsou po měnách za celý filtr, ne jen za zobrazenou stránku.
+
+### 60.7.3 Stavy záloh a co s nimi dělat
+
+| Stav | Co znamená | Co udělat |
+|---|---|---|
+| **Neuhrazená** | Záloha není uhrazená a konečná faktura ji nenahradila. Vidíte ji jen s přepínačem neuhrazených. | Upomeňte odběratele, nebo zálohu stornujte, když se plnění nekoná. |
+| **Uhrazená bez DDKP** | Platba přišla, daňový doklad k přijaté platbě chybí. Stav se ukazuje plátcům DPH. | Vystavte DDKP do 15 dnů od přijetí platby. U přijaté zálohy si DDKP vyžádejte od dodavatele. |
+| **Uhrazená s DDKP, nečerpaná** | Uhrazená záloha s DDKP čeká na konečnou fakturu. | Po dodání vystavte konečnou fakturu a zálohu na ní odečtěte ([§ 15.4.2](15_Faktura_editor.md#1542-cerpat-zalohy-na-fakture-vic-zaloh-i-postupne-po-milnicich)). U přijaté zálohy spárujte vyúčtovací fakturu dodavatele ([§ 23.8.1](23_Prijate_faktury.md#2381-vyuctovani-zalohy-ke-ktere-dodavatel-vystavil-danovy-doklad-k-platbe)). |
+| **Uhrazená, nečerpaná** | Uhrazená záloha bez DDKP, u které se DDKP nevystavuje (neplátce, dodavatel neplátce). | Vyúčtujte ji konečnou fakturou. |
+| **Částečně vyúčtovaná** | Část zálohy už odečetla konečná faktura. | Zbytek odečtěte na další faktuře (milník), nebo přeplatek vraťte. |
+| **Přečerpaná** | Faktury odečetly víc, než bylo uhrazeno. | Zkontrolujte odpočty záloh na konečných fakturách. |
+
+### 60.7.4 Srovnání s účtem 324 a 314
+
+V podvojném účetnictví ukazuje sestava nad seznamem srovnání se zůstatkem účtu 324 (vydané
+zálohy) nebo 314 (přijaté zálohy) k datu. Na účtu zůstává ze zálohy s DDKP jen základ, protože
+DPH z DDKP se zaúčtovala na účet 343 (viz [§ 60.6.3](#6063-zalohy-314-a-324)); srovnává se proto
+zbytek bez DPH z DDKP. Zálohy v cizí měně se přepočtou kurzem dokladu a srovnání je pak
+orientační.
+
+Srovnání platí vždy pro všechny zálohy firmy k datu, filtry na něj nemají vliv. Rozdíl se jen
+hlásí, nic se automaticky neopravuje. Hledejte ho v saldokontu podle
+[§ 60.4](#604-krok-za-krokem-dohledani-rozdilu): typicky jde o úhradu zálohy zaúčtovanou mimo účet
+zálohy, ruční zápis na účet 324 nebo 314 bez dokladu, nebo nezaúčtovanou konečnou fakturu.
+
+## 60.8 Související kapitoly
 
 - [Hlavní kniha](55_Hlavni_kniha.md) - opis účtu a párování otevřených položek
 - [Inventarizace účtů](69_Inventarizace_rozvahovych_uctu.md) - inventarizační protokol

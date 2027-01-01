@@ -11,11 +11,13 @@ use MyInvoice\Service\Accounting\PostingException;
 use MyInvoice\Service\Tax\BadDebt\Section46Service;
 use MyInvoice\Service\Tax\BadDebt\Section74bService;
 use MyInvoice\Service\Tax\Vat\Section43Service;
+use MyInvoice\Service\Accounting\Dimension\DimensionFilter;
+use MyInvoice\Service\Vat\CounterpartyDic;
 
 /**
  * Builder XML pro Kontrolní hlášení (DPHKH1) — EPO portál MFČR.
  *
- * Verze EPO: 03.01 (platná 2025-2026).
+ * Struktura EPO DPHKH1 03.01.17.
  *
  * Periodicita (§ 101e zákona 235/2004 Sb.):
  *   - **PO** (právnická osoba) — VŽDY měsíčně (odst. 1).
@@ -29,8 +31,8 @@ use MyInvoice\Service\Tax\Vat\Section43Service;
  *     i dodavatel bez EU DIČ (3. země, neplátce z EU) — jen s prázdnou identifikací,
  *     viz komentář u emisního bloku VetaA2.
  *   - **A.3** Plnění uskutečněná § 92a/b (dodání investičního zlata)
- *   - **A.4** Tuzemská plnění s DPH nad 10 000 Kč (vystavené)
- *   - **A.5** Tuzemská plnění s DPH **do** 10 000 Kč (sumace)
+ *   - **A.4** Tuzemská plnění s DIČ odběratele nad 10 000 Kč a vybrané opravy
+ *   - **A.5** Ostatní uskutečněná tuzemská zdanitelná plnění (sumace)
  *   - **B.1** Plnění v režimu přenesené daňové povinnosti (odběratel)
  *   - **B.2** Tuzemská přijatá plnění s DPH nad 10 000 Kč
  *   - **B.3** Tuzemská přijatá plnění s DPH **do** 10 000 Kč (sumace)
@@ -45,9 +47,9 @@ final class KontrolniHlaseniBuilder
         // Limit A.4/A.5 a B.2/B.3 (10 000 Kč) + práh základní/snížená sazba — per
         // rok období z číselníku daňových konstant (admin override), ne natvrdo.
         private readonly TaxConstantsRepository $taxConstants,
-        // § 74b ZDPH — evidované korekce odpočtu dlužníka (vykazují se v B.2, zdph_44='P').
+        // § 74b ZDPH — evidované korekce odpočtu dlužníka (B.2, zdph_44 P, od 2027 S).
         private readonly Section74bService $section74b,
-        // § 46 ZDPH — evidované věřitelské opravy u nedobytné pohledávky (A.4, zdph_44='P').
+        // § 46 ZDPH — evidované věřitelské opravy u nedobytné pohledávky (A.4, zdph_44 P/S).
         private readonly Section46Service $section46,
         // Archiv podání — základna následného KH (první podání za období je vždy řádné).
         private readonly TaxSubmissionRepository $submissions,
@@ -338,7 +340,7 @@ final class KontrolniHlaseniBuilder
             $dphkh->appendChild($v);
         }
 
-        // VetaA5 — tuzemská plnění do 10 000 Kč (sumace, 1 řádek)
+        // VetaA5 — ostatní uskutečněná tuzemská zdanitelná plnění (sumace, 1 řádek)
         if ($a5['count'] > 0) {
             $v = $dom->createElement('VetaA5');
             $v->setAttribute('zakl_dane1', $this->formatAmount($a5['base21']));
@@ -371,7 +373,8 @@ final class KontrolniHlaseniBuilder
 
         // VetaB2 — přijatá tuzemská nad 10 000 Kč.
         // XSD vyžaduje: pomer (A/N — poměrný odpočet podle §75) a zdph_44
-        // (N = běžné, P = oprava nedobytné pohledávky podle §74b, A = §44 do 31.3.2019).
+        // (N = běžné, P = oprava nedobytné pohledávky podle §74b, A = §44 do 31.3.2019; od KH
+        // za období 2027 navíc L = § 74a a S = závazek po splatnosti § 74b odst. 3 a 4).
         // Default: oba 'N' (běžný odpočet, žádná oprava). Bez `dic_dod` řádek neexistuje —
         // pln23/pln5 se proto (jako u A.4) sčítá z reálně emitovaných vět.
         $rowNum = 0;
@@ -504,8 +507,17 @@ final class KontrolniHlaseniBuilder
                 'a5_count_aggregated' => $a5['count'],
                 'b1_count'            => count($b1),
                 'b2_count'            => count($b2),
+                'correction_counts'   => ['A.4' => self::correctionCounts($a4), 'B.2' => self::correctionCounts($b2)],
                 'b3_count_aggregated' => $b3['count'],
                 'submission_deadline' => $deadline,
+                // Podání v řádné lhůtě už evidované → karta termínu nehlásí prodlení.
+                // Následné má vlastní lhůtu od zjištění, tam odpočet zůstává.
+                'filed_at'            => $isFollowUp ? null : $this->variantGuard->filedAt(
+                    $supplierId, 'dphkh1', $year,
+                    $period === 'quarterly' ? null : $month,
+                    $period === 'quarterly' ? $quarter : null,
+                    ['B', 'O'],
+                ),
                 // C7' — typ podání (řádné/opravné/následné).
                 'variant'             => $variant,
                 'khdph_forma'         => $forma,
@@ -519,33 +531,39 @@ final class KontrolniHlaseniBuilder
     }
 
     /**
-     * Přidá evidované korekce §74b (dlužník) do sekce B.2 jako řádky opravy nedobytné
-     * pohledávky (zdph_44='P') — bez ohledu na částku (i pod 10 000 Kč nejde do B.3).
+     * Přidá evidované korekce §74b (dlužník) do sekce B.2 jako řádky opravy (zdph_44 podle
+     * {@see section74bCorrectionCode()}: S od 2027, dříve P) — bez ohledu na částku (i pod
+     * 10 000 Kč nejde do B.3).
      * Základ i daň nesou znaménko dle pohybu (snížení záporně, obnova kladně), shodně
      * s DPHDP3 ř. 40/41. Doklad bez platného DIČ dodavatele nelze v KH uvést → warning.
      *
      * @param list<array<string,mixed>> $b2 by-ref
      * @param list<string> $warnings by-ref
      */
-    private function appendSection74bCorrections(array &$b2, int $supplierId, int $year, int $month, string $period, array &$warnings): void
+    private function appendSection74bCorrections(array &$b2, int $supplierId, int $year, int $month, string $period, array &$warnings, array &$excluded): void
     {
         $s74b = $this->section74b->periodCorrectionLines($supplierId, $year, $month, $period);
         foreach ($s74b['invoices'] as $row) {
-            if (self::cleanDic($row['vendor_dic'] ?? '') === '') {
+            if (CounterpartyDic::khDic($row['vendor_dic'] ?? '') === '') {
                 $warnings[] = 'Oprava §74b u dokladu ' . (($row['vendor_invoice_number'] ?? '') ?: 'bez čísla')
-                    . ' nelze uvést v KH B.2: chybí platné DIČ dodavatele.';
+                    . ' nelze uvést v KH B.2: chybí platné české DIČ dodavatele. Doplňte ho na kartě partnera a převezměte na doklad.';
+                $excluded[] = [
+                    'excluded_section' => 'B.2', 'excluded_reason' => 'missing_dic',
+                    'source' => 'purchase', 'invoice_id' => (int) $row['purchase_invoice_id'],
+                    'kh_bad_debt' => self::section74bCorrectionCode($year),
+                ] + $row;
                 continue;
             }
             $b2[] = [
                 'vendor_invoice_number'        => $row['vendor_invoice_number'],
                 'tax_date'                     => $row['tax_date'],
-                'counterparty_dic'             => $row['vendor_dic'],
+                'counterparty_dic'             => CounterpartyDic::khDic($row['vendor_dic']),
                 'base21' => $row['base21'], 'vat21' => $row['vat21'],
                 'base12' => $row['base12'], 'vat12' => $row['vat12'],
                 'is_pomer'                     => false,
                 'document_kind'                => null,
                 'parent_vendor_invoice_number' => null,
-                'kh_bad_debt'                  => 'P',
+                'kh_bad_debt'                  => self::section74bCorrectionCode($year),
                 'kh_attribute_conflict'        => false,
                 's74b_purchase_invoice_id'     => (int) $row['purchase_invoice_id'],
             ];
@@ -554,30 +572,43 @@ final class KontrolniHlaseniBuilder
 
     /**
      * Přidá evidované věřitelské opravy § 46 do sekce A.4 jako řádky opravy nedobytné
-     * pohledávky (zdph_44='P') — bez ohledu na částku (i pod 10 000 Kč nejde do A.5).
+     * pohledávky (zdph_44 podle {@see section46CorrectionCode()}: u drobné pohledávky od 2027 S,
+     * jinak P) — bez ohledu na částku (i pod 10 000 Kč nejde do A.5).
      * Základ i daň nesou znaménko dle pohybu (oprava záporně, obnova kladně), shodně
      * s DPHDP3 ř. 1/2. Doklad bez platného DIČ odběratele nelze v KH uvést → warning.
      *
      * @param list<array<string,mixed>> $a4 by-ref
      * @param list<string> $warnings by-ref
      */
-    private function appendSection46Corrections(array &$a4, int $supplierId, int $year, int $month, string $period, array &$warnings): void
+    private function appendSection46Corrections(array &$a4, int $supplierId, int $year, int $month, string $period, array &$warnings, array &$excluded): void
     {
         $s46 = $this->section46->periodCorrectionLines($supplierId, $year, $month, $period);
         foreach ($s46['invoices'] as $row) {
-            if (self::cleanDic($row['client_dic'] ?? '') === '') {
+            if (CounterpartyDic::khDic($row['client_dic'] ?? '') === '') {
                 $warnings[] = 'Oprava §46 u dokladu ' . (($row['varsymbol'] ?? '') ?: 'bez čísla')
-                    . ' nelze uvést v KH A.4: chybí platné DIČ odběratele.';
+                    . ' nelze uvést v KH A.4: chybí platné české DIČ odběratele. Doplňte ho na kartě partnera a převezměte na doklad.';
+                $excluded[] = [
+                    'excluded_section' => 'A.4', 'excluded_reason' => 'missing_dic', 'source' => 'sale',
+                    'kh_bad_debt' => self::section46CorrectionCode($year, $row['legal_ground'] ?? null),
+                ] + $row;
                 continue;
             }
+            // Číslo opravného daňového dokladu a datum jeho doručení dlužníkovi, ne údaje
+            // původní faktury ({@see Section46Service::khDocument()}, citace pokynů GFŘ tam).
+            $doc = Section46Service::khDocument($row);
+            if (trim((string) ($row['corrective_doc_number'] ?? '')) === '' && ($row['movement'] ?? '') === 'correction') {
+                $warnings[] = 'Oprava §46 u dokladu ' . (($row['varsymbol'] ?? '') ?: 'bez čísla')
+                    . ' nemá zaevidované číslo opravného daňového dokladu: KH A.4 nese číslo původní faktury. '
+                    . 'Doplňte číslo opravného dokladu v evidenci oprav § 46.';
+            }
             $a4[] = [
-                'varsymbol'             => $row['varsymbol'],
-                'tax_date'              => $row['tax_date'],
-                'counterparty_dic'      => $row['client_dic'],
+                'varsymbol'             => $doc['number'],
+                'tax_date'              => $doc['date'],
+                'counterparty_dic'      => CounterpartyDic::khDic($row['client_dic']),
                 'base21' => $row['base21'], 'vat21' => $row['vat21'],
                 'base12' => $row['base12'], 'vat12' => $row['vat12'],
                 'kh_regime_code'        => '0',
-                'kh_bad_debt'           => 'P',
+                'kh_bad_debt'           => self::section46CorrectionCode($year, $row['legal_ground'] ?? null),
                 'kh_attribute_conflict' => false,
                 's46_invoice_id'        => (int) $row['invoice_id'],
             ];
@@ -657,7 +688,7 @@ final class KontrolniHlaseniBuilder
                 $warnings[] = 'Původní doklad ' . $label . ' opravy §43 v KH za toto období není, '
                     . 'oprava je uvedena samostatným řádkem s rozdílem.';
                 $row = [$numberKey => $docNumber, 'tax_date' => $c['source_tax_date'],
-                        'counterparty_dic' => self::cleanDic($c['counterparty_dic'])]
+                        'counterparty_dic' => CounterpartyDic::khDic($c['counterparty_dic'])]
                     + $amounts
                     + ($isSale
                         ? ['kh_regime_code' => '0', 'kh_bad_debt' => 'N', 'kh_attribute_conflict' => false]
@@ -673,6 +704,7 @@ final class KontrolniHlaseniBuilder
                 self::cleanDic($row['counterparty_dic'] ?? ''),
                 $row['kh_bad_debt'] ?? null,
                 $itemThreshold,
+                $isSale,
             );
             if ($isSale) {
                 self::placeRow($a4, $a5, $row, $individually);
@@ -738,18 +770,173 @@ final class KontrolniHlaseniBuilder
 
     /**
      * Jediné pravidlo, zda tuzemský doklad jde do KH jednotlivě (A.4/B.2), nebo do souhrnné
-     * věty (A.5/B.3). § 101e: jednotlivě jen s DIČ protistrany a buď s celkovou částkou
-     * DOKLADU včetně daně OSTŘE nad limit (přesně 10 000 Kč patří do souhrnu), nebo s opravou
-     * u nedobytné pohledávky (zdph_44 = 'P').
+     * věty (A.5/B.3). Běžné doklady se uvádějí jednotlivě s DIČ protistrany a celkovou
+     * částkou dokladu včetně daně nad limit. Vybraná oprava patří jednotlivě bez ohledu
+     * na částku, chybějící DIČ u ní řeší kontrola příslušného oddílu. Výjimkou je vystavená
+     * oprava L (§ 42a) odběrateli bez českého DIČ: metodika GFŘ k A.4 řadí plnění bez
+     * tuzemského DIČ odběratele do A.5 bez ohledu na limit.
      *
      * „Doklad" podle pokynů GFŘ (KH Časté dotazy, oddíl IX): opravný doklad podle § 42 je
      * samostatné plnění, rozhoduje jeho vlastní částka opravy, bez ohledu na oddíl původního
      * dokladu. Oprava výše daně podle § 43 se uvádí jako opravené plnění, rozhoduje jeho
      * opravená celková částka ({@see appendSection43Corrections()}).
      */
-    public static function reportedIndividually(float $documentTotalCzk, string $dic, ?string $badDebt, float $threshold): bool
+    public static function reportedIndividually(float $documentTotalCzk, string $dic, ?string $badDebt, float $threshold, bool $sale = false): bool
     {
-        return $dic !== '' && ($badDebt === 'P' || abs($documentTotalCzk) > $threshold);
+        if ($sale && $badDebt === 'L' && $dic === '') {
+            return false;
+        }
+        return self::isSelectedCorrection($badDebt) || ($dic !== '' && abs($documentTotalCzk) > $threshold);
+    }
+
+    /** Kontrolní hlášení od tohoto roku značí vybrané druhy oprav příznaky L, F a S (vedle P a A). */
+    public const SELECTED_CORRECTION_CODES_FROM_YEAR = 2027;
+
+    /**
+     * Je příznak `zdph_44` vybranou opravou, která jde do A.4/B.2 bez ohledu na limit? Platí pro
+     * všechny hodnoty kromě N: P a A (nedobytná pohledávka § 46 a § 74b, § 44 do 31. 3. 2019)
+     * i nové L (§ 42a, § 74a), F (§ 46fa) a S (drobná pohledávka § 46 odst. 1 písm. i),
+     * pohledávka po splatnosti § 74b odst. 3 a 4) z XSD DPHKH1 pro období od 1. 1. 2027.
+     */
+    public static function isSelectedCorrection(?string $badDebt): bool
+    {
+        return $badDebt !== null && $badDebt !== '' && $badDebt !== 'N';
+    }
+
+    /** @param list<array<string,mixed>> $rows @return array<string,int> */
+    private static function correctionCounts(array $rows): array
+    {
+        $codes = array_filter(array_column($rows, 'kh_bad_debt'), self::isSelectedCorrection(...));
+        $counts = array_count_values($codes);
+        ksort($counts);
+        return $counts;
+    }
+
+    /**
+     * Příznak `zdph_44` z klasifikace v podobě platné pro KH za daný rok a oddíl. Jediné
+     * místo, které rozhoduje, zda se kód z číselníku zapíše tak, jak je.
+     *
+     * Upozornění v XSD DPHKH1: KH za období před 1. 1. 2027 nese jen N, P nebo A. Nové kódy
+     * se proto převádějí podle tehdejších pokynů: S a F jsou podtypy opravy nedobytné
+     * pohledávky (§ 46 odst. 1 písm. i), § 46fa; v B.2 S = § 74b odst. 3 a 4, dříve součást P)
+     * → P; L (§ 42a / § 74a, osoba přestala být plátcem) do vybraných oprav nepatřilo → N.
+     * Shodně převádějí automatické opravy {@see section46CorrectionCode()} a
+     * {@see section74bCorrectionCode()}.
+     *
+     * F (§ 46fa) zná jen A.4. V B.2 v žádném roce neexistuje: dlužník na opravu věřitele
+     * podle § 46fa opravuje odpočet podle § 74b, tedy P.
+     */
+    public static function khBadDebtCode(?string $code, int $khYear, bool $sale): string
+    {
+        $code = $code === null || $code === '' ? 'N' : $code;
+        if (!$sale && $code === 'F') {
+            return 'P';
+        }
+        if ($khYear >= self::SELECTED_CORRECTION_CODES_FROM_YEAR) {
+            return $code;
+        }
+        return match ($code) {
+            'S', 'F' => 'P',
+            'L'      => 'N',
+            default  => $code,
+        };
+    }
+
+    /**
+     * Upozornění na doklady, u kterých KH nese jiný příznak opravy než klasifikace
+     * ({@see khBadDebtCode()}). Text se drží oddílu, do kterého doklad reálně šel.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return list<string>
+     */
+    private static function remappedBadDebtWarnings(array $rows, int $khYear): array
+    {
+        $warnings = [];
+        foreach ($rows as $row) {
+            foreach ($row['kh_bad_debt_remapped'] ?? [] as $from => $to) {
+                $number = (string) (($row['varsymbol'] ?? '') ?: ($row['vendor_invoice_number'] ?? '') ?: 'bez čísla');
+                $warnings[] = ($row['source'] ?? '') !== 'sale' && $from === 'F'
+                    ? "Doklad {$number}: příznak opravy „F“ (§ 46fa) v KH B.2 neexistuje, uveden je jako „P“ "
+                        . '(oprava odpočtu podle § 74b). Ověřte klasifikaci přijatého plnění.'
+                    : "Doklad {$number}: příznak opravy „{$from}“ z klasifikace platí v KH až od období "
+                        . self::SELECTED_CORRECTION_CODES_FROM_YEAR . ", za rok {$khYear} je uveden jako „{$to}“.";
+            }
+        }
+        return $warnings;
+    }
+
+    private function appendPostRegistrationWarnings(array &$warnings, array $rows, int $supplierId, string $start, string $end): void
+    {
+        $repairs = [];
+        $checkDeductionAtDeregistration = false;
+        foreach ($rows as $row) {
+            foreach ($row['kh_post_registration_codes'] as $code => $_) {
+                $sale = $row['source'] === 'sale';
+                $number = (string) (($sale ? $row['varsymbol'] : $row['vendor_invoice_number']) ?: 'bez čísla');
+                $law = $sale ? ($code === 'F' ? '§ 46fa' : '§ 42a') : '§ 74a';
+                $lines = $sale ? 'ř. 14 a současně 1 nebo 2' : 'ř. 48 a současně 40 nebo 41';
+                $checkDeductionAtDeregistration = $checkDeductionAtDeregistration || !$sale;
+                $repairs[] = $end < '2025-01-01'
+                    ? "Doklad {$number} ({$law}): ověřte právní důvod a období opravy. Evidenční řádky 14 a 48 v přiznání před rokem 2025 nebyly."
+                    : "Doklad {$number} ({$law}): ověřte vykázání v KH za období, do kterého spadá poslední zdaňovací období registrace, "
+                        . "a v dodatečném přiznání k DPH za toto poslední zdaňovací období ({$lines}).";
+            }
+        }
+        if ($repairs === []) {
+            return;
+        }
+
+        $dayAfterEnd = (new \DateTimeImmutable($end))->modify('+1 day')->format('Y-m-d');
+        $history = $this->db->pdo()->prepare(
+            'SELECT effective_from, is_vat_payer FROM supplier_vat_status_history '
+            . 'WHERE supplier_id = ? AND effective_from <= ? ORDER BY effective_from, id',
+        );
+        $history->execute([$supplierId, $dayAfterEnd]);
+        $lastPayerDay = null;
+        $wasPayer = null;
+        foreach ($history as $status) {
+            $isPayer = (bool) $status['is_vat_payer'];
+            if ($isPayer) {
+                $lastPayerDay = null;
+            } elseif ($wasPayer === true) {
+                $lastPayerDay = (new \DateTimeImmutable($status['effective_from']))->modify('-1 day')->format('Y-m-d');
+            }
+            $wasPayer = $isPayer;
+        }
+
+        array_push($warnings, ...array_values(array_unique($repairs)));
+        if ($lastPayerDay === null) {
+            $warnings[] = 'Pro kontrolu oprav po skončení registrace doložte datum zániku plátcovství a poslední zdaňovací období.';
+        } else {
+            $when = $this->formatDate($lastPayerDay);
+            $where = $lastPayerDay >= $start ? 'spadá do zvoleného období KH' : 'spadá před zvolené období KH';
+            $warnings[] = "Poslední evidovaný den plátcovství {$when} {$where}. "
+                . 'Před vykázáním ověřte podle rozhodnutí, že jde o registraci související s původním plněním.';
+        }
+        $warnings[] = 'Příznak L nebo F označuje opravu v KH. Ověřte datum původního plnění, právní důvod, vykazované období a částky přiznání včetně evidenčního řádku.';
+        if ($checkDeductionAtDeregistration && $end >= '2025-01-01') {
+            $warnings[] = 'U opravy podle § 74a ověřte, zda je třeba upravit také snížení odpočtu vykázané při zrušení registrace na ř. 45 přiznání.';
+        }
+    }
+
+    /**
+     * Příznak B.2 pro korekci odpočtu dlužníka podle § 74b odst. 3 a 4 (závazek po splatnosti,
+     * i obnova po úhradě). Od KH za období 2027 je to S, P od té doby znamená jen opravu
+     * navázanou na opravu věřitele. Do roku 2026 včetně dodatečných KH jen P.
+     */
+    public static function section74bCorrectionCode(int $khYear): string
+    {
+        return self::khBadDebtCode('S', $khYear, false);
+    }
+
+    /**
+     * Příznak A.4 pro věřitelskou opravu § 46 (i obnovu po úhradě podle důvodu původní opravy).
+     * Od KH za období 2027 má drobná pohledávka § 46 odst. 1 písm. i) příznak S, ostatní
+     * nedobytné pohledávky P. Do roku 2026 včetně dodatečných KH jen P.
+     */
+    public static function section46CorrectionCode(int $khYear, ?string $legalGround): string
+    {
+        return $legalGround === 'small_receivable' ? self::khBadDebtCode('S', $khYear, true) : 'P';
     }
 
     /** Normalizace vstupního data (Y-m-d) — null pokud prázdné/neplatné. */
@@ -788,8 +975,8 @@ final class KontrolniHlaseniBuilder
      *
      * Tvar 99999999/99/9999-99999-999999 hlídáme sami: XSD kontroluje jen délku, a dřívější
      * `mb_substr(..., 0, 32)` překlep tiše zkomolil a poslal do XML — správce daně pak
-     * odpověď nespáruje s výzvou. Oddělovače uživatel často vynechá nebo nahradí mezerami,
-     * proto se nejdřív zkusí složit kanonický tvar z holých číslic.
+     * odpověď nespáruje s výzvou. Oddělovače uživatel často vynechá, nahradí mezerami nebo
+     * zkopíruje z PDF s typografickou pomlčkou, proto se nejdřív sjednotí.
      */
     private function normalizeVyzva(?string $value): ?string
     {
@@ -797,23 +984,12 @@ final class KontrolniHlaseniBuilder
         if ($value === '') {
             return null;
         }
-        $canonical = '/^\d{8}\/\d{2}\/\d{4}-\d{5}-\d{6}$/';
-        if (preg_match($canonical, $value) === 1) {
-            return $value;
-        }
-        $digits = preg_replace('/\D+/', '', $value) ?? '';
-        if (strlen($digits) === 25) {
-            $rebuilt = sprintf(
-                '%s/%s/%s-%s-%s',
-                substr($digits, 0, 8),
-                substr($digits, 8, 2),
-                substr($digits, 10, 4),
-                substr($digits, 14, 5),
-                substr($digits, 19, 6),
-            );
-            if (preg_match($canonical, $rebuilt) === 1) {
-                return $rebuilt;
-            }
+        // Libovolná směs mezer, lomítek a pomlček (i typografických) mezi částmi je jeden oddělovač.
+        $unified = trim(preg_replace(['~\p{Cf}+~u', '~[\s\p{Z}/\p{Pd}\x{2212}]+~u'], ['', '/'], $value) ?? '', '/');
+        $digits = preg_replace('~[\s\p{Z}\p{Cf}]+~u', '', $value) ?? '';
+        if (preg_match('~^(\d{1,8})/(\d{2})/(\d{4})/(\d{5})/(\d{6})$~D', $unified, $parts) === 1
+            || preg_match('/^(\d{1,8})(\d{2})(\d{4})(\d{5})(\d{6})$/D', $digits, $parts) === 1) {
+            return sprintf('%s/%s/%s-%s-%s', $parts[1], $parts[2], $parts[3], $parts[4], $parts[5]);
         }
         throw new PostingException(
             'kh_vyzva_ref_invalid',
@@ -959,6 +1135,25 @@ final class KontrolniHlaseniBuilder
     }
 
     /**
+     * Podklad křížové kontroly z jednoho průchodu: zařazení dokladů jako {@see invoiceSections()}
+     * a vybrané opravy, které v KH chybí, protože protistrana nemá platné české DIČ.
+     *
+     * @return array{invoices:list<array<string,mixed>>, corrections_without_dic:list<array<string,mixed>>}
+     */
+    public function crossCheckSections(int $supplierId, int $year, int $month, string $period = 'monthly'): array
+    {
+        [$start, $end] = self::periodBounds($year, $month, $period);
+        $warnings = [];
+        $excluded = [];
+        $invoices = $this->finalSections($supplierId, $year, $month, $period, $start, $end, $warnings, $excluded)['invoices'];
+        return [
+            'invoices' => $invoices,
+            'corrections_without_dic' => array_values(array_filter($excluded, static fn (array $row): bool =>
+                $row['excluded_reason'] === 'missing_dic' && self::isSelectedCorrection($row['kh_bad_debt'] ?? null))),
+        ];
+    }
+
+    /**
      * Projekce kanonických řádků (VatLedgerService) na sekce KH. Nahrazuje 5 původních
      * SQL kolektorů + loadInvoiceVatBreakdown. Per faktura agregujeme základ/daň po
      * sazbách + příznaky sekce, pak směrujeme:
@@ -973,9 +1168,9 @@ final class KontrolniHlaseniBuilder
      *   a4:list<array<string,mixed>>, a5:array<string,mixed>, b1:list<array<string,mixed>>,
      *   b2:list<array<string,mixed>>, b3:array<string,mixed>, missing_rates:list<array<string,mixed>>}
      */
-    private function finalSections(int $supplierId, int $year, int $month, string $period, string $start, string $end, array &$warnings, array &$excluded = [], bool $includeDrafts = false, ?array $documentIds = null): array
+    private function finalSections(int $supplierId, int $year, int $month, string $period, string $start, string $end, array &$warnings, array &$excluded = [], bool $includeDrafts = false, ?array $documentIds = null, ?DimensionFilter $dimension = null): array
     {
-        $r = $this->buildSections($supplierId, $start, $end, $includeDrafts, $documentIds);
+        $r = $this->buildSections($supplierId, $start, $end, $includeDrafts, $documentIds, $dimension);
         ['a1' => $a1, 'a2' => $a2, 'a4' => $a4, 'a5' => $a5, 'b1' => $b1, 'b2' => $b2, 'b3' => $b3] = $r['sections'];
         $missingRates = $r['missing_rates'];
         // #238: doklady v cizí měně bez kurzu — akce je při stažení doplní z ČNB.
@@ -984,25 +1179,119 @@ final class KontrolniHlaseniBuilder
                 . implode(', ', VatLedgerService::missingExchangeRateLabels($missingRates))
                 . '. Při stažení XML se doplní z ČNB.';
         }
-        $a1 = $this->filterReverseChargeRowsWithDic($a1, 'A.1', $warnings, $excluded);
-        $b1 = $this->filterReverseChargeRowsWithDic($b1, 'B.1', $warnings, $excluded);
+        $a1 = $this->filterRequiredDic($a1, 'A.1', $warnings, $excluded);
+        $b1 = $this->filterRequiredDic($b1, 'B.1', $warnings, $excluded);
         // A.2 — doplnění identifikace dodavatele. Řádek se nevyřazuje ani bez ní; musí
         // předcházet rekapitulaci VetaC, ať celk_zd_a2 sedí s tím, co odešlo.
         $a2 = $this->resolveA2Identification($a2, $warnings);
+        $this->appendPostRegistrationWarnings($warnings, array_merge($a4, $a5['docs'], $b2, $b3['docs']), $supplierId, $start, $end);
         $a4 = $this->filterKhAttributeConflicts($a4, 'A.4', $warnings, $excluded);
         $b2 = $this->filterKhAttributeConflicts($b2, 'B.2', $warnings, $excluded);
-        // § 74b korekce odpočtu dlužníka — do B.2 se zdph_44='P' VŽDY (i pod 10 000 Kč);
+        array_push($warnings, ...self::remappedBadDebtWarnings(
+            array_merge($a4, $a5['docs'], $b2, $b3['docs']),
+            $year,
+        ));
+        foreach ($a5['docs'] as $row) {
+            if (($row['kh_bad_debt'] ?? null) === 'L') {
+                $warnings[] = 'Doklad ' . ((string) ($row['varsymbol'] ?? '') ?: 'bez čísla') . ' s příznakem opravy „L“ je v KH A.5, '
+                    . 'protože odběratel nemá české DIČ. Má-li ho, doplňte ho na kartě partnera a převezměte na doklad, oprava pak půjde do A.4.';
+            }
+        }
+        // § 74b korekce odpočtu dlužníka — do B.2 VŽDY (i pod 10 000 Kč), zdph_44 P, od 2027 S;
         // musí předcházet rekapitulaci VetaC, ať pln23/pln5 sedí s DPHDP3 ř. 40/41.
-        $this->appendSection74bCorrections($b2, $supplierId, $year, $month, $period, $warnings);
+        $this->appendSection74bCorrections($b2, $supplierId, $year, $month, $period, $warnings, $excluded);
         // § 46 věřitelská oprava u nedobytné pohledávky — zrcadlo výše na vydané straně:
-        // do A.4 se zdph_44='P' VŽDY (i pod 10 000 Kč), před rekapitulací VetaC.
-        $this->appendSection46Corrections($a4, $supplierId, $year, $month, $period, $warnings);
+        // do A.4 VŽDY (i pod 10 000 Kč), zdph_44 P, u drobné pohledávky od 2027 S, před VetaC.
+        $this->appendSection46Corrections($a4, $supplierId, $year, $month, $period, $warnings, $excluded);
         // § 43 oprava výše daně — opravný doklad do období původního plnění, A.4/A.5
         // (dodavatel) nebo B.2/B.3 (odběratel), před rekapitulací VetaC.
         $this->appendSection43Corrections($a4, $a5, $b2, $b3, $supplierId, $year, $month, $period, $warnings);
+        $a4 = $this->filterRequiredDic($a4, 'A.4', $warnings, $excluded, selectedCorrectionsOnly: true);
+        $b2 = $this->filterRequiredDic($b2, 'B.2', $warnings, $excluded, selectedCorrectionsOnly: true);
+
+        $outside = $r['outside'];
+        if ($dimension !== null) {
+            // Oddíly jsou určené jako ve skutečném KH (všechny řádky dokladů, opravy § 74b,
+            // § 46 a § 43 včetně přesunu opraveného plnění mezi A.4 a A.5). Teprve teď se
+            // částky omezí na díl hodnoty dimenze. Řádky oprav podíl na dimenzi nemají
+            // a vypadnou (sestava DPH podle dimenze je vykazuje v řádku oprav).
+            foreach (['a1' => &$a1, 'a2' => &$a2, 'a4' => &$a4, 'b1' => &$b1, 'b2' => &$b2, 'outside' => &$outside] as $kind => &$list) {
+                $list = self::weightedRows($list, $kind);
+            }
+            unset($list);
+            foreach (['a5' => &$a5, 'b3' => &$b3] as $kind => &$summary) {
+                $summary['docs'] = self::weightedRows($summary['docs'], $kind);
+                $summary['count'] = count($summary['docs']);
+                foreach (['base21', 'vat21', 'base12', 'vat12'] as $k) {
+                    $summary[$k] = array_sum(array_map(static fn (array $row): float => (float) $row[$k], $summary['docs']));
+                }
+            }
+            unset($summary);
+            // Vyřazené doklady (chybějící DIČ u přenesení, rozdílný režim) se vyřazují podle
+            // celého dokladu, ale vypisují jen dílem hodnoty, stejně jako oddíly.
+            $kinds = ['A.1' => 'a1', 'B.1' => 'b1', 'A.4' => 'a4', 'B.2' => 'b2'];
+            $weightedExcluded = [];
+            foreach ($excluded as $row) {
+                array_push($weightedExcluded, ...self::weightedRows([$row], $kinds[(string) ($row['excluded_section'] ?? '')] ?? 'a4'));
+            }
+            $excluded = $weightedExcluded;
+            foreach ($r['dimension_unassigned'] as $u) {
+                $warnings[] = sprintf(
+                    'Doklad %s: rozpis DPH nejde přiřadit k položkám s různými dimenzemi, základ %s Kč a DPH %s Kč '
+                        . 've výpisu za hodnotu dimenze nejsou (sestava DPH podle dimenze je vykazuje samostatně).',
+                    $u['doc'] !== '' ? $u['doc'] : 'bez čísla',
+                    number_format($u['base'], 2, ',', ' '),
+                    number_format($u['vat'], 2, ',', ' '),
+                );
+            }
+        }
 
         return ['a1' => $a1, 'a2' => $a2, 'a4' => $a4, 'a5' => $a5, 'b1' => $b1, 'b2' => $b2, 'b3' => $b3,
-                'missing_rates' => $missingRates, 'outside' => $r['outside']];
+                'missing_rates' => $missingRates, 'outside' => $outside, 'invoices' => $r['invoices']];
+    }
+
+    /** Klíče agregace dokladu, které se u filtru dimenze sčítají i po dílech hodnoty. */
+    private const WEIGHTED_KEYS = [
+        'all_base21' => true, 'all_vat21' => true, 'all_base12' => true, 'all_vat12' => true, 'all_base0' => true,
+        'a1_by_code' => true, 'b1_by_code' => true,
+        'has_a1' => true, 'has_a2' => true, 'has_b1' => true, 'is_pomer' => true,
+        'dom_base21' => true, 'dom_vat21' => true, 'dom_base12' => true, 'dom_vat12' => true,
+        'a2_base21' => true, 'a2_vat21' => true, 'a2_base12' => true, 'a2_vat12' => true,
+        'kh_regime_codes' => true, 'kh_bad_debt_codes' => true,
+    ];
+
+    /**
+     * Řádky oddílu s částkami omezenými na díl hodnoty dimenze (`dimension_w`). Řádek bez
+     * dílů (oprava § 46, § 74b, samostatná § 43) a řádek s nulovým dílem vypadne.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return list<array<string,mixed>>
+     */
+    private static function weightedRows(array $rows, string $kind): array
+    {
+        $out = [];
+        foreach ($rows as $row) {
+            $w = $row['dimension_w'] ?? null;
+            if ($w === null) {
+                continue;
+            }
+            $code = (string) ($row['kod_pred_pl'] ?? '');
+            $amounts = match ($kind) {
+                'a1' => ['base' => (float) ($w['a1_by_code'][$code] ?? 0.0)],
+                'a2' => ['base21' => $w['a2_base21'], 'vat21' => $w['a2_vat21'], 'base12' => $w['a2_base12'], 'vat12' => $w['a2_vat12']],
+                'b1' => ($b1 = $w['b1_by_code'][$code] ?? ['base21' => 0.0, 'vat21' => 0.0, 'base12' => 0.0, 'vat12' => 0.0])
+                    + ['base' => $b1['base21'] + $b1['base12']],
+                'outside' => ['base21' => $w['all_base21'], 'vat21' => $w['all_vat21'], 'base12' => $w['all_base12'],
+                    'vat12' => $w['all_vat12'], 'base0' => $w['all_base0']],
+                default => ['base21' => $w['dom_base21'], 'vat21' => $w['dom_vat21'], 'base12' => $w['dom_base12'], 'vat12' => $w['dom_vat12']],
+            };
+            if (array_filter($amounts, static fn (float $v): bool => abs($v) >= 0.005) === []) {
+                continue;
+            }
+            unset($row['dimension_w']);
+            $out[] = $amounts + $row;
+        }
+        return $out;
     }
 
     /** Oddíly KH v pořadí výkazu; `none` = doklady evidence DPH mimo KH. */
@@ -1020,15 +1309,20 @@ final class KontrolniHlaseniBuilder
      * B.1, B.2) jako součet řádků, u souhrnných vět A.5/B.3 z nezaokrouhlených částek
      * dokladů a zaokrouhlují se až na konci — přesně jako hodnota věty A.5/B.3 v XML.
      *
+     * `$dimension` (jeden typ) zúží soupis na díl dokladů připadající na hodnotu dimenze:
+     * částky řádků jsou jen díl položek hodnoty ({@see VatLedgerService::iterateRows()}),
+     * zařazení do oddílu (limit 10 000 Kč) se ale dál posuzuje podle CELÉHO dokladu.
+     * Opravy § 43, § 46 a § 74b ve filtrovaném soupisu nejsou.
+     *
      * @return array{period: array<string,mixed>, sections: array<string, array{rows: list<array<string,mixed>>, totals: array<string,mixed>}>,
      *               excluded: list<array<string,mixed>>, warnings: list<string>}
      */
-    public function sectionDocuments(int $supplierId, int $year, int $month, string $period = 'monthly'): array
+    public function sectionDocuments(int $supplierId, int $year, int $month, string $period = 'monthly', ?DimensionFilter $dimension = null): array
     {
         [$start, $end, $quarter] = self::periodBounds($year, $month, $period);
         $warnings = [];
         $excludedRaw = [];
-        $s = $this->finalSections($supplierId, $year, $month, $period, $start, $end, $warnings, $excludedRaw);
+        $s = $this->finalSections($supplierId, $year, $month, $period, $start, $end, $warnings, $excludedRaw, false, null, $dimension);
 
         $map = [
             'A.1' => [$s['a1'], 'sale'], 'A.2' => [$s['a2'], 'purchase'], 'A.4' => [$s['a4'], 'sale'],
@@ -1200,7 +1494,7 @@ final class KontrolniHlaseniBuilder
             'kod_pred_pl'       => $r['kod_pred_pl'] ?? null,
             'kh_regime_code'    => $r['kh_regime_code'] ?? null,
             'kh_bad_debt'       => $r['kh_bad_debt'] ?? null,
-            'is_correction'     => ($r['kh_bad_debt'] ?? null) === 'P',
+            'is_correction'     => self::isSelectedCorrection($r['kh_bad_debt'] ?? null),
         ] + $amounts;
     }
 
@@ -1250,7 +1544,7 @@ final class KontrolniHlaseniBuilder
      *
      * @return array{sections: array<string,mixed>, invoices: list<array<string,mixed>>}
      */
-    private function buildSections(int $supplierId, string $start, string $end, bool $includeDrafts = false, ?array $documentIds = null): array
+    private function buildSections(int $supplierId, string $start, string $end, bool $includeDrafts = false, ?array $documentIds = null, ?DimensionFilter $dimension = null): array
     {
         // Konstanty pro rok OBDOBÍ výkazu (ne aktuální) — zpětně generované KH za
         // staré období musí použít tehdejší limit/sazby.
@@ -1267,12 +1561,21 @@ final class KontrolniHlaseniBuilder
         // Doklad se vydá ke směrování hned, jak jeho řádky skončí: evidence vrací řádky
         // jednoho dokladu za sebou (ORDER BY … id dokladu, id položky), takže se nedrží
         // agregace celého období najednou. Pořadí dokladů zůstává pořadím prvního výskytu.
+        //
+        // S filtrem dimenze se čtou VŠECHNY řádky dokladu: zařazení do oddílu, vyřazení
+        // (rozdílný režim, chybějící DIČ) i nulový doklad po odpočtu zálohy (§ 37a) se
+        // posuzují jako ve skutečném KH. Vedle se sčítají díly řádků připadající na hodnotu
+        // (`w`), na které se částky výpisu omezí až v {@see finalSections()}.
         $missingByDoc = [];
-        $documents = (function () use ($supplierId, $start, $end, $includeDrafts, $documentIds, $bucket, &$missingByDoc): \Generator {
+        $unassigned = [];
+        $documents = (function () use ($supplierId, $start, $end, $includeDrafts, $documentIds, $dimension, $bucket, $periodYear, &$missingByDoc, &$unassigned): \Generator {
             $inv = [];
             $currentKey = null;
             $finished = [];
-            foreach ($this->ledger->iterateRows($supplierId, $start, $end, $includeDrafts, $documentIds) as $r) {
+            $rows = $dimension === null
+                ? $this->ledger->iterateRows($supplierId, $start, $end, $includeDrafts, $documentIds)
+                : $this->ledger->iterateRowsWithDimensionShare($supplierId, $start, $end, $dimension, $includeDrafts, $documentIds);
+            foreach ($rows as $r) {
                 VatLedgerService::collectMissingExchangeRate($missingByDoc, $r);
                 $key = VatLedgerService::documentIdentity($r);
                 if ($key !== $currentKey) {
@@ -1300,7 +1603,9 @@ final class KontrolniHlaseniBuilder
                         'counterparty_name'     => (string) ($r['counterparty_name'] ?? ''),
                         'internal_number'       => $r['doc_number'],
                         'all_base21' => 0.0, 'all_vat21' => 0.0, 'all_base12' => 0.0, 'all_vat12' => 0.0, 'all_base0' => 0.0,
-                        'dic'                   => self::cleanDic($r['counterparty_dic']),
+                        // Tuzemský oddíl nese jen české DIČ: cizí DIČ na dokladu s českou daní
+                        // by oříznutím prefixu dalo neplatné české DIČ ({@see CounterpartyDic}).
+                        'dic'                   => CounterpartyDic::khDic($r['counterparty_dic']),
                         'dic_raw'               => $r['counterparty_dic'], // syrové VAT ID pro A.2 (EU alfanum.)
                         'country_iso2'          => $r['country_iso2'],
                         'country_is_eu'         => $r['country_is_eu'],
@@ -1315,52 +1620,83 @@ final class KontrolniHlaseniBuilder
                         'has_a1' => false, 'has_a2' => false, 'has_b1' => false, 'is_pomer' => false,
                         'dom_base21' => 0.0, 'dom_vat21' => 0.0, 'dom_base12' => 0.0, 'dom_vat12' => 0.0,
                         'a2_base21' => 0.0, 'a2_vat21' => 0.0, 'a2_base12' => 0.0, 'a2_vat12' => 0.0,
-                        'kh_regime_codes' => [], 'kh_bad_debt_codes' => [],
+                        'kh_regime_codes' => [], 'kh_bad_debt_codes' => [], 'kh_bad_debt_remapped' => [],
+                        'kh_post_registration_codes' => [],
                     ];
+                    if ($dimension !== null) {
+                        $inv[$key]['w'] = array_intersect_key($inv[$key], self::WEIGHTED_KEYS);
+                    }
                 }
-                $g = &$inv[$key];
-                if ($r['kh_section'] === 'A.1') $g['has_a1'] = true;
-                if ($r['kh_section'] === 'A.2') $g['has_a2'] = true;
-                if ($r['kh_section'] === 'B.1') $g['has_b1'] = true;
-                if (!empty($r['vat_deduction_partial'])) $g['is_pomer'] = true;
-                $rowKodPredPl = (string) ($r['kod_pred_pl'] ?? '');
-                $base = (float) $r['base_czk'];
-                $vat  = (float) $r['vat_czk'];
-                $is21 = $r['vat_rate'] >= $bucket;
-                if ($is21) { $g['all_base21'] += $base; $g['all_vat21'] += $vat; }
-                elseif ($r['vat_rate'] > 0) { $g['all_base12'] += $base; $g['all_vat12'] += $vat; }
-                else { $g['all_base0'] += $base; }
-                // Rozřazení základu/daně do KH kbelíků PODLE SEKCE klasifikace — každá položka
-                // přispěje jen do JEDNÉ sekce. Tím se mixed faktura (např. §92 RC řádek +
-                // běžný 21% řádek) rozdělí správně (RC část do A.1/B.1, zdanitelná do A.4/B.2),
-                // místo aby celý součet spadl do jedné sekce (issue — audit KH/DPH 2026-07).
-                // Přijaté bez nároku (kód 42, dphdp3_line=NULL) do KH nepatří ({@see rowSections()}).
-                switch ($r['kh_section']) {
-                    case 'A.1': // tuzemský §92 dodavatel — jen základ (VetaA1 nemá sazbové sloupce)
-                        $g['a1_by_code'][$rowKodPredPl] = ($g['a1_by_code'][$rowKodPredPl] ?? 0.0) + $base;
-                        break;
-                    case 'A.2': // přeshraniční samovyměřené (§ 24 služby, § 25 pořízení zboží z JČS)
-                        if ($is21) { $g['a2_base21'] += $base; $g['a2_vat21'] += $vat; }
-                        elseif ($r['vat_rate'] > 0) { $g['a2_base12'] += $base; $g['a2_vat12'] += $vat; }
-                        break;
-                    case 'B.1': // tuzemský §92 příjemce — samovyměřená daň (vat z rcSelfAssess)
-                        $b1 = $g['b1_by_code'][$rowKodPredPl]
-                            ?? ['base21' => 0.0, 'vat21' => 0.0, 'base12' => 0.0, 'vat12' => 0.0];
-                        if ($is21) { $b1['base21'] += $base; $b1['vat21'] += $vat; }
-                        elseif ($r['vat_rate'] > 0) { $b1['base12'] += $base; $b1['vat12'] += $vat; }
-                        $g['b1_by_code'][$rowKodPredPl] = $b1;
-                        break;
-                    default:
-                        // Tuzemská plnění výhradně s explicitní KH sekcí. Řádky DPH přiznání
-                        // bez KH sekce (např. vývoz nebo služba do EU) sem nepatří.
-                        if (self::rowSections($r) !== []) {
-                            $g['kh_regime_codes'][(string) ($r['kh_regime_code'] ?? '0')] = true;
-                            $g['kh_bad_debt_codes'][(string) ($r['kh_bad_debt'] ?? 'N')] = true;
-                            if ($is21) { $g['dom_base21'] += $base; $g['dom_vat21'] += $vat; }
-                            elseif ($r['vat_rate'] > 0) { $g['dom_base12'] += $base; $g['dom_vat12'] += $vat; }
-                        }
+                if (isset($r['dimension_unassigned'])) {
+                    $unassigned[$key] = ($unassigned[$key] ?? ['doc' => (string) ($r['doc_number'] ?? $r['vendor_invoice_number'] ?? ''),
+                        'base' => 0.0, 'vat' => 0.0]);
+                    $unassigned[$key]['base'] += (float) $r['base_czk'];
+                    $unassigned[$key]['vat'] += (float) $r['vat_czk'];
                 }
-                unset($g);
+                $targets = [[(float) $r['base_czk'], (float) $r['vat_czk'], false]];
+                if ($dimension !== null) {
+                    $targets[] = [(float) $r['dimension_selected']['base_czk'], (float) $r['dimension_selected']['vat_czk'], true];
+                }
+                foreach ($targets as [$base, $vat, $weighted]) {
+                    if ($weighted) {
+                        $g = &$inv[$key]['w'];
+                    } else {
+                        $g = &$inv[$key];
+                    }
+                    if ($r['kh_section'] === 'A.1') $g['has_a1'] = true;
+                    if ($r['kh_section'] === 'A.2') $g['has_a2'] = true;
+                    if ($r['kh_section'] === 'B.1') $g['has_b1'] = true;
+                    if (!empty($r['vat_deduction_partial'])) $g['is_pomer'] = true;
+                    $rowKodPredPl = (string) ($r['kod_pred_pl'] ?? '');
+                    $rateKind = VatLedgerService::rateBucket((float) $r['vat_rate'], $bucket);
+                    $is21 = $rateKind === VatLedgerService::RATE_BASIC;
+                    $is12 = $rateKind === VatLedgerService::RATE_REDUCED;
+                    if ($is21) { $g['all_base21'] += $base; $g['all_vat21'] += $vat; }
+                    elseif ($is12) { $g['all_base12'] += $base; $g['all_vat12'] += $vat; }
+                    else { $g['all_base0'] += $base; }
+                    // Rozřazení základu/daně do KH kbelíků PODLE SEKCE klasifikace — každá položka
+                    // přispěje jen do JEDNÉ sekce. Tím se mixed faktura (např. §92 RC řádek +
+                    // běžný 21% řádek) rozdělí správně (RC část do A.1/B.1, zdanitelná do A.4/B.2),
+                    // místo aby celý součet spadl do jedné sekce (issue — audit KH/DPH 2026-07).
+                    // Přijaté bez nároku (kód 42, dphdp3_line=NULL) do KH nepatří ({@see rowSections()}).
+                    switch ($r['kh_section']) {
+                        case 'A.1': // tuzemský §92 dodavatel — jen základ (VetaA1 nemá sazbové sloupce)
+                            $g['a1_by_code'][$rowKodPredPl] = ($g['a1_by_code'][$rowKodPredPl] ?? 0.0) + $base;
+                            break;
+                        case 'A.2': // přeshraniční samovyměřené (§ 24 služby, § 25 pořízení zboží z JČS)
+                            if ($is21) { $g['a2_base21'] += $base; $g['a2_vat21'] += $vat; }
+                            elseif ($is12) { $g['a2_base12'] += $base; $g['a2_vat12'] += $vat; }
+                            break;
+                        case 'B.1': // tuzemský §92 příjemce — samovyměřená daň (vat z rcSelfAssess)
+                            $b1 = $g['b1_by_code'][$rowKodPredPl]
+                                ?? ['base21' => 0.0, 'vat21' => 0.0, 'base12' => 0.0, 'vat12' => 0.0];
+                            if ($is21) { $b1['base21'] += $base; $b1['vat21'] += $vat; }
+                            elseif ($is12) { $b1['base12'] += $base; $b1['vat12'] += $vat; }
+                            $g['b1_by_code'][$rowKodPredPl] = $b1;
+                            break;
+                        default:
+                            // Tuzemská plnění výhradně s explicitní KH sekcí. Řádky DPH přiznání
+                            // bez KH sekce (např. vývoz nebo služba do EU) sem nepatří.
+                            if (self::rowSections($r) !== []) {
+                                $g['kh_regime_codes'][(string) ($r['kh_regime_code'] ?? '0')] = true;
+                                // Příznak opravy v podobě platné pro rok KH: kódy L/F/S před 2027
+                                // a F v B.2 převede {@see khBadDebtCode()}, oddíl se pak určí
+                                // z převedené hodnoty (L → N může doklad poslat do souhrnu).
+                                $rawBadDebt = (string) ($r['kh_bad_debt'] ?? 'N');
+                                if ($rawBadDebt === 'L' || ($rawBadDebt === 'F' && $r['source'] === 'sale')) {
+                                    $g['kh_post_registration_codes'][$rawBadDebt] = true;
+                                }
+                                $badDebt = self::khBadDebtCode($rawBadDebt, $periodYear, $r['source'] === 'sale');
+                                $g['kh_bad_debt_codes'][$badDebt] = true;
+                                if ($badDebt !== $rawBadDebt && $rawBadDebt !== '') {
+                                    $g['kh_bad_debt_remapped'][$rawBadDebt] = $badDebt;
+                                }
+                                if ($is21) { $g['dom_base21'] += $base; $g['dom_vat21'] += $vat; }
+                                elseif ($is12) { $g['dom_base12'] += $base; $g['dom_vat12'] += $vat; }
+                            }
+                    }
+                    unset($g);
+                }
             }
             if ($currentKey !== null) {
                 yield $inv[$currentKey];
@@ -1375,13 +1711,14 @@ final class KontrolniHlaseniBuilder
         // Doklady z evidence DPH, které do žádného oddílu KH nepatří (soupis „mimo KH").
         $outside = [];
         // Identifikace dokladu pro soupis; XML emise tyhle klíče nečte.
+        // S filtrem dimenze nese řádek i díly dokladu připadající na hodnotu (`dimension_w`).
         $meta = static fn (array $g): array => [
             'source'            => $g['source'],
             'document_kind'     => $g['document_kind'],
             'invoice_id'        => $g['invoice_id'],
             'counterparty_name' => $g['counterparty_name'],
             'internal_number'   => $g['internal_number'],
-        ];
+        ] + (isset($g['w']) ? ['dimension_w' => $g['w']] : []);
 
         // Per-doklad tag pro křížovou kontrolu C8' (VatCrossCheckService::invoiceSections).
         // Mixed doklad přispívá do VÍCE sekcí (RC část do A.1/B.1 + tuzemská do A.4/A.5/B.2/B.3),
@@ -1392,6 +1729,7 @@ final class KontrolniHlaseniBuilder
             $invoices[] = [
                 'invoice_id' => $g['invoice_id'],
                 'source'     => $g['source'],
+                'document_kind' => $g['document_kind'],
                 'doc_number' => $g['source'] === 'sale' ? $g['varsymbol'] : $g['vendor_invoice_number'],
                 'section'    => $section,
                 'base_total' => $base21 + $base12,
@@ -1443,8 +1781,10 @@ final class KontrolniHlaseniBuilder
                             'kh_regime_code' => count($regimeCodes) === 1 ? $regimeCodes[0] : null,
                             'kh_bad_debt' => count($badDebtCodes) === 1 ? $badDebtCodes[0] : null,
                             'kh_attribute_conflict' => count($regimeCodes) > 1 || count($badDebtCodes) > 1,
+                            'kh_bad_debt_remapped' => $g['kh_bad_debt_remapped'],
+                            'kh_post_registration_codes' => $g['kh_post_registration_codes'],
                             'kh_total_czk' => $g['total_czk']] + $meta($g);
-                    if (self::reportedIndividually($g['total_czk'], $g['dic'], $row['kh_bad_debt'], $itemThreshold)) {
+                    if (count($badDebtCodes) > 1 || self::reportedIndividually($g['total_czk'], $g['dic'], $row['kh_bad_debt'], $itemThreshold, true)) {
                         $a4[] = $row;
                         $tag($g, 'A.4', $g['dom_base21'], $g['dom_base12']);
                     } else {
@@ -1500,8 +1840,10 @@ final class KontrolniHlaseniBuilder
                             'parent_vendor_invoice_number' => $g['parent_vendor_invoice_number'],
                             'kh_bad_debt' => count($badDebtCodes) === 1 ? $badDebtCodes[0] : null,
                             'kh_attribute_conflict' => count($badDebtCodes) > 1,
+                            'kh_bad_debt_remapped' => $g['kh_bad_debt_remapped'],
+                            'kh_post_registration_codes' => $g['kh_post_registration_codes'],
                             'kh_total_czk' => $g['total_czk']] + $meta($g);
-                    if (self::reportedIndividually($g['total_czk'], $g['dic'], $row['kh_bad_debt'], $itemThreshold)) {
+                    if (count($badDebtCodes) > 1 || self::reportedIndividually($g['total_czk'], $g['dic'], $row['kh_bad_debt'], $itemThreshold)) {
                         $b2[] = $row;
                         $tag($g, 'B.2', $g['dom_base21'], $g['dom_base12']);
                     } else {
@@ -1527,6 +1869,7 @@ final class KontrolniHlaseniBuilder
             'invoices' => $invoices,
             'outside' => $outside,
             'missing_rates' => array_values($missingByDoc),
+            'dimension_unassigned' => array_values($unassigned),
         ];
     }
 
@@ -1577,21 +1920,22 @@ final class KontrolniHlaseniBuilder
     }
 
     /**
-     * Tuzemské RC vyžaduje číselnou kmenovou část DIČ. Neplatný řádek nesmí zůstat
-     * v rekapitulaci VetaC, když jej nelze emitovat do A.1/B.1.
+     * Tuzemské přenesení a vybrané opravy vyžadují české DIČ. Řádek bez platného DIČ se
+     * vyřadí i z rekapitulace VetaC.
      *
      * @param list<array<string,mixed>> $rows
      * @param list<string> $warnings
      * @return list<array<string,mixed>>
      */
-    private function filterReverseChargeRowsWithDic(array $rows, string $section, array &$warnings, array &$excluded = []): array
+    private function filterRequiredDic(array $rows, string $section, array &$warnings, array &$excluded, bool $selectedCorrectionsOnly = false): array
     {
-        return array_values(array_filter($rows, static function (array $row) use ($section, &$warnings, &$excluded): bool {
-            if (self::isValidCzechDic($row['counterparty_dic'] ?? '')) {
+        return array_values(array_filter($rows, static function (array $row) use ($section, &$warnings, &$excluded, $selectedCorrectionsOnly): bool {
+            if (($selectedCorrectionsOnly && !self::isSelectedCorrection($row['kh_bad_debt'] ?? null))
+                || self::isValidCzechDic($row['counterparty_dic'] ?? '')) {
                 return true;
             }
-            $number = (string) ($row['vendor_invoice_number'] ?? 'bez čísla');
-            $warnings[] = "Doklad {$number} nelze uvést v KH {$section}: chybí platné české DIČ protistrany. Doplňte DIČ před podáním.";
+            $number = (string) ($row['varsymbol'] ?? $row['vendor_invoice_number'] ?? 'bez čísla');
+            $warnings[] = "Doklad {$number} nelze uvést v KH {$section}: chybí platné české DIČ protistrany. Doplňte ho na kartě partnera a převezměte na doklad.";
             $excluded[] = $row + ['excluded_section' => $section, 'excluded_reason' => 'missing_dic'];
             return false;
         }));
@@ -1721,7 +2065,7 @@ final class KontrolniHlaseniBuilder
                 return true;
             }
             $number = (string) ($row['varsymbol'] ?? $row['vendor_invoice_number'] ?? 'bez čísla');
-            $warnings[] = "Doklad {$number} nelze uvést v KH {$section}: položky mají rozdílný režim plnění nebo příznak opravy nedobytné pohledávky. Sjednoťte klasifikaci před podáním.";
+            $warnings[] = "Doklad {$number} nelze uvést v KH {$section}: položky mají rozdílný režim plnění nebo příznak opravy. Sjednoťte klasifikaci před podáním.";
             $excluded[] = $row + ['excluded_section' => $section, 'excluded_reason' => 'attribute_conflict'];
             return false;
         }));

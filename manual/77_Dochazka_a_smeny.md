@@ -19,9 +19,10 @@ Kapitolu otevřete, když:
 <!-- cols: 26 40 34 -->
 | Kdy | Co udělat | Kde v aplikaci |
 |---|---|---|
-| na začátku měsíce | Rozvrhnout směny | `Mzdy → Docházka a směny`, **Rozvrhnout směny podle kalendáře** |
+| před začátkem období | Připravit rozvrh pracovní doby | `Mzdy → Docházka a směny`, **Rozvrhnout směny podle kalendáře** pro vybrané vztahy nebo u jednotlivého řádku |
 | průběžně | Zapisovat skutečnost, přesčas a příznaky | `Mzdy → Docházka a směny` |
-| před mzdovým během | Schválit měsíc docházky | `Mzdy → Docházka a směny`, **Schválit měsíc** |
+| průběžně | Zadat dovolenou, nemoc a jinou nepřítomnost | `Mzdy → Docházka a směny`, **Zadat nepřítomnost** nebo u řádku **Nepřítomnost** |
+| před mzdovým během | Schválit měsíc docházky všem | `Mzdy → Docházka a směny`, **Schválit měsíc všem** |
 | jednou při sjednání | Nastavit sazby příplatků | `Mzdy → Nastavení mezd`, záložka **Politiky a připravenost**; karta pracovního vztahu |
 
 ## 77.2 Než začnete
@@ -42,19 +43,88 @@ Kapitolu otevřete, když:
 
 ## 77.3 Krok za krokem: docházka za měsíc
 
+**Sjednaná hodinová sazba** se eviduje na kartě pracovního vztahu odděleně
+od docházky a průměrného výdělku. Samotná sazba není mzdovou částkou:
+[hodinový výpočet](79_Rychly_mesicni_vstup.md#79812-vypocet-hodinove-mzdy-a-dolozeni-naroku)
+potřebuje také přesně doložené a schválené hodiny. Sazba nenahrazuje
+schválený průměr pro příplatky. Pole **Hodinová sazba**
+v importu docházky znamená pravděpodobný výdělek, nikoli sjednanou sazbu.
+Nemá-li řádek podkladů žádnou částku mzdy, jen odpracované hodiny a sazbu,
+import z nich mzdu dopočte (sazba × odpracované hodiny, na haléře) a vytvoří
+mzdový vstup složky **Hodinová mzda podle docházky**. Souhrn importu ukáže,
+komu a za kolik mzda vznikne. Bez hodin v podkladech mzda nevznikne.
+Pro DPP a DPČ se sjednanou hodinovou odměnou zaškrtněte **Převzít hodiny
+DPP a DPČ pro výpočet ze sjednané sazby**. Pokud jste ověřili, že vykázané
+hodiny celé dávky jsou bez příplatků a nepřítomností, můžete v souhrnu importu
+potvrdit i jejich schválení. MyÚčto schválí pouze jednoznačné řádky a ostatní
+vypíše s důvodem. Stejná akce je dostupná u dříve uložené dávky v historii.
+Mzdový běh použije účinnou sazbu z karty. U výjimek rozdělte nebo doplňte
+skutečné hodiny a související podklady v **Rychlém měsíčním vstupu**.
+Karta i hromadná úprava podmínek nedovolí
+přepnout vztah s hodinami z importu na hodinové odměňování bez výslovného
+potvrzení.
+Podrobnosti jsou v [Zaměstnancích](86_Zamestnanci.md#866-krok-za-krokem-zmena-mzdy-uvazku-nebo-podminek-vztahu).
+
+Nesou-li podklady odpracované hodiny nebo dny, je volba **Zapsat souhrn
+docházky do pracovních měsíců** v kroku Souhrn zapnutá. Bez ní se hodiny
+a dny do pracovních měsíců neuloží a chybí pro průměr na náhrady i pro
+měsíční hlášení. Schválený měsíc import nezmění. Volba **Převzít osobní
+čísla z podkladů** přeskočí číslo, které má ve firmě nebo v podkladech víc
+osob (například „1“); takové číslo se nepoužije ani k párování. Součty
+v souhrnu počítají jen osoby, které vstup opravdu dostanou. Složku, jejíž
+sloupec je v celém souboru prázdný, import nehlásí ani nezakládá.
+
+**Při souběhu činností** ověřte v náhledu osobu i pracovní vztah u každého řádku.
+HPP, DPP a DPČ stejné osoby mohou mít vlastní hodiny i odměny. Když jeden název
+odpovídá více vztahům, vyberte správný vztah ručně. Nechte opravit rozporné
+identifikátory a nepřidávejte dalšího zaměstnance jen kvůli shodě jmen.
+U opravené dávky zkontrolujte počet změněných a přeskočených řádků.
+Při opakování téhož souboru lze dodatečně uložit vazbu bez nového zápisu odměny.
+
+Přes **Další → Nová verze kalendáře** založíte od prvního dne vztahu ve
+vybraném měsíci rozvrh po–pá podle sjednaného úvazku. Chcete-li určit minuty
+pro jednotlivé dny týdne, otevřete na kartě pracovního vztahu **Týdenní rozvrh**,
+zvolte datum nové platnosti a zadejte minuty pro každý den, včetně víkendu.
+Uložením vznikne nová verze a předchozí skončí den před ní. Dosavadní výjimky
+dnů v nové platnosti se převezmou. Schválený měsíc změnu blokuje.
+
+Nahoře na stránce je průvodce **Jak zpracovat měsíc** se třemi kroky:
+odpracovaný čas, nepřítomnosti a schválení měsíce všem.
+
 1. Otevřete `Mzdy → Docházka a směny` a zvolte měsíc v poli **Období**.
-2. Zkontrolujte pracovní kalendář, úvazek a naplánované směny. Chybí-li
-   směny, klikněte na **Rozvrhnout směny podle kalendáře**. Směny potřebuje
-   i náhrada mzdy při nemoci a za dovolenou.
+2. Dovolenou, nemoc, ošetřovné a jiné nepřítomnosti zadejte tlačítkem
+   **Zadat nepřítomnost** (nebo **Nepřítomnost** u řádku zaměstnance).
+   Mřížka pak tyto dny vynechá. Zkontrolujte pracovní rozvrh v dotčených
+   dnech. U režimu **Podle plánu směn** zkontrolujte publikované směny.
+   U rovnoměrného režimu stačí na dny bez publikované směny platný
+   rovnoměrný kalendář vztahu.
 3. Doplňte skutečně odpracovaný čas (**Skutečně odpracovaný čas**). V měsíční
-   mřížce můžete použít **Vyplnit pracovní dny**, **Zkopírovat minulý měsíc**
-   nebo **Import z CSV nebo XLSX** a změny uložit tlačítkem **Uložit mřížku**.
+   mřížce můžete použít **Vyplnit pracovní dny** nebo **Import z CSV nebo XLSX**.
+   Volba **Načíst návrh z minulého měsíce** vyplní prázdné dny podle čísla dne
+   v měsíci. Před **Uložit mřížku** zkontrolujte hodiny i data podle skutečnosti.
+   Chybný zápis zrušte košem u buňky a potvrďte. U více zápisů jedné kategorie
+   v témže dni otevřete zápisy vztahu a vyberte konkrétní záznam.
    Noční,
    víkendovou, svátkovou práci a ztížené prostředí zapište jako příznak
-   **k** odpracované době, ne místo ní.
+   **k** odpracované době, ne místo ní. Noc a víkend zapisovat nemusíte:
+   bez příznaku je hodinový výpočet odvodí ze směny sám (viz
+   [Noc a víkend odvozené ze směn](#noc-a-vikend-odvozene-ze-smen)).
 4. U směny s pracovní pohotovostí vyplňte **Pohotovost (min)**.
 5. Porovnejte docházku s absencemi, svátky a změnami vztahu.
-6. Vyřešte varování a klikněte na **Schválit měsíc**.
+6. Klikněte na **Schválit měsíc všem**. Akce zahrnuje otevřené vztahy podle
+   aktuálního filtru i z dalších stránek. Dialog předvyplní souhrn pro každý
+   vztah. Pokud pracovnímu poměru nepokryje fond odpracovaná
+   doba spolu se svátky v pracovní dny, dialog to ukáže a nabídne **Doplnit
+   chybějící pracovní dny podle kalendáře**. Měsíce s dovolenou, nemocí
+   nebo jinou schválenou nepřítomností jdou dávkou také: hodiny nepřítomností
+   se převezmou z návrhu, který aplikace dopočítá z rozvrhu, stejně jako
+   v dialogu jednoho vztahu. Dávka vynechá měsíc, který by neprošel ani
+   jednotlivě (nález v souhrnu, například práce ve dni celodenní
+   nepřítomnosti), a měsíc s nepřítomností, jejíž hodiny aplikace z evidence
+   nedoloží (neschválená nepřítomnost, druh bez rozpadu v hlášení). Každý
+   vynechaný měsíc dialog vypíše jménem s důvodem, odkazem na nápravu
+   (například **Zadat nepřítomnost**) a tlačítkem **Schválit jednotlivě**.
+   Jednotlivý měsíc schválíte také tlačítkem **Schválit měsíc** u řádku.
 7. V dialogu **Potvrzení pracovního souhrnu JMHZ** zkontrolujte předvyplněné
    hodiny (fond, **Skutečně odpracováno**, neodpracované hodiny po druzích),
    výslovně odpovězte na otázky **Byly v měsíci neodpracované hodiny?**
@@ -69,9 +139,94 @@ a období je připravené pro [mzdový běh](80_Mzdove_behy.md).
 > [!WARNING]
 > Docházku schvalte dřív, než u mzdového běhu kliknete na **Spočítat mzdy**.
 > Po uzamčení vstupů se příplatky do běhu nedostanou a schválení měsíce
-> skončí chybou.
+> s příplatky skončí chybou. Pak v mzdovém běhu klikněte na **Zrušit běh**,
+> měsíc schvalte a v běhu dejte **Začít znovu a spočítat**.
+
+### Rozvrhnout směny podle kalendáře
+
+1. Vyberte období a zaškrtněte otevřené vztahy. Klikněte na **Rozvrhnout
+   směny podle kalendáře**.
+2. V náhledu nastavte začátek směn podle skutečného rozvrhu a otevřete si
+   seznam dnů a časů u každého vztahu. Aplikace zohlední platnost kalendáře
+   i denní výjimky. Vztahy bez kalendáře a vztahy s konceptem nebo
+   publikovanou směnou v měsíci označí k přeskočení.
+3. Potvrďte **Publikovat směny**. Chybějící dny vztahu s existujícím
+   plánem můžete doplnit stejnou akcí u jeho řádku.
+
+U dohody doplňte jednotlivé skutečně rozvržené směny nebo založte
+pracovní kalendář podle skutečného týdenního rozvrhu. Začněte odkazem
+z hlášky v **Absencích** a zvolte **Založit kalendář**.
+Použijte vlastní dny a minuty. Zadaný týdenní rozsah dohody ani zákonná
+dvacetihodinová doba pro výpočet nároku na dovolenou směny neurčují.
+
+Rozvrh zaměstnanci sdělte podle § 84 zákoníku práce zpravidla alespoň dva
+týdny před začátkem období. U DPP a DPČ platí zpravidla nejméně tři dny
+před směnou nebo rozvrhovaným obdobím (§ 74 odst. 2). Domluvená lhůta může
+být jiná. Publikace v docházce ukládá plán do MyÚčta.
+
+### Zrušení publikace směn za vztah a měsíc
+
+V **Docházce a směnách** vyberte správný měsíc. U pracovního vztahu otevřete
+**Další akce → Zrušit publikaci směn** a potvrďte zobrazený počet. Odvolané směny
+zůstanou v historii a přestanou se používat jako publikovaný rozvrh. Odpracované
+záznamy a koncepty směn zůstanou k dispozici.
+
+Akce je dostupná v otevřeném měsíci. U schváleného měsíce použijte
+**Znovu otevřít**. Pokud podklady drží mzdový běh, aplikace uvede jeho číslo a je
+potřeba podklady nejdřív uvolnit v **Mzdových bězích**. Po opravě docházku znovu
+schvalte a spusťte kontrolu dopadu příspěvku. Náhled příspěvku při konfliktu
+kalendářního režimu a publikovaných směn odkazuje na příslušný vztah a měsíc.
 
 ## 77.4 Krok za krokem: import docházky z CSV nebo XLSX
+
+Pro doložení hodin bez vedení jednotlivých docházkových záznamů slouží také
+ruční souhrn v [Rychlém měsíčním vstupu](79_Rychly_mesicni_vstup.md#79811-dolozene-odpracovane-hodiny).
+Je to samostatný zdroj za celý měsíc vztahu: jeho hodiny se s docházkou ani
+importem nesčítají. Nahrazení zdroje vyžaduje výslovné potvrzení a důvod,
+schválený měsíc je nutné nejprve znovu otevřít. Schválení ručního souhrnu
+hodin samo nepotvrzuje všechny údaje pro JMHZ.
+
+Ruční souhrn a změnu zdroje lze použít jen u vztahu s hodinovým
+odměňováním v daném měsíci. Přehled měsíce i historie ukazují hodiny
+vybraného zdroje. Při použití souhrnu se původní denní zápisy zobrazují
+odděleně jako nepoužité; denní mřížka je uzamčená. Chcete-li je znovu
+použít, změňte výslovně zdroj podkladů. Importovaný měsíc měsíčně
+odměňovaného vztahu se v přehledu i mřížce zobrazuje jako dosud.
+
+Měsíc, který bere hodiny z importu docházky, přepnete na směny jedním krokem
+tlačítkem **Počítat ze směn** u zaměstnance v `Mzdy → Docházka a směny` nebo
+v panelu **Podklady hodin**. Po potvrzení v dialogu se zruší neschválené
+mzdové vstupy z importu tohoto vztahu za měsíc (aby se nevyplatily vedle
+hodin ze směn dvakrát) a zdroj hodin se přepne na docházku. Schválené nebo
+zamčené vstupy z importu se nemění: akce se pak neprovede a hláška řekne,
+kolik jich je. Vraťte je v Mzdových vstupech do konceptu (u zamčených nejdřív
+znovu otevřete mzdový běh) a akci opakujte. Obecná změna zdroje v panelu
+**Podklady hodin** → **Změnit vybraný zdroj hodin** vyžaduje, aby importované
+vstupy byly zrušené předem. Doba, kterou nelze přesně vyjádřit celými minutami,
+se zachová v přesném zápisu a nepřepočítává se na zaokrouhlené minuty.
+
+U vztahu, který v měsíci nemá hodinovou odměnu ani sjednanou měsíční mzdu
+(typicky brigádník na DPP s hotovými částkami z importu), nabízí docházka
+u zaměstnance i panel **Podklady hodin** akci **Zapisovat směny, částky
+ponechat**. Zdroj hodin se přepne na směny a importované mzdové vstupy
+zůstanou beze změny: mzda se u takového vztahu z hodin nepočítá, takže se nic
+nevyplatí dvakrát. Hodiny pro JMHZ a evidenci pracovní doby se pak berou ze
+směn, příplatky a odměna za pohotovost se ze směn nepočítají, dokud jsou
+importované vstupy aktivní. Akci stačí právo zápisu docházky. U vztahu
+s hodinovou odměnou nebo měsíční mzdou ji server odmítne: hodinová mzda by
+se ze směn spočítala znovu (použijte **Počítat ze směn**) a u měsíční mzdy
+rozhoduje zdroj hodin o krácení, proto zůstává souhrn importu.
+
+Má-li měsíc publikovaný rozpis směn, nabídne potvrzovací dialog obou akcí
+volbu **Převzít rozpis směn jako odpracovaný čas**. Je předem zapnutá, když
+měsíc nemá žádný časový záznam. Každá publikovaná směna měsíce se v téže
+operaci zapíše jako časový záznam běžné práce se stejným začátkem, koncem,
+přestávkou a časovým pásmem; záznam nese odkaz na svou směnu. Platí pro něj
+stejné kontroly jako pro ručně zapsaný záznam (otevřený měsíc, překryv).
+
+Původní souhrn importu zůstává v historii měsíce. Liší-li se součet hodin
+ze směn od hodin původního souhrnu, ukáže docházka u zaměstnance i v dialogu
+schválení nenápadné upozornění s oběma čísly. Schválení neblokuje.
 
 1. V `Mzdy → Docházka a směny` klikněte na **Import**.
 2. Vyberte soubor CSV nebo XLSX s povinnými sloupci (viz
@@ -103,6 +258,18 @@ svátek či ve ztíženém prostředí.
 
 **Jak poznáte, že je hotovo:** Zásada je v části **Platná zásada** a měsíc
 s prací ve svátek nebo ve ztíženém prostředí jde schválit.
+
+Datum **Platí od** je povinné a vyplňujete ho výslovně podle sjednání.
+Začátek platnosti zásady, podle které se ještě nepočítalo, jde posunout:
+u platné zásady v **Opravit zásadu**, u starší verze odkazem **Posunout
+začátek** v seznamu starších verzí. Navazovala-li předchozí verze (končila
+den před začátkem), posune se její konec s ním, takže mezi verzemi nevznikne
+den bez zásady ani den se dvěma. Byla-li předchozí verze ukončena dřív, zůstane
+mezera a nový začátek do předchozí verze zasáhnout nesmí. Konec posouvané
+verze ani následující verze se nemění. Pokud by posun zasáhl do měsíce, za
+který už mzdový běh tohoto vztahu zmrazil podklady (zamknutý, spočítaný nebo
+schválený, ne zrušený), odmítne se s uvedením měsíce. Použitou zásadu měňte
+novou verzí od dosud nezmrazeného období.
 
 ## 77.6 Krok za krokem: náhradní volno za přesčas
 
@@ -162,8 +329,24 @@ Nepřítomnosti patří do [absencí](76_Absence_a_dovolena.md). Schválené
 absence předvyplní neodpracované hodiny v pracovním souhrnu JMHZ podle druhu.
 Hodiny neplaceného volna, výkonu veřejné funkce, neplacené překážky na straně
 zaměstnance a trvání vztahu po neplatném skončení se navrhnou v bloku
-**Neplacené volno**. Čísla aplikace sama nezaokrouhluje ani nedopočítává,
-potvrzujete je vy.
+**Neplacené volno**. Čísla aplikace sama nedopočítává, potvrzujete je vy.
+Hlášení přijímá hodiny nejvýše na tři desetinná místa, takže odpracovanou dobu
+ze zápisů v minutách (například 32 h 25 min) navrhne zaokrouhlenou na tisícinu
+hodiny (32,417 h) a u pole to uvede.
+
+U dohody (DPP, DPČ) se týdenní úvazek do hlášení neuvádí: dialog místo pole
+ukáže „Neuvádí se (do hlášení jde kód 99)", jak to chtějí pokyny MPSV
+k atributu 10261. Dní v evidenčním stavu je u dohody vždy 0. Sjednaný úvazek
+za měsíc se u dohody bez rozvrhu navrhne jako odpracovaná doba včetně
+dovolené (předpokládaný rozsah podle pokynů k atributu 10260).
+
+V potvrzení pracovního souhrnu vidíte zdroj návrhu. Přednost má úplný pracovní
+kalendář. Pokud dohoda kalendář nemá a sjednaná týdenní doba platí beze změny
+po celou část měsíce, kdy dohoda trvá, můžete zvolit **Použít odhad**.
+Například při 10 hodinách týdně a 15 dnech od pondělí do pátku včetně svátků
+vychází odhad na 30 hodin. Zkontrolujte skutečný plán včetně plánované dovolené
+a počet hodin případně přepište. Hromadné schválení odhad z týdenní doby
+nepřebírá.
 
 #### Historie po měsících
 
@@ -186,6 +369,9 @@ ho nezahodí. Zrušením zúžení na jeden vztah se rozsah vrací na **Měsíc*
 CSV a XLSX používají stejnou datovou větu, stejnou kontrolu a stejný
 výsledek. Import slouží pro docházkové systémy i vlastní tabulku. Chybné
 řádky se neopravují odhadem.
+
+V záložce **Odpracovaný čas** použijte **Stáhnout šablonu CSV**.
+Ukázkový řádek nahraďte vlastními záznamy.
 
 Povinné sloupce:
 
@@ -214,6 +400,39 @@ lze po přerušení spojení bezpečně zopakovat. Párování probíhá jen uvn
 zvolené firmy a podle osobního čísla (kódu vztahu), nezávisle na tom, kolik
 zaměstnanců je načteno v přehledu. Postup je stejný pro deset i pět set
 zaměstnanců.
+
+### Plán a nepřítomnosti po dnech
+
+1. V **Docházce a směnách** vyberte měsíc, otevřete import a zvolte
+   **Plán a nepřítomnosti po dnech**. Stáhněte šablonu XLSX.
+2. Vyplňte **Osobní číslo** kódem konkrétního pracovního vztahu,
+   **Datum**, **Začátek**, **Konec**, **Přestávka (min)**, **Typ**
+   a volitelnou **Poznámku**. Zadejte jeden řádek na vztah, datum a typ.
+   Typ je **směna**, **dovolená**, **lékař**, **nemoc**, **OČR**,
+   **neplacené volno** nebo **svátek**. Časy jsou místní časy Prahy.
+   U směny s koncem před začátkem se konec uloží v následujícím dni.
+   U dovolené, lékaře a neplaceného volna můžete časy nechat prázdné
+   pro celý den nebo uvést rozsah částečné absence.
+3. Nemoc a OČR zapisujte po kalendářních dnech, včetně víkendů a svátků.
+   Import spojí navazující dny téhož případu do jednoho intervalu.
+   Pokud už je část případu v aplikaci, ověřte jeho návaznost.
+   Typ **svátek** ověří datum podle zákonného kalendáře. Případná práce
+   ve svátek se eviduje v záložce **Odpracovaný čas**.
+4. Výchozí volby ukládají směny jako koncepty a nepřítomnosti jako žádosti.
+   Pokud chcete ihned dopočítat náhrady, zvolte publikaci a schválení
+   ještě před náhledem. Pro schválení dovolené musí být určen nárok
+   a musí pokrýt čerpání. U nemoci potvrďte účast na nemocenském pojištění
+   a vyloučení souběhu dávky jen tehdy, máte-li je doložené u všech
+   importovaných neschopností.
+5. Otevřete **Náhled**, zkontrolujte kódy, data, typy, stavy a případné chyby.
+   Kolize s existující směnou, překryvy absencí a schválené měsíce aplikace
+   označí v protokolu. Po potvrzení uloží přijatelné řádky.
+   Totožný vztah, den, typ a hodnoty se podruhé nezapíší. Pokud změna
+   souboru mění již uložený řádek, opravte ho v příslušné agendě.
+
+Import přijímá XLSX do 5 MB a nejvýše 2 000 datových řádků. Pro mzdový
+výpočet doplňte také skutečně odpracovanou dobu, například ze šablony CSV.
+Publikované směny slouží jako rozvrh pro vyhodnocení nepřítomností.
 
 ### 77.9.2 Bezpečnost a limity XLSX
 
@@ -286,6 +505,15 @@ najednou, aplikace to zastaví.
 | § 117 | Příplatek za práci ve ztíženém pracovním prostředí | `PRIPLATEK_ZTIZENE_PROSTREDI` |
 | § 118 | Příplatek za práci v sobotu a v neděli | `PRIPLATEK_VIKEND` |
 
+U měsíční mzdy schválení docházky s přesčasem založí vedle příplatku i
+**dosaženou mzdu za přesčas** (§ 114 odst. 1) složkou `MZDA_HODINOVA`:
+sjednaná měsíční mzda z podmínek vztahu dělená fondem měsíce včetně svátků,
+krát hodiny přesčasu, zaokrouhleno na celé koruny. Náleží i tehdy, když se
+místo příplatku poskytuje náhradní volno; nenáleží, je-li mzda sjednána
+s přihlédnutím k práci přesčas (§ 114 odst. 3). Chybí-li v podmínkách vztahu
+sjednaná měsíční mzda, částka se neodhaduje a dosaženou mzdu doplňte ručně
+ve mzdových vstupech.
+
 #### Odměna za pracovní pohotovost (§ 140)
 
 Minuty pohotovosti se zadávají u směny v poli **Pohotovost (min)**. Při
@@ -309,6 +537,27 @@ nesčítají a příplatky se **sčítají vedle sebe a nevylučují se**:
 
 - přesčas odpracovaný v noci o víkendu nese **tři** příplatky současně,
 - práce ve svátek, který padne na sobotu, nese **dva** (§ 115 i § 118).
+
+#### Noc a víkend odvozené ze směn
+
+U hodinově odměňovaného vztahu se doba noční práce a práce v sobotu a neděli
+odvodí ze zapsané běžné práce a přesčasu automaticky, pokud k ní v úseku
+nezapíšete příznak noc nebo víkend:
+
+- noc je doba v nočním okně legislativní sady (22 až 6 hodin),
+- víkend je sobota a neděle v místním čase směny,
+- přestávka, u které není známo, kdy proběhla, se klade mimo příplatkovou
+  dobu. Příplatková doba je tedy kratší z hrubé doby v okně a čisté doby
+  záznamu. Je to výklad ve prospěch zaměstnance: zákon stanoví minimum
+  a vyšší plnění je přípustné.
+
+Příklad: směna od soboty 18:00 do neděle 2:30 s přestávkou 30 minut má noc
+4:30 h a víkend 8:00 h. Bez přestávky by víkend byl 8:30 h.
+
+Zapíšete-li k odpracované době příznak noc nebo víkend, platí zapsaná doba
+(ruční přebití) a odvození se pro daný druh nepoužije. Práce ve svátek se
+neodvozuje, zapisuje se dál příznakem. V náhledu hodinové mzdy je u nároku
+uvedeno, že doba byla odvozena automaticky ze směn.
 
 #### Z čeho se počítají
 
@@ -373,7 +622,9 @@ vztahu; počet vlivů jde přepsat i u jednotlivého zápisu docházky.
 
 Zásady se **verzují podle platnosti**: nová kolektivní smlouva je nová verze
 od data účinnosti, stará zůstává v historii a mzdy spočítané podle ní se
-nemění. Opravit jde jen verzi, která právě platí a nemá konec platnosti.
+nemění. Sazby a režimy jde opravit jen u verze, která právě platí a nemá
+konec platnosti; začátek platnosti jde posunout u každé verze, podle které se
+ještě nepočítalo ([§ 77.5](#775-krok-za-krokem-sjednani-priplatku-u-pracovniho-vztahu)).
 Vyplněním **Ukončit platnost k** se zásada uzavře a od dalšího dne platí
 zákonný výchozí stav.
 
@@ -432,6 +683,13 @@ rozsahem:
 
 Podkladem jsou odpracované hodiny ze schválené docházky, u firmy po
 přechodu v průběhu roku i hodiny převzaté z předchozího programu.
+Je-li vybraný ruční souhrn, použije se jeho aktuální schválená revize
+včetně zlomků hodin; potvrzení JMHZ pro samotný limit není potřeba.
+Staré nahrazené denní zápisy ani jejich výkazový souhrn se nepřičítají.
+DPP i DPČ se posuzují bez zaokrouhlení přesné doby na minuty: také
+`300,001` hodin DPP už překračuje roční limit. Schválená nula je známý
+součet; neúplný nebo znovu otevřený ruční podklad vyvolá upozornění,
+že rozsah nelze ověřit, místo falešné nuly.
 Překročení se u revize běhu objeví jako upozornění se jménem, obdobím
 a průměrem a s odkazem na podmínky vztahu. Výpočet ani schválení nezastaví:
 odpracovanou práci je potřeba zaplatit, jen je třeba upravit rozsah práce
@@ -448,6 +706,35 @@ upozornění při dosažení prahu nebo překročení limitu. Přehled po osobá
 v seznamu zaměstnanců ([§ 86](86_Zamestnanci.md)), včetně zobrazení
 **DPP u limitu 300 h**.
 
+### 77.9.7 Pracovní doba mladistvých
+
+Mladistvý je zaměstnanec mladší 18 let (§ 350 odst. 2 zákoníku práce); věk se
+počítá z data narození osoby ke každému dni. Den 18. narozenin a dny po něm se
+už nekontrolují. Bez data narození se kontrola neprovede.
+
+Aplikace kontroluje skutečně odpracované časové záznamy (běžná práce
+a přesčas), ne plán směn. Doba všech pracovněprávních vztahů osoby u firmy se
+sčítá. Den a týden záznamu určuje jeho místní začátek, týden začíná pondělím.
+
+| Kontrola | Pravidlo |
+|---|---|
+| Délka směny (§ 79a) | v jednotlivém dni nejvýše 8 h (8:00 projde, 8:01 ne) |
+| Týdenní doba (§ 79a) | nejvýše 40 h za týden |
+| Odpočinek mezi směnami (§ 90 odst. 1) | nejméně 12 h mezi koncem poslední práce dne a začátkem práce dalšího dne |
+| Noční práce (§ 245 odst. 1) | žádná práce v noční době 22:00 až 6:00 |
+| Přestávka (§ 88 odst. 1) | záznam bez přestávky delší než 4,5 h |
+
+Výjimku pro mladistvého staršího 16 let (noční práce nejvýše 1 h, potřebná
+pro přípravu na povolání a navazující na denní práci) aplikace sama nepozná;
+nález ji jen připomene. Přestávka se posuzuje jen u záznamu, který žádnou
+přestávku nemá, protože její poloha uvnitř záznamu se neeviduje.
+
+Nálezy se v `Mzdy → Docházka a směny` zobrazí u zaměstnance v bloku
+**Pracovní doba mladistvého** s dnem a konkrétními hodnotami, v dialogu
+schválení měsíce jako upozornění a v kontrole mzdového běhu jako varování.
+Mzdu neovlivňují a nic neblokují: odpracovanou dobu je potřeba zaplatit,
+jen je třeba upravit rozvrh práce.
+
 ## 77.10 Související kapitoly
 
 - [Absence a dovolená](76_Absence_a_dovolena.md): nepřítomnosti a náhradní
@@ -458,3 +745,11 @@ v seznamu zaměstnanců ([§ 86](86_Zamestnanci.md)), včetně zobrazení
 - [Zaměstnanci](86_Zamestnanci.md): pracovní vztah, kalendář a zásady
   příplatků.
 - [Nastavení mezd](90_Nastaveni_mezd.md): firemní sazby příplatků.
+
+Placené náhradní volno za práci ve svátek je v potvrzení pracovního
+souhrnu JMHZ samostatné pole, pokud je tato nepřítomnost v měsíci
+skutečně evidovaná a podklad ji podporuje. Zkontrolujte předvyplněné
+hodiny; jsou již součástí neodpracovaných i placených hodin a do
+úhrnů se nepřičítají podruhé. Nezaměňujte je s neplaceným náhradním
+volnem za přesčas. Historické souhrny bez tohoto údaje se zpětně
+nedoplňují.

@@ -6,7 +6,9 @@ namespace MyInvoice\Action\PriceList;
 
 use DateTimeImmutable;
 use MyInvoice\Http\Json;
+use MyInvoice\Http\PosCatalogQuery;
 use MyInvoice\Http\SupplierGuard;
+use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Repository\PriceListItemRepository;
@@ -15,8 +17,10 @@ use MyInvoice\Security\AccessLevel;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\Invoice\PriceListItemResolver;
 use MyInvoice\Service\Invoice\PriceListResolutionException;
+use MyInvoice\Service\Invoice\UnitPricePrecision;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\License\CommercialFeatureAccess;
+use MyInvoice\Service\Stock\StockInstanceAvailability;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
@@ -29,19 +33,55 @@ final class PriceListItemAction
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
         private readonly CommercialFeatureAccess $commercialFeatures,
+        private readonly Config $config,
     ) {}
 
     public function list(Request $request, Response $response): Response
+    {
+        return $this->listItems($request, $response);
+    }
+
+    public function posPicker(Request $request, Response $response): Response
+    {
+        return $this->listItems($request, $response, true);
+    }
+
+    public function posCategories(Request $request, Response $response): Response
+    {
+        if (!$this->canRead($request)) return $this->forbidden($response);
+        $supplierId = SupplierGuard::currentId($request);
+        if ($unavailable = $this->unavailableForStock($supplierId, $response)) return $unavailable;
+        return Json::ok($response, $this->repo->posCategories($supplierId));
+    }
+
+    private function listItems(Request $request, Response $response, bool $pos = false): Response
     {
         if (!$this->canRead($request)) return $this->forbidden($response);
         $supplierId = SupplierGuard::currentId($request);
         if ($unavailable = $this->unavailableForStock($supplierId, $response)) return $unavailable;
         $q = $request->getQueryParams();
-        $page = max(1, (int) ($q['page'] ?? 1));
-        $perPage = min(200, max(1, (int) ($q['per_page'] ?? 50)));
-        $currency = isset($q['currency']) && trim((string) $q['currency']) !== ''
+        $code = null;
+        if (array_key_exists('code', $q)) {
+            $code = is_string($q['code']) ? trim($q['code']) : '';
+            if ($code === '' || mb_strlen($code) > 50) {
+                return Json::error($response, 'validation_failed', 'Kód ceníkové položky musí mít 1 až 50 znaků.', 400);
+            }
+        }
+        $posCategory = $pos ? ($q['category'] ?? null) : null;
+        if ($posCategory !== null && (!is_string($posCategory) || mb_strlen($posCategory) > 80 || trim($posCategory) === '')) {
+            return Json::error($response, 'validation_failed', 'Neplatná kategorie pokladního katalogu.', 400);
+        }
+        try {
+            $itemIds = $pos ? PosCatalogQuery::itemIds($q['ids'] ?? null) : [];
+            $searchTerm = $pos ? PosCatalogQuery::searchTerm($q['q'] ?? '') : trim((string) ($q['q'] ?? ''));
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 400);
+        }
+        $page = $pos ? 1 : max(1, (int) ($q['page'] ?? 1));
+        $perPage = $pos ? PosCatalogQuery::LIMIT : min(200, max(1, (int) ($q['per_page'] ?? 50)));
+        $currency = $pos ? 'CZK' : (isset($q['currency']) && trim((string) $q['currency']) !== ''
             ? strtoupper(trim((string) $q['currency']))
-            : null;
+            : null);
         if ($currency !== null && !$this->validCurrencyCode($currency)) {
             return Json::error($response, 'validation_failed', 'Neplatný kód měny.', 400);
         }
@@ -50,7 +90,7 @@ final class PriceListItemAction
         } catch (\Exception) {
             return Json::error($response, 'validation_failed', 'Neplatné datum kurzu.', 400);
         }
-        $clientId = !empty($q['client_id']) ? (int) $q['client_id'] : 0;
+        $clientId = !$pos && !empty($q['client_id']) ? (int) $q['client_id'] : 0;
         if ($clientId > 0 && !$this->repo->clientExists($supplierId, $clientId, false)) {
             return Json::error($response, 'validation_failed', 'Zákazník nebyl nalezen.', 400);
         }
@@ -59,27 +99,31 @@ final class PriceListItemAction
         $pricesIncludeVatFilter = $this->pricesIncludeVatFilter($q);
         $result = $this->repo->listForSupplier(
             $supplierId,
-            trim((string) ($q['q'] ?? '')),
-            !empty($q['include_archived']),
+            $searchTerm,
+            !$pos && !empty($q['include_archived']),
             $contextualResolution ? 1 : $page,
-            $contextualResolution ? 200 : $perPage,
+            $contextualResolution && !$pos ? 200 : $perPage,
             $currency,
             $clientId > 0 ? $clientId : null,
             $pricesIncludeVatFilter,
+            $code,
+            $posCategory,
+            $itemIds,
         );
         if ($contextualResolution) {
             $candidates = $result['data'];
             $candidatePage = 2;
-            while (count($candidates) < $result['total']) {
+            while (!$pos && count($candidates) < $result['total']) {
                 $next = $this->repo->listForSupplier(
                     $supplierId,
-                    trim((string) ($q['q'] ?? '')),
+                    $searchTerm,
                     !empty($q['include_archived']),
                     $candidatePage++,
                     200,
                     $currency,
                     $clientId > 0 ? $clientId : null,
                     $pricesIncludeVatFilter,
+                    $code,
                 );
                 if ($next['data'] === []) break;
                 array_push($candidates, ...$next['data']);
@@ -236,7 +280,7 @@ final class PriceListItemAction
         }
         $body = (array) ($request->getParsedBody() ?? []);
         $price = $this->validPrice($body['unit_price'] ?? null);
-        if ($price === null) return Json::error($response, 'validation_failed', 'Cena musí být nezáporné číslo.', 400);
+        if ($price === null) return Json::error($response, 'validation_failed', 'Cena musí být nezáporné číslo s nejvýše šesti desetinnými místy.', 400);
 
         $item = $this->repo->find($id, $supplierId);
         $existed = array_any($item['prices'] ?? [], static fn (array $row): bool => $row['currency_code'] === $currency);
@@ -307,7 +351,7 @@ final class PriceListItemAction
         }
         $body = (array) ($request->getParsedBody() ?? []);
         $price = $this->validPrice($body['unit_price'] ?? null);
-        if ($price === null) return Json::error($response, 'validation_failed', 'Cena musí být nezáporné číslo.', 400);
+        if ($price === null) return Json::error($response, 'validation_failed', 'Cena musí být nezáporné číslo s nejvýše šesti desetinnými místy.', 400);
 
         $existed = array_any(
             $this->repo->customerOverrides($supplierId, $id),
@@ -389,7 +433,7 @@ final class PriceListItemAction
                 'archived' => !empty($price['archived']),
             ];
         }
-        return [
+        $normalized = [
             'code' => trim((string) ($body['code'] ?? '')),
             'name' => trim((string) ($body['name'] ?? '')),
             'description' => trim((string) ($body['description'] ?? '')),
@@ -401,6 +445,11 @@ final class PriceListItemAction
             'archived' => !empty($body['archived']),
             'prices' => $prices,
         ];
+        if (array_key_exists('pos_category', $body)) {
+            $category = is_string($body['pos_category']) ? trim($body['pos_category']) : $body['pos_category'];
+            $normalized['pos_category'] = $category === '' ? null : $category;
+        }
+        return $normalized;
     }
 
     private function validateItem(int $supplierId, array $body, bool $requirePrices): ?string
@@ -409,6 +458,11 @@ final class PriceListItemAction
             return 'Kód je povinný a smí obsahovat písmena, čísla, tečku, podtržítko a pomlčku.';
         }
         if ($body['name'] === '' || mb_strlen((string) $body['name']) > 150) return 'Název je povinný, maximálně 150 znaků.';
+        $posCategory = $body['pos_category'] ?? null;
+        if ($posCategory !== null && (!is_string($posCategory) || mb_strlen($posCategory) > 80
+            || preg_match('/[\p{Cc}]/u', $posCategory) !== 0)) {
+            return 'Kategorie pokladny musí být text o délce nejvýše 80 znaků.';
+        }
         if ($body['description'] === '' || mb_strlen((string) $body['description']) > 500) return 'Popis je povinný, maximálně 500 znaků.';
         if (!$this->repo->unitExists((string) $body['unit'])) return 'Neplatná měrná jednotka.';
         if (!$this->repo->vatRateExists((int) $body['vat_rate_id'])) return 'Neplatná sazba DPH.';
@@ -427,7 +481,7 @@ final class PriceListItemAction
             }
             if (isset($seen[$code])) return "Cena pro měnu {$code} je uvedena vícekrát.";
             $seen[$code] = true;
-            if ($this->validPrice($price['unit_price']) === null) return "Cena pro měnu {$code} musí být nezáporné číslo.";
+            if ($this->validPrice($price['unit_price']) === null) return "Cena pro měnu {$code} musí být nezáporné číslo s nejvýše šesti desetinnými místy.";
             if ($code === $base && empty($price['archived'])) $hasBase = true;
         }
         if ($requirePrices && !$hasBase) return 'Základní cena musí být aktivní.';
@@ -442,9 +496,9 @@ final class PriceListItemAction
 
     private function validPrice(mixed $value): ?float
     {
-        if (!is_numeric($value)) return null;
+        if (!is_numeric($value) || !UnitPricePrecision::isWithinPrecision($value)) return null;
         $price = (float) $value;
-        return is_finite($price) && $price >= 0 ? $price : null;
+        return is_finite($price) && $price >= 0 && $price < 10000000000 ? $price : null;
     }
 
     private function validCurrencyCode(string $code): bool
@@ -460,7 +514,7 @@ final class PriceListItemAction
 
     private function unavailableForStock(int $supplierId, Response $response): ?Response
     {
-        if (!$this->commercialFeatures->isAvailable()) return null;
+        if (!StockInstanceAvailability::allows($this->config) || !$this->commercialFeatures->isAvailable()) return null;
 
         $stmt = $this->db->pdo()->prepare('SELECT stock_enabled FROM supplier WHERE id = ?');
         $stmt->execute([$supplierId]);
@@ -476,7 +530,7 @@ final class PriceListItemAction
 
     private function forbidden(Response $response): Response
     {
-        return Json::error($response, 'forbidden_permission', 'Pro tuto akci nemáš oprávnění k ceníku.', 403);
+        return Json::error($response, 'forbidden_permission', 'Pro tuto akci nemáte oprávnění k ceníku.', 403);
     }
 
     private function log(Request $request, string $action, int $entityId, array $details): void

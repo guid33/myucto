@@ -6,8 +6,7 @@ import { useI18n } from 'vue-i18n'
 import { useSupplierStore } from '@/stores/supplier'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
-import { authApi } from '@/api/auth'
-import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
+import { shortcutAllowedInEditable, shouldHandleShortcut, useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
 import { useTheme } from '@/composables/useTheme'
 import { useWorkspaceStore, type PaneId } from '@/stores/workspace'
 import { useWorkspaceNavigation } from '@/composables/useWorkspaceNavigation'
@@ -15,14 +14,18 @@ import { authorizationGuard, applyAuthorizationMeta } from '@/router'
 import { createPaneRouter } from '@/router/createPaneRouter'
 import { getPaneRuntime } from '@/workspace/runtimeRegistry'
 import { createWindowManager } from '@/workspace/windowManager'
+import { switchWorkspaceCompany } from '@/workspace/companySwitch'
+import { documentWorkQuery } from '@/composables/documentAppearancePreferences'
 import { mirrorWindowLocation } from '@/workspace/windowHistory'
 import { resizePaneFractions } from '@/workspace/panelSizing'
 import { paneCountFromShortcut, panelIndexFromShortcut } from '@/workspace/panelShortcuts'
-import { rightPanePlan } from '@/workspace/panelLinks'
 import { installShiftClickNavigation } from '@/workspace/frameNavigation'
 import WorkspacePane from './WorkspacePane.vue'
+import { NEW_TAB_PATH } from '@/workspace/windowTabs'
+import { openTabsSummary, plainMenuItems, setOpenTabSelectHandler, workspaceMenuItems, workspaceOpenTabs, type WorkspaceMenuItem } from '@/workspace/newTabData'
 
-const props = defineProps<{ accentFor?: (fullPath: string) => string }>()
+const props = defineProps<{ accentFor?: (fullPath: string) => string, agendaFor?: (fullPath: string) => string, menuItems?: WorkspaceMenuItem[] }>()
+const emit = defineEmits<{ dataMutation: [supplierId: number, path: string] }>()
 const workspace = useWorkspaceStore()
 const { t } = useI18n()
 const { locale } = useI18n()
@@ -47,30 +50,29 @@ const windows = createWindowManager({
   pinia,
   frames: true,
   frameContainer: () => frameLayer.value,
+  agendaFor: fullPath => props.agendaFor?.(fullPath) ?? '',
   currentSupplier: () => ({ id: supplier.currentSupplierId, name: supplier.currentSupplier?.company_name ?? '' }),
   switchSupplier: async id => {
-    if (supplier.domainLocked || !supplier.availableSuppliers.some(candidate => candidate.id === id)) return false
-    const previous = supplier.currentSupplierId
-    auth.clearPermissions()
-    supplier.setSupplier(id)
-    if (!await auth.refresh() || supplier.currentSupplierId !== id) {
-      supplier.setSupplier(previous)
-      await auth.refresh()
-      return false
-    }
-    if (!auth.isDemo) await authApi.setDefaultSupplier(id).catch(() => undefined)
-    return true
+    const switched = await switchWorkspaceCompany(id)
+    if (!switched) toast.error(t('workspace.company_switch_failed'))
+    return switched
   },
   appearance: fullPath => ({ theme: isDark.value ? 'dark' : 'light', locale: locale.value,
     accent: props.accentFor?.(fullPath) ?? 'primary',
     singlePanel: workspace.paneCount === 1,
+    ...(fullPath.split(/[?#]/)[0] === NEW_TAB_PATH ? { menuItems: workspaceMenuItems.value, openTabs: workspaceOpenTabs.value } : {}),
     csrfToken: auth.csrfToken,
     shortcutActions: shortcuts.actions.value.map(action => ({ ...action })),
-    globalShortcuts: [...Object.values(shortcuts.effectiveBindings.value).filter(Boolean), 'ctrl+k', 'ctrl+alt+1', 'ctrl+alt+2', 'ctrl+alt+3', 'alt+shift+1', 'alt+shift+2', 'alt+shift+3'] }),
+    globalShortcuts: [...Object.values(shortcuts.effectiveBindings.value).filter(Boolean), 'ctrl+k', 'ctrl+alt+1', 'ctrl+alt+2', 'ctrl+alt+3', 'alt+shift+1', 'alt+shift+2', 'alt+shift+3'],
+    editableShortcuts: Object.entries(shortcuts.effectiveBindings.value)
+      .filter(([id, combo]) => combo && shortcutAllowedInEditable(id)).map(([, combo]) => combo) }),
   keyboard: event => {
     const keyboardEvent = new KeyboardEvent('keydown', { ...event, bubbles: true, cancelable: true })
+    // Okno v iframe posílá, zda stisk vznikl v poli; cíl přeposlané události je až `window`.
+    const editable = event.editable === true
+    if (!shouldHandleShortcut(keyboardEvent, { editable })) return
     const action = shortcuts.actionForEvent(keyboardEvent)
-    if (event.editable && action && action.id !== 'search.global' && !action.id.startsWith('windows.')) return
+    if (action && !shouldHandleShortcut(keyboardEvent, { editable, actionId: action.id })) return
     window.dispatchEvent(keyboardEvent)
   },
   globalNavigate: globalNavigation,
@@ -86,6 +88,8 @@ const windows = createWindowManager({
     return result === true
   },
   onError: () => toast.error(t('workspace.load_error')),
+  onWindowLimit: () => toast.warning(t('workspace.window_limit_unsaved')),
+  onMutation: (supplierId, path) => emit('dataMutation', supplierId, path),
 })
 function sourcePaneForClick(event: MouseEvent): PaneId {
   const id = event.target instanceof Element
@@ -94,25 +98,50 @@ function sourcePaneForClick(event: MouseEvent): PaneId {
   return workspace.panes.find(pane => pane.id === id)?.id ?? workspace.activePaneId
 }
 const removeShiftClick = installShiftClickNavigation(primaryRouter,
-  event => rightPanePlan(sourcePaneForClick(event), workspace.panes, workspace.maximumPaneCount) !== null,
-  (to, event) => { void windows.openRight(to, sourcePaneForClick(event)) })
+  () => true,
+  (to, event) => { void windows.openInTab(to, sourcePaneForClick(event)) })
 let syncingUrl = false
 let mirrorTask = Promise.resolve()
 let stopped = false
-const removeGlobalAfterEach = primaryRouter.afterEach((to, _from, failure) => {
-  if (!failure && !syncingUrl && to.matched.some(record => record.meta.requiresAuth)) {
-    const id = primaryRouter.options.history.state.workspaceWindowId
-    const existing = typeof id === 'string' ? workspace.windows.find(window => window.id === id && window.fullPath === to.fullPath) : undefined
-    if (existing) void windows.select(existing.id)
-    else void windows.open(to.fullPath, 'primary')
-  }
-})
 const primaryWindow = computed(() => workspace.windows.find(window => window.paneId === 'primary'))
+let historyPosition = Number(primaryRouter.options.history.state.position)
+let restoringWorkLocation: { id: string; fullPath: string } | undefined
+const removeGlobalAfterEach = primaryRouter.afterEach((to, from, failure) => {
+  if (failure) return
+  const state = primaryRouter.options.history.state
+  const previousPosition = historyPosition
+  historyPosition = Number(state.position)
+  if (syncingUrl || !to.matched.some(record => record.meta.requiresAuth)) return
+  const id = typeof state.workspaceWindowId === 'string' ? state.workspaceWindowId : undefined
+  const current = primaryWindow.value
+  if (id && current?.id === id && current.fullPath !== to.fullPath && to.path === from.path
+    && primaryRouter.resolve(current.fullPath).path === to.path
+    && to.query.tab === from.query.tab && (documentWorkQuery(to.query).work_view || documentWorkQuery(from.query).work_view)) {
+    const delta = previousPosition - historyPosition
+    const restoration = { id, fullPath: to.fullPath }
+    restoringWorkLocation = restoration
+    void windows.restoreLocation(id, to.fullPath).then(actual => {
+      if (restoringWorkLocation !== restoration) return
+      restoringWorkLocation = undefined
+      if (stopped || primaryRouter.currentRoute.value.fullPath !== to.fullPath || primaryWindow.value?.id !== id) return
+      if (actual === undefined) void windows.open(to.fullPath, 'primary')
+      else if (actual !== to.fullPath && delta) primaryRouter.go(delta)
+    }).catch(() => {
+      if (restoringWorkLocation === restoration) restoringWorkLocation = undefined
+      toast.error(t('workspace.load_error'))
+    })
+    return
+  }
+  const existing = id ? workspace.windows.find(window => window.id === id && window.fullPath === to.fullPath) : undefined
+  if (existing) void windows.select(existing.id)
+  else void windows.open(to.fullPath, 'primary')
+})
 watch([() => workspace.panes[0]?.fullPath, () => workspace.companySwitching, () => primaryWindow.value?.id], ([fullPath, switching, id]) => {
   if (switching) return
   const target = fullPath ?? '/'
   mirrorTask = mirrorTask.then(async () => {
     if (stopped || target !== (workspace.panes[0]?.fullPath ?? '/') || id !== primaryWindow.value?.id) return
+    if (restoringWorkLocation && restoringWorkLocation.id === id && restoringWorkLocation.fullPath !== target) return
     syncingUrl = true
     try { await mirrorWindowLocation(primaryRouter, target, id, primaryWindow.value?.supplierId) }
     finally { syncingUrl = false }
@@ -192,8 +221,9 @@ function resizeWithKeyboard(index: number, event: KeyboardEvent): void {
 }
 
 function activatePanelShortcut(event: KeyboardEvent): void {
-  if (event.repeat || event.isComposing || event.getModifierState?.('AltGraph')
-    || (event.target instanceof Element && event.target.closest('[data-shortcut-capture]'))) return
+  if (event.repeat || event.getModifierState?.('AltGraph')
+    || (event.target instanceof Element && event.target.closest('[data-shortcut-capture]'))
+    || !shouldHandleShortcut(event)) return
   const index = panelIndexFromShortcut(event)
   if (index !== null) {
     const pane = workspace.panes[index]
@@ -225,8 +255,15 @@ watch(() => auth.user?.id, () => {
   void windows.open(primaryRouter.currentRoute.value.fullPath, 'primary')
 }, { flush: 'sync' })
 watch([locale, isDark, shortcuts.effectiveBindings, () => auth.csrfToken], () => windows.updateFrames(), { deep: true, flush: 'sync' })
+watch([() => auth.hasPayrollFeatures, () => auth.license?.payroll_tier, () => auth.license?.payroll_users_licensed],
+  () => windows.updateFrames(true))
 function reloadShortcuts(): void { void shortcuts.load(true) }
 watch(() => auth.permissions, () => { void windows.reauthorize() }, { deep: true })
+watch(() => props.menuItems, items => { workspaceMenuItems.value = plainMenuItems(items ?? []) }, { immediate: true })
+// Nová záložka bez firmy (okno přímo v panelu) čte přehled ze stejného modulu.
+watch(() => workspace.windows.map(window => `${window.id}:${window.tab}:${window.title}:${window.paneId}`).join('|'),
+  () => { workspaceOpenTabs.value = openTabsSummary(workspace.windows) }, { immediate: true, flush: 'sync' })
+setOpenTabSelectHandler(id => { void windows.select(id) })
 watch(width, () => { void enforceSupportedLayout() })
 watch(() => workspace.paneCount, () => { resetFractions(); void nextTick(() => { measureViewport(); windows.updateFrames() }) }, { immediate: true })
 watch([allowTwo, allowThree], () => {
@@ -241,7 +278,7 @@ onMounted(() => {
   window.addEventListener('keydown', activatePanelShortcut)
   observer = new ResizeObserver(measureViewport)
   if (host.value) observer.observe(host.value)
-  for (const element of document.querySelectorAll('header.sticky, footer.sticky, main')) observer.observe(element)
+  for (const element of document.querySelectorAll('header.sticky, footer.sticky, main, [data-workspace-tabs]')) observer.observe(element)
   window.addEventListener('resize', measureViewport)
   void nextTick(() => {
     width.value = host.value?.clientWidth ?? 0

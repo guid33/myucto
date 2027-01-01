@@ -115,3 +115,50 @@ export function payrollWallTimeToIso(value: string, timezone: string): string {
   const offset = `${sign}${String(Math.floor(absoluteOffset / 60)).padStart(2, '0')}:${String(absoluteOffset % 60).padStart(2, '0')}`
   return `${value}:00${offset}`
 }
+
+interface PayrollFundCoverageSource {
+  summary: { fund_minutes: number; actual_minutes: number | null; worked_duration_units?: number | null }
+  jmhz_work_summary?: {
+    preview: {
+      suggestions: { unworked_total_hours: string | null }
+      holiday_millihours?: number | null
+      holiday_unpaid_millihours?: number | null
+    } | null
+  } | null
+}
+
+function hoursToMinutes(value: string | null | undefined): number {
+  const hours = Number(value ?? '')
+  return Number.isFinite(hours) && hours > 0 ? Math.round(hours * 60) : 0
+}
+
+function millihoursToMinutes(value: number | null | undefined): number {
+  return typeof value === 'number' && value > 0 ? Math.round(value * 60 / 1000) : 0
+}
+
+/** Bez rozvržených směn se skutečnost porovnává s fondem; plán by dal rozdíl celého měsíce. */
+export function payrollTimeDifferenceMinutes(
+  summary: Pick<PayrollFundCoverageSource['summary'], 'fund_minutes' | 'actual_minutes'> & { planned_minutes: number; difference_minutes: number | null },
+): number | null {
+  if (summary.planned_minutes > 0 || summary.actual_minutes === null) return summary.difference_minutes
+  return summary.fund_minutes > 0 ? summary.actual_minutes - summary.fund_minutes : summary.difference_minutes
+}
+
+/**
+ * Pokrývá evidence měsíce fond pracovní doby? Stejné pravidlo jako souhrn
+ * měsíce pro JMHZ (`PayrollJmhzWorkMonthSummaryBuilder`): odpracované hodiny
+ * (10268) a neodpracované hodiny celkem (10275, tedy nepřítomnosti a svátky
+ * v jinak pracovní dny) dávají dohromady sjednaný fond (10260). Svátek,
+ * dovolená, nemoc ani překážka proto nejsou „chybějící" hodiny.
+ */
+export function payrollMonthCoversFund(item: PayrollFundCoverageSource): boolean {
+  const preview = item.jmhz_work_summary?.preview ?? null
+  const unworked = hoursToMinutes(preview?.suggestions.unworked_total_hours)
+    + millihoursToMinutes(preview?.holiday_millihours)
+    + millihoursToMinutes(preview?.holiday_unpaid_millihours)
+
+  if (item.summary.worked_duration_units != null) {
+    return item.summary.worked_duration_units + unworked * 50 >= item.summary.fund_minutes * 50
+  }
+  return item.summary.actual_minutes !== null && item.summary.actual_minutes + unworked >= item.summary.fund_minutes
+}

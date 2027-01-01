@@ -27,6 +27,34 @@ final readonly class PayrollHealthNotificationRepository
         private ?PayrollRulesetProvider $rulesets,
     ) {}
 
+    /** Formát přílohy datové zprávy zvolený firmou; null = výchozí formát pojišťovny. */
+    public function isdsAttachmentFormat(int $supplierId, string $insurerCode): ?string
+    {
+        $statement = $this->db->pdo()->prepare(
+            'SELECT attachment_format FROM payroll_health_isds_formats WHERE supplier_id = ? AND insurer_code = ?'
+        );
+        $statement->execute([$supplierId, $insurerCode]);
+        $format = $statement->fetchColumn();
+
+        return $format === false ? null : (string) $format;
+    }
+
+    public function saveIsdsAttachmentFormat(int $supplierId, string $insurerCode, ?string $format, ?int $userId): void
+    {
+        if ($format === null) {
+            $this->db->pdo()->prepare(
+                'DELETE FROM payroll_health_isds_formats WHERE supplier_id = ? AND insurer_code = ?'
+            )->execute([$supplierId, $insurerCode]);
+
+            return;
+        }
+        $this->db->pdo()->prepare(
+            'INSERT INTO payroll_health_isds_formats (supplier_id, insurer_code, attachment_format, updated_by)
+             VALUES (?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE attachment_format = VALUES(attachment_format), updated_by = VALUES(updated_by)'
+        )->execute([$supplierId, $insurerCode, $format, $userId]);
+    }
+
     /**
      * @return array{
      *   business_id:?string,name:string,street:?string,house_number:?string,
@@ -128,6 +156,9 @@ final readonly class PayrollHealthNotificationRepository
             if ($koncovka === null || $koncovka === '') {
                 continue;
             }
+            if ($street === $koncovka) {
+                return '';
+            }
             if (str_ends_with($street, ' ' . $koncovka)) {
                 $zbytek = trim(substr($street, 0, -strlen($koncovka)));
 
@@ -154,7 +185,7 @@ final readonly class PayrollHealthNotificationRepository
      * @return array{
      *   employment_id:int,employee_id:int,relation_type:string,status:string,
      *   participates:bool,insurer_code:?string,start_date:?string,
-     *   end_date:?string,full_name:string,
+     *   end_date:?string,full_name:string,employment_code:string,
      *   insurer_changed_on:?string,previous_insurer_code:?string,
      *   maternity_leave_started_on:?string,parental_leave_started_on:?string,
      *   maternity_or_parental_leave_ended_on:?string
@@ -174,10 +205,11 @@ final readonly class PayrollHealthNotificationRepository
                         AS start_date,
                     employment.end_date,
                     employee.full_name,
+                    employment.code AS employment_code,
                     terms.health_insurance_participation,
                     terms.health_association_member,
                     terms.activity_code,
-                    COALESCE(terms.monthly_gross_minor, employment.monthly_gross_minor)
+                    ' . PayrollEmploymentLifecycleSql::effectiveMonthlyGrossAtPlaceholder() . '
                         AS agreed_monthly_minor,
                     coverage.insurer_code
                FROM payroll_employments employment
@@ -201,6 +233,8 @@ final readonly class PayrollHealthNotificationRepository
               LIMIT 1'
         );
         $statement->execute([
+            $onDate,
+            $onDate,
             $onDate,
             $onDate,
             $onDate,
@@ -259,7 +293,7 @@ final readonly class PayrollHealthNotificationRepository
      * @return list<array{
      *   employment_id:int,employee_id:int,relation_type:string,status:string,
      *   participates:bool,insurer_code:?string,start_date:?string,
-     *   end_date:?string,full_name:string,
+     *   end_date:?string,full_name:string,employment_code:string,
      *   insurer_changed_on:?string,previous_insurer_code:?string,
      *   maternity_leave_started_on:?string,parental_leave_started_on:?string,
      *   maternity_or_parental_leave_ended_on:?string
@@ -279,6 +313,7 @@ final readonly class PayrollHealthNotificationRepository
                         AS start_date,
                     employment.end_date,
                     employee.full_name,
+                    employment.code AS employment_code,
                     (SELECT terms.health_insurance_participation
                        FROM payroll_employment_terms terms
                       WHERE terms.supplier_id = employment.supplier_id
@@ -306,18 +341,7 @@ final readonly class PayrollHealthNotificationRepository
                              OR terms.effective_to >= ?)
                       ORDER BY terms.effective_from DESC
                       LIMIT 1) AS activity_code,
-                    COALESCE(
-                      (SELECT terms.monthly_gross_minor
-                         FROM payroll_employment_terms terms
-                        WHERE terms.supplier_id = employment.supplier_id
-                          AND terms.employment_id = employment.id
-                          AND terms.effective_from <= ?
-                          AND (terms.effective_to IS NULL
-                               OR terms.effective_to >= ?)
-                        ORDER BY terms.effective_from DESC
-                        LIMIT 1),
-                      employment.monthly_gross_minor
-                    ) AS agreed_monthly_minor,
+                    ' . PayrollEmploymentLifecycleSql::effectiveMonthlyGrossAtPlaceholder() . ' AS agreed_monthly_minor,
                     (SELECT coverage.insurer_code
                        FROM payroll_person_health_coverage_history coverage
                       WHERE coverage.supplier_id = employment.supplier_id
@@ -375,7 +399,7 @@ final readonly class PayrollHealthNotificationRepository
      * @return list<array{
      *   employment_id:int,employee_id:int,relation_type:string,status:string,
      *   participates:bool,insurer_code:?string,start_date:?string,
-     *   end_date:?string,full_name:string,
+     *   end_date:?string,full_name:string,employment_code:string,
      *   insurer_changed_on:?string,previous_insurer_code:?string,
      *   maternity_leave_started_on:?string,parental_leave_started_on:?string,
      *   maternity_or_parental_leave_ended_on:?string
@@ -457,6 +481,7 @@ final readonly class PayrollHealthNotificationRepository
                 'start_date' => $startDate,
                 'end_date' => $endDate,
                 'full_name' => (string) $row['full_name'],
+                'employment_code' => (string) $row['employment_code'],
                 'insurer_changed_on' => $change['changed_on'] ?? null,
                 'previous_insurer_code' => $change['previous_insurer_code'] ?? null,
                 'maternity_leave_started_on' => $leave['maternity_started_on'] ?? null,

@@ -137,6 +137,8 @@ final class SyntheticPremierBackup
      *   `payroll`               zaměstnanci a mzdy (`PERSONAL`, `PER_MAIN`, `PERSON2`, `MZDY`, `MZDY_POL`…)
      *                           se zaúčtováním v deníku, viz {@see payroll()}
      *   `payroll_mismatch`      s `payroll`: jeden měsíc deníku nesedí na mzdy
+     *   `payroll_employer_fraction` s `payroll`: vztah 3 nese v MZDY přesný podíl sociálního pojištění
+     *                           zaměstnavatele (9 919,68), deník úhrn zaokrouhlený nahoru (9 920)
      *   `payroll_detail`        s `payroll`: další vztahy a evidence mzdového modulu, viz {@see payrollDetail()}
      *   `payroll_nonresident`   s `payroll_detail`: osoba DPP (INTER 6) je daňový nerezident s kartou
      *                           `PER_NERZ` (stát rezidence SK); karta rezidenta (CZ) u INTER 5
@@ -167,6 +169,8 @@ final class SyntheticPremierBackup
      *                           zálohy" 324/311 bez kódu DPH, záloha zaplacená bankou BV 13 na 324
      *   `payment_reassigned`    VF 250009 (1 210) bez vlastní úhrady: VF 250001 dostala bankou BV 9 o 1 210
      *                           víc a interní doklad INT 1 (325/311) úhradu přeúčtoval z VF 250001 na VF 250009
+     *   `payment_reassigned_cash` původní úhrada VF 250001 v pokladně; přeplatek zůstává v bance
+     *   `payment_reassigned_same_day` obě úhrady ve stejný den, pořadí určuje INTER řádku
      *
      * @param array<string,bool> $flags
      * @return array<string,array{0:list<array{0:string,1:string,2?:int,3?:int}>,1:list<array<string,mixed>>}>
@@ -396,6 +400,10 @@ final class SyntheticPremierBackup
                 ['DOKLAD' => 'LEA', 'TOK' => 46, 'TEXT' => 'Leasing'],
             );
         }
+        if (!empty($flags['goods_in_ledger'])) {
+            $chart[] = ['132', '100', 'Zboží na skladě'];
+            $tables['PUB_UCTO'][1][] = self::row(79, '2025-12-30', 'ID', '79', 'Zboží na skladě', 4400, '132100', '501100');
+        }
         if (!empty($flags['dppo'])) {
             $tables['D_PO1'] = [[['ID_CISLO', 'C', 10], ['ROK', 'N', 4], ['DNE', 'C', 10], ['FORMA', 'C', 1]],
                 [['ID_CISLO' => 'PO1', 'ROK' => self::YEAR1, 'DNE' => '30.06.2026', 'FORMA' => 'B']]];
@@ -404,7 +412,7 @@ final class SyntheticPremierBackup
         if (!empty($flags['payroll'])) {
             array_push($chart, ['331', '100', 'Zaměstnanci'], ['336', '100', 'Zúčtování sociálního pojištění'], ['336', '200', 'Zúčtování zdravotního pojištění'],
                 ['342', '200', 'Srážková daň'], ['342', '100', 'Záloha na daň ze závislé činnosti'], ['521', '100', 'Mzdové náklady'], ['524', '100', 'Zákonné pojištění']);
-            self::payroll($tables, !empty($flags['payroll_mismatch']), !empty($flags['payroll_detail']), !empty($flags['payroll_unknown_codes']));
+            self::payroll($tables, !empty($flags['payroll_mismatch']), !empty($flags['payroll_detail']), !empty($flags['payroll_unknown_codes']), !empty($flags['payroll_employer_fraction']));
             if (!empty($flags['payroll_detail']) && !empty($flags['payroll_nonresident'])) {
                 self::nonResident($tables);
             }
@@ -485,12 +493,21 @@ final class SyntheticPremierBackup
             unset($header);
         }
         if (!empty($flags['payment_reassigned'])) {
+            if (!empty($flags['payment_reassigned_cash'])) {
+                foreach ($tables['PUB_UCTO'][1] as &$row) {
+                    if ($row['INTER'] === 14) {
+                        $row['DOKLAD'] = 'PP';
+                        $row['MD'] = '211001';
+                    }
+                }
+                unset($row);
+            }
             $chart[] = ['325', '000', 'Ostatní závazky'];
             $customer = ['CISLO_ODB' => '1', 'NAZEV_ODB' => 'Odběratel Fiktivní s.r.o.', 'ICO_ODB' => self::CUSTOMER_ICO, 'DIC_ODB' => 'CZ' . self::CUSTOMER_ICO, 'ID_PAR' => 'P1'];
             array_push($tables['PUB_UCTO'][1],
                 self::row(94, '2025-03-01', 'VF', '250009', 'Servis', 1000, '311000', '602100', self::vat(self::CODE_SALE, 'P', 'VF', 10) + $customer),
                 self::row(95, '2025-03-01', 'VF', '250009', 'DPH', 210, '311000', '343021', self::vat(self::CODE_SALE, 'D', 'VF', 10) + $customer),
-                self::row(96, '2025-03-10', 'BV', '9', 'Úhrada VF 250001', 1210, '221001', '311000', $customer),
+                self::row(96, !empty($flags['payment_reassigned_same_day']) ? '2025-02-20' : '2025-03-10', 'BV', '9', 'Úhrada VF 250001', 1210, '221001', '311000', $customer),
                 self::row(97, '2025-03-31', 'INT', '1', 'Úhrada VF 250009', 1210, '325000', '311000', $customer),
                 self::row(98, '2025-03-31', 'INT', '1', 'Úhrada VF 250001', -1210, '325000', '311000', $customer),
             );
@@ -499,6 +516,10 @@ final class SyntheticPremierBackup
                 ['KOD_ZDR' => 'UD', 'INT_ZDR' => 97, 'KOD_TER' => 'VF', 'INT_TER' => 10],
                 ['KOD_ZDR' => 'UD', 'INT_ZDR' => 98, 'KOD_TER' => 'VF', 'INT_TER' => 1],
             );
+            if (!empty($flags['payment_reassigned_same_day'])) {
+                // Fyzické pořadí vazeb nemusí odpovídat pořadí řádků účetního deníku.
+                $tables['VAZBY'][1] = array_reverse($tables['VAZBY'][1]);
+            }
             $tables['FA_OUT'][1][] = self::header(10, 'VF', '250009', '2025-03-01', 'Servis',
                 ['VS' => '250009', 'FORMA' => 'převodem', 'ULICE_ODB' => 'Zkušební 10', 'MESTO_ODB' => 'Praha', 'PSC_ODB' => '110 00', 'STAT_ODB' => 'Česká republika'] + $customer);
             $tables['POLOZKY'][1][] = self::item(10, 1, 'Servis', 1, 'ks', 1000, 210, 21, self::CODE_SALE);
@@ -594,7 +615,7 @@ final class SyntheticPremierBackup
      *
      * @param array<string,array{0:list<array{0:string,1:string,2?:int,3?:int}>,1:list<array<string,mixed>>}> $tables MĚNÍ SE
      */
-    private static function payroll(array &$tables, bool $mismatch, bool $detail = false, bool $unknownCodes = false): void
+    private static function payroll(array &$tables, bool $mismatch, bool $detail = false, bool $unknownCodes = false, bool $employerFraction = false): void
     {
         $tables['PERSONAL'] = [
             [['INTER', 'N', 8], ['CISLO', 'N', 10], ['VSTUP', 'D'], ['VYSTUP', 'D'], ['BANKA_UCET', 'C', 30], ['BANKA_KOD', 'C', 20], ['UVA_KATE', 'C', 3],
@@ -676,7 +697,11 @@ final class SyntheticPremierBackup
         $inter = 300;
         foreach ($months as [$relation, $year, $month, $values]) {
             $days = (int) date('t', (int) mktime(0, 0, 0, $month, 1, $year));
-            $rows[] = $values + ['INTER' => $relation, 'ROK' => $year, 'MESIC' => $month, 'KAL_DNY' => $days, 'KAL_DNYPP' => $days, 'ID' => "M{$relation}-{$year}-{$month}"];
+            $row = $values;
+            if ($employerFraction && $relation === 3) {
+                $row['MZ_SOCF'] = 9919.68;
+            }
+            $rows[] = $row + ['INTER' => $relation, 'ROK' => $year, 'MESIC' => $month, 'KAL_DNY' => $days, 'KAL_DNYPP' => $days, 'ID' => "M{$relation}-{$year}-{$month}"];
             $date = sprintf('%04d-%02d-%02d', $year, $month, $days);
             $number = sprintf('%02d%02d%d', $year % 100, $month, $relation);
             $gross = ($values['MZ_HRUBA'] ?? 0) + ($values['MZ_ODSTAT'] ?? 0);

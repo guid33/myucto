@@ -131,8 +131,16 @@ try {
         $container->get(MonthlyExportService::class)->run($jobId);
     } elseif ($source === 'closing_package') {
         $container->get(ClosingPackageService::class)->run($jobId);
+    } elseif ($source === \MyInvoice\Service\Accounting\Reports\JournalDocumentPackageService::SOURCE) {
+        $container->get(\MyInvoice\Service\Accounting\Reports\JournalDocumentPackageService::class)->run($jobId);
     } elseif ($source === 'document_backfill') {
         $container->get(PostingBackfillJobService::class)->run($jobId);
+    } elseif ($source === 'journal_rebook') {
+        $container->get(\MyInvoice\Service\Accounting\JournalRebookService::class)->run($jobId);
+    } elseif ($source === 'bank_bulk') {
+        $container->get(\MyInvoice\Service\Accounting\Bank\BankBulkService::class)->run($jobId);
+    } elseif ($source === 'bulk_action') {
+        $container->get(\MyInvoice\Service\Accounting\Bulk\BulkActionService::class)->run($jobId);
     } elseif ($source === 'file_import') {
         $container->get(FileImportJobService::class)->run($jobId);
     } elseif ($source === 'document_zip_import' || $source === 'document_zip_export' || $source === 'document_folder_import') {

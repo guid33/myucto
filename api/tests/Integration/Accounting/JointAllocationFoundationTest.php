@@ -10,6 +10,7 @@ use MyInvoice\Repository\AccountingPeriodRepository;
 use MyInvoice\Repository\DimensionRepository;
 use MyInvoice\Repository\DimensionAssignmentRepository;
 use MyInvoice\Repository\JointAllocationKeyRepository;
+use MyInvoice\Repository\JointAllocationReadRepository;
 use MyInvoice\Repository\JournalEntryRepository;
 use MyInvoice\Service\Accounting\Allocation\JointAllocationException;
 use MyInvoice\Service\Accounting\Allocation\JointAllocationPreviewService;
@@ -29,6 +30,7 @@ final class JointAllocationFoundationTest extends TestCase
     use IsolatedSupplierTrait;
 
     private Connection $db;
+    private JournalEntryRepository $journal;
     private JointAllocationKeyRepository $keys;
     private JointAllocationPreviewService $preview;
     private JointAllocationService $allocations;
@@ -58,7 +60,8 @@ final class JointAllocationFoundationTest extends TestCase
         $stmt = $pdo->prepare('SELECT account_code, id FROM chart_of_accounts WHERE supplier_id = ?');
         $stmt->execute([$this->supplier]);
         $accounts = $stmt->fetchAll(PDO::FETCH_KEY_PAIR);
-        $entry = $container->get(JournalEntryRepository::class)->insert([
+        $this->journal = $container->get(JournalEntryRepository::class);
+        $entry = $this->journal->insert([
             'supplier_id' => $this->supplier, 'period_id' => $this->period, 'entry_date' => '2096-06-01',
             'source_type' => 'manual', 'posted_at' => '2096-06-01 12:00:00', 'description' => 'Synthetic common pool',
         ], [
@@ -250,7 +253,7 @@ final class JointAllocationFoundationTest extends TestCase
         $queries = (int) $pdo->query("SHOW SESSION STATUS LIKE 'Com_select'")->fetch()['Value'] - $before;
         self::assertSame($pairQueries + 1, $queries, 'The membership owner guard must add only the second 500-line batch, not a query per line.');
         // +2 pevné dotazy: strážci vložení dimenzí čtou zápisy řádků a jejich odkazy jednou za zápis.
-        self::assertLessThanOrEqual(21, $queries, 'Current conversion context, issued membership ownership and line-to-entry proof must stay bounded for all 1000 rows.');
+        self::assertLessThanOrEqual(22, $queries, 'One locking form lookup, current conversion context, issued membership ownership and line-to-entry proof must stay bounded for all 1000 rows.');
         $stmt = $pdo->prepare("SELECT COUNT(*), SUM(IF(l.side = 'debit', l.amount, -l.amount)) FROM journal_entry_lines l
             JOIN journal_entry_line_dimensions d ON d.line_id = l.id AND d.supplier_id = l.supplier_id
             WHERE l.entry_id = ? AND d.dimension_type_id = ? AND d.dimension_value_id = ? AND d.assignment_origin = 'explicit'");
@@ -614,6 +617,41 @@ final class JointAllocationFoundationTest extends TestCase
         $key = $this->keys->create($this->supplier, 'HOURS', 'Synthetic hours', $this->version());
         $this->refused('allocation_key_not_found', fn () => $this->keys->findForUpdate($this->supplier + 1000000, $key['id']));
         $this->refused('allocation_source_not_found', fn () => $this->preview->preview($this->supplier, $key['id'], '2096-06-30', [$this->sourceLine + 1000000]));
+    }
+
+    /** Společný dotaz zámků vrací totéž co prostý `IN`: bez řádků cizí firmy, prázdného a neexistujícího zápisu. */
+    public function testEntryLinesQueryReturnsOnlyLinesOfRequestedOwnEntries(): void
+    {
+        $pdo = $this->db->pdo();
+        $foreign = $this->createIsolatedSupplier($pdo, $this->supplier);
+        (new ChartOfAccountsSeeder($this->db))->seedForSupplier($foreign);
+        $period = (new AccountingPeriodRepository($this->db))->create($foreign, 2096, '2096-01-01', '2096-12-31');
+        $insert = function (int $supplier, int $period) use ($pdo): int {
+            $stmt = $pdo->prepare("SELECT account_code, id FROM chart_of_accounts WHERE supplier_id = ? AND account_code IN ('211', '221')");
+            $stmt->execute([$supplier]);
+            $accounts = $stmt->fetchAll(PDO::FETCH_KEY_PAIR);
+            return $this->journal->insert(['supplier_id' => $supplier, 'period_id' => $period, 'entry_date' => '2096-06-02', 'source_type' => 'manual'], [
+                ['account_id' => $accounts['211'], 'side' => 'debit', 'amount' => '10.00'],
+                ['account_id' => $accounts['221'], 'side' => 'credit', 'amount' => '10.00'],
+            ]);
+        };
+        $first = $insert($this->supplier, $this->period);
+        $empty = $insert($this->supplier, $this->period);
+        $other = $insert($foreign, $period);
+        $second = $insert($this->supplier, $this->period);
+        $unrequested = $insert($this->supplier, $this->period);
+        $pdo->prepare('DELETE FROM journal_entry_lines WHERE entry_id = ?')->execute([$empty]);
+        $ids = [$second, $other, $unrequested + 1000000, $empty, $first];
+
+        $plain = $pdo->prepare('SELECT id, entry_id, line_no FROM journal_entry_lines WHERE supplier_id = ? AND entry_id IN (?, ?, ?, ?, ?) ORDER BY entry_id, line_no');
+        $plain->execute([$this->supplier, ...$ids]);
+        $expected = $plain->fetchAll(PDO::FETCH_ASSOC);
+        self::assertSame([$first, $first, $second, $second], array_map('intval', array_column($expected, 'entry_id')));
+        foreach (['', ' FOR UPDATE'] as $lock) {
+            $stmt = $pdo->prepare(JointAllocationReadRepository::entryLinesSql(count($ids)) . $lock);
+            $stmt->execute([...$ids, $this->supplier]);
+            self::assertSame($expected, $stmt->fetchAll(PDO::FETCH_ASSOC));
+        }
     }
 
     public function testFramework500KeyRefusalHasNoWrites(): void

@@ -12,9 +12,13 @@ use MyInvoice\Service\Accounting\Cash\CashDocumentService;
 use MyInvoice\Service\Accounting\Cash\CashException;
 use MyInvoice\Service\Accounting\Cash\CashRulePresets;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Document\DocumentClone;
 use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\Pdf\CashDocumentPdfRenderer;
+use MyInvoice\Service\Vat\VatStatusService;
 use Psr\Http\Message\ResponseInterface as Response;
+use MyInvoice\Service\Accounting\Dimension\DimensionService;
+use MyInvoice\Service\DocumentList\DocumentListQuery;
 use Psr\Http\Message\ServerRequestInterface as Request;
 
 /**
@@ -24,6 +28,7 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *   POST   /api/accounting/cash-documents             — nový doklad (default post:true)
  *   GET    /api/accounting/cash-documents/unpaid      — našeptávač nezaplacených FV/PF
  *   GET    /api/accounting/cash-documents/rule-presets— nabídka kontací pro purpose=other
+ *   GET    /api/accounting/cash-documents/vat-status — plátcovství firmy k datu dokladu
  *   GET    /api/accounting/cash-documents/{id}        — detail
  *   PUT    /api/accounting/cash-documents/{id}        — úprava draftu
  *   DELETE /api/accounting/cash-documents/{id}        — smazání draftu
@@ -48,6 +53,8 @@ final class CashDocumentAction
         private readonly CashDocumentDeletionGuard $deletionGuard,
         private readonly \MyInvoice\Service\Logbook\CashFuelingService $cashFuelings,
         private readonly \MyInvoice\Service\Document\AttachmentCheck\AttachmentCheckService $attachmentChecks,
+        private readonly DimensionService $dimensions,
+        private readonly VatStatusService $vatStatus,
     ) {}
 
     /**
@@ -77,6 +84,26 @@ final class CashDocumentAction
         return Json::ok($response, ['items' => $this->rulePresets->listForOther($supplierId, $docType)]);
     }
 
+    /**
+     * GET /api/accounting/cash-documents/vat-status?date=YYYY-MM-DD
+     * Plátcovství firmy k datu dokladu: editor podle něj nabídne daňový režim jen plátci.
+     */
+    public function vatStatus(Request $request, Response $response): Response
+    {
+        $supplierId = $this->currentSupplierId($request);
+        $date = (string) ($request->getQueryParams()['date'] ?? '');
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+        if ($parsed === false || $parsed->format('Y-m-d') !== $date) {
+            return Json::error($response, 'validation', 'Parametr date musí být datum ve tvaru YYYY-MM-DD.', 422);
+        }
+        $status = $this->vatStatus->statusAt($supplierId, $date);
+        return Json::ok($response, [
+            'date'          => $date,
+            'is_vat_payer'  => $status['is_vat_payer'],
+            'is_identified' => $status['is_identified'],
+        ]);
+    }
+
     public function list(Request $request, Response $response): Response
     {
         $supplierId = $this->currentSupplierId($request);
@@ -90,6 +117,11 @@ final class CashDocumentAction
             if (isset($q[$key]) && $q[$key] !== '') {
                 $filters[$key] = $key === 'register_id' ? (int) $q[$key] : (string) $q[$key];
             }
+        }
+        try {
+            $filters['document_list_query'] = DocumentListQuery::fromRequest($request, DocumentListQuery::CASH, $this->dimensions);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
         }
         return Json::ok($response, $this->service->listDocuments($supplierId, $filters, $page, $perPage));
     }
@@ -123,6 +155,19 @@ final class CashDocumentAction
         }
     }
 
+    public function clone(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->requireCashDocumentWrite($request, $response, $err)) {
+            return $err;
+        }
+        try {
+            $document = $this->service->get($this->currentSupplierId($request), (int) $args['id']);
+            return Json::ok($response, DocumentClone::cash($document, date('Y-m-d')));
+        } catch (\Throwable $e) {
+            return $this->mapCashError($response, $e);
+        }
+    }
+
     public function create(Request $request, Response $response): Response
     {
         if (!$this->requireCashDocumentWrite($request, $response, $err)) {
@@ -131,9 +176,23 @@ final class CashDocumentAction
         $supplierId = $this->currentSupplierId($request);
         $body = (array) ($request->getParsedBody() ?? []);
         try {
-            $result = $this->service->create($supplierId, $body, $this->userId($request));
-            $this->log($request, $result['status'] === 'posted' ? 'cash.document_posted' : 'cash.document_created',
-                (int) $result['id'], ['doc_number' => $result['doc_number']]);
+            $sourceId = DocumentClone::sourceId($body);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+        try {
+            if ($sourceId !== null) {
+                $this->service->get($supplierId, $sourceId);
+                $body = ['post' => false] + array_diff_key($body, array_flip([
+                    'invoice_id', 'purchase_invoice_id', 'settled_document_amount', 'eet_device_id',
+                ]));
+            }
+            $result = $this->service->create($supplierId, $body, $this->userId($request),
+                audit: $sourceId === null ? null : fn (int $id) => $this->log($request, 'cash_document.cloned', $id, ['source_id' => $sourceId]));
+            if ($sourceId === null) {
+                $action = $result['status'] === 'posted' ? 'cash.document_posted' : 'cash.document_created';
+                $this->log($request, $action, (int) $result['id'], ['doc_number' => $result['doc_number']]);
+            }
             if ($result['status'] === 'posted') {
                 $this->autoFueling($supplierId, (int) $result['id'], $this->userId($request));
             }
@@ -154,10 +213,7 @@ final class CashDocumentAction
         try {
             $this->service->updateDraft($supplierId, $id, $body);
             $this->log($request, 'cash.document_updated', $id, []);
-            try {
-                $this->attachmentChecks->recheckEntity($supplierId, 'cash_document', $id);
-            } catch (\Throwable) {
-            }
+            $this->attachmentChecks->recheckEntityAfterCommit($supplierId, 'cash_document', $id);
             return Json::ok($response, $this->service->get($supplierId, $id));
         } catch (\Throwable $e) {
             return $this->mapCashError($response, $e);

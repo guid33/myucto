@@ -4,6 +4,13 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Accounting\Payroll;
 
+use MyInvoice\Service\Payroll\Calculation\HealthMinimumTopUpPayer;
+use MyInvoice\Service\Payroll\Calculation\MonthlyHealthInsuranceCalculator;
+use MyInvoice\Service\Payroll\Calculation\MonthlyHealthInsuranceInput;
+use MyInvoice\Service\Payroll\PayrollInsuranceAccounts;
+use MyInvoice\Service\Payroll\Ruleset\CzechPayrollRulesets;
+use MyInvoice\Service\Tax\TaxConstants;
+
 /**
  * Rozpad měsíční mzdy ze závislé činnosti (§6 ZDP) — jádro mzdové rekapitulace.
  *
@@ -28,16 +35,6 @@ namespace MyInvoice\Service\Accounting\Payroll;
  * Je-li vyměřovací základ nižší než minimální (= minimální mzda), odvádí se
  * pojistné z minimálního základu a rozdíl 13,5 % × (min. mzda − hrubá mzda)
  * hradí v plné výši ZAMĚSTNANEC.
- *
- * ── Zaokrouhlení ────────────────────────────────────────────────────────────
- * Model odvozený z reálného deníku účetní (27 měsíců 2024–2026) a ověřený testy:
- *   - pojistné zaměstnance a úhrn ZP se zaokrouhluje na celé Kč NAHORU
- *     (§3 odst. 12 z. 592/1992 Sb., §5c z. 589/1992 Sb.)
- *   - doplatek do minimálního VZ se zaokrouhluje DOLŮ
- *   - ZP zaměstnavatele je DOPOČET do úhrnu 13,5 % z vyměřovacího základu,
- *     ne samostatně zaokrouhlených 9 %
- * Ten dopočet je podstatný: pro hrubou 4 000 / 2024 vychází 361 Kč, kdežto
- * zaokrouhlených 9 % by dalo 360 Kč a úhrn ZP by neseděl na 13,5 % z 18 900.
  *
  * ── Základ pro zálohu na daň (§38h odst. 1 ZDP) ─────────────────────────────
  * Záloha se NEPOČÍTÁ z hrubé mzdy přímo: základ se do 100 Kč zaokrouhlí na celé
@@ -194,27 +191,32 @@ final class PayrollCalculator
         }
 
         $employeeSocial = self::roundUp($socialBase * (float) $p['employee_social']);
-        // Zdravotní pojištění strop nemá (zrušen 2013) — počítá se z plné hrubé mzdy.
-        $employeeHealth = self::roundUp($gross * (float) $p['employee_health']);
-
-        // Doplatek do minimálního VZ hradí celý zaměstnanec; zaokrouhluje se dolů.
-        $healthMinTopup = (int) floor(
-            max(0.0, $minimumWage - $gross) * (float) $p['health_total']
-        );
-
-        // Úhrn ZP se zaokrouhluje JEDNOU, z vyměřovacího základu (13,5 %) — ne jako
-        // součet samostatně zaokrouhlených složek. Zaměstnavatel je dopočet do úhrnu,
-        // takže rozpad nemůže dát o korunu víc, než se reálně odvede na ZP.
-        $healthTotal = self::roundUp($assessmentBase * (float) $p['health_total']);
-
-        // Pojistka na to, aby složky VŽDY daly úhrn. U mikroskopické hrubé mzdy může
-        // ceil zaměstnancových 4,5 % převážit floor doplatku a součet úhrn přestřelit;
-        // dřívější `max(0, …)` sice udrželo zaměstnavatele nezáporného, ale rozpad pak
-        // tvrdil víc, než kolik `health_total` (a s ním `remittance_total`) uvádí.
-        // Ořezává se strana zaměstnance, protože úhrn je zákonná veličina.
-        $employeeHealth = min($employeeHealth, $healthTotal);
-        $healthMinTopup = min($healthMinTopup, $healthTotal - $employeeHealth);
-        $employerHealth = $healthTotal - $employeeHealth - $healthMinTopup;
+        $year = (int) ($c['year'] ?? 0);
+        if (TaxConstants::hasPayrollRuleset($year)) {
+            static $calculator = null;
+            $calculator ??= new MonthlyHealthInsuranceCalculator(CzechPayrollRulesets::provider());
+            $health = $calculator->calculate(
+                sprintf('%04d-01-01', $year),
+                new MonthlyHealthInsuranceInput(
+                    (int) round($gross * 100),
+                    true,
+                    (int) round($minimumWage * 100),
+                    HealthMinimumTopUpPayer::Employee,
+                ),
+            );
+            $employeeHealth = intdiv($health->employeeStandardContributionMinorUnits, 100);
+            $healthMinTopup = intdiv($health->employeeMinimumTopUpMinorUnits, 100);
+            $employerHealth = intdiv($health->employerContributionMinorUnits, 100);
+            $healthTotal = intdiv($health->totalContributionMinorUnits, 100);
+        } else {
+            $healthTotal = self::roundUp($assessmentBase * (float) $p['health_total']);
+            $employeeHealth = min(self::roundUp($gross * (float) $p['employee_health']), $healthTotal);
+            $healthMinTopup = min(
+                (int) floor(max(0.0, $minimumWage - $gross) * (float) $p['health_total']),
+                $healthTotal - $employeeHealth,
+            );
+            $employerHealth = $healthTotal - $employeeHealth - $healthMinTopup;
+        }
         // Strop §15a platí pro OBĚ strany — zaměstnavatel nad ním neplatí taky.
         $employerSocial = self::roundUp($socialBase * (float) $p['employer_social']);
 
@@ -345,7 +347,7 @@ final class PayrollCalculator
      * Se společným účtem se řádky slijí zpátky do jednoho, aby se deníku firem bez
      * analytiky nic nezměnilo.
      *
-     * @param array<string,int> $b výstup {@see self::compute()}
+     * @param array<string,int|bool> $b výstup {@see self::compute()}
      * @param string|null $settlementAccount kód účtu pro čistou mzdu; NULL = ponechat závazek
      * @param PayrollPostingAccounts|null $accounts kontace firmy; NULL = syntetiky
      * @return list<array{account_code:string,side:string,amount:float,description?:string}>
@@ -377,28 +379,55 @@ final class PayrollCalculator
          * SEDÍ na úhrn — starší snapshot `payroll_monthly_records.breakdown` je mít
          * nemusí a vymyšlený rozpad by zápis rozvážil.
          */
-        $addInsurance = static function (int $social, int $health, int $total, string $desc) use ($accounts, $add): void {
-            if ($accounts->insuranceIsPooled() || $social + $health !== $total) {
-                $add($accounts->socialPayable, 'credit', $total, $desc);
+        $codes = $accounts->toMap();
+        $addInsurance = static function (
+            string $group,
+            int $social,
+            int $health,
+            int $total,
+            string $desc,
+        ) use ($a, $codes, $add): void {
+            $employer = $group === 'employer';
+            if ($social + $health !== $total) {
+                $add($employer ? $codes['employer_insurance_debit'] : $a['payable'], 'debit', $total, $desc);
+                $add($codes['social_insurance_credit'], 'credit', $total, $desc);
                 return;
             }
-            $add($accounts->socialPayable, 'credit', $social, $desc . ' — sociální');
-            $add($accounts->healthPayable, 'credit', $health, $desc . ' — zdravotní');
+
+            $socialDebit = $employer ? PayrollInsuranceAccounts::debit($codes, 'social') : $a['payable'];
+            $healthDebit = $employer ? PayrollInsuranceAccounts::debit($codes, 'health') : $a['payable'];
+            $socialCredit = PayrollInsuranceAccounts::credit($codes, 'social', $group);
+            $healthCredit = PayrollInsuranceAccounts::credit($codes, 'health', $group);
+            if ($socialDebit !== $healthDebit) {
+                $add($socialDebit, 'debit', $social, $desc . ' (sociální)');
+                $add($socialCredit, 'credit', $social, $desc . ' (sociální)');
+                $add($healthDebit, 'debit', $health, $desc . ' (zdravotní)');
+                $add($healthCredit, 'credit', $health, $desc . ' (zdravotní)');
+                return;
+            }
+
+            $add($socialDebit, 'debit', $total, $desc);
+            if ($socialCredit === $healthCredit) {
+                $add($socialCredit, 'credit', $total, $desc);
+                return;
+            }
+            $add($socialCredit, 'credit', $social, $desc . ' — sociální');
+            $add($healthCredit, 'credit', $health, $desc . ' — zdravotní');
         };
 
         $add($a['expense'], 'debit',  $b['gross'], 'Hrubá mzda');
         $add($a['payable'], 'credit', $b['gross'], 'Hrubá mzda');
 
-        $add($accounts->employerInsurance, 'debit', $b['employer_total'], 'Zákonné pojistné zaměstnavatele');
         $addInsurance(
+            'employer',
             (int) ($b['employer_social'] ?? 0),
             (int) ($b['employer_health'] ?? 0),
             (int) $b['employer_total'],
             'Zákonné pojistné zaměstnavatele',
         );
 
-        $add($a['payable'], 'debit', $b['employee_deductions'], 'Pojistné zaměstnance');
         $addInsurance(
+            PayrollInsuranceAccounts::group($a['payable']),
             (int) ($b['employee_social'] ?? 0),
             // Doplatek do minimálního VZ je zdravotní pojistné — patří na tutéž
             // analytiku jako 4,5 %, ne na sociální.
@@ -422,6 +451,26 @@ final class PayrollCalculator
         }
 
         return $lines;
+    }
+
+    /**
+     * Skupiny dvojic jednoduchého zápisu pro řádky z {@see self::lines()}: každá operace
+     * (hrubá mzda, pojistné zaměstnavatele, pojistné zaměstnance, záloha na daň,
+     * zápočet čisté mzdy) je samostatná skupina, takže párovač z jinak M : N zápisu
+     * (331 na obou stranách, 336 rozdělená na sociální a zdravotní) udělá dvojice
+     * 521/331, 524/336.x, 331/336.x, 331/342 a 331/365. Skupinu určuje popis řádku
+     * bez upřesnění za pomlčkou. Složená firma klíč nevidí, zaúčtování ho zahodí.
+     *
+     * @param list<array{account_code:string,side:string,amount:float,description?:string}> $lines
+     * @return list<array<string,mixed>>
+     */
+    public static function pairGroups(array $lines): array
+    {
+        return array_map(static function (array $line): array {
+            $description = (string) ($line['description'] ?? '');
+            $line['pair_group'] = 'payroll:' . explode(' — ', $description, 2)[0];
+            return $line;
+        }, $lines);
     }
 
     /**

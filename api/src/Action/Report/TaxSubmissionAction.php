@@ -8,7 +8,6 @@ use MyInvoice\Http\Json;
 use MyInvoice\Http\SupplierGuard;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
-use MyInvoice\Repository\RetentionHoldRepository;
 use MyInvoice\Service\License\CommercialFeatureAccess;
 use MyInvoice\Service\License\TaxSubmissionAccess;
 use MyInvoice\Repository\TaxSubmissionEpoRepository;
@@ -16,10 +15,16 @@ use MyInvoice\Repository\TaxSubmissionRepository;
 use MyInvoice\Security\AccessLevel;
 use MyInvoice\Security\ClientTaxSubmissionPolicy;
 use MyInvoice\Security\RequestAuthorization;
+use MyInvoice\Service\Accounting\RetentionGuard;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Epo\EpoSchemaCatalog;
 use MyInvoice\Service\Payroll\TaxStatement\TaxStatementService;
+use MyInvoice\Service\Pdf\TaxSubmissionPdfRenderer;
 use MyInvoice\Service\Report\TaxSubmissionArchiver;
 use MyInvoice\Service\Report\TaxSubmissionFilename;
+use MyInvoice\Service\Report\TaxSubmissionPrintout;
+use MyInvoice\Service\Report\TaxSubmissionReceiptEvidence;
+use MyInvoice\Service\Report\VatAnnualFilingGuard;
 use MyInvoice\Service\Tax\VatPaymentInstruction;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
@@ -30,6 +35,7 @@ use Psr\Http\Message\ServerRequestInterface as Request;
  *   GET    /api/reports/submissions             → list (`scope=payroll|tax` odliší mzdová vyúčtování)
  *   GET    /api/reports/submissions/{id}        → detail (s XML obsahem)
  *   GET    /api/reports/submissions/{id}/xml    → XML download
+ *   GET    /api/reports/submissions/{id}/pdf    → PDF podaného výkazu z uloženého XML + potvrzení o podání
  *   GET    /api/reports/submissions/{id}/payment → platební údaje přiznání k DPH
  *   POST   /api/reports/submissions/{id}/submit → označit jako prokazatelně PODANÉ (§2.4)
  *   DELETE /api/reports/submissions/{id}        → smazat archiv (admin)
@@ -47,10 +53,26 @@ final class TaxSubmissionAction
         private readonly TaxSubmissionArchiver $archiver,
         private readonly ActivityLogger $logger,
         private readonly Connection $db,
-        private readonly RetentionHoldRepository $holds,
+        private readonly RetentionGuard $retention,
         private readonly CommercialFeatureAccess $commercial,
         private readonly VatPaymentInstruction $vatPayment,
+        private readonly TaxSubmissionPdfRenderer $pdf,
     ) {}
+
+    public function checkXml(Request $request, Response $response): Response
+    {
+        if (!RequestAuthorization::canReadTaxSubmissions($request)) {
+            return Json::error($response, 'forbidden', 'Nemáte oprávnění.', 403);
+        }
+        SupplierGuard::currentId($request);
+        $file = $request->getUploadedFiles()['file'] ?? null;
+        if (!$file instanceof \Psr\Http\Message\UploadedFileInterface || $file->getError() !== UPLOAD_ERR_OK
+            || ($file->getSize() ?? PHP_INT_MAX) > EpoSchemaCatalog::MAX_BYTES) {
+            return Json::error($response, 'validation_failed', 'Vyberte soubor XML do 16 MiB.', 422);
+        }
+
+        return Json::ok($response, EpoSchemaCatalog::check($file->getStream()->getContents()));
+    }
 
     public function list(Request $request, Response $response): Response
     {
@@ -116,14 +138,16 @@ final class TaxSubmissionAction
                 : null,
         ];
 
-        if (RequestAuthorization::isClientType($request)) {
+        if (RequestAuthorization::usesClientTaxSubmissionScope($request)) {
             $filters['allowed_form_codes'] = $filters['allowed_form_codes'] === null
                 ? ClientTaxSubmissionPolicy::FORM_CODES
                 : array_values(array_intersect($filters['allowed_form_codes'], ClientTaxSubmissionPolicy::FORM_CODES));
         }
 
         // Obohacení běží až nad stránkou, ne nad celým archivem.
-        $rows = $this->epo->enrich($this->repo->list($supplierId, $filters, $limit, $offset), $supplierId);
+        $rows = self::withReceiptEvidence(
+            $this->epo->enrich($this->repo->list($supplierId, $filters, $limit, $offset), $supplierId),
+        );
 
         return Json::ok($response, [
             'data' => $rows,
@@ -189,7 +213,7 @@ final class TaxSubmissionAction
             return Json::error($response, 'forbidden', 'Nemáš oprávnění.', 403);
         }
         if (($denied = $this->deniedByLicense($row, $response)) !== null) return $denied;
-        $row = $this->epo->enrich([$row], $supplierId)[0];
+        $row = self::withReceiptEvidence($this->epo->enrich([$row], $supplierId))[0];
         // Celé XML je totéž, co stažení, které vyžaduje `reports.export`.
         if (!RequestAuthorization::allows($request, 'reports.export', AccessLevel::READ)) {
             unset($row['xml_content']);
@@ -241,6 +265,59 @@ final class TaxSubmissionAction
     }
 
     /**
+     * PDF odeslaného přiznání k DPH, kontrolního nebo souhrnného hlášení. Obsah se tiskne
+     * z uloženého XML snapshotu (ne z aktuálních dat) a na začátku nese, čím je podání
+     * doložené: podací číslo, čas podání a uložené doručenky, nebo proč doklad chybí.
+     */
+    public function downloadPdf(Request $request, Response $response, array $args): Response
+    {
+        if (!RequestAuthorization::canExportTaxSubmission($request)) {
+            return Json::error($response, 'forbidden', 'Nemáš oprávnění.', 403);
+        }
+        $supplierId = SupplierGuard::currentId($request);
+        $row = $this->repo->find((int) ($args['id'] ?? 0), $supplierId);
+        if ($row === null || self::hiddenPayrollForm($row, $request)) {
+            return Json::error($response, 'not_found', 'Záznam nenalezen.', 404);
+        }
+        if (!RequestAuthorization::canAccessTaxSubmission($request, $row)) {
+            return Json::error($response, 'forbidden', 'Nemáš oprávnění.', 403);
+        }
+        if (($denied = $this->deniedByLicense($row, $response)) !== null) return $denied;
+        if (!in_array(strtolower((string) ($row['form_code'] ?? '')), TaxSubmissionPrintout::FORM_CODES, true)) {
+            return Json::error(
+                $response,
+                'pdf_unsupported_form',
+                'PDF je k dispozici pro přiznání k DPH, kontrolní a souhrnné hlášení.',
+                422,
+            );
+        }
+
+        try {
+            $data = TaxSubmissionPrintout::build($this->epo->enrich([$row], $supplierId)[0]);
+        } catch (\RuntimeException $e) {
+            return Json::error($response, 'pdf_xml_unreadable', $e->getMessage(), 422);
+        }
+        $response->getBody()->write($this->pdf->render($data));
+        return $response
+            ->withHeader('Content-Type', 'application/pdf')
+            ->withHeader('Content-Disposition', 'attachment; filename="' . TaxSubmissionFilename::forSnapshot($row, 'pdf') . '"')
+            ->withHeader('Cache-Control', 'no-store');
+    }
+
+    /**
+     * @param list<array<string,mixed>> $rows obohacené snapshoty
+     * @return list<array<string,mixed>>
+     */
+    private static function withReceiptEvidence(array $rows): array
+    {
+        foreach ($rows as &$row) {
+            $row['receipt_evidence'] = TaxSubmissionReceiptEvidence::summarize($row);
+        }
+        unset($row);
+        return $rows;
+    }
+
+    /**
      * Označí archivovaný snapshot jako PROKAZATELNĚ PODANÝ (audit §2.4). Teprve tím se
      * stává základem opravného/následného tvrzení, posouvá daňový zámek a v UI je "podáno".
      * Vyžaduje čas podání; identifikátor/č.j. potvrzení podatelny je doporučený.
@@ -284,6 +361,7 @@ final class TaxSubmissionAction
             }
         }
         $submittedAt = trim((string) ($body['submitted_at'] ?? ''));
+        $suppliedFilingDate = $submittedAt !== '';
         if ($submittedAt === '') {
             $submittedAt = date('Y-m-d H:i:s');
         } else {
@@ -303,7 +381,14 @@ final class TaxSubmissionAction
             $pdo->beginTransaction();
         }
         try {
-            if ($this->epo->lockSubmission($id, $supplierId) === null) {
+            if (isset($existing['summary'][VatAnnualFilingGuard::SUMMARY_KEY])) {
+                $lock = $pdo->prepare("SELECT id FROM tax_submissions WHERE supplier_id = ? AND form_code = 'dphdp3'
+                    AND period_year = ? ORDER BY id FOR UPDATE");
+                $lock->execute([$supplierId, $existing['period_year']]);
+                $lock->closeCursor();
+            }
+            $locked = $this->epo->lockSubmission($id, $supplierId);
+            if ($locked === null) {
                 if ($ownsTransaction) {
                     $pdo->rollBack();
                 }
@@ -321,6 +406,14 @@ final class TaxSubmissionAction
                     409,
                 );
             }
+            if (!($suppliedFilingDate && $submissionRef !== null)
+                && !(new VatAnnualFilingGuard($this->repo))->isCurrent($supplierId, $locked)) {
+                if ($ownsTransaction) {
+                    $pdo->rollBack();
+                }
+                return Json::error($response, VatAnnualFilingGuard::ERROR_CODE,
+                    VatAnnualFilingGuard::ERROR_MESSAGE . ' Pokud už podání skutečně odešlo, uveďte datum a referenci z podatelny.', 409);
+            }
 
             // Dodatečné přiznání (D/E): špička řetězce „poslední známé daně" se od stavby
             // snapshotu nesměla pohnout. Kdyby ano, započetla by se do kumulativní základny
@@ -328,7 +421,7 @@ final class TaxSubmissionAction
             // označí jako podané oba snapshoty. Tichá chyba v ř. 66 dalšího dodatečného.
             // Opakované označení už podaného snapshotu jen aktualizuje metadata — tam je
             // špička řetězce logicky on sám, takže kontrola neplatí.
-            $moved = $this->repo->amendmentBaselineMoved($existing, $supplierId);
+            $moved = $this->repo->amendmentBaselineMoved($locked + ['summary' => $existing['summary'] ?? null], $supplierId);
             if ($moved !== null) {
                 if ($ownsTransaction) {
                     $pdo->rollBack();
@@ -403,15 +496,14 @@ final class TaxSubmissionAction
         // jak se zbavit podkladu, který správce daně prověřuje. Lhůty § 31 / § 35a se
         // naopak neuplatní — nepodaný XML snapshot není účetní ani daňový doklad, a ten
         // podaný blokuje `delivered_attempt`, což je přísnější než jakákoli lhůta.
-        $periodYear = (int) ($snapshot['period_year'] ?? 0);
-        if ($periodYear > 0 && $this->holds->hasActiveHold($supplierId, $periodYear)) {
+        $hold = $this->retention->submissionHold($supplierId, $snapshot);
+        if ($hold !== null) {
             return Json::error(
                 $response,
                 'submission_on_retention_hold',
-                sprintf(
-                    'Snapshot nelze smazat: záznamy období %d jsou zadržené podle § 32 ZoÚ.',
-                    $periodYear,
-                ),
+                'Snapshot nelze smazat: záznamy období jsou zadržené podle § 32 ZoÚ. Po skončení řízení '
+                    . 'zadržení uvolněte v Nástroje → Retenční lhůty. Zadržené období: '
+                    . ($hold['period_year'] === null ? 'celé účetnictví' : (string) (int) $hold['period_year']) . '.',
                 409,
             );
         }

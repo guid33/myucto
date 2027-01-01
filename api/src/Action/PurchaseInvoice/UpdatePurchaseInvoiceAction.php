@@ -4,10 +4,16 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\PurchaseInvoice;
 
+use MyInvoice\Service\Invoice\InvoiceItemKind;
+use MyInvoice\Service\NumberSeries\NumberSeriesException;
+use MyInvoice\Service\NumberSeries\NumberSeriesSelection;
 use MyInvoice\Infrastructure\Database\DbErrorLogger;
 use MyInvoice\Action\Invoice\HandlesVarsymbolDuplicate;
+use MyInvoice\Infrastructure\Database\AfterCommit;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Http\GuardsDocumentLock;
+use MyInvoice\Http\IsoDate;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SessionOnlyAccountingAct;
 use MyInvoice\Http\SupplierGuard;
@@ -28,8 +34,14 @@ use MyInvoice\Service\Currency\PurchaseInvoiceRateReloader;
 use MyInvoice\Service\Invoice\DocumentItemsPayload;
 use MyInvoice\Service\Invoice\PurchaseInvoiceCalculator;
 use MyInvoice\Service\IpMatcher;
+use MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceDeduction;
+use MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceLinkException;
+use MyInvoice\Service\PurchaseInvoice\PurchaseAdvanceLinks;
+use MyInvoice\Service\PurchaseInvoice\PurchaseItemReferenceException;
 use MyInvoice\Service\PurchaseInvoice\PurchaseVatTreatment;
 use MyInvoice\Service\PurchaseInvoice\PurchaseVatTreatmentConflict;
+use MyInvoice\Service\Stock\StockAcquisitionCostService;
+use MyInvoice\Service\Stock\StockReturnMatchGuard;
 use MyInvoice\Service\PurchaseInvoice\VendorNumberDuplicates;
 use MyInvoice\Service\Vat\PurchaseFiledVatPeriod;
 use MyInvoice\Service\Validation\PurchaseInvoiceValidation;
@@ -67,6 +79,9 @@ final class UpdatePurchaseInvoiceAction
         private readonly CashSettlementService $cashSettlement,
         private readonly \MyInvoice\Service\Document\AttachmentCheck\AttachmentCheckService $attachmentChecks,
         private readonly PurchaseFiledVatPeriod $filedPeriods,
+        private readonly NumberSeriesSelection $numberSeries,
+        private readonly \MyInvoice\Service\PurchaseInvoice\Approval\PurchaseInvoiceApprovalService $approvals,
+        private readonly StockAcquisitionCostService $stockCosts,
     ) {}
 
     /**
@@ -77,8 +92,8 @@ final class UpdatePurchaseInvoiceAction
     private const FINANCIAL_FIELDS = [
         'vendor_id', 'vendor_invoice_number', 'document_kind',
         'issue_date', 'tax_date', 'due_date', 'received_at', 'currency_id',
-        'reverse_charge', 'prices_include_vat', 'advance_paid_amount',
-        'vat_classification_code', 'vat_deduction', 'vat_deduction_percent',
+        'reverse_charge', 'prices_include_vat', 'advance_paid_amount', 'advance_overpayment',
+        'vat_classification_code', 'vat_deduction', 'vat_deduction_percent', 'stock_vat_reduced',
         'tax_deductible', 'is_fixed_asset', 'expense_category_id', 'varsymbol',
         // Zakázka (issue #29) je analytická dimenze zaúčtovaného nákladu — její změna
         // přepisuje journal_entry_lines.project_id, takže do notes_only nepatří.
@@ -96,11 +111,11 @@ final class UpdatePurchaseInvoiceAction
      */
     private const STORED_HEADER_FIELDS = [
         'vendor_id', 'vendor_invoice_number', 'issue_date', 'tax_date', 'delivery_date',
-        'due_date', 'received_at', 'currency_id', 'reverse_charge', 'prices_include_vat',
-        'language', 'note_above_items', 'note_below_items', 'advance_paid_amount',
+        'due_date', 'currency_id', 'reverse_charge', 'prices_include_vat',
+        'language', 'note_above_items', 'note_below_items',
         'payment_currency_id', 'payment_exchange_rate', 'paid_amount_payment_ccy',
         'paid_amount_invoice_ccy', 'exchange_diff_base', 'vat_classification_code',
-        'vat_deduction', 'vat_deduction_percent', 'tax_deductible', 'is_fixed_asset',
+        'vat_deduction', 'vat_deduction_percent', 'stock_vat_reduced', 'tax_deductible', 'is_fixed_asset',
         'expense_category_id',
     ];
 
@@ -122,6 +137,10 @@ final class UpdatePurchaseInvoiceAction
         $isForce = !empty($request->getQueryParams()['force']);
 
         $sent = (array) ($request->getParsedBody() ?? []);
+        unset($sent['effective_cost_date']);
+        if (IsoDate::isBlank($sent['received_at'] ?? null)) {
+            unset($sent['received_at'], $sent['received_at_source']);
+        }
         $body = $sent;
         foreach (self::STORED_HEADER_FIELDS as $col) {
             if (!array_key_exists($col, $body) && array_key_exists($col, $existing)) {
@@ -145,6 +164,10 @@ final class UpdatePurchaseInvoiceAction
         $lock = $this->locks->forPurchaseInvoice($existing);
         if ($deny = $this->denyIfLocked($request, $response, $lock, 'purchase_invoice', $id)) {
             return $deny;
+        }
+        $dateErrors = PurchaseInvoiceValidation::headerDates($body);
+        if ($dateErrors !== []) {
+            return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => $dateErrors]);
         }
         $newRefDate = DocumentLockService::purchaseRefDate($body) ?? DocumentLockService::purchaseRefDate($existing);
         if ($newRefDate !== null) {
@@ -213,12 +236,14 @@ final class UpdatePurchaseInvoiceAction
             return Json::error($response, 'validation_failed', 'Validace selhala', 400, ['fields' => $errors]);
         }
 
-        // Vyprázdnění položek dokladu, který nějaké má → 422 ({@see DocumentItemsPayload}).
+        // Vyprázdnění položek mimo koncept → 422 ({@see DocumentItemsPayload}).
         // 422, ne 400: tělo je tvarem v pořádku (`items` JE pole), odmítá se až to, co
         // požadavek znamená proti STAVU tohohle dokladu — táž třída jako `force_mode_required`
         // a `financial_change_not_allowed` níž. 400 `validation_failed` je v téhle codebase
         // vyhrazené pro schéma pole po poli (nese mapu `fields`).
-        if (DocumentItemsPayload::emptiesExisting($body, (array) ($existing['items'] ?? []))) {
+        if (DocumentItemsPayload::emptiesExisting($body, (array) ($existing['items'] ?? []), (string) $existing['status'])
+            || ($existing['status'] !== 'draft' && DocumentItemsPayload::replaces($body)
+                && $body['items'] !== [] && !InvoiceItemKind::hasAmountLine($body['items']))) {
             return Json::error(
                 $response,
                 DocumentItemsPayload::EMPTY_ERROR_CODE,
@@ -298,9 +323,9 @@ final class UpdatePurchaseInvoiceAction
             if (self::dateOnly($body['received_at']) !== self::dateOnly($existing['received_at'] ?? null)) {
                 $body['received_at_source'] = 'manual';
             } else {
-                // Beze změny → sloupec vůbec nepřepisovat (repo ho bez klíče nechá být),
+                // Beze změny → datum ani zdroj nepřepisovat (repo je bez klíčů nechá být),
                 // ať se dřívější vědomé 'manual' nedegraduje ani otisk 'import' nepovýší.
-                unset($body['received_at_source']);
+                unset($body['received_at'], $body['received_at_source']);
             }
         }
 
@@ -312,10 +337,19 @@ final class UpdatePurchaseInvoiceAction
         }
 
         // Vazba dobropisu na opravovanou fakturu (migrace 1096) — validace tenanta/druhu/self.
+        // Změna dodavatele ověří i dosavadní vazbu: rodič musí patřit novému dodavateli.
+        if (!array_key_exists('parent_purchase_invoice_id', $body)
+            && array_key_exists('vendor_id', $body)
+            && (int) $body['vendor_id'] !== (int) ($existing['vendor_id'] ?? 0)
+            && (int) ($existing['parent_purchase_invoice_id'] ?? 0) > 0
+        ) {
+            $body['parent_purchase_invoice_id'] = $existing['parent_purchase_invoice_id'];
+        }
         if (array_key_exists('parent_purchase_invoice_id', $body)) {
             $body['parent_purchase_invoice_id'] = CreatePurchaseInvoiceAction::sanitizeParentLink(
                 $this->db, $body['parent_purchase_invoice_id'] ?? null,
                 (string) ($body['document_kind'] ?? $existing['document_kind'] ?? ''), $supplierId, $id,
+                (int) ($body['vendor_id'] ?? $existing['vendor_id'] ?? 0),
             );
         }
 
@@ -323,6 +357,17 @@ final class UpdatePurchaseInvoiceAction
         // beginTransaction(): resolve sahá na ČNB (síť/cache), a síťové volání se nesmí
         // dostat dovnitř zápisové transakce. Výsledek se vloží do těla, takže ho zapíše
         // existující updateDraft() jedním atomickým UPDATE.
+        // Volba řady z číselníku jde měnit, dokud doklad nemá číslo.
+        if (!empty($existing['varsymbol'])) {
+            unset($body['number_series_id']);
+        } else {
+            try {
+                $this->numberSeries->fromBody($supplierId, $body, 'purchase');
+            } catch (NumberSeriesException $e) {
+                return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+            }
+        }
+
         $rateDecision = $this->rateReloader->resolveForUpdate($supplierId, $existing, $body);
         foreach ($rateDecision['apply'] as $col => $value) {
             $body[$col] = $value;
@@ -342,6 +387,7 @@ final class UpdatePurchaseInvoiceAction
         $ownTransaction = !$pdo->inTransaction();
         if ($ownTransaction) $pdo->beginTransaction();
         try {
+            $stockBefore = $this->stockCosts->purchaseInvoiceStockSnapshot($supplierId, $id);
             // Optimistický zámek (L1): pro klienta UPDATE podmíněný booked_at IS NULL —
             // účetní mohla doklad zaúčtovat mezi guard-checkem a zápisem.
             $requireUnbooked = RequestAuthorization::isClientType($request);
@@ -373,6 +419,8 @@ final class UpdatePurchaseInvoiceAction
                     409,
                 );
             }
+            StockReturnMatchGuard::purchase($pdo, $supplierId, $id);
+            $this->numberSeries->apply('purchase_invoices', $supplierId, $id, $body, 'purchase');
             // Jen když tělo položky opravdu poslalo — jinak by částečný PUT (samotné DUZP,
             // poznámka) doklad vyprázdnil ({@see DocumentItemsPayload}).
             // Přenesení bylo v hlavičce už před uložením → tuzemský kód 40/41 na řádku je
@@ -404,6 +452,16 @@ final class UpdatePurchaseInvoiceAction
             // Až PO recompute — volba dominantního kódu váží podle total_with_vat, které
             // kalkulátor dopočítává.
             $this->repo->syncHeaderClassificationFromItems($id, $supplierId);
+            // Odpočet zálohy na řádku už zálohu z celkové částky odečetl; hlavička ji
+            // odečíst nesmí, jinak by K úhradě zálohu odečetlo podruhé.
+            // Vyúčtování s přeplatkem: příznak musí platit dřív, než kontrola odpočtů záloh
+            // ({@see PurchaseAdvanceLinks::sync()}) posoudí odpočty nad částku faktury.
+            if (array_key_exists('advance_overpayment', $body)) {
+                $this->repo->setAdvanceOverpayment($id, $supplierId, filter_var($body['advance_overpayment'], FILTER_VALIDATE_BOOLEAN));
+            }
+            (new PurchaseAdvanceDeduction($this->db))->clearHeaderAdvanceWhenDeducted($supplierId, $id);
+            // Faktura s víc zálohami: částky čerpání a uhrazené zálohy v hlavičce podle řádků.
+            (new PurchaseAdvanceLinks($this->db))->sync($supplierId, $id);
             if (array_key_exists('rounding', $body)) {
                 $this->repo->setRounding($id, $supplierId, (float) $body['rounding']);
             }
@@ -414,9 +472,35 @@ final class UpdatePurchaseInvoiceAction
                     is_array($body['vat_allocations']) ? $body['vat_allocations'] : [],
                 );
             }
+            if ($stockBefore !== []) {
+                $stockAfter = $this->stockCosts->purchaseInvoiceStockSnapshot($supplierId, $id);
+                if ($stockAfter !== $stockBefore) {
+                    throw new PurchaseItemReferenceException(PurchaseItemReferenceException::RECEIVED,
+                        'Změna by ovlivnila pořízení již přijatých zásob. Nejdříve vypořádejte navázanou příjemku.');
+                }
+            }
             $this->repo->reprefixVarsymbol($id, $supplierId);
             $this->clients->markAsVendor((int) $vendor['id'], $supplierId);
+            if ($existing['status'] === 'draft'
+                && $request->getAttribute(\MyInvoice\Action\Accounting\DraftPostingPreviewAction::ATTR) !== true) {
+                $this->approvals->onDraftChanged($supplierId, $id, isset($user['id']) ? (int) $user['id'] : null);
+            }
             if ($ownTransaction) $pdo->commit();
+        } catch (PostingException $e) {
+            if (!$ownTransaction) {
+                throw $e;
+            }
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
+        } catch (PurchaseItemReferenceException $e) {
+            if (!$ownTransaction && $request->getAttribute(\MyInvoice\Action\Accounting\DraftPostingPreviewAction::ATTR) !== true) {
+                throw $e;
+            }
+            if ($ownTransaction && $pdo->inTransaction()) $pdo->rollBack();
+            return Json::error($response, $e->errorCode, $e->getMessage(), 409);
+        } catch (PurchaseAdvanceLinkException $e) {
+            if ($ownTransaction && $pdo->inTransaction()) $pdo->rollBack();
+            return Json::error($response, $e->errorCode, $e->getMessage(), $e->status);
         } catch (\InvalidArgumentException $e) {
             if ($ownTransaction && $pdo->inTransaction()) $pdo->rollBack();
             $code = str_contains($e->getMessage(), 'alokac') ? 'invalid_vat_allocations' : 'integrity_violation';
@@ -442,10 +526,12 @@ final class UpdatePurchaseInvoiceAction
             throw $e;
         }
 
-        // Změna dokladu → nové porovnání s vytěžením přílohy (přehled rozporů).
-        try {
-            $this->attachmentChecks->recheckEntity($supplierId, 'purchase_invoice', $id);
-        } catch (\Throwable) {
+        // Náhled zápisu ukládá v transakci, která se odvolá: vedlejší přepočty se mu nedělají.
+        $preview = $request->getAttribute(\MyInvoice\Action\Accounting\DraftPostingPreviewAction::ATTR) === true;
+
+        // Změna dokladu → nové porovnání s vytěžením přílohy (přehled rozporů), až po commitu.
+        if (!$preview) {
+            $this->attachmentChecks->recheckEntityAfterCommit($supplierId, 'purchase_invoice', $id);
         }
 
         $ip = $this->ipMatcher->clientIpFromRequest($request->getServerParams());
@@ -477,12 +563,10 @@ final class UpdatePurchaseInvoiceAction
                 $request->getHeaderLine('User-Agent'),
             );
         }
-        if ($existing['status'] === 'draft') {
-            try {
+        if ($existing['status'] === 'draft' && !$preview) {
+            AfterCommit::run($pdo, 'ai_suggestions.purchase.' . $id, function () use ($supplierId, $id): void {
                 $this->aiSuggestions->invalidatePurchase($supplierId, $id);
-                $this->aiSuggestions->enqueuePurchase($supplierId, $id);
-            } catch (\Throwable) {
-            }
+            });
         }
 
         // B11 reconcile: stornuj původní zápis a přeúčtuj opravenou PF do otevřeného období.
@@ -533,6 +617,10 @@ final class UpdatePurchaseInvoiceAction
             try {
                 $this->smallAssets->syncFromPurchaseInvoice($supplierId, $id, $user['id'] ?? null);
             } catch (\Throwable $e) {
+                // Odvolanou cizí transakci (náhled zápisu, hromadná oprava) řeší její vlastník.
+                if (!$ownTransaction && TransactionFailure::aborted($e)) {
+                    throw $e;
+                }
                 // Uložení faktury shodit nesmí, ale tiché spolknutí znamenalo, že o
                 // nezaložené kartě nevěděl nikdo — ani uživatel, ani audit.
                 $this->logger->log('purchase_invoice.small_asset_sync_failed', $user['id'] ?? null,
@@ -554,6 +642,9 @@ final class UpdatePurchaseInvoiceAction
             $request->getHeaderLine('User-Agent'),
         );
 
+        if (array_key_exists('payment', $body) || array_key_exists('vendor_id', $body) || array_key_exists('vendor_snapshot', $body)) {
+            $this->repo->refreshPaymentRegistryCheck($id, $supplierId);
+        }
         $invoice = $this->repo->find($id, $supplierId);
         if ($invoice !== null && $settlement['status'] !== CashSettlementService::NOOP) {
             $invoice['_cash_settlement'] = $settlement;
@@ -608,9 +699,21 @@ final class UpdatePurchaseInvoiceAction
                 $invoice['_warning_meta']['exchange_rate_cnb_deviation'] = $dev;
             }
         }
-        // Finální faktura na zálohu s DDKP → DPH ze zálohy už odečtena (dvojí odpočet).
-        if (is_array($invoice) && (string) ($invoice['document_kind'] ?? 'invoice') === 'invoice'
-            && CreatePurchaseInvoiceAction::advanceHasActiveTaxDocument($this->db, $invoice['advance_purchase_invoice_id'] ?? null, $supplierId)) {
+        // Možná duplicita s jiným datem vystavení (viz CreatePurchaseInvoiceAction) — jen když
+        // uživatel změnil dodavatele, číslo nebo datum vystavení, jinak by se hlásila při
+        // každém uložení už jednou potvrzeného dokladu.
+        if (is_array($invoice)
+            && ((int) ($invoice['vendor_id'] ?? 0) !== (int) ($existing['vendor_id'] ?? 0)
+                || trim((string) ($invoice['vendor_invoice_number'] ?? '')) !== trim((string) ($existing['vendor_invoice_number'] ?? ''))
+                || self::dateOnly($invoice['issue_date'] ?? null) !== self::dateOnly($existing['issue_date'] ?? null))) {
+            $likelyDuplicates = VendorNumberDuplicates::likelyForInvoice($this->db->pdo(), $id, $supplierId);
+            if ($likelyDuplicates !== []) {
+                $warnings[] = 'vendor_invoice_likely_duplicate';
+                $invoice['_warning_meta']['vendor_invoice_likely_duplicate'] = ['matches' => $likelyDuplicates];
+            }
+        }
+        // Finální faktura na zálohu s DDKP bez odpočtu zálohy → dvojí odpočet DPH.
+        if (is_array($invoice) && CreatePurchaseInvoiceAction::finalRisksDoubleVatDeduction($this->db, $invoice, $supplierId)) {
             $warnings[] = 'advance_has_tax_document';
         }
         // Účtenka, která vypadá jako doklad k přijaté záloze → nejspíš má být DDKP/záloha.

@@ -37,7 +37,7 @@ final class ConnectedStatementImporterTest extends TestCase
         $this->pdo->exec("CREATE TABLE bank_transactions (
             id INTEGER PRIMARY KEY AUTOINCREMENT, statement_id INTEGER, posted_at TEXT, amount NUMERIC, currency TEXT, original_amount NUMERIC, original_currency TEXT,
             variable_symbol TEXT, constant_symbol TEXT, specific_symbol TEXT, counterparty_account TEXT,
-            counterparty_bank TEXT, counterparty_name TEXT, card_last4 TEXT, description TEXT, bank_ref TEXT,
+            counterparty_bank TEXT, counterparty_name TEXT, card_last4 TEXT, description TEXT, bank_ref TEXT, end_to_end_reference TEXT,
             import_fingerprint TEXT UNIQUE, portable_fingerprint TEXT, match_status TEXT DEFAULT 'unmatched',
             processing_pending_at TEXT, processing_error TEXT
         )");
@@ -405,6 +405,26 @@ final class ConnectedStatementImporterTest extends TestCase
         self::assertSame(1, (int) $this->pdo->query('SELECT COUNT(*) FROM bank_transactions')->fetchColumn());
     }
 
+    public function testPdfReferenceIsStoredWithoutChangingMovementIdentity(): void
+    {
+        $parsed = (new GpcParser())->parse($this->transferGpc());
+        $parsed['transactions'] = [$parsed['transactions'][0]];
+        $parsed['transactions'][0]['bank_ref'] = null;
+        $parsed['transactions'][0]['end_to_end_reference'] = '0012345';
+        $this->matcher->expects(self::once())->method('matchBatch')->willReturn([]);
+
+        $this->importer->importConnectedParsed($parsed, 'synthetic-first-pdf', 'first.pdf', null, 1, 10, 'pdf');
+        $stored = $this->pdo->query('SELECT id, end_to_end_reference, import_fingerprint FROM bank_transactions')->fetchAll(PDO::FETCH_ASSOC);
+        self::assertCount(1, $stored);
+        self::assertSame('0012345', $stored[0]['end_to_end_reference']);
+
+        $parsed['transactions'][0]['end_to_end_reference'] = 'OTHER-12345';
+        $result = $this->importer->importConnectedParsed($parsed, 'synthetic-second-pdf', 'second.pdf', null, 1, 10, 'pdf');
+        self::assertSame(0, $result['transactions']);
+        self::assertSame(1, $result['skipped_duplicates']);
+        self::assertSame($stored, $this->pdo->query('SELECT id, end_to_end_reference, import_fingerprint FROM bank_transactions')->fetchAll(PDO::FETCH_ASSOC));
+    }
+
     public function testChangedIncomingIdentityCannotReuseConfirmation(): void
     {
         $content = $this->transferGpc();
@@ -429,22 +449,20 @@ final class ConnectedStatementImporterTest extends TestCase
         }
     }
 
-    public function testMonthlyGpcWithDifferentReferenceReusesConfirmedApiMovement(): void
+    /**
+     * Stejný den, částka a protiúčet, v GPC i ve feedu jediný takový pohyb: jde o tutéž platbu
+     * i s jinou referencí a popisem (převod mezi vlastními účty bez VS), potvrzení netřeba.
+     */
+    public function testMonthlyGpcWithDifferentReferenceReusesUniqueApiMovement(): void
     {
         $content = $this->transferGpc();
         $parsed = new GpcParser()->parse($content);
         $parsed['transactions'][0]['bank_ref'] = 'SYNTHETIC-API-REFERENCE';
+        $parsed['transactions'][0]['description'] = 'Odchozi uhrada';
         $this->matcher->expects(self::once())->method('matchBatch')->willReturn([]);
         $this->importer->importConnectedParsed($parsed, 'synthetic-first-api', 'synthetic.json', null, 1, 10);
         $before = $this->pdo->query('SELECT * FROM bank_transactions')->fetchAll(PDO::FETCH_ASSOC);
-        try {
-            $this->importer->import($content, 'synthetic.gpc', null, 1);
-            self::fail('Confirmation required.');
-        } catch (\MyInvoice\Service\Bank\StatementReconciliationException $e) {
-            $keys = array_column($e->candidates, 'confirmation_key');
-            self::assertCount(1, $keys);
-        }
-        $result = $this->importer->import($content, 'synthetic.gpc', null, 1, $keys);
+        $result = $this->importer->import($content, 'synthetic.gpc', null, 1);
         self::assertSame(0, $result['transactions']);
         self::assertSame(1, $result['skipped_duplicates']);
         $retry = $this->importer->import($content . "\r\n", 'synthetic-overlap.gpc', null, 1);
@@ -523,14 +541,18 @@ final class ConnectedStatementImporterTest extends TestCase
         $this->importer->import($this->transferGpc(), 'synthetic.gpc', null, 1);
     }
 
-    public function testDifferentReferencesDoNotHideAnotherPaymentToSameAccount(): void
+    /**
+     * Feed je jen okno pohybů, ne úplný seznam účtu: proti uloženému GPC jediný pohyb téhož dne
+     * nic nedokazuje a shodu dál potvrzuje člověk. Automaticky ji bere jen GPC proti feedu.
+     */
+    public function testFeedWithDifferentReferenceAgainstGpcStillRequiresConfirmation(): void
     {
         $parsed = new GpcParser()->parse($this->transferGpc());
         $parsed['transactions'][0]['bank_ref'] = 'synthetic-distinct-payment';
         $this->matcher->expects(self::once())->method('matchBatch')->willReturn([]);
-        $this->importer->importConnectedParsed($parsed, '{"synthetic":8}', 'synthetic.json', null, 1, 10);
-        $this->expectException(\InvalidArgumentException::class);
         $this->importer->import($this->transferGpc(), 'synthetic.gpc', null, 1);
+        $this->expectException(\MyInvoice\Service\Bank\StatementReconciliationException::class);
+        $this->importer->importConnectedParsed($parsed, '{"synthetic":8}', 'synthetic.json', null, 1, 10);
     }
 
     public function testApiDownloadReusesMovementTakenOverFromAnotherProgram(): void
@@ -833,6 +855,78 @@ final class ConnectedStatementImporterTest extends TestCase
             self::assertCount(1, $e->candidates);
         }
         self::assertSame(2, (int) $this->pdo->query('SELECT COUNT(*) FROM bank_transactions')->fetchColumn());
+    }
+
+    /**
+     * CREDITAS po přechodu na nové bankovnictví: tentýž pohyb vrací API s novým ID,
+     * protiúčtem bez předčíslí a bez jména protistrany. Stažení přes už načtené dny
+     * ho musí spárovat s uloženým pohybem, ne založit podruhé.
+     */
+    public function testCreditasNewBankingWithoutCounterpartyPrefixReusesStoredMovement(): void
+    {
+        $this->pdo->exec("INSERT INTO currencies VALUES (4, 10, '1000000005', 'CZ3022500000001000000005', '2250', 'CZK', 1)");
+        $this->matcher->expects(self::atLeastOnce())->method('matchBatch')->willReturn([]);
+        $old = $this->creditas([
+            $this->creditasTx('RLZ-0000000001', '2026-12-02', '1500.25', ['number' => '115-2000000018', 'bankCode' => '0100', 'partnerName' => 'SYNTETICKA PROTISTRANA'], '1234567890', 'Vyuctovani - 1234567890'),
+            $this->creditasTx('RLZ-0000000002', '2026-12-01', '800.00', ['number' => '107-3000000002', 'bankCode' => '0100', 'partnerName' => 'DRUHA PROTISTRANA'], '555', 'Platba'),
+        ]);
+        $this->importer->importConnectedParsed($old, '{"synthetic":"creditas-old"}', 'creditas-old.json', null, 4, 10, 'bank_api');
+
+        $new = $this->creditas([
+            $this->creditasTx('1000000001', '2026-12-02', '1500.25', ['number' => '2000000018', 'bankCode' => '0100'], '1234567890', 'Vyuctovani - 1234567890'),
+            $this->creditasTx('1000000002', '2026-12-01', '800.00', ['number' => '3000000002', 'bankCode' => '0100'], '555', null),
+            $this->creditasTx('1000000003', '2026-12-04', '-373.00', ['number' => '321003', 'bankCode' => '0300'], null, 'FACEBK *SYNTHETIC'),
+        ]);
+        $result = $this->importer->importConnectedParsed($new, '{"synthetic":"creditas-new"}', 'creditas-new.json', null, 4, 10, 'bank_api');
+
+        self::assertSame(1, $result['transactions']);
+        self::assertSame(2, $result['skipped_duplicates']);
+        self::assertSame(3, (int) $this->pdo->query('SELECT COUNT(*) FROM bank_transactions')->fetchColumn());
+    }
+
+    public function testCreditasDifferentCounterpartyPrefixOrSymbolStaysSeparateMovement(): void
+    {
+        $this->pdo->exec("INSERT INTO currencies VALUES (4, 10, '1000000005', 'CZ3022500000001000000005', '2250', 'CZK', 1)");
+        $this->matcher->expects(self::atLeastOnce())->method('matchBatch')->willReturn([]);
+        $old = $this->creditas([
+            $this->creditasTx('RLZ-0000000011', '2026-12-02', '1500.25', ['number' => '115-2000000018', 'bankCode' => '0100'], '1234567890', 'Prvni platba'),
+            $this->creditasTx('RLZ-0000000012', '2026-12-03', '900.00', ['number' => '115-2000000018', 'bankCode' => '0100'], '111', 'Treti platba'),
+        ]);
+        $this->importer->importConnectedParsed($old, '{"synthetic":"creditas-old-2"}', 'creditas-old-2.json', null, 4, 10, 'bank_api');
+
+        $new = $this->creditas([
+            $this->creditasTx('1000000011', '2026-12-02', '1500.25', ['number' => '19-2000000018', 'bankCode' => '0100'], '1234567890', 'Druha platba'),
+            $this->creditasTx('1000000012', '2026-12-03', '900.00', ['number' => '2000000018', 'bankCode' => '0100'], '222', 'Ctvrta platba'),
+        ]);
+        $result = $this->importer->importConnectedParsed($new, '{"synthetic":"creditas-new-2"}', 'creditas-new-2.json', null, 4, 10, 'bank_api');
+
+        self::assertSame(2, $result['transactions']);
+        self::assertSame(4, (int) $this->pdo->query('SELECT COUNT(*) FROM bank_transactions')->fetchColumn());
+    }
+
+    /** @param list<array<string,mixed>> $transactions */
+    private function creditas(array $transactions): array
+    {
+        return (new \MyInvoice\Service\Bank\CreditasTransactionParser())->parse($transactions, '1000000005', '2026-12-07');
+    }
+
+    /**
+     * @param array<string,string> $partner
+     * @return array<string,mixed>
+     */
+    private function creditasTx(string $id, string $date, string $amount, array $partner, ?string $vs, ?string $info): array
+    {
+        return array_filter([
+            'transactionId' => $id,
+            'category' => 'DOMESTIC',
+            'type' => str_starts_with($amount, '-') ? 'DEBIT' : 'CREDIT',
+            'code' => '76',
+            'partnerAccount' => $partner,
+            'amount' => ['value' => ltrim($amount, '-'), 'currency' => 'CZK'],
+            'effectiveDate' => $date,
+            'variableSymbol' => $vs,
+            'remittanceInfo' => $info,
+        ], static fn (mixed $value): bool => $value !== null);
     }
 
     private function gpc(): string

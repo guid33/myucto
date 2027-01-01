@@ -7,18 +7,27 @@ import { vSelectOnFocus } from '@/directives/vSelectOnFocus'
 import { vColumnLabels } from '@/directives/columnLabels'
 import { useAuthStore } from '@/stores/auth'
 import { authorizationGuard, applyAuthorizationMeta } from '@/router'
+import { sanitizeMenuItems, sanitizeOpenTabs, setOpenTabSelectHandler, workspaceMenuItems, workspaceOpenTabs } from './newTabData'
 import { createPaneRouter } from '@/router/createPaneRouter'
 import { setForbiddenPermissionHandler } from '@/api/client'
-import { shortcutFromEvent, useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
-import { paneCountFromShortcut, panelIndexFromShortcut } from '@/workspace/panelShortcuts'
-import { installFrameNavigation, internalAnchorNavigation } from '@/workspace/frameNavigation'
+import { installRateLimitNotice } from '@/api/rateLimitNotice'
+import { primeSharedSeed } from '@/api/sharedSeed'
+import { isEditableShortcutTarget, useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
+import { frameShouldCaptureShortcut } from '@/workspace/frameShortcutFilter'
+import { installFrameNavigation, internalAnchorNavigation, type FrameHistoryState } from '@/workspace/frameNavigation'
 import { windowContextKey } from '@/workspace/windowContext'
+import { setWindowVisible } from '@/workspace/windowActivity'
 import { installWindowDataRefresh } from '@/workspace/windowDataRefresh'
+import { installUnsavedResponder } from '@/workspace/unsavedChanges'
+import { documentWorkLinks } from '@/composables/useDocumentWorkEditor'
 import WindowStaleNotice from '@/components/workspace/WindowStaleNotice.vue'
 import Toaster from '@/components/Toaster.vue'
+import ConfirmDialogHost from '@/components/ui/ConfirmDialogHost.vue'
 import WebAuthnCeremonyPrompt from '@/components/WebAuthnCeremonyPrompt.vue'
 import TableViewportScrollbars from '@/components/ui/TableViewportScrollbars.vue'
-import { internalRouteFromAnchor } from '@/workspace/panelLinks'
+import PayrollAgendaTabs from '@/components/payroll/PayrollAgendaTabs.vue'
+import { payrollAgendaForRoute } from '@/pages/payroll/payrollNavigation'
+import { internalRouteFromAnchor, scrollToSamePageAnchor } from '@/workspace/panelLinks'
 import {
   isWindowFrameParentMessage,
   postWindowFrameMessage,
@@ -36,15 +45,40 @@ function toggleClass(element: HTMLElement, name: string, enabled = true): void {
   if (element.classList.contains(name) !== enabled) element.classList.toggle(name, enabled)
 }
 
+let singlePanelState = false
+let observedMain: Element | null = null
+let mainObserver: MutationObserver | null = null
+
+/*
+ * Horní odsazení jediného okna: hlavní plocha shellu ruší vlastní padding, když
+ * v ní je jen okno (main.css, `:has(> .workspace-host:only-child)`). Hláška nad
+ * oknem (údržba, licence, úložiště) ale může zmizet i bez nové zprávy o vzhledu,
+ * třeba zavřením křížkem. Proto se stav přepočítá i při změně obsahu shellu,
+ * jinak by obsah okna vyjel až k menu.
+ */
+function syncSinglePadding(): void {
+  const shellMain = window.frameElement?.closest('main') ?? null
+  toggleClass(document.body, 'workspace-window-single-padded', singlePanelState
+    && (!shellMain || window.parent.getComputedStyle(shellMain).paddingTop === '0px'))
+  if (shellMain === observedMain) return
+  mainObserver?.disconnect()
+  mainObserver = null
+  observedMain = shellMain
+  if (shellMain) {
+    const Observer = (window.parent as typeof window).MutationObserver ?? MutationObserver
+    mainObserver = new Observer(() => syncSinglePadding())
+    mainObserver.observe(shellMain, { childList: true, attributes: true, attributeFilter: ['class', 'style'] })
+  }
+}
+
 async function applyAppearance(theme: WindowFrameTheme, locale: WindowFrameLocale, accent = 'primary', singlePanel = false): Promise<void> {
   const sequence = ++appearanceSequence
   toggleClass(document.documentElement, 'dark', theme === 'dark')
   toggleClass(document.documentElement, 'workspace-window-frame')
   toggleClass(document.body, 'workspace-window-frame')
   toggleClass(document.body, 'workspace-window-single', singlePanel)
-  const shellMain = window.frameElement?.closest('main')
-  toggleClass(document.body, 'workspace-window-single-padded', singlePanel
-    && (!shellMain || window.parent.getComputedStyle(shellMain).paddingTop === '0px'))
+  singlePanelState = singlePanel
+  syncSinglePadding()
   if (document.body.dataset.accent !== accent) document.body.dataset.accent = accent
   if (i18n.global.locale.value !== locale) await ensureLocaleLoaded(locale)
   if (sequence !== appearanceSequence) return
@@ -62,7 +96,7 @@ function keyboardPayload(event: KeyboardEvent) {
     shiftKey: event.shiftKey,
     isComposing: event.isComposing,
     repeat: event.repeat,
-    editable: event.target instanceof HTMLElement && (event.target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName)),
+    editable: isEditableShortcutTarget(event.target),
   }
 }
 
@@ -80,15 +114,22 @@ async function initialMessage(frame: WindowFrameBootstrap): Promise<WindowFrameI
 }
 
 export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<void> {
+  installUnsavedResponder(frame.id)
   const init = await initialMessage(frame)
-  await ensureInitialLocaleReady()
-  await applyAppearance(init.theme, init.locale, init.accent, init.singlePanel)
+  installRateLimitNotice()
+  let purchaseCapture = init.purchaseCapture
+  delete init.purchaseCapture
+  primeSharedSeed(init.seed)
+  delete init.seed
 
   const active = ref(init.active)
   const paneId = ref<WindowFramePaneId | null>(init.paneId ?? null)
+  // Okno vidět v některém panelu (i neaktivním) dál polluje, skrytá záložka ne.
+  setWindowVisible(paneId.value !== null)
   const canOpenRight = ref(init.canOpenRight === true)
   const canOpenRightWithSplit = ref(init.canOpenRightWithSplit === true)
   const globalShortcuts = ref(new Set(init.globalShortcuts ?? []))
+  const editableShortcuts = ref(new Set(init.editableShortcuts ?? []))
   const pinia = createPinia()
   setActivePinia(pinia)
   const auth = useAuthStore(pinia)
@@ -100,10 +141,16 @@ export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<voi
     finally { refreshingPermissions = false }
   })
 
-  await auth.refresh()
+  await Promise.all([
+    auth.bootstrapWorkspace(),
+    ensureInitialLocaleReady().then(() => applyAppearance(init.theme, init.locale, init.accent, init.singlePanel)),
+  ])
   if (init.csrfToken) auth.setSessionCsrfToken(init.csrfToken)
   const shortcuts = useKeyboardShortcuts()
   shortcuts.registerActions(init.shortcutActions ?? [])
+  if (init.menuItems) workspaceMenuItems.value = sanitizeMenuItems(init.menuItems)
+  if (init.openTabs) workspaceOpenTabs.value = sanitizeOpenTabs(init.openTabs)
+  setOpenTabSelectHandler(windowId => postWindowFrameMessage({ type: 'myucto-window-select', id: frame.id, windowId }))
   const globalNavigation = (to: RouteLocationRaw) => {
     postWindowFrameMessage({ type: 'myucto-window-global', id: frame.id, to })
   }
@@ -119,10 +166,12 @@ export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<voi
   let suppliedTitle = ''
   let suppliedSubtitle: string | null = null
   let routeMessageQueued = false
-  let lastRouteMessage: { fullPath: string; title: string; subtitle: string | null } | undefined
+  let lastRouteMessage: { fullPath: string; title: string; subtitle: string | null; canGoBack: boolean; canGoForward: boolean } | undefined
+  let frameHistory: FrameHistoryState | undefined
+  let restoreTask = Promise.resolve()
   const viewKey = ref(0)
   const dataRefresh = installWindowDataRefresh({
-    path: () => router.currentRoute.value.path,
+    path: () => router.currentRoute.value.fullPath,
     visible: computed(() => paneId.value !== null),
     remount: () => { viewKey.value++ },
   })
@@ -136,11 +185,13 @@ export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<voi
     routeMessageQueued = false
     const route = router.currentRoute.value
     const heading = root.querySelector('h1')?.textContent?.trim()
-    const message = { fullPath: route.fullPath, title: suppliedTitle || heading || route.fullPath, subtitle: suppliedSubtitle }
+    const message = { fullPath: route.fullPath, title: suppliedTitle || heading || route.fullPath, subtitle: suppliedSubtitle,
+      canGoBack: frameHistory?.canGoBack() ?? false, canGoForward: frameHistory?.canGoForward() ?? false }
     // Teleport anchors and report rows also trigger the title observer. Sending
     // unchanged metadata makes the shell unnecessarily reapply the frame state.
     if (lastRouteMessage?.fullPath === message.fullPath && lastRouteMessage.title === message.title
-      && lastRouteMessage.subtitle === message.subtitle) return
+      && lastRouteMessage.subtitle === message.subtitle && lastRouteMessage.canGoBack === message.canGoBack
+      && lastRouteMessage.canGoForward === message.canGoForward) return
     lastRouteMessage = message
     postWindowFrameMessage({
       type: 'myucto-window-route',
@@ -164,8 +215,17 @@ export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<voi
         visible: computed(() => paneId.value !== null),
         root,
         portal: document.body,
-        navigate: async (to: RouteLocationRaw) => {
-          postWindowFrameMessage({ type: 'myucto-window-navigate', id: frame.id, to })
+        takePurchaseCapture: () => {
+          const file = purchaseCapture
+          purchaseCapture = undefined
+          return file
+        },
+        // Běžná navigace zůstává v tomto okně; nové okno otevírá jen výslovný pokyn.
+        navigate: async (to: RouteLocationRaw) => { await router.push(to) },
+        openRight: (to: RouteLocationRaw) => {
+          if (!canOpenRightWithSplit.value || paneId.value === null) return false
+          postWindowFrameMessage({ type: 'myucto-window-navigate', id: frame.id, to, placement: 'right' })
+          return true
         },
         setTitle: (title: string | null, subtitle?: string | null) => {
           suppliedTitle = title ?? ''
@@ -174,7 +234,19 @@ export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<voi
         },
       }
       provide(windowContextKey, context)
-      return () => h(Fragment, [h(RouterView, { key: viewKey.value }), dataRefresh.showNotice.value ? h(WindowStaleNotice, { onReload: dataRefresh.reload }) : null, h(Toaster), h(WebAuthnCeremonyPrompt), h(TableViewportScrollbars)])
+      return () => {
+        const { name, query } = router.currentRoute.value
+        const agenda = payrollAgendaForRoute(name, query)
+        return h(Fragment, [
+          agenda ? h(PayrollAgendaTabs, { agenda }) : null,
+          h(RouterView, { key: viewKey.value }),
+          dataRefresh.showNotice.value ? h(WindowStaleNotice, { onReload: dataRefresh.reload }) : null,
+          h(Toaster),
+          h(ConfirmDialogHost),
+          h(WebAuthnCeremonyPrompt),
+          h(TableViewportScrollbars),
+        ])
+      }
     },
   })
 
@@ -189,7 +261,8 @@ export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<voi
   })
   await router.push(init.to)
   await router.isReady()
-  installFrameNavigation(router, direction => {
+  if (router.currentRoute.value.name !== 'purchase-invoice-ai-import') purchaseCapture = undefined
+  frameHistory = installFrameNavigation(router, direction => {
     postWindowFrameMessage({ type: 'myucto-window-history', id: frame.id, direction })
   }, () => window.scrollTo({ top: 0, left: 0, behavior: 'instant' }))
 
@@ -213,16 +286,33 @@ export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<voi
     const state: WindowFrameParentMessage = event.data
     active.value = state.active
     if (state.paneId !== undefined) paneId.value = state.paneId
+    setWindowVisible(paneId.value !== null)
     if (state.canOpenRightWithSplit !== undefined) canOpenRightWithSplit.value = state.canOpenRightWithSplit
     if (state.canOpenRight !== undefined) canOpenRight.value = state.canOpenRight
     void applyAppearance(state.theme, state.locale, state.accent, state.singlePanel).catch(() => {
       postWindowFrameMessage({ type: 'myucto-window-error', id: frame.id, code: 'locale-failed' })
     })
     if (state.globalShortcuts) globalShortcuts.value = new Set(state.globalShortcuts)
+    if (state.editableShortcuts) editableShortcuts.value = new Set(state.editableShortcuts)
     if (state.shortcutActions) shortcuts.registerActions(state.shortcutActions)
+    if (state.menuItems) workspaceMenuItems.value = sanitizeMenuItems(state.menuItems)
+    if (state.openTabs) workspaceOpenTabs.value = sanitizeOpenTabs(state.openTabs)
     if (state.csrfToken) auth.setSessionCsrfToken(state.csrfToken)
     if (state.invalidation?.supplierId === frame.supplierId) window.dispatchEvent(new CustomEvent('myucto:window-data-changed', { detail: state.invalidation }))
     if (state.refreshAuth) void auth.refresh()
+    if (state.history) router.go(state.history)
+    if (state.navigateTo) {
+      const request = state.restoreRequest
+      const destination = state.navigateTo
+      if (request === undefined) void router.push(destination)
+      else {
+        const report = () => postWindowFrameMessage({
+          type: 'myucto-window-restored', id: frame.id, request, fullPath: router.currentRoute.value.fullPath,
+        })
+        restoreTask = restoreTask.then(() => frameHistory ? frameHistory.restore(destination) : router.replace(destination))
+          .then(report, report)
+      }
+    }
   })
 
   window.addEventListener('keydown', (event) => {
@@ -230,9 +320,7 @@ export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<voi
     if (event.target instanceof Element && event.target.closest('[data-shortcut-capture]')) return
     if ([...document.querySelectorAll('[role="dialog"][aria-modal="true"], dialog[open]')]
       .some(dialog => !dialog.closest('[hidden], [aria-hidden="true"]'))) return
-    const shortcut = shortcutFromEvent(event)
-    const panelShortcut = panelIndexFromShortcut(event) !== null || paneCountFromShortcut(event) !== null
-    if (!panelShortcut && shortcut !== 'ctrl+k' && !globalShortcuts.value.has(shortcut)) return
+    if (!frameShouldCaptureShortcut(event, { globalShortcuts: globalShortcuts.value, editableShortcuts: editableShortcuts.value })) return
     event.preventDefault()
     event.stopImmediatePropagation()
     postWindowFrameMessage({ type: 'myucto-window-key', id: frame.id, event: keyboardPayload(event) })
@@ -252,12 +340,26 @@ export async function startWindowFrame(frame: WindowFrameBootstrap): Promise<voi
   }
 
   document.addEventListener('click', (event) => {
+    if (scrollToSamePageAnchor(event)) return
     const navigation = internalAnchorNavigation(router, event, canOpenRight.value, canOpenRightWithSplit.value)
     if (!navigation) return
     event.preventDefault()
     event.stopImmediatePropagation()
-    if (!navigation.newPane && !navigation.placement && router.resolve(navigation.to).path === router.currentRoute.value.path) void router.push(navigation.to)
-    else postWindowFrameMessage({ type: 'myucto-window-navigate', id: frame.id, ...navigation })
+    // Obyčejný klik naviguje v tomto okně jako v záložce prohlížeče. Každé okno
+    // je celá aplikace v iframe, takže okno navíc vzniká jen na výslovný pokyn
+    // (Ctrl/Shift+klik, „Otevřít vedle"); jinak se okna hromadila a pollovala.
+    if (!navigation.newPane && !navigation.placement) {
+      const local = event.target instanceof Element
+        ? event.target.closest('[data-document-work-editor]') : null
+      const navigate = local && documentWorkLinks.get(local)
+      if (navigate) {
+        navigate(navigation.to)
+        return
+      }
+      void router.push(navigation.to)
+      return
+    }
+    postWindowFrameMessage({ type: 'myucto-window-navigate', id: frame.id, ...navigation })
   }, true)
 
   document.addEventListener('dragover', event => {

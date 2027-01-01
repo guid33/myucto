@@ -10,6 +10,7 @@ use MyInvoice\Repository\TaxConstantsRepository;
 use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Support\CompanyIdNormalizer;
+use MyInvoice\Support\PohodaPaymentType;
 
 /**
  * Stormware Pohoda XML data package exporter.
@@ -39,6 +40,7 @@ use MyInvoice\Support\CompanyIdNormalizer;
  *   pohoda_activity_code   → <inv:activity><typ:ids>...</typ:ids></inv:activity>
  *   pohoda_contract_code   → <inv:contract><typ:ids>...</typ:ids></inv:contract>
  *   pohoda_accounting_code → <inv:accounting><typ:ids>...</typ:ids></inv:accounting>
+ *   pohoda_card_online_code → <inv:paymentType><typ:ids>...</typ:ids> jen u `card_online`
  *
  * PŘEDKONTACE (`<inv:accounting>`) — bez ní si Pohoda po importu dosadí předkontaci
  * z uživatelského nastavení cílové instalace (invoice.xsd: „Pokud není uveden typ
@@ -98,6 +100,9 @@ final class PohodaXmlExporter
 
     private const DOCUMENT_NUMBER_LIMIT = 32;
     private const REFERENCE_CODE_LIMIT = 19;
+
+    /** `typ:paymentType/typ:ids` je string32. */
+    private const PAYMENT_TYPE_IDS_LIMIT = 32;
     private const ITEM_UNIT_LIMIT = 10;
 
     private readonly InvoiceExportDataResolver $dataResolver;
@@ -132,7 +137,7 @@ final class PohodaXmlExporter
     {
         $invoices = [];
         foreach ($invoiceIds as $id) {
-            $inv = $this->repo->find((int) $id);
+            $inv = $this->repo->find((int) $id, includeImportedCzk: true);
             if ($inv !== null && $inv['invoice_type'] !== 'cancellation') {
                 $invoices[] = $inv;
             }
@@ -145,7 +150,7 @@ final class PohodaXmlExporter
         // Supplier config + IČO pro dataPackHeader
         $stmt = $this->db->pdo()->prepare(
             'SELECT ic, pohoda_account_code, pohoda_centre_code, pohoda_activity_code, pohoda_contract_code,
-                    pohoda_accounting_code
+                    pohoda_accounting_code, pohoda_card_online_code
                FROM supplier WHERE id = ?'
         );
         $stmt->execute([$supplierId]);
@@ -288,6 +293,19 @@ final class PohodaXmlExporter
                 $this->el($dom, $hdr, self::NS_INV, 'inv:numberOrder', mb_substr($orderNumber, 0, self::DOCUMENT_NUMBER_LIMIT));
             }
 
+            $paymentType = PohodaPaymentType::toPohoda($invoice['payment_method'] ?? null);
+            if ($paymentType !== null) {
+                $payment = $dom->createElementNS(self::NS_INV, 'inv:paymentType');
+                // `ids` má v Pohodě přednost před `paymentType`. Bez nastaveného názvu odejde
+                // online karta jako každá jiná karta.
+                $cardOnline = trim((string) ($cfg['pohoda_card_online_code'] ?? ''));
+                if ($cardOnline !== '' && ($invoice['payment_method'] ?? null) === 'card_online') {
+                    $this->el($dom, $payment, self::NS_TYP, 'typ:ids', mb_substr($cardOnline, 0, self::PAYMENT_TYPE_IDS_LIMIT));
+                }
+                $this->el($dom, $payment, self::NS_TYP, 'typ:paymentType', $paymentType);
+                $hdr->appendChild($payment);
+            }
+
             // Účet / středisko / činnost / zakázka (per-supplier)
             if (!empty($cfg['pohoda_account_code'])) {
                 $this->codeRef($dom, $hdr, 'inv:account', (string) $cfg['pohoda_account_code']);
@@ -330,9 +348,8 @@ final class PohodaXmlExporter
 
             $inv->appendChild($hdr);
 
-            // Foreign currency? Pak summary musí mít jak homeCurrency (CZK z czk_recap),
-            // tak foreignCurrency (EUR + kurz). Položky pro foreign-currency fakturu jdou
-            // do inv:foreignCurrency (Pohoda si CZK dopočítá z global kurzu).
+            // Cizoměnový doklad nese v rekapitulaci měnu i Kč. Má-li převzaté Kč
+            // i na položkách, zapíší se vedle částek v měně dokladu.
             $invCurrency = (string) ($invoice['currency'] ?? 'CZK');
             $isForeign = $invCurrency !== 'CZK';
             $exchangeRate = $isForeign ? (float) ($invoice['exchange_rate'] ?? 1.0) : 1.0;
@@ -386,13 +403,23 @@ final class PohodaXmlExporter
                 $block = $dom->createElementNS(self::NS_INV, $blockName);
                 // payVAT=false → unitPrice musí být BEZ DPH. V režimu „ceny s DPH" nese
                 // unit_price_without_vat brutto, proto dopočítáme netto z řádkového základu.
-                $preciseTimeRate = TimeBillingExport::usesPreciseHourlyRate($item);
+                $preciseUnitPrice = TimeBillingExport::usesPreciseUnitPrice($item);
                 $unitPriceNet = (!empty($invoice['prices_include_vat']) && $qtyItem != 0.0)
-                    ? round(((float) ($item['total_without_vat'] ?? 0)) / $qtyItem, $preciseTimeRate ? 6 : 2)
+                    ? round(((float) ($item['total_without_vat'] ?? 0)) / $qtyItem, $preciseUnitPrice ? 6 : 2)
                     : (float) $item['unit_price_without_vat'];
-                $unitPrice = TimeBillingExport::usesPreciseHourlyRate($item)
+                $unitPrice = TimeBillingExport::usesPreciseUnitPrice($item)
                     ? TimeBillingExport::formatRate($unitPriceNet)
                     : $this->fmt($unitPriceNet);
+                if ($isForeign && isset($item['import_tax_base_czk'], $item['import_tax_vat_czk'])) {
+                    $baseCzk = (float) $item['import_tax_base_czk'];
+                    $vatCzk = (float) $item['import_tax_vat_czk'];
+                    $home = $dom->createElementNS(self::NS_INV, 'inv:homeCurrency');
+                    $this->el($dom, $home, self::NS_TYP, 'typ:unitPrice', $this->fmt($qtyItem != 0.0 ? $baseCzk / $qtyItem : 0.0));
+                    $this->el($dom, $home, self::NS_TYP, 'typ:price', $this->fmt($baseCzk));
+                    $this->el($dom, $home, self::NS_TYP, 'typ:priceVAT', $this->fmt($vatCzk));
+                    $this->el($dom, $home, self::NS_TYP, 'typ:priceSum', $this->fmt($baseCzk + $vatCzk));
+                    $row->appendChild($home);
+                }
                 $this->el($dom, $block, self::NS_TYP, 'typ:unitPrice', $unitPrice);
                 $this->el($dom, $block, self::NS_TYP, 'typ:price',     $this->fmt((float) ($item['total_without_vat'] ?? 0)));
                 $this->el($dom, $block, self::NS_TYP, 'typ:priceVAT',  $this->fmt((float) ($item['total_vat'] ?? 0)));
@@ -412,7 +439,7 @@ final class PohodaXmlExporter
             $bd = $invoice['vat_breakdown'] ?? [];
 
             // homeCurrency = VŽDY v CZK. Pro CZK fakturu z totals/vat_breakdown, pro
-            // foreign fakturu primárně z czk_recap (přepočet ČNB kurzem po sazbách).
+            // cizoměnovou fakturu primárně z czk_recap.
             // Když czk_recap chybí (typicky přijaté faktury), přepočteme buckety z měny
             // dokladu na CZK kurzem — jinak by homeCurrency nesla cizoměnové částky
             // označené jako CZK. (Pohoda u cizoměnového dokladu CZK stranu sice ignoruje
@@ -443,11 +470,15 @@ final class PohodaXmlExporter
             $this->el($dom, $homeCurrency, self::NS_TYP, 'typ:price3VAT', $this->fmt($homeBuckets['thirdVat']));
             $this->el($dom, $homeCurrency, self::NS_TYP, 'typ:price3Sum', $this->fmt($homeBuckets['third'] + $homeBuckets['thirdVat']));
             // `round` je typ:typeRound = xsd:choice → musí obalit <typ:priceRound>, ne nést
-            // prostou hodnotu. Emitujeme jen u CZK dokladu s reálným zaokrouhlením.
+            // prostou hodnotu.
             // POZOR: `typeCurrencyHome` NEMÁ `priceSum` — celkovou částku si Pohoda dopočítá
             // z bucketů + round (dřív tu byl neplatný <typ:priceSum>).
-            $rounding = (float) ($totals['rounding'] ?? 0);
-            if (!$isForeign && $rounding !== 0.0) {
+            $rounding = $isForeign ? 0.0 : (float) ($totals['rounding'] ?? 0);
+            if ($isForeign && isset($invoice['import_total_with_vat_czk'], $invoice['import_total_without_vat_czk'], $invoice['import_total_vat_czk'])) {
+                $rounding = round((float) $invoice['import_total_with_vat_czk']
+                    - (float) $invoice['import_total_without_vat_czk'] - (float) $invoice['import_total_vat_czk'], 2);
+            }
+            if ($rounding !== 0.0) {
                 $roundWrap = $dom->createElementNS(self::NS_TYP, 'typ:round');
                 $this->el($dom, $roundWrap, self::NS_TYP, 'typ:priceRound', $this->fmt($rounding));
                 $homeCurrency->appendChild($roundWrap);

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { parsePayrollAmountField } from '@/pages/payroll/payrollComponentsUi'
+import { formatDate } from '@/composables/useFormat'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { personalNumberLabel } from './employmentLifecycleUi'
@@ -14,18 +16,15 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import { btnFilled, btnOutline, disabledTitle, BTN_DISABLED_NOTE, ICONS } from '@/components/ui/buttonStyles'
 import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
-import { appIsoDate } from '@/utils/date'
-import { payrollQueryId, payrollQueryValue } from '@/pages/payroll/payrollAgendaLinks'
+import { payrollQueryId } from '@/pages/payroll/payrollAgendaLinks'
+import { payrollQueryPeriod } from './payrollComponentsUi'
 
 const { t } = useI18n()
 const route = useRoute()
 const auth = useAuthStore()
 const toast = useToast()
 const employeeId = ref<number | null>(payrollQueryId(route.query, 'person'))
-const requestedPeriod = payrollQueryValue(route.query, 'period')
-const period = ref(requestedPeriod !== null && /^\d{4}-(0[1-9]|1[0-2])$/.test(requestedPeriod)
-  ? requestedPeriod
-  : appIsoDate().slice(0, 7))
+const period = ref(payrollQueryPeriod(route.query))
 const evidence = ref<EnforcementMonthEvidence | null>(null)
 const options = ref<InsolvencyOptions>({ employments: [], recipient_accounts: [] })
 const employmentId = ref<number | null>(null)
@@ -61,10 +60,8 @@ const hasApprovedInstruction = computed(() => storedInstructionId.value !== null
 const redirectsPayment = computed(() => evidence.value?.insolvency_mode === 'approved_standard'
   || evidence.value?.insolvency_mode === 'court_determined_amount')
 const courtAmountFilled = computed(() => {
-  const normalized = courtAmountCzk.value.trim().replace(',', '.')
-  if (normalized === '') return false
-  const amount = Number(normalized)
-  return Number.isFinite(amount) && amount > 0
+  const minor = parsePayrollAmountField(courtAmountCzk.value)
+  return minor !== null && minor > 0
 })
 const leavingApprovedInstruction = computed(() => hasApprovedInstruction.value
   && !redirectsPayment.value)
@@ -161,13 +158,12 @@ async function load() {
 }
 
 function minorUnits(value: string): number | null {
-  const normalized = value.trim().replace(',', '.')
-  if (normalized === '') return null
-  const amount = Number(normalized)
-  if (!Number.isFinite(amount) || amount <= 0) {
+  const minor = parsePayrollAmountField(value)
+  if (minor === null) return null
+  if (Number.isNaN(minor) || minor <= 0) {
     throw new Error(t('payroll.insolvency.invalid_amount'))
   }
-  return Math.round(amount * 100)
+  return minor
 }
 
 async function save() {
@@ -296,6 +292,7 @@ function selectDocument(document: DocItem) {
 }
 
 watch([employeeId, period], load, { immediate: true })
+watch(() => route.query.period, () => { period.value = payrollQueryPeriod(route.query, period.value) })
 </script>
 
 <template>
@@ -359,7 +356,7 @@ watch([employeeId, period], load, { immediate: true })
           <select v-model="employmentId" :disabled="!canWrite || saving" class="mt-1 w-full rounded-md border border-neutral-300 bg-surface px-3 py-2 text-sm" data-test="insolvency-employment">
             <option :value="null">{{ t('payroll.insolvency.select_employment') }}</option>
             <option v-for="item in options.employments" :key="item.id" :value="item.id">
-              <template v-if="personalNumberLabel(t, item.code)">{{ personalNumberLabel(t, item.code) }} · </template>{{ item.actual_start_date || item.start_date || '—' }}<template v-if="item.end_date"> – {{ item.end_date }}</template>
+              <template v-if="personalNumberLabel(t, item.code)">{{ personalNumberLabel(t, item.code) }} · </template>{{ formatDate(item.actual_start_date || item.start_date) }}<template v-if="item.end_date"> – {{ formatDate(item.end_date) }}</template>
             </option>
           </select>
           <span v-if="options.employments.length === 0" class="mt-1 block text-danger-700">{{ t('payroll.insolvency.no_employments') }}</span>

@@ -12,6 +12,7 @@ use MyInvoice\Repository\Payroll\PayrollRegistrationA2EvidenceRepository;
 use MyInvoice\Repository\Payroll\PayrollRegistrationEventRepository;
 use MyInvoice\Service\Auth\SecretEncryption;
 use MyInvoice\Service\Codebook\HealthInsurers;
+use MyInvoice\Service\Payroll\Employment\PayrollOpenAgreements;
 use MyInvoice\Service\Payroll\PayrollEmploymentJmhzEvidenceCatalog;
 use MyInvoice\Service\Payroll\CzechBirthNumber;
 use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
@@ -100,6 +101,18 @@ final readonly class PayrollRegistrationEventService
         });
     }
 
+    public static function correctionSourceOn(
+        string $filedOn,
+        ?string $startOn,
+        ?string $endOn,
+    ): string {
+        if ($startOn !== null && $filedOn < $startOn) {
+            return $startOn;
+        }
+
+        return $endOn !== null && $endOn !== '' ? min($filedOn, $endOn) : $filedOn;
+    }
+
     /** @param array<string,mixed> $input @return array<string,mixed> */
     private function approveLocked(
         int $supplierId,
@@ -156,12 +169,19 @@ final readonly class PayrollRegistrationEventService
          */
         $sourceOn = $effectiveOn;
         $endDate = is_array($context) ? ($context['end_date'] ?? null) : null;
-        if ($completion !== null
-            && is_string($endDate)
-            && $endDate !== ''
-            && $effectiveOn > $endDate
-        ) {
+        // Totéž u opravy A4 podání vyhotoveného po skončení (typicky opravy
+        // odhlášky A2 kvůli dodatečnému odstupnému, GitHub MPSV #552): 10009
+        // nese den původního podání, údaje platí ke dni skončení.
+        if ($interaction === 'correction') {
+            $sourceOn = self::correctionSourceOn(
+                $effectiveOn,
+                $context['actual_start_date'] ?? $context['start_date'] ?? null,
+                $endDate,
+            );
+        } elseif ($completion !== null && is_string($endDate) && $endDate !== '' && $effectiveOn > $endDate) {
             $sourceOn = $endDate;
+        }
+        if ($sourceOn !== $effectiveOn) {
             $context = $this->events->employmentSourceAt(
                 $supplierId,
                 $employmentId,
@@ -219,18 +239,29 @@ final readonly class PayrollRegistrationEventService
                 $employmentId,
                 $interaction,
                 $effectiveOn,
+                $sourceOn,
                 $context,
                 $input,
                 (string) ($employmentExternal['value'] ?? ''),
             )
-            : $this->profileCompletion(
+            // Dohlášení je taky změna A3: datum skončení podle téhož pravidla
+            // (odeslaná odhláška, jinak karta vztahu) jako u ostatních změn.
+            : $this->withRegisteredEnd(
+                3,
+                $this->profileCompletion(
+                    $supplierId,
+                    $environment,
+                    $employmentId,
+                    $context,
+                    $completion,
+                    $sourceOn,
+                ) + $this->relationIdentity($context),
                 $supplierId,
                 $environment,
                 $employmentId,
                 $context,
-                $completion,
-                $sourceOn,
-            ) + $this->relationIdentity($context);
+                $this->relationIdentity($context),
+            );
         $this->assertEffectiveOnNotBeforeStart($definition[0], $effectiveOn, $context, $data);
         if ($interaction === 'termination' && is_array($identity['provenance'] ?? null)) {
             // Doklad, o co se odhláška opírá: protokol, přijaté A3, export
@@ -342,7 +373,7 @@ final readonly class PayrollRegistrationEventService
             'snapshot_fingerprint' => $fingerprint,
             'approved_by' => $approvedBy,
         ]);
-        if ($interaction === 'termination') {
+        if ($interaction === 'termination' && !is_array($data['jmhz_corrections_override'] ?? null)) {
             $evidence = is_array($data['jmhz_correction_evidence'] ?? null)
                 ? $data['jmhz_correction_evidence']
                 : [];
@@ -515,7 +546,7 @@ final readonly class PayrollRegistrationEventService
                 $this->actionName(2)
                     . ' nemá u sebe uložený doklad o tom, že jsou opravná'
                     . ' jednotná měsíční hlášení zaměstnavatele (JMHZ)'
-                    . ' uzavřená. Schvalte událost znovu — doklad si uloží'
+                    . ' uzavřená. Schvalte událost znovu; doklad si uloží'
                     . ' teprve nově schválená událost.',
             );
         }
@@ -527,7 +558,8 @@ final readonly class PayrollRegistrationEventService
             $external,
             true,
         );
-        if ($current->decision() !== 'accepted'
+        $overridden = is_array($event['data']['jmhz_corrections_override'] ?? null);
+        if (($current->decision() !== 'accepted' && !$overridden)
             || !is_string($stored['fingerprint'] ?? null)
             || !hash_equals($stored['fingerprint'], $current->fingerprint())
         ) {
@@ -538,6 +570,9 @@ final readonly class PayrollRegistrationEventService
                     . ' (JMHZ), která se od schválení změnila. Načtěte měsíce'
                     . ' k opravě znovu a schvalte novou událost.',
             );
+        }
+        if ($overridden) {
+            return;
         }
         $ledger = $this->a2Evidence->findForEvent($supplierId, $environment, $eventId);
         if ($ledger === null
@@ -581,6 +616,7 @@ final readonly class PayrollRegistrationEventService
         int $employmentId,
         string $interaction,
         string $effectiveOn,
+        string $sourceOn,
         array $context,
         array $input,
         string $employmentExternalIdentifier,
@@ -601,6 +637,7 @@ final readonly class PayrollRegistrationEventService
                 $environment,
                 $employmentId,
                 $effectiveOn,
+                $sourceOn,
                 $context,
                 $input,
                 $employmentExternalIdentifier,
@@ -639,6 +676,32 @@ final readonly class PayrollRegistrationEventService
 
         $relation = $this->relationIdentity($context);
         if ($interaction === 'change' || $interaction === 'correction') {
+            $data = $this->withRegisteredEnd(
+                $interaction === 'change' ? 3 : 4,
+                $data,
+                $supplierId,
+                $environment,
+                $employmentId,
+                $context,
+                $relation,
+            );
+            $this->assertEmploymentStatusCodeKnown(
+                $interaction === 'change' ? 3 : 4,
+                $effectiveOn,
+                $data,
+            );
+        }
+        if ($interaction === 'correction') {
+            $data = $this->correctedUnemployment(
+                $data,
+                $input,
+                $supplierId,
+                $employmentId,
+                $context,
+                $relation,
+            );
+        }
+        if ($interaction === 'change' || $interaction === 'correction') {
             $this->assertDeltaMatchesVariant(
                 $interaction === 'change' ? 3 : 4,
                 $relation,
@@ -654,7 +717,7 @@ final readonly class PayrollRegistrationEventService
             $data += $this->clientBirthNumber(
                 $supplierId,
                 $context,
-                $effectiveOn,
+                $sourceOn,
                 $data['delta'],
                 $actionCode,
             );
@@ -669,6 +732,279 @@ final readonly class PayrollRegistrationEventService
         }
 
         return $data + $relation;
+    }
+
+    /**
+     * Změna (A3) a oprava (A4) u vztahu, který už u ČSSZ skončil, nese datum
+     * skončení 10224; kdy a u které varianty, rozhoduje
+     * {@see PayrollRegistrationRegisteredEnd}. Podle 10224 se pak volí
+     * i ročník věty ({@see PayrollRegistrationSchemaCatalog::versionFor()}),
+     * takže oprava u vztahu skončeného v roce 2026 jde jako REGZEC25 i v roce
+     * 2027.
+     *
+     * 10224 je datum skončení, které vede ČSSZ: z odeslané odhlášky A2, a jen
+     * když k vztahu v aplikaci žádná odhláška není, z karty vztahu
+     * ({@see PayrollRegistrationRegisteredEnd::endOn()}). Odhláška schválená,
+     * ale u ČSSZ chybějící, změnu i opravu zastaví, dokud se neodešle.
+     * Formulář ho nenese, oprava samotného data skončení jde s přílohou
+     * k ručnímu zpracování OSSZ (GitHub MPSV #304) a aplikace ji nepodává.
+     *
+     * Oprava A4-OST a A4-SPEC k 10224 přebírá části odhlášky (skončení
+     * smrtí, podklady pro podporu v nezaměstnanosti, důvod předčasného
+     * ukončení) z odeslané odhlášky A2 s týmž datem skončení. Opravit je jde jen výslovně
+     * ({@see self::correctedUnemployment()}).
+     *
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $context
+     * @param array<string,mixed> $relation
+     * @return array<string,mixed>
+     */
+    private function withRegisteredEnd(
+        int $actionCode,
+        array $data,
+        int $supplierId,
+        string $environment,
+        int $employmentId,
+        array $context,
+        array $relation,
+    ): array {
+        $variant = PayrollRegistrationBusinessMatrix::requireActionVariant(
+            $actionCode,
+            is_string($relation['activity_code'] ?? null) ? $relation['activity_code'] : null,
+            is_string($relation['relationship_detail_code'] ?? null)
+                ? $relation['relationship_detail_code']
+                : null,
+        );
+        if (!PayrollRegistrationRegisteredEnd::allowsEndOn($actionCode, $variant)) {
+            return $data;
+        }
+        $terminations = $this->terminationEvents($supplierId, $environment, $employmentId);
+        $terminationInApp = $terminations['sent'] !== null || $terminations['approved'] !== null;
+        if (PayrollRegistrationRegisteredEnd::awaitsSentTermination(
+            $actionCode,
+            $variant,
+            $terminations['sent'] !== null,
+            $terminationInApp,
+        )) {
+            throw new PayrollRegistrationXmlException(
+                'registration_termination_not_sent',
+                $this->actionName($actionCode) . ' u vztahu, ke kterému je schválená'
+                    . ' odhláška (' . $this->actionName(2) . '), se podává až po ní.'
+                    . ' ČSSZ odhlášku zatím nemá (není odeslaná, nebo ji zamítla),'
+                    . ' takže vztah vede jako trvající a nezná datum skončení ani'
+                    . ' podklady pro podporu v nezaměstnanosti. Nejdřív odešlete'
+                    . ' odhlášku (' . $this->actionName(2) . ') a po jejím přijetí'
+                    . ' akci zopakujte.'
+                    . PayrollRegistrationFieldVocabulary::reference('end_on'),
+            );
+        }
+        $sentEndOn = $terminations['sent']['end_on'] ?? null;
+        $cardEndOn = is_string($context['end_date'] ?? null) && $context['end_date'] !== ''
+            ? $context['end_date']
+            : null;
+        $endOn = PayrollRegistrationRegisteredEnd::endOn(
+            $actionCode,
+            $variant,
+            is_string($sentEndOn) ? $sentEndOn : null,
+            $cardEndOn,
+            PayrollSubmissionCalendar::today($this->clock->now()),
+            $terminationInApp,
+        );
+        if ($endOn === null) {
+            return $data;
+        }
+        // Datum na kartě a v odeslané odhlášce musí sedět, jinak by 10224
+        // tvrdilo jiné skončení, než vede ČSSZ. Části odhlášky se berou
+        // z odeslané odhlášky se stejným datem skončení.
+        if ($cardEndOn !== $endOn) {
+            throw new PayrollRegistrationXmlException(
+                'registration_registered_end_mismatch',
+                $this->actionName($actionCode) . ' u skončeného vztahu nese datum'
+                    . ' skončení, které vede ČSSZ, a s ním se musí přesně shodovat'
+                    . ' i datum na kartě. Na kartě pracovního vztahu je '
+                    . ($cardEndOn ?? 'bez data skončení')
+                    . ', odeslaná odhláška (' . $this->actionName(2) . ') má '
+                    . $endOn . '. Opravte datum skončení na kartě pracovního vztahu.'
+                    . ' Je-li chybné datum v odhlášce, opravu data skončení'
+                    . ' (oprava s písemným vysvětlením) vyřiďte s ČSSZ mimo'
+                    . ' aplikaci.'
+                    . PayrollRegistrationFieldVocabulary::reference('end_on'),
+            );
+        }
+        $delta = is_array($data['delta'] ?? null) ? $data['delta'] : [];
+        $employment = is_array($delta['employment'] ?? null) ? $delta['employment'] : [];
+        $employment['end_on'] = $endOn;
+        $delta['employment'] = $employment;
+        $data['delta'] = $delta;
+        if (!PayrollRegistrationRegisteredEnd::carriesTerminationParts($actionCode, $variant)) {
+            return $data;
+        }
+
+        $termination = $terminations['sent'];
+        if (($termination['end_on'] ?? null) !== $endOn) {
+            $termination = null;
+        }
+        if ($termination === null
+            && $variant === PayrollRegistrationBusinessMatrix::VARIANT_SPEC
+            && !$this->earlyTerminationApplies($supplierId, $employmentId, $endOn)
+        ) {
+            return $data;
+        }
+        $missing = $this->actionName(4) . " u vztahu, který u ČSSZ skončil {$endOn},"
+            . ' musí nést datum skončení a s ním i údaje z odhlášky: '
+            . ($variant === PayrollRegistrationBusinessMatrix::VARIANT_OST
+                ? 'zda vztah skončil úmrtím a podklady pro podporu v nezaměstnanosti.'
+                : 'důvod předčasného ukončení zaměstnání cizince.')
+            . ' Aplikace je přebírá z odeslané odhlášky (' . $this->actionName(2) . ')'
+            . ' se stejným datem skončení.';
+        if ($termination === null) {
+            throw new PayrollRegistrationXmlException(
+                'registration_a4_termination_source_missing',
+                $missing . ' Takovou odhlášku u tohoto vztahu a prostředí'
+                    . ' nenašla. V registraci na kartě pracovního vztahu'
+                    . ' nejdřív schvalte a odešlete odhlášku a opravu pak zopakujte.'
+                    . ' Byl-li vztah odhlášen mimo aplikaci, opravu vyřiďte'
+                    . ' s ČSSZ mimo aplikaci.'
+                    . PayrollRegistrationFieldVocabulary::reference('unemployment'),
+            );
+        }
+        if (($termination['a2_scenario'] ?? null) !== $variant) {
+            throw new PayrollRegistrationXmlException(
+                'registration_a4_termination_source_variant_mismatch',
+                $missing . ' Schválená odhláška ale patří k jinému druhu'
+                    . ' činnosti (varianta ' . (string) ($termination['a2_scenario'] ?? '?')
+                    . ', oprava je varianta ' . $variant . '). Zkontrolujte druh'
+                    . ' činnosti ve sjednaných podmínkách na kartě pracovního'
+                    . ' vztahu, případně schvalte odhlášku znovu.'
+                    . PayrollRegistrationFieldVocabulary::reference('activity_code'),
+            );
+        }
+        $endedByDeath = $termination['ended_by_death'] ?? null;
+        $unemployment = is_array($termination['unemployment'] ?? null)
+            ? $termination['unemployment']
+            : null;
+        if ($variant === PayrollRegistrationBusinessMatrix::VARIANT_OST) {
+            if (!is_bool($endedByDeath) || (!$endedByDeath && $unemployment === null)) {
+                throw new PayrollRegistrationXmlException(
+                    'registration_a4_termination_source_incomplete',
+                    $missing . ' Schválená odhláška je ale nemá úplné.'
+                        . ' Schvalte odhlášku znovu s vyplněnými podklady'
+                        . ' a opravu pak zopakujte.'
+                        . PayrollRegistrationFieldVocabulary::reference('unemployment'),
+                );
+            }
+            $data['ended_by_death'] = $endedByDeath;
+        }
+        if ($unemployment !== null) {
+            $data['unemployment'] = $unemployment;
+        }
+
+        return $data;
+    }
+
+    /**
+     * `data` poslední odhlášky A2, kterou ČSSZ má (odeslané a nezamítnuté
+     * podání, `sent`), a poslední schválené, dosud neodeslané (`approved`).
+     * Seznam je seřazený od nejnovějšího data události.
+     *
+     * @return array{sent:?array<string,mixed>,approved:?array<string,mixed>}
+     */
+    private function terminationEvents(
+        int $supplierId,
+        string $environment,
+        int $employmentId,
+    ): array {
+        $sent = null;
+        $approved = null;
+        foreach ($this->events->listForEmployment($supplierId, $environment, $employmentId) as $row) {
+            if ((int) ($row['action_code'] ?? 0) !== 2) {
+                continue;
+            }
+            if ((int) ($row['sent'] ?? 0) === 1) {
+                $sent ??= $row;
+            } else {
+                $approved ??= $row;
+            }
+        }
+        $data = function (?array $row) use ($supplierId, $environment, $employmentId): ?array {
+            if ($row === null) {
+                return null;
+            }
+            $event = $this->load($supplierId, $environment, $employmentId, (int) $row['id']);
+
+            return is_array($event['data'] ?? null) ? $event['data'] : null;
+        };
+
+        return ['sent' => $data($sent), 'approved' => $data($approved)];
+    }
+
+    /**
+     * Oprava podkladů pro podporu v nezaměstnanosti po odhlášce (GitHub MPSV
+     * #552, typicky dodatečně přiznané odstupné): A4-OST k vztahu skončenému
+     * u ČSSZ nese podklady s 10224, a když je formulář pošle v `unemployment`,
+     * nahradí ty převzaté z odhlášky. Validují se stejně jako v odhlášce
+     * a musí sedět se záznamem Skončení vztahu. Bez skončeného vztahu nebo
+     * u jiné varianty než OST je EDV zakazuje („/").
+     *
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $input
+     * @param array<string,mixed> $context
+     * @param array<string,mixed> $relation
+     * @return array<string,mixed>
+     */
+    private function correctedUnemployment(
+        array $data,
+        array $input,
+        int $supplierId,
+        int $employmentId,
+        array $context,
+        array $relation,
+    ): array {
+        if (!array_key_exists('unemployment', $input) || $input['unemployment'] === null) {
+            return $data;
+        }
+        $endOn = $data['delta']['employment']['end_on'] ?? null;
+        $activityCode = is_string($relation['activity_code'] ?? null) ? $relation['activity_code'] : '';
+        $variant = PayrollRegistrationBusinessMatrix::requireActionVariant(
+            4,
+            $activityCode,
+            is_string($relation['relationship_detail_code'] ?? null)
+                ? $relation['relationship_detail_code']
+                : null,
+        );
+        if (!is_string($endOn) || $variant !== PayrollRegistrationBusinessMatrix::VARIANT_OST) {
+            throw new PayrollRegistrationXmlException(
+                'registration_a4_unemployment_forbidden',
+                'Podklady pro podporu v nezaměstnanosti jde v opravě ('
+                    . $this->actionName(4) . ') poslat jen u běžného pracovního'
+                    . ' vztahu (varianta OST), který už u ČSSZ skončil. Nechte'
+                    . ' je ve formuláři prázdné.'
+                    . PayrollRegistrationFieldVocabulary::reference('unemployment'),
+            );
+        }
+        $endedByDeath = is_bool($data['ended_by_death'] ?? null) ? $data['ended_by_death'] : null;
+        $unemployment = $this->unemployment(
+            $input['unemployment'],
+            $variant,
+            $activityCode,
+            $endedByDeath,
+            $context,
+            $this->earlyTerminationApplies($supplierId, $employmentId, $endOn),
+            $endOn,
+        );
+        $this->assertMatchesTerminationRecord(
+            $supplierId,
+            $employmentId,
+            $endedByDeath,
+            $unemployment,
+            (string) ($context['relation_type'] ?? ''),
+        );
+        unset($data['unemployment']);
+        if ($unemployment !== null) {
+            $data['unemployment'] = $unemployment;
+        }
+
+        return $data;
     }
 
     /**
@@ -871,7 +1207,7 @@ final readonly class PayrollRegistrationEventService
                 ? $relation['relationship_detail_code']
                 : null,
         );
-        $forbidden = PayrollRegistrationDeltaVariantRule::forbiddenPaths($variant, $delta);
+        $forbidden = PayrollRegistrationDeltaVariantRule::forbiddenPaths($variant, $delta, $actionCode);
         if ($forbidden === []) {
             return;
         }
@@ -976,8 +1312,8 @@ final readonly class PayrollRegistrationEventService
         }
         throw new PayrollRegistrationXmlException(
             'registration_event_before_start',
-            $this->actionName($actionCode) . " se hlásí ke dni {$effectiveOn},"
-                . " ale zaměstnanec nastoupil až {$start}. ČSSZ přijme jen"
+            $this->actionName($actionCode) . " se hlásí ke dni " . PayrollOpenAgreements::czechDate($effectiveOn) . ","
+                . " ale zaměstnanec nastoupil až " . PayrollOpenAgreements::czechDate($start) . ". ČSSZ přijme jen"
                 . ' změnu ke dni nástupu nebo pozdějšímu, jinak podání zamítne.'
                 . ' Opravte datum ve formuláři, nebo zkontrolujte den nástupu'
                 . ' na kartě pracovního vztahu.'
@@ -1015,7 +1351,7 @@ final readonly class PayrollRegistrationEventService
         ) {
             throw new PayrollRegistrationXmlException(
                 'registration_a3_underage',
-                'Zaměstnanci je k novému datu nástupu ' . $start . ' méně než '
+                'Zaměstnanci je k novému datu nástupu ' . PayrollOpenAgreements::czechDate($start) . ' méně než '
                     . PayrollRegistrationMinimumAge::YEARS . ' let a ČSSZ takové '
                     . 'podání zamítne na vstupu. Zkontrolujte datum narození na '
                     . 'kartě osoby a datum nástupu.'
@@ -1086,15 +1422,29 @@ final readonly class PayrollRegistrationEventService
             $employmentExternalIdentifier,
             true,
         );
+        $override = null;
         if ($evidence->decision() !== 'accepted') {
-            throw new PayrollRegistrationXmlException(
-                'registration_a2_jmhz_corrections_incomplete',
-                $this->actionName(2)
-                    . ' nejde schválit, dokud nejsou uzavřená opravná jednotná'
-                    . ' měsíční hlášení zaměstnavatele (JMHZ) za období '
-                    . implode(', ', $evidence->blockedPeriods())
-                    . '. Hlášení za tato období dokončete a schválení zopakujte.',
-            );
+            $overrideReason = is_string($input['jmhz_corrections_override_reason'] ?? null)
+                ? trim($input['jmhz_corrections_override_reason'])
+                : '';
+            if (mb_trim($overrideReason) === '') {
+                throw new PayrollRegistrationXmlException(
+                    'registration_a2_jmhz_corrections_incomplete',
+                    $this->actionName(2)
+                        . ' nejde schválit, dokud nejsou uzavřená opravná jednotná'
+                        . ' měsíční hlášení zaměstnavatele (JMHZ) za období '
+                        . implode(', ', $evidence->blockedPeriods())
+                        . '. Hlášení za tato období dokončete a schválení zopakujte.'
+                        . ' ČSSZ pořadí odhlášky a opravného hlášení nehlídá: pokud'
+                        . ' odhlášku potřebujete podat hned, schvalte ji s výjimkou'
+                        . ' a uveďte důvod; opravné hlášení pak'
+                        . ' pošlete bez zbytečného odkladu.',
+                );
+            }
+            $override = [
+                'reason' => $overrideReason,
+                'blocked_periods' => $evidence->blockedPeriods(),
+            ];
         }
 
         $unemployment = $this->unemployment(
@@ -1124,7 +1474,8 @@ final readonly class PayrollRegistrationEventService
             'ended_by_death' => $endedByDeath,
             'unemployment' => $unemployment,
             'jmhz_correction_evidence' => $evidence->toArray(),
-        ] + ($permit === null ? [] : ['foreign_permit' => $permit]);
+        ] + ($override === null ? [] : ['jmhz_corrections_override' => $override])
+            + ($permit === null ? [] : ['foreign_permit' => $permit]);
     }
 
     /**
@@ -1357,7 +1708,7 @@ final readonly class PayrollRegistrationEventService
                 throw new PayrollRegistrationXmlException(
                     'registration_a2_unemployment_forbidden',
                     'Podklady pro podporu v nezaměstnanosti se u tohoto'
-                        . ' skončení neposílají — jde o přímou variantu 10,'
+                        . ' skončení neposílají; jde o přímou variantu 10,'
                         . ' nebo o skončení úmrtím. Ve formuláři zvolte'
                         . ' možnost bez podkladů.'
                         . PayrollRegistrationFieldVocabulary::reference('unemployment'),
@@ -1583,7 +1934,7 @@ final readonly class PayrollRegistrationEventService
     /** @param array<string,mixed> $input @return array<string,mixed> */
     private function change(string $effectiveOn, array $input): array
     {
-        $data = $this->delta($input, false);
+        $data = $this->delta($input, false, $effectiveOn);
         if (array_key_exists('relationship_detail_code', $data['delta'])) {
             throw new PayrollRegistrationXmlException(
                 'registration_a3_activity_explanation_attachment_required',
@@ -1607,7 +1958,7 @@ final readonly class PayrollRegistrationEventService
                     . (string) ($taxResidency['changed_on'] ?? '')
                     . ') se musí shodovat s dnem, ke kterému se změna hlásí ('
                     . $effectiveOn . '). Jedno podání nese vždy jen jedno'
-                    . ' datum účinnosti — srovnejte obě data, nebo změnu'
+                    . ' datum účinnosti; srovnejte obě data, nebo změnu'
                     . ' rezidence ohlaste samostatně.'
                     . PayrollRegistrationFieldVocabulary::reference(
                         'tax_residency.changed_on',
@@ -1769,9 +2120,17 @@ final readonly class PayrollRegistrationEventService
     }
 
     /** @param array<string,mixed> $input @return array<string,mixed> */
-    private function delta(array $input, bool $correction): array
+    private function delta(array $input, bool $correction, string $effectiveOn): array
     {
         $listPath = $correction ? 'corrections' : 'changes';
+        if ($correction
+            && ($input[$listPath] ?? []) === []
+            && is_array($input['unemployment'] ?? null)
+        ) {
+            // Oprava jen podkladů pro podporu v nezaměstnanosti po odhlášce
+            // (correctedUnemployment()); delta nese jen datum skončení.
+            return ['delta' => []];
+        }
         $raw = $this->object($input[$listPath] ?? null, $listPath);
         if ($correction && array_key_exists('contract_start_on', $raw)) {
             throw new PayrollRegistrationXmlException(
@@ -1863,6 +2222,7 @@ final readonly class PayrollRegistrationEventService
         string $environment,
         int $employmentId,
         string $effectiveOn,
+        string $sourceOn,
         array $context,
         array $input,
         string $employmentExternalIdentifier,
@@ -1895,7 +2255,7 @@ final readonly class PayrollRegistrationEventService
             $effectiveOn,
             $employmentExternalIdentifier,
         );
-        $data = $this->delta($input, true);
+        $data = $this->delta($input, true, $effectiveOn);
         $delta = $data['delta'];
         $this->assertTaxResidencyAddress($delta);
         if (isset($delta['employment']['actual_start_on'])) {
@@ -1903,7 +2263,7 @@ final readonly class PayrollRegistrationEventService
             // s předpokládaným nástupem se při jiném skutečném nástupu opraví
             // A4. Oprava 10223 jde jen s průvodním dopisem v příloze, ÚSSZ ji
             // zpracuje referentsky.
-            $this->assertStartDateAge($supplierId, $context, $effectiveOn, $delta);
+            $this->assertStartDateAge($supplierId, $context, $sourceOn, $delta);
             $data['explanation_attachment'] = $this->explanationAttachment(
                 $input['explanation_attachment'] ?? null,
                 4,
@@ -1991,7 +2351,11 @@ final readonly class PayrollRegistrationEventService
         $root = $document->documentElement;
         if (!$loaded || !$root instanceof DOMElement
             || $root->localName !== 'REGZEC'
-            || $root->namespaceURI !== 'http://schemas.cssz.cz/REGZEC/2025'
+            // Opravuje se i podání ročníku 2027 (odhláška skončení od 1. 1. 2027).
+            || !in_array($root->namespaceURI, [
+                PayrollRegistrationSchemaCatalog::NS_REGZEC_2026,
+                PayrollRegistrationSchemaCatalog::NS_REGZEC_2027,
+            ], true)
         ) {
             throw new PayrollRegistrationXmlException(
                 'registration_a4_source_artifact_invalid',
@@ -2134,7 +2498,7 @@ final readonly class PayrollRegistrationEventService
                 $this->actionName(8)
                     . ' potřebuje vědět, proč se podává: buď zaměstnanec vůbec'
                     . ' nenastoupil (zaškrtněte to ve formuláři), nebo jde'
-                    . ' o jiný důvod — pak přiložte soubor s písemným'
+                    . ' o jiný důvod; pak přiložte soubor s písemným'
                     . ' zdůvodněním, bez něj ČSSZ storno nezpracuje.'
                     . PayrollRegistrationFieldVocabulary::reference('not_started'),
             );
@@ -2865,6 +3229,42 @@ final readonly class PayrollRegistrationEventService
     }
 
     /**
+     * Kód postavení v zaměstnání (NKPZ) ve změně A3 nebo opravě A4 musí být
+     * v číselníku ročníku, kterým věta odejde. Ročník volí
+     * {@see PayrollRegistrationSchemaCatalog::versionFor()} nad finálními daty
+     * události, tedy až s datem skončení 10224 z withRegisteredEnd(): změna
+     * vyhotovená od 24. 12. 2026 u vztahu skončeného v roce 2026 jde jako
+     * REGZEC25 a kód se ověří proti číselníku 2026, ne 2027. Bez data
+     * skončení rozhoduje den vyhotovení (odpověď ČSSZ 13).
+     *
+     * @param array<string,mixed> $data
+     */
+    private function assertEmploymentStatusCodeKnown(
+        int $actionCode,
+        string $effectiveOn,
+        array $data,
+    ): void {
+        $code = $data['delta']['employment']['employment_status_code'] ?? null;
+        if ($code === null) {
+            return;
+        }
+        $code = (string) $code;
+        $version = PayrollRegistrationSchemaCatalog::versionFor(
+            $actionCode,
+            $effectiveOn,
+            $data,
+            PayrollSubmissionCalendar::today($this->clock->now()),
+        );
+        if (!PayrollRegistrationEmploymentStatusCodebook::isKnown($code, $version)) {
+            throw new \InvalidArgumentException($this->say(
+                'employment.employment_status_code',
+                'musí být čtyřmístný kód z číselníku Klasifikace postavení '
+                    . "v zaměstnání (NKPZ), teď je „{$code}“.",
+            ));
+        }
+    }
+
+    /**
      * Pracovní údaje změny A3 (postavení, režim, místo výkonu, profese…).
      * Hodnoty se kontrolují stejně přísně jako v profilu A1.
      *
@@ -2896,15 +3296,13 @@ final readonly class PayrollRegistrationEventService
                 default => $this->requiredText($item, $path, 100),
             };
         }
+        // Kód NKPZ se proti číselníku ověří až nad finálními daty, viz
+        // assertEmploymentStatusCodeKnown(). 2219 z iSMS ČSÚ je tisková
+        // chyba za 2119 (EDV REGZEC27 1.5.0.3), převádí se jako v profilu A1.
         if (isset($result['employment_status_code'])) {
-            $code = (string) $result['employment_status_code'];
-            if (!PayrollRegistrationEmploymentStatusCodebook::isKnown($code)) {
-                throw new \InvalidArgumentException($this->say(
-                    'employment.employment_status_code',
-                    'musí být čtyřmístný kód z číselníku Klasifikace postavení '
-                        . "v zaměstnání (NKPZ), teď je „{$code}“.",
-                ));
-            }
+            $result['employment_status_code'] = PayrollRegistrationEmploymentStatusCodebook::normalize(
+                (string) $result['employment_status_code'],
+            );
         }
         if (isset($result['profession_code'])
             && !PayrollRegistrationProfessionCode::isRegistrable((string) $result['profession_code'])
@@ -2995,7 +3393,7 @@ final readonly class PayrollRegistrationEventService
         if ($to < $from) {
             throw new \InvalidArgumentException($this->say(
                 'foreign_worker.permit_to',
-                "nesmí být dřív než začátek platnosti ({$from}).",
+                "nesmí být dřív než začátek platnosti (" . PayrollOpenAgreements::czechDate($from) . ").",
             ));
         }
         $result = [
@@ -3122,8 +3520,8 @@ final readonly class PayrollRegistrationEventService
             if ($from > $to || $from < $employmentFrom || $to > $employmentTo) {
                 throw new \InvalidArgumentException($this->note(
                     'unemployment.pension_periods[]',
-                    "({$from} až {$to}) musí ležet uvnitř trvání pracovního"
-                        . " vztahu ({$employmentFrom} až {$employmentTo})"
+                    "(" . PayrollOpenAgreements::czechDate($from) . " až " . PayrollOpenAgreements::czechDate($to) . ") musí ležet uvnitř trvání pracovního"
+                        . " vztahu (" . PayrollOpenAgreements::czechDate($employmentFrom) . " až " . PayrollOpenAgreements::czechDate($employmentTo) . ")"
                         . ' a jeho počátek nesmí být po konci. Opravte data'
                         . ' intervalu.',
                 ));
@@ -3451,7 +3849,7 @@ final readonly class PayrollRegistrationEventService
 
     private function requiredAmount(mixed $value, string $path): string
     {
-        $shape = 'musí být částka v celých korunách — jen číslice, bez haléřů,'
+        $shape = 'musí být částka v celých korunách, jen číslice, bez haléřů,'
             . ' mezer a znaku Kč, nejvýš deset číslic.';
         if (!is_int($value) && !is_string($value)) {
             throw new \InvalidArgumentException($this->say(
@@ -3518,6 +3916,12 @@ final readonly class PayrollRegistrationEventService
                 $path,
                 'musí být dvoupísmenný kód státu velkými písmeny,'
                     . ' například CZ nebo SK.',
+            ));
+        }
+        if ($value === PayrollRegistrationCodebooks::STATELESS_CITIZENSHIP && $path !== 'identity.citizenship_country_code') {
+            throw new \InvalidArgumentException($this->say(
+                $path,
+                'musí označovat stát. Kód XX patří jen do údaje o státním občanství.',
             ));
         }
         return $value;

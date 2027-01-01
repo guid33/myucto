@@ -404,19 +404,102 @@ final class PayrollRegistrationSubmissionRepository
     ];
 
     /**
+     * Nejnovější UZAVŘENÉ základní registrační podání vztahu (P1/A1
+     * odmítnuté, nahrazené nebo včas zrušené), po kterém přichází nové řádné
+     * podání. `null` = žádné takové není.
+     *
+     * Nová přihláška po odmítnutí potřebuje vlastní povinnost i vlastní
+     * idempotenční klíč: na jednu povinnost připadá jediné řádné podání
+     * (uq_payroll_submissions_regular) a stejný klíč by vrátil odmítnuté
+     * podání místo nového.
+     */
+    public function latestClosedBaseRegistrationId(
+        int $supplierId,
+        string $environment,
+        int $employmentId,
+    ): ?int {
+        $closed = self::BASE_REGISTRATION_CLOSED_STATUSES;
+        $statement = $this->db->pdo()->prepare(
+            'SELECT MAX(submission.id)
+               FROM payroll_submission_parts part
+               JOIN payroll_submissions submission
+                 ON submission.supplier_id = part.supplier_id
+                AND submission.environment = part.environment
+                AND submission.id = part.submission_id
+              WHERE part.supplier_id = ?
+                AND part.environment = ?
+                AND part.subject_reference = ?
+                AND part.source_entity_type = \'payroll_employment\'
+                AND part.agenda_code IN (\'PREZEC26\', \'REGZEC25\')
+                AND submission.status IN ('
+                . implode(',', array_fill(0, count($closed), '?')) . ')',
+        );
+        $statement->execute([
+            $supplierId,
+            $environment,
+            self::employmentReference($employmentId),
+            ...$closed,
+        ]);
+        $value = $statement->fetchColumn();
+
+        return $value === false || $value === null ? null : (int) $value;
+    }
+
+    /**
      * Nejnovější ŽIVÉ základní registrační podání vztahu (bez podání z událostí
      * A2–A8): připravené ve frontě, odeslané nebo přijaté. Podklad pro kartu
      * vztahu po načtení i pro zákaz druhé přihlášky téhož vztahu.
      *
      * @return array{
      *   submission_id:int,agenda_code:string,status:string,created_at:string,
-     *   submitted_at:?string,source_snapshot_hash:string
+     *   submitted_at:?string,source_snapshot_hash:string,period_start:?string
      * }|null
      */
     public function liveBaseRegistration(
         int $supplierId,
         string $environment,
         int $employmentId,
+        ?string $agendaCode = null,
+    ): ?array {
+        return $this->newestBaseRegistration(
+            $supplierId,
+            $environment,
+            $employmentId,
+            false,
+            $agendaCode,
+        );
+    }
+
+    /**
+     * Odmítnutá přihláška, po které ještě nevzniklo žádné další podání. Karta
+     * vztahu z ní pozná, že zaměstnanec přihlášený není a proč.
+     *
+     * @return array{
+     *   submission_id:int,agenda_code:string,status:string,created_at:string,
+     *   submitted_at:?string,source_snapshot_hash:string,period_start:?string
+     * }|null
+     */
+    public function rejectedBaseRegistration(
+        int $supplierId,
+        string $environment,
+        int $employmentId,
+    ): ?array {
+        $closed = $this->newestBaseRegistration($supplierId, $environment, $employmentId, true);
+
+        return $closed !== null && $closed['status'] === 'rejected' ? $closed : null;
+    }
+
+    /**
+     * @return array{
+     *   submission_id:int,agenda_code:string,status:string,created_at:string,
+     *   submitted_at:?string,source_snapshot_hash:string,period_start:?string
+     * }|null
+     */
+    private function newestBaseRegistration(
+        int $supplierId,
+        string $environment,
+        int $employmentId,
+        bool $closedOnly,
         ?string $agendaCode = null,
     ): ?array {
         $closed = self::BASE_REGISTRATION_CLOSED_STATUSES;
@@ -434,6 +517,7 @@ final class PayrollRegistrationSubmissionRepository
         $statement = $this->db->pdo()->prepare(
             'SELECT submission.id,
                     part.agenda_code,
+                    obligation.period_start,
                     submission.status,
                     submission.created_at,
                     submission.submitted_at,
@@ -443,12 +527,16 @@ final class PayrollRegistrationSubmissionRepository
                  ON submission.supplier_id = part.supplier_id
                 AND submission.environment = part.environment
                 AND submission.id = part.submission_id
+               JOIN payroll_obligations obligation
+                 ON obligation.supplier_id = submission.supplier_id
+                AND obligation.environment = submission.environment
+                AND obligation.id = submission.obligation_id
               WHERE part.supplier_id = ?
                 AND part.environment = ?
                 AND part.subject_reference = ?
                 AND part.source_entity_type = \'payroll_employment\'
                 AND part.agenda_code IN (\'PREZEC26\', \'REGZEC25\')
-                AND submission.status NOT IN ('
+                AND submission.status ' . ($closedOnly ? 'IN' : 'NOT IN') . ' ('
                 . implode(',', array_fill(0, count($closed), '?')) . ')'
                 . $agendaFilter . '
               ORDER BY submission.id DESC
@@ -466,14 +554,19 @@ final class PayrollRegistrationSubmissionRepository
             'status' => (string) $row['status'],
             'created_at' => (string) $row['created_at'],
             'submitted_at' => $this->nullableString($row['submitted_at']),
+            'period_start' => $this->nullableString($row['period_start']),
             'source_snapshot_hash' => (string) $row['source_snapshot_hash'],
         ];
     }
 
     /**
+     * `xsd_version` je formulář zmrazené věty (`REGZEC25`, `REGZEC27`,
+     * `PREZEC26`), `source_snapshot_hash` otisk události, ze které vznikla.
+     *
      * @return array{
      *   submission_id:int,agenda_code:string,status:string,
-     *   created_at:string,artifact_sha256:?string
+     *   created_at:string,artifact_sha256:?string,xsd_version:?string,
+     *   source_snapshot_hash:string,row_version:int
      * }|null
      */
     public function registrationBySubmission(
@@ -487,7 +580,10 @@ final class PayrollRegistrationSubmissionRepository
                     part.agenda_code,
                     submission.status,
                     submission.created_at,
-                    artifact.artifact_sha256
+                    submission.source_snapshot_hash,
+                    submission.row_version,
+                    artifact.artifact_sha256,
+                    artifact.xsd_version
                FROM payroll_submission_parts part
                JOIN payroll_submissions submission
                  ON submission.supplier_id = part.supplier_id
@@ -521,6 +617,9 @@ final class PayrollRegistrationSubmissionRepository
             'status' => (string) $row['status'],
             'created_at' => (string) $row['created_at'],
             'artifact_sha256' => $this->nullableString($row['artifact_sha256']),
+            'xsd_version' => $this->nullableString($row['xsd_version']),
+            'source_snapshot_hash' => (string) $row['source_snapshot_hash'],
+            'row_version' => (int) $row['row_version'],
         ];
     }
 

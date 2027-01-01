@@ -444,6 +444,33 @@ final class PayrollDocumentRepository
         ));
     }
 
+    /**
+     * Osobní číslo podle prvního pracovního vztahu osoby.
+     *
+     * @param list<int> $employeeIds
+     * @return array<int,string>
+     */
+    public function employeeCodes(int $supplierId, array $employeeIds): array
+    {
+        $employeeIds = array_values(array_unique($employeeIds));
+        if ($employeeIds === []) {
+            return [];
+        }
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT employee_id, code FROM payroll_employments
+              WHERE supplier_id = ? AND employee_id IN ('
+            . implode(',', array_fill(0, count($employeeIds), '?')) . ')
+              ORDER BY id DESC'
+        );
+        $stmt->execute([$supplierId, ...$employeeIds]);
+        $codes = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $codes[(int) $row['employee_id']] = (string) $row['code'];
+        }
+
+        return $codes;
+    }
+
     /** @return array<string,mixed>|null */
     public function latestForRevisionKind(
         int $supplierId,
@@ -614,6 +641,39 @@ final class PayrollDocumentRepository
             $documentKind,
             $templateVersion,
             $rendererVersion,
+        ]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row === false ? null : self::cast($row);
+    }
+
+    public function findSettlementArtifact(
+        int $supplierId,
+        int $annualRevisionId,
+        int $employeeId,
+        int $year,
+    ): ?array {
+        $stmt = $this->db->pdo()->prepare(
+            'SELECT document.*,
+                    annual.tax_year,
+                    annual.purpose,
+                    annual.revision_no AS annual_revision_no
+               FROM payroll_generated_documents document
+               JOIN payroll_annual_document_revisions annual
+                 ON annual.supplier_id = document.supplier_id
+                AND annual.id = document.annual_revision_id
+              WHERE document.supplier_id = ?
+                AND document.annual_revision_id = ?
+                AND document.employee_id = ?
+                AND annual.tax_year = ?
+              ORDER BY document.document_revision_no DESC, document.id DESC
+              LIMIT 1'
+        );
+        $stmt->execute([
+            $supplierId,
+            $annualRevisionId,
+            $employeeId,
+            $year,
         ]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 

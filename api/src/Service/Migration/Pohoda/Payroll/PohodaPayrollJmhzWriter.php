@@ -21,6 +21,7 @@ use MyInvoice\Service\Payroll\Migration\PayrollTakeoverPerson;
 use MyInvoice\Service\Payroll\Migration\PayrollTakeoverPersonWriter;
 use MyInvoice\Service\Payroll\Migration\PayrollTakeoverPolicy;
 use MyInvoice\Service\Payroll\Migration\PayrollTakeoverRunState;
+use MyInvoice\Service\Payroll\Submission\Jmhz\JmhzSpecVersion;
 
 /**
  * Podání ČSSZ z PAMICA v převodu mezd: měsíční hlášení JMHZ a registrace zaměstnanců
@@ -34,7 +35,7 @@ use MyInvoice\Service\Payroll\Migration\PayrollTakeoverRunState;
  * |--------------------------------------------------|-------------------------------------------------|
  * | pracoviště, APZ, funkční požitky, dočasné přidělení, fond a týdenní doba, druh činnosti (hlášení) | podmínky vztahu, jen prázdná pole ({@see PayrollTakeoverEmploymentWriter::fillTerms()}) |
  * | CZ-ISCO, druh činnosti, upřesnění vztahu, obec a místo výkonu práce (registrace) | podmínky vztahu, jen prázdná pole |
- * | OIČ a ID PPV (hlášení)                          | identifikátory vztahu, jen s potvrzením původu, jen chybějící |
+ * | OIČ a ID PPV (hlášení)                          | identifikátory vztahu, jen chybějící; z hlášení přijatého ČSSZ samy, jinak s potvrzením původu |
  * | průměrný hodinový výdělek 10345 (hlášení)       | schválený průměr čtvrtletí, které nemá průměr   |
  * | vyživované děti (hlášení)                        | vyživované osoby, jen osobě bez vyživovaných osob |
  * | celé podání (hlavička, GUIDy, stav, všechny atributy) | historie podání předchozím programem ({@see JmhzExternalSubmissionStore}) |
@@ -83,6 +84,10 @@ final class PohodaPayrollJmhzWriter
                 continue;
             }
             foreach ($report['forms'] as $form) {
+                $active = $context['effective'][$form['relation_key']][$report['period']]['form'] ?? null;
+                if ($active === null || $active !== $form['form']) {
+                    continue;
+                }
                 $pair = $matched[$form['relation_key']] ?? null;
                 $value = strtoupper(trim((string) self::attribute($form['attributes'], 10319)));
                 if ($pair === null || !in_array($value, ['A', 'N', 'TRUE', 'FALSE', '1', '0'], true)) {
@@ -200,6 +205,8 @@ final class PohodaPayrollJmhzWriter
         $state = new PayrollTakeoverRunState();
         $byPerson = [];
         $unconfirmed = 0;
+        $verified = 0;
+        $acceptedIdentifiers = PohodaPayrollJmhzReports::acceptedIdentifiers($context['reports']);
         foreach ($records as $record) {
             $relationKey = (string) $record['relation_key'];
             $number = (string) $record['personal_number'];
@@ -209,6 +216,22 @@ final class PohodaPayrollJmhzWriter
                 continue;
             }
             $employmentId = (int) $pair['employment_id'];
+            if ($year >= 2027) {
+                foreach ($months as $period => $entry) {
+                    $tax = $entry['form']->withholding;
+                    $sums = $record['months'][(int) substr($period, 5, 2)] ?? null;
+                    if (!$entry['form']->hasSummary || $sums === null) {
+                        continue;
+                    }
+                    if (($tax['base'] ?? 0) * 100 !== $sums['withholding_base']
+                        || ($tax['tax'] ?? 0) * 100 !== $sums['withholding_tax']) {
+                        $protocol->count($step, 'jmhz_separate_advance_difference');
+                        $this->warn($protocol, $step, 'jmhz_separate_advance_difference',
+                            "Osobní číslo {$number} za {$period} má v JMHZ jiný samostatný základ nebo zálohu podle § 6 odst. 4 "
+                            . '(10307, 10309). Převod ponechal částky ze zpracované mzdy. Ověřte počáteční stavy.');
+                    }
+                }
+            }
             $latest = $months === [] ? null : end($months)['form'];
             // Poslední verze podmínek (převod ji mohl po měsících založit novější).
             $this->terms($supplierId, $employmentId, $number, $latest, $context['profiles'][$relationKey] ?? [], $userId, $protocol, $step);
@@ -225,7 +248,9 @@ final class PohodaPayrollJmhzWriter
             $this->part($protocol, $step, $number, 'Průměrný výdělek z hlášení',
                 fn (): array => self::prefixed('jmhz_', $this->employments->averageEarnings($supplierId, $employmentId, $relation, $userId, $policy)));
             if ($relation->oic !== null || $relation->idPpv !== null) {
-                if ($confirmIdentifiers) {
+                $accepted = PohodaPayrollJmhzReports::identifiersAccepted($acceptedIdentifiers, $relationKey, $relation->oic, $relation->idPpv);
+                if ($confirmIdentifiers || $accepted) {
+                    $verified += $accepted && !$confirmIdentifiers ? 1 : 0;
                     $this->part($protocol, $step, $number, 'OIČ a ID PPV z hlášení',
                         fn (): array => self::prefixed('jmhz_', $this->employments->identifiers(
                             $supplierId, (int) $pair['employee_id'], $employmentId, $relation, $userId, $policy, $state,
@@ -261,9 +286,12 @@ final class PohodaPayrollJmhzWriter
                     fn (): array => self::prefixed('jmhz_', $this->people->otherCaregiverPresent($supplierId, $employeeId, $caregiver, $userId)));
             }
         }
+        if ($verified > 0) {
+            $protocol->count($step, 'identifiers_from_accepted_reports', $verified);
+        }
         if ($unconfirmed > 0) {
             $protocol->count($step, 'jmhz_identifiers_unconfirmed', $unconfirmed);
-            $protocol->warn($step, 'jmhz_identifiers_unconfirmed', "OIČ nebo ID PPV z odeslaných hlášení má {$unconfirmed} vztahů. "
+            $protocol->warn($step, 'jmhz_identifiers_unconfirmed', "OIČ nebo ID PPV z odeslaných, ale ČSSZ nepřijatých hlášení má {$unconfirmed} vztahů. "
                 . 'Bez potvrzení, že čísla pocházejí z protokolů ČSSZ, je převod nepřevzal. Potvrďte to v průvodci a převod zopakujte.');
         }
         if ($state->invalidOic !== []) {
@@ -285,9 +313,10 @@ final class PohodaPayrollJmhzWriter
         /** @var array<int,int> $unknownAttributes ID atributu => počet formulářů */
         $unknownAttributes = [];
         foreach ($context['reports'] as $report) {
+            $version = JmhzSpecVersion::forPeriod($report['year'], $report['month']);
             $forms = [];
             foreach ($report['forms'] as $index => $form) {
-                foreach (JmhzAttributeDocument::unknownAttributeIds($form['attributes']) as $id) {
+                foreach (JmhzAttributeDocument::unknownAttributeIds($form['attributes'], $version) as $id) {
                     $unknownAttributes[$id] = ($unknownAttributes[$id] ?? 0) + 1;
                 }
                 $pair = $matched[$form['relation_key']] ?? null;
@@ -371,13 +400,25 @@ final class PohodaPayrollJmhzWriter
         }
     }
 
-    /** @param list<array<string,mixed>> $reports */
+    /**
+     * Měsíc bez odeslaného hlášení. Když PAMICA u hlášení vede datum podání, ale nemá
+     * příznak odeslání, přijetí ani doručenku, hlášení se nejspíš podalo mimo ni (XML
+     * nahrané na ePortál ČSSZ). Protokol pak nevyzývá k podání: druhé řádné hlášení by
+     * ČSSZ zamítla. Vyzve k ověření a k potvrzení podání mimo MyÚčto. Výzva „podejte"
+     * zůstává jen hlášení bez data podání, které PAMICA má opravdu jen rozpracované.
+     * Uložení do historie podání se neliší (stav `not_sent`, doklad o podání chybí).
+     *
+     * @param list<array<string,mixed>> $reports
+     */
     private function warnUnsent(array $reports, ImportProtocol $protocol, string $step): void
     {
         $sent = [];
+        $unverified = [];
         foreach ($reports as $report) {
             if ($report['sent']) {
                 $sent[$report['period']] = true;
+            } elseif (($report['submission_unverified'] ?? false) === true && $report['type'] !== 'S') {
+                $unverified[$report['period']] ??= $report;
             }
         }
         $warned = [];
@@ -386,9 +427,24 @@ final class PohodaPayrollJmhzWriter
                 continue;
             }
             $warned[$report['period']] = true;
+            $dated = $unverified[$report['period']] ?? null;
+            if ($dated !== null) {
+                $protocol->count($step, 'jmhz_months_submission_unverified');
+                $protocol->warn($step, 'jmhz_month_submission_unverified', sprintf(
+                    'Hlášení za %s (%d formulářů): PAMICA u něj vede datum podání %s, ale nemá záznam o odeslání ani doručenku. '
+                    . 'Mohlo být podané mimo PAMICA, typicky jako XML nahrané na ePortál ČSSZ. Ověřte na ePortálu ČSSZ nebo v datové '
+                    . 'schránce, zda ČSSZ hlášení za tento měsíc má, a dokud to neověříte, znovu ho nepodávejte: druhé řádné hlášení '
+                    . 'ČSSZ zamítne. Bylo-li podané, potvrďte to v Mzdy → Podání a hlášení, záložka JMHZ, oddíl Podání předchozím '
+                    . 'programem, tlačítkem Potvrdit podání mimo MyÚčto. V historii podání je zatím uložené jako neodeslané.',
+                    self::czechPeriod($report['period']),
+                    count($dated['forms']),
+                    self::czechDate((string) $dated['submitted_at']),
+                ), ['period' => $report['period']]);
+                continue;
+            }
             $protocol->count($step, 'jmhz_months_not_sent');
             $protocol->warn($step, 'jmhz_month_not_sent', sprintf(
-                'Hlášení za %s nebylo odesláno: PAMICA ho má připravené (%d formulářů), ale ČSSZ ho nedostala. '
+                'Hlášení za %s nebylo odesláno: PAMICA ho má připravené (%d formulářů) bez data podání, ČSSZ ho nedostala. '
                 . 'Je uložené v historii podání jako neodeslané; hlášení za tento měsíc podejte.',
                 self::czechPeriod($report['period']),
                 count($report['forms']),
@@ -747,6 +803,12 @@ final class PohodaPayrollJmhzWriter
     private static function czechPeriod(string $period): string
     {
         return substr($period, 5, 2) . '/' . substr($period, 0, 4);
+    }
+
+    /** `RRRR-MM-DD…` => `D. M. RRRR`. */
+    private static function czechDate(string $moment): string
+    {
+        return (int) substr($moment, 8, 2) . '. ' . (int) substr($moment, 5, 2) . '. ' . substr($moment, 0, 4);
     }
 
     /** @return array<string,mixed>|null */

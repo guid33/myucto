@@ -9,13 +9,18 @@ use MyInvoice\Http\Json;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Infrastructure\Database\TransactionFailure;
 use MyInvoice\Security\AccessLevel;
+use MyInvoice\Security\RequestAuthorization;
 use MyInvoice\Service\Accounting\Closing\ClosingException;
 use MyInvoice\Service\Accounting\InternalDocumentException;
 use MyInvoice\Service\Accounting\InternalDocumentService;
+use MyInvoice\Service\Accounting\JournalLinkService;
 use MyInvoice\Service\ActivityLogger;
+use MyInvoice\Service\Document\DocumentClone;
 use MyInvoice\Service\Export\CsvWriter;
 use MyInvoice\Service\IpMatcher;
 use Psr\Http\Message\ResponseInterface as Response;
+use MyInvoice\Service\Accounting\Dimension\DimensionService;
+use MyInvoice\Service\DocumentList\DocumentListQuery;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use Slim\Psr7\Stream;
 
@@ -28,12 +33,15 @@ use Slim\Psr7\Stream;
  *   GET    /api/accounting/internal-documents/{id}            - detail s řádky kontace
  *   PUT    /api/accounting/internal-documents/{id}            - úprava konceptu
  *   DELETE /api/accounting/internal-documents/{id}            - smazání konceptu
+ *   PUT    /api/accounting/internal-documents/{id}/text       - poznámka a popis vystaveného dokladu
+ *   DELETE /api/accounting/internal-documents/{id}/posted     - smazání zaúčtovaného dokladu i se zápisem
  *   POST   /api/accounting/internal-documents/{id}/post       - zaúčtování ručním zápisem deníku
  *   POST   /api/accounting/internal-documents/{id}/reverse    - storno zápisu protizápisem
  *   POST   /api/accounting/internal-documents/from-entry/{id} - hlavička nad existujícím ručním zápisem
  *
  * Práva zrcadlí ruční zápis deníku (RoutePermissionMap): čtení `accounting`, koncept
- * `accounting.journal.write`, zaúčtování a storno `accounting.journal.post`.
+ * `accounting.journal.write`, zaúčtování, storno a smazání zaúčtovaného dokladu
+ * `accounting.journal.post`.
  */
 final class InternalDocumentAction
 {
@@ -47,6 +55,8 @@ final class InternalDocumentAction
         private readonly Connection $db,
         private readonly ActivityLogger $logger,
         private readonly IpMatcher $ipMatcher,
+        private readonly JournalLinkService $links,
+        private readonly DimensionService $dimensions,
     ) {}
 
     public function list(Request $request, Response $response): Response
@@ -54,7 +64,7 @@ final class InternalDocumentAction
         if (!$this->guard($request, $response, 'accounting', AccessLevel::READ, $err)) return $err;
         $q = $request->getQueryParams();
         return $this->run($request, $response, fn () => $this->service->list(
-            $this->currentSupplierId($request), $this->filters($q),
+            $this->currentSupplierId($request), $this->filters($request),
             (int) ($q['page'] ?? 1), (int) ($q['per_page'] ?? 50),
         ));
     }
@@ -62,15 +72,46 @@ final class InternalDocumentAction
     public function get(Request $request, Response $response, array $args): Response
     {
         if (!$this->guard($request, $response, 'accounting', AccessLevel::READ, $err)) return $err;
-        return $this->run($request, $response, fn () => $this->service->get($this->currentSupplierId($request), (int) $args['id']));
+        return $this->run($request, $response, function () use ($request, $args): array {
+            $supplierId = $this->currentSupplierId($request);
+            $doc = $this->service->get($supplierId, (int) $args['id']);
+            if ($doc['status'] === 'posted') {
+                $doc['posted_deletion'] = $this->service->postedDeletion($supplierId, $doc);
+            }
+            return $doc;
+        });
+    }
+
+    public function clone(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->guard($request, $response, 'accounting.journal.write', AccessLevel::WRITE, $err)
+            || !$this->requirePermission($request, $response, 'accounting', AccessLevel::READ, $err)) return $err;
+        return $this->run($request, $response, fn (): array => DocumentClone::internal(
+            $this->service->get($this->currentSupplierId($request), (int) $args['id']),
+            date('Y-m-d'),
+        ));
     }
 
     public function create(Request $request, Response $response): Response
     {
         if (!$this->guard($request, $response, 'accounting.journal.write', AccessLevel::WRITE, $err)) return $err;
-        return $this->run($request, $response, function () use ($request) {
-            $doc = $this->service->create($this->currentSupplierId($request), $this->body($request), $this->userId($request));
-            $this->log($request, 'internal_document.created', (int) $doc['id']);
+        $body = $this->body($request);
+        try {
+            $sourceId = DocumentClone::sourceId($body);
+        } catch (\InvalidArgumentException $e) {
+            return Json::error($response, 'validation_failed', $e->getMessage(), 422);
+        }
+        if ($sourceId !== null && !$this->requirePermission($request, $response, 'accounting', AccessLevel::READ, $err)) return $err;
+        return $this->run($request, $response, function () use ($request, $sourceId, $body) {
+            $supplierId = $this->currentSupplierId($request);
+            if ($sourceId !== null) {
+                $this->service->get($supplierId, $sourceId);
+            }
+            $doc = $this->service->create($supplierId, $body, $this->userId($request),
+                $sourceId === null ? null : fn (int $id) => $this->log($request, 'internal_document.cloned', $id, ['source_id' => $sourceId]));
+            if ($sourceId === null) {
+                $this->log($request, 'internal_document.created', (int) $doc['id']);
+            }
             return $doc;
         }, 201);
     }
@@ -94,6 +135,52 @@ final class InternalDocumentAction
             $this->service->deleteDraft($this->currentSupplierId($request), $id);
             $this->log($request, 'internal_document.deleted', $id);
             return ['deleted' => true];
+        });
+    }
+
+    /** Poznámka (a u zaúčtovaného dokladu popis) vystaveného dokladu, s auditem před a po. */
+    public function updateText(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->guard($request, $response, 'accounting.journal.write', AccessLevel::WRITE, $err)) return $err;
+        $body = $this->body($request);
+        // Popis je zároveň popisem zápisu v deníku: stejné právo jako úprava popisu v deníku.
+        if (array_key_exists('title', $body)
+            && !$this->requirePermission($request, $response, 'accounting', AccessLevel::WRITE, $err)) return $err;
+        return $this->run($request, $response, function () use ($request, $args, $body) {
+            $id = (int) $args['id'];
+            $result = $this->service->updateText($this->currentSupplierId($request), $id,
+                array_intersect_key($body, ['note' => true, 'title' => true]), $this->auditMeta($request));
+            if ($result['changes'] !== []) {
+                $this->log($request, 'internal_document.text_updated', $id, $result['changes']);
+            }
+            return $result['document'];
+        });
+    }
+
+    /**
+     * Smazání zaúčtovaného dokladu i s jeho zápisem v deníku, bez storna. Práva jako
+     * mazání zápisu interního dokladu v deníku (JournalAction::delete).
+     */
+    public function deletePosted(Request $request, Response $response, array $args): Response
+    {
+        if (!$this->guard($request, $response, 'accounting.journal.write', AccessLevel::WRITE, $err)) return $err;
+        if (!$this->requirePermission($request, $response, 'accounting', AccessLevel::WRITE, $err)
+            || !$this->requirePermission($request, $response, 'accounting.journal.post', AccessLevel::WRITE, $err)) return $err;
+        return $this->run($request, $response, function () use ($request, $args) {
+            $id = (int) $args['id'];
+            $result = $this->service->deletePosted($this->currentSupplierId($request), $id, $this->auditMeta($request),
+                RequestAuthorization::acknowledgesLockedPeriod($request));
+            $doc = $result['document'];
+            $this->log($request, 'internal_document.deleted_posted', $id, [
+                'document_no' => $doc['document_no'],
+                'title' => $doc['title'],
+                'entry_date' => $doc['entry_date'],
+                'amount' => $doc['amount'],
+                'journal_entry_id' => $result['entry_id'],
+                'number_released' => $result['number_released'],
+                'locked_override' => $result['locked_override'],
+            ]);
+            return ['deleted' => true, 'journal_entry_id' => $result['entry_id'], 'number_released' => $result['number_released']];
         });
     }
 
@@ -150,7 +237,7 @@ final class InternalDocumentAction
             fwrite($fp, "\xEF\xBB\xBF");
             fputcsv($fp, ['Číslo', 'Datum dokladu', 'Datum účetního případu', 'Druh', 'Popis', 'Partner',
                 'Částka', 'Stav', 'Zápis deníku', 'Storno zápis', 'Poznámka'], ';', '"', '');
-            foreach ($this->service->exportRows($supplierId, $this->filters($q)) as $row) {
+            foreach ($this->service->exportRows($supplierId, $this->filters($request)) as $row) {
                 fputcsv($fp, [
                     CsvWriter::safe($row['document_no'] ?? ''),
                     (string) $row['document_date'],
@@ -188,9 +275,15 @@ final class InternalDocumentAction
         return $this->requireDoubleEntry($this->db, $this->currentSupplierId($request), $response, $err);
     }
 
-    private function filters(array $q): array
+    private function filters(Request $request): array
     {
-        $filters = [];
+        $q = $request->getQueryParams();
+        try {
+            $documentQuery = DocumentListQuery::fromRequest($request, DocumentListQuery::INTERNAL, $this->dimensions);
+        } catch (\InvalidArgumentException $e) {
+            throw new InternalDocumentException('invalid_filter', $e->getMessage(), 422);
+        }
+        $filters = ['document_list_query' => $documentQuery];
         foreach (self::FILTER_KEYS as $key) {
             if (isset($q[$key]) && is_scalar($q[$key])) $filters[$key] = trim((string) $q[$key]);
         }
@@ -207,7 +300,11 @@ final class InternalDocumentAction
     {
         $foreign = $this->db->pdo()->inTransaction();
         try {
-            return Json::ok($response, $call(), $status);
+            $result = $call();
+            if (is_array($result) && isset($result['document_links'])) {
+                $result['document_links'] = $this->links->withDocumentTitles($this->currentSupplierId($request), $result['document_links']);
+            }
+            return Json::ok($response, $result, $status);
         } catch (InternalDocumentException $e) {
             return Json::error($response, 'internal_documents.error.' . $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (ClosingException $e) {

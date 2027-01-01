@@ -97,7 +97,7 @@ final class IdokladBankTransactionImporter
                 } else {
                     if ($this->matchPairedIssuedInvoice($pdo, $txId, $supplierId, $movement, $amount, $date, (string) $account['currency'])) {
                         $result['matched']++;
-                    } else {
+                    } elseif (empty($movement['PairedDocument'])) {
                         $this->refreshStatement($pdo, $statementId);
                         $pdo->commit();
                         $committed = true;
@@ -194,7 +194,10 @@ final class IdokladBankTransactionImporter
                 statement_date = GREATEST(statement_date, VALUES(statement_date))"
         )->execute([
             $ref, 'iDoklad ' . $month, $hash, $supplierId, (string) $account['account_number'],
-            self::text($account['bank_code'] ?? null, 4), (string) $account['currency'], $date,
+            // Výpis nese jen český kód banky; zahraniční (sort code) by se oříznutím zkomolil.
+            \MyInvoice\Service\Bank\AccountNumberNormalizer::canonicalBankCode((string) ($account['bank_code'] ?? '')) === null
+                ? null : self::text($account['bank_code'] ?? null, 4),
+            (string) $account['currency'], $date,
         ]);
         $s = $pdo->prepare('SELECT id FROM bank_statements WHERE supplier_id = ? AND file_hash = ?');
         $s->execute([$supplierId, $hash]);
@@ -213,6 +216,15 @@ final class IdokladBankTransactionImporter
             return true;
         }
         if (!in_array((string) $invoice['status'], ['issued', 'sent', 'reminded'], true)) return false;
+        if (ImportedPaidInvoicePayment::linkBankMovement($pdo, $invoiceId, $txId, round($amount, 2), $date)) {
+            $pdo->prepare("UPDATE bank_transactions SET matched_invoice_id = ?, match_status = 'auto_partial', matched_at = NOW() WHERE id = ?")
+                ->execute([$invoiceId, $txId]);
+            return true;
+        }
+        if (ImportedPaidInvoicePayment::hasUnlinkedPartialOn($pdo, $invoiceId, $date)) {
+            $pdo->prepare("UPDATE bank_transactions SET match_reason = 'idoklad_partial_verify' WHERE id = ?")->execute([$txId]);
+            return false;
+        }
         $this->payments->recordPayment($invoiceId, $amount, $date, [
             'source' => 'bank', 'bank_transaction_id' => $txId,
             'variable_symbol' => self::text($movement['VariableSymbol'] ?? null, 20),
@@ -266,15 +278,23 @@ final class IdokladBankTransactionImporter
     private function pairedIssuedInvoice(PDO $pdo, int $supplierId, array $movement, float $amount, string $movementCurrency): ?array
     {
         $paired = is_array($movement['PairedDocument'] ?? null) ? $movement['PairedDocument'] : [];
-        $documentId = (int) ($paired['DocumentId'] ?? 0);
-        $type = (int) ($paired['DocumentType'] ?? -1);
+        $id = $paired['DocumentId'] ?? null;
+        $kind = $paired['DocumentType'] ?? null;
+        if ((!is_int($id) && !is_string($id)) || !in_array($kind, [0, 1, '0', '1'], true)) return null;
+        $documentId = filter_var($id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => IdokladImportService::PROFORMA_ID_OFFSET - 1]]);
+        if ($documentId === false) return null;
+        $type = (int) $kind;
+        // PairedDocument.DocumentType: 0 = vydaná faktura, 1 = zálohová faktura. Čísla obou
+        // řad se v iDokladu kryjí, proto o dokladu rozhoduje druh i ID.
         if ($amount <= 0 || $documentId <= 0 || !in_array($type, [0, 1], true)) return null;
         $s = $pdo->prepare(
             'SELECT i.id, i.status, c.code AS currency
                FROM invoices i JOIN currencies c ON c.id = i.currency_id
-              WHERE i.supplier_id = ? AND i.idoklad_id = ? LIMIT 2'
+              WHERE i.supplier_id = ? AND i.invoice_type = ? AND i.idoklad_id IN (?, ?) LIMIT 2'
         );
-        $s->execute([$supplierId, $documentId]);
+        $s->execute($type === 0
+            ? [$supplierId, 'invoice', $documentId, $documentId]
+            : [$supplierId, 'proforma', IdokladImportService::PROFORMA_ID_OFFSET + $documentId, $documentId]);
         $rows = $s->fetchAll(PDO::FETCH_ASSOC) ?: [];
         if (count($rows) !== 1) return null;
         if (strtoupper($movementCurrency) !== strtoupper((string) $rows[0]['currency'])) return null;

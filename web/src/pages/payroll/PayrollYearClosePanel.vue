@@ -107,6 +107,7 @@ const BLOCKER_TARGETS: Record<string, RouteLocationRaw> = {
   missing_months: { name: 'payroll-runs' },
   takeover_months_missing: { name: 'payroll-imports', query: { tab: 'takeover' } },
   open_corrections: { name: 'payroll-runs' },
+  unfinished_runs: { name: 'payroll-runs' },
   open_submissions: { name: 'payroll-submissions-tab', params: { tab: 'monthly' } },
   open_liabilities: { name: 'payroll-payments' },
   open_leave: { name: 'payroll-absences' },
@@ -115,6 +116,9 @@ const BLOCKER_TARGETS: Record<string, RouteLocationRaw> = {
 }
 
 function blockerTarget(blocker: PayrollYearCloseBlocker): RouteLocationRaw | null {
+  if (blocker.code === 'unfinished_runs' && blocker.runs?.[0]) {
+    return { name: 'payroll-runs', query: { period: blocker.runs[0].period } }
+  }
   return BLOCKER_TARGETS[blocker.code] ?? null
 }
 
@@ -162,7 +166,7 @@ async function close(): Promise<void> {
 }
 
 async function reopen(): Promise<void> {
-  if (!data.value || reason.value.trim().length < 10) return
+  if (!data.value || !reason.value.trim()) return
   saving.value = true
   try {
     data.value.closure = await payrollApi.reopenYear(year.value, data.value.closure.row_version, reason.value.trim())
@@ -234,6 +238,12 @@ onMounted(load)
             :data-test="`year-close-blocker-${blocker.code}`"
           >
             <span>{{ blockerText(blocker) }}</span>
+            <RouterLink v-for="run in blocker.runs" :key="run.run_id"
+              :to="{ name: 'payroll-runs', query: { period: run.period } }"
+              class="text-sm underline">
+              {{ formatPeriod(run.period) }} · {{ run.office_name || '#' + run.run_id }}
+            </RouterLink>
+            <span v-if="blocker.truncated">…</span>
             <RouterLink
               v-if="blockerTarget(blocker)"
               :to="blockerTarget(blocker)!"
@@ -314,19 +324,13 @@ onMounted(load)
         <template v-else>
           <label class="min-w-64 flex-1 text-sm text-neutral-700">
             <span class="mb-1 block text-xs font-medium">{{ t('payroll.year_close.reopen_reason') }}</span>
-            <input v-model="reason" type="text" :placeholder="t('payroll.year_close.reopen_reason_placeholder')" class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm" maxlength="1000">
+            <input v-model="reason" type="text" :placeholder="t('payroll.year_close.reopen_reason_placeholder')" class="h-9 w-full rounded-md border border-neutral-300 bg-surface px-3 text-sm">
           </label>
-          <button :class="btnOutline('warning')" :disabled="saving || reason.trim().length < 10" @click="reopen">
+          <button :class="btnOutline('warning')" :disabled="saving || !reason.trim()" @click="reopen">
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path :d="ICONS.uturn" /></svg>
             {{ saving ? t('common.saving') : t('payroll.year_close.reopen') }}
           </button>
-          <!--
-            Délku důvodu vynucuje `PayrollYearCloseService` (min. 10 znaků) —
-            znovuotevření uzavřeného roku je auditní stopa, ne poznámka. Než
-            se to napsalo pod tlačítko, vypadalo zhasnuté tlačítko po vyplnění
-            „ok" jako porucha.
-          -->
-          <span v-if="reason.trim().length < 10" class="text-xs text-neutral-500" data-test="year-close-reopen-hint">
+          <span v-if="!reason.trim()" class="text-xs text-neutral-500" data-test="year-close-reopen-hint">
             {{ t('payroll.year_close.reopen_reason_hint') }}
           </span>
         </template>

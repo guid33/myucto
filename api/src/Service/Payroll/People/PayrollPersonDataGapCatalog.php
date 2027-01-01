@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\People;
 
+use MyInvoice\Http\IsoDate;
+
 /**
  * JEDINÝ seznam toho, co osobě chybí — a jak naléhavě.
  *
@@ -50,6 +52,12 @@ final class PayrollPersonDataGapCatalog
     /** Předpona sloupců, pod kterými výrazy jezdí v SELECTu seznamu. */
     public const COLUMN_PREFIX = 'data_gap_';
 
+    public const TAX_DECLARATION_SIGNED_ON = 'tax_declaration_signed_on';
+
+    public const HEALTH_INSURANCE_NUMBER = 'health_insurance_number';
+
+    public const TAX_DECLARATION_SIGNATURE_REQUIRED_FROM = '2027-01-01';
+
     /**
      * Naléhavosti, jak je zná API i klient — pár k unionu
      * `PayrollPersonDataGapSeverity` ve `web/src/api/payroll.ts`.
@@ -75,10 +83,12 @@ final class PayrollPersonDataGapCatalog
         'health_insurance',
         'tax_residence',
         'payout_account',
+        self::TAX_DECLARATION_SIGNED_ON,
         'contact',
         'citizenship',
         'birth_date',
         'tax_declaration',
+        self::HEALTH_INSURANCE_NUMBER,
         'jmhz_person_identifier',
         'jmhz_employment_identifier',
         'jmhz_activity_code',
@@ -107,9 +117,9 @@ final class PayrollPersonDataGapCatalog
      *   severity:string, panel:?string, field:?string, legacy_setup:bool
      * }>
      */
-    public static function definitions(): array
+    public static function definitions(?string $periodStart = null): array
     {
-        return [
+        $definitions = [
             // Bez vztahu nemá kdo pracovat ani co odvádět — první krok vždycky.
             'employment' => [
                 'severity' => self::SEVERITY_BLOCKING,
@@ -160,6 +170,13 @@ final class PayrollPersonDataGapCatalog
                 'legacy_setup' => false,
             ],
             // Kontakt potřebuje doručení výplatní pásky, ne podání — proto jen rada.
+            self::TAX_DECLARATION_SIGNED_ON => [
+                'severity' => self::SEVERITY_ADVISORY,
+                'blocking_from' => self::TAX_DECLARATION_SIGNATURE_REQUIRED_FROM,
+                'panel' => 'statutory_evidence',
+                'field' => 'statutory.tax_declarations',
+                'legacy_setup' => false,
+            ],
             'contact' => [
                 'severity' => self::SEVERITY_ADVISORY,
                 'panel' => 'contacts',
@@ -185,6 +202,13 @@ final class PayrollPersonDataGapCatalog
                 'severity' => self::SEVERITY_ADVISORY,
                 'panel' => 'statutory_evidence',
                 'field' => 'statutory.tax_declarations',
+                'legacy_setup' => false,
+            ],
+            // EČP ani VČP číslem pojištěnce zdravotní pojišťovny nejsou, bez RČ se oznámení nesestaví.
+            self::HEALTH_INSURANCE_NUMBER => [
+                'severity' => self::SEVERITY_ADVISORY,
+                'panel' => 'identifiers',
+                'field' => 'identifier.health_insurance_number',
                 'legacy_setup' => false,
             ],
             /*
@@ -224,6 +248,15 @@ final class PayrollPersonDataGapCatalog
                 'legacy_setup' => false,
             ],
         ];
+        $date = $periodStart ?? date('Y-m-d');
+        foreach ($definitions as &$definition) {
+            if (isset($definition['blocking_from']) && $date >= $definition['blocking_from']) {
+                $definition['severity'] = self::SEVERITY_BLOCKING;
+            }
+            unset($definition['blocking_from']);
+        }
+        unset($definition);
+        return $definitions;
     }
 
     /**
@@ -265,9 +298,9 @@ final class PayrollPersonDataGapCatalog
      *
      * @return array{key:string,severity:string,panel:?string,field:?string}
      */
-    public static function describe(string $key): array
+    public static function describe(string $key, ?string $periodStart = null): array
     {
-        $definition = self::definitions()[$key]
+        $definition = self::definitions($periodStart)[$key]
             ?? throw new \InvalidArgumentException("Neznámá mezera v údajích osoby: {$key}.");
 
         return [
@@ -311,6 +344,108 @@ final class PayrollPersonDataGapCatalog
     }
 
     /**
+     * Tytéž výrazy hodnocené k MZDOVÉMU OBDOBÍ, ne k dnešku.
+     *
+     * Kontrola před během se ptá, jestli projde konkrétní měsíc. Dohoda, která
+     * skončila v únoru a má daňovou rezidenci zapsanou jen na únor, je k dnešku
+     * „bez rezidence", za únor ale v pořádku. Záznam proto stačí platný
+     * kdykoli v období (překryv intervalů): každá podmínka `od <= dnes` se
+     * mění na `od <= konec období` a `do >= dnes` na `do >= začátek období`.
+     * Seznam osob zůstává u {@see self::expressions()}.
+     *
+     * @return array<string,string>
+     */
+    public static function expressionsForPeriod(
+        string $periodStart,
+        string $periodEnd,
+        string $employee = 'employee',
+        string $profile = 'profile',
+    ): array {
+        [$start, $end] = self::periodBounds($periodStart, $periodEnd);
+        $expressions = [];
+        foreach (self::expressionsAtToday($employee, $profile) as $key => $expression) {
+            $expressions[$key] = strtr($expression, [
+                '<= CURRENT_DATE' => "<= '{$end}'",
+                '>= CURRENT_DATE' => ">= '{$start}'",
+            ]);
+        }
+
+        $expressions[self::TAX_DECLARATION_SIGNED_ON] = self::declarationSignatureGapExpression($employee, $start, $end);
+
+        return $expressions;
+    }
+
+    /**
+     * Osoba má v období pracovní vztah, za který se měsíc počítá.
+     *
+     * Skončený vztah se počítá, pokud do období zasáhl — právě za něj se
+     * podává poslední hlášení. Archivovaný a nenastoupený ne.
+     */
+    public static function employedInPeriodExpression(
+        string $periodStart,
+        string $periodEnd,
+        string $employee = 'employee',
+    ): string {
+        [$start, $end] = self::periodBounds($periodStart, $periodEnd);
+
+        return sprintf(
+            "EXISTS (
+                SELECT 1 FROM payroll_employments period_relation
+                 WHERE period_relation.supplier_id = %1\$s.supplier_id
+                   AND period_relation.employee_id = %1\$s.id
+                   AND period_relation.status NOT IN ('archived', 'no_show')
+                   AND (period_relation.start_date IS NULL OR period_relation.start_date <= '%3\$s')
+                   AND (period_relation.end_date IS NULL OR period_relation.end_date >= '%2\$s'))",
+            $employee,
+            $start,
+            $end,
+        );
+    }
+
+    public static function declarationSignatureMissingPredicate(
+        string $declaration,
+        ?string $periodStart = null,
+        ?string $periodEnd = null,
+    ): string {
+        $from = self::TAX_DECLARATION_SIGNATURE_REQUIRED_FROM;
+        $through = null;
+        if ($periodStart !== null && $periodEnd !== null) {
+            [$start, $end] = self::periodBounds($periodStart, $periodEnd);
+            if ($end >= $from) {
+                $from = max($from, $start);
+                $through = $end;
+            }
+        }
+
+        return "{$declaration}.status = 'signed' AND {$declaration}.signed_on IS NULL"
+            . " AND ({$declaration}.effective_to IS NULL OR {$declaration}.effective_to >= '{$from}')"
+            . ($through === null ? '' : " AND {$declaration}.effective_from <= '{$through}'");
+    }
+
+    private static function declarationSignatureGapExpression(
+        string $employee,
+        ?string $periodStart = null,
+        ?string $periodEnd = null,
+    ): string {
+        return "EXISTS (SELECT 1 FROM payroll_person_tax_declarations declaration
+                          WHERE declaration.supplier_id = {$employee}.supplier_id
+                            AND declaration.employee_id = {$employee}.id
+                            AND " . self::declarationSignatureMissingPredicate('declaration', $periodStart, $periodEnd) . ')';
+    }
+
+    /** @return array{0:string,1:string} */
+    private static function periodBounds(string $periodStart, string $periodEnd): array
+    {
+        foreach ([$periodStart, $periodEnd] as $date) {
+            if (!IsoDate::isValid($date)) {
+                throw new \InvalidArgumentException("Neplatné datum období: {$date}.");
+            }
+        }
+
+        return [$periodStart, $periodEnd];
+    }
+
+    /**
      * Mezery osoby, které se vážou na platnost záznamu v čase — ty se
      * hodnotí k rozhodnému dni {@see self::referenceDateExpression()}.
      * Údaje na vztahu (`jmhz_*`) se dál hlásí jen za BĚŽÍCÍ vztah.
@@ -326,6 +461,7 @@ final class PayrollPersonDataGapCatalog
         'citizenship',
         'birth_date',
         'tax_declaration',
+        self::HEALTH_INSURANCE_NUMBER,
     ];
 
     /**
@@ -484,6 +620,7 @@ final class PayrollPersonDataGapCatalog
              * `not-signed` je rozhodnutý stav, ne mezera — zaměstnanec prohlášení
              * podepsat nemusí. Chybí jen tam, kde není rozhodnuto vůbec.
              */
+            self::TAX_DECLARATION_SIGNED_ON => self::declarationSignatureGapExpression($employee),
             'tax_declaration' => sprintf(
                 "%2\$s AND NOT EXISTS (
                 SELECT 1 FROM payroll_person_tax_declarations gap
@@ -494,6 +631,27 @@ final class PayrollPersonDataGapCatalog
                    AND (gap.effective_to IS NULL OR gap.effective_to >= CURRENT_DATE))",
                 $employee,
                 $hasRelation,
+            ),
+            self::HEALTH_INSURANCE_NUMBER => sprintf(
+                "EXISTS (
+                SELECT 1 FROM payroll_person_identifiers gap
+                 WHERE gap.supplier_id = %1\$s.supplier_id
+                   AND gap.employee_id = %1\$s.id
+                   AND gap.identifier_type IN ('ecp', 'vcp'))
+                 AND NOT EXISTS (
+                SELECT 1 FROM payroll_person_identifiers gap
+                 WHERE gap.supplier_id = %1\$s.supplier_id
+                   AND gap.employee_id = %1\$s.id
+                   AND gap.identifier_type IN ('birth_number', 'health_insurance_number'))
+                 AND EXISTS (
+                SELECT 1 FROM payroll_person_health_coverage_history gap
+                 WHERE gap.supplier_id = %1\$s.supplier_id
+                   AND gap.employee_id = %1\$s.id
+                   AND gap.insurer_status <> 'not_applicable'
+                   AND gap.insurer_code IS NOT NULL
+                   AND gap.effective_from <= CURRENT_DATE
+                   AND (gap.effective_to IS NULL OR gap.effective_to >= CURRENT_DATE))",
+                $employee,
             ),
             /*
              * ── Údaje na pracovním vztahu ───────────────────────────────────

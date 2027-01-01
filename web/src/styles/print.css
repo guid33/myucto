@@ -49,6 +49,7 @@
     --color-accent-50:   #fff;
     --color-accent-100:  #fff;
     --color-teal-50:     #fff;
+    --color-teal-100:    #fff;
 
     /* main.css: "Přebití tokenů propíše změnu do všech existujících shadow-*
        utilit" — stejný mechanismus tady zhasne VŠECHNY stíny (karty, tlačítka,
@@ -103,6 +104,15 @@
   .table-sticky-first thead th:first-child,
   .table-sticky-first tbody td:first-child {
     position: static !important;
+  }
+  /* Vrstvy lepivé buňky (main.css) v tisku nepotřebujeme, nic se tu neposouvá.
+     ::after by se bez sticky kotvil k cizímu předkovi a bílý podklad by při
+     tisku s pozadím zakryl tint řádku, buňka tak dědí barvu řádku jako dřív. */
+  .table-sticky-first tbody td:first-child {
+    background-image: none;
+  }
+  .table-sticky-first tbody td:first-child::after {
+    display: none;
   }
 
   /* ─── Plná šířka obsahu ───

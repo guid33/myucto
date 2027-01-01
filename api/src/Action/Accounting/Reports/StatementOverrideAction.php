@@ -13,6 +13,7 @@ use MyInvoice\Service\Accounting\Reports\StatementOverrideService;
 use MyInvoice\Service\Accounting\Reports\StatementOverrideSuggester;
 use MyInvoice\Service\ActivityLogger;
 use MyInvoice\Service\IpMatcher;
+use MyInvoice\Service\Tax\Return\TaxReturnException;
 use Psr\Http\Message\ResponseInterface as Response;
 use Psr\Http\Message\ServerRequestInterface as Request;
 use Psr\Http\Message\UploadedFileInterface;
@@ -38,7 +39,7 @@ final class StatementOverrideAction
     use AccountingActionSupport;
     use GuardsAccountingMode;
 
-    private const MAX_XML_BYTES = 10 * 1024 * 1024;
+    private const MAX_XML_BYTES = \MyInvoice\Service\Tax\Return\DppoEpoXmlParser::MAX_XML_BYTES;
 
     public function __construct(
         private readonly StatementOverrideService $service,
@@ -182,10 +183,10 @@ final class StatementOverrideAction
         }
         $file = $this->firstFile($request->getUploadedFiles());
         if ($file === null || $file->getError() !== UPLOAD_ERR_OK) {
-            return Json::error($response, 'bad_file', 'Nahrajte soubor XML podaného přiznání DPPDP9.', 415);
+            return Json::error($response, 'bad_file', 'Nahrajte soubor XML podaného přiznání k DPPO (DPPDP9 nebo DPPD10).', 415);
         }
         if ((int) ($file->getSize() ?? 0) > self::MAX_XML_BYTES) {
-            return Json::error($response, 'bad_file', 'Soubor je větší než 10 MB.', 415);
+            return Json::error($response, 'bad_file', 'Soubor je větší než 16 MiB.', 415);
         }
         $ext = strtolower((string) pathinfo((string) ($file->getClientFilename() ?? ''), PATHINFO_EXTENSION));
         if ($ext !== '' && $ext !== 'xml') {
@@ -220,7 +221,7 @@ final class StatementOverrideAction
     {
         try {
             return Json::ok($response, $fn(), $status);
-        } catch (ReportException $e) {
+        } catch (ReportException|TaxReturnException $e) {
             return Json::error($response, $e->errorCode, $e->getMessage(), $e->httpStatus);
         } catch (\Throwable $e) {
             $this->log->error('Výjimky mapování výkazů: ' . $e->getMessage(), ['exception' => $e]);

@@ -60,8 +60,11 @@ má vždy přednost před oběma.
 | `cron-logbook-odometer-source.{cmd,sh}` | Denní stav tachometru z aut napojených na zdroj automatického stavu tachometru (BMW CarData, …) do Knihy jízd (podklad pro km k doplnění); zároveň udržuje přihlášení u služby, které by jinak propadlo (BMW po 14 dnech) |
 | `cron-bank-email-notices.{cmd,sh}` | IMAP polling bankovních e-mailových avíz, parsování plateb a matching na faktury (konfigurace v **Admin → Bankovní účty**) |
 | `cron-scan-purchase-inbox.{cmd,sh}` | Import nových přijatých dokladů z nastaveného inbox adresáře |
-| `cron-payment-thanks.{cmd,sh}` | Každou minutu zpracuje poděkování za potvrzené úhrady a odložené e-maily; během otevřené účetní transakce se nic neodesílá |
-| `cron-send-reminders.{cmd,sh}` | Odeslání upomínkových e-mailů na faktury po splatnosti (`--days=N`, `--cooldown=N`, `--dry-run`) |
+| `cron-purchase-cloud-inbox.{cmd,sh}` | Příjem dokladů z cloudových složek podle firmy a volitelná archivace |
+| `cron-payment-thanks.{cmd,sh}` | Každou minutu zpracuje poděkování za potvrzené úhrady, odložené e-maily a připomínky konverzací po termínu. |
+| `cron-webhooks.{cmd,sh}` | Každou minutu doručuje čekající odchozí webhooky nastavené ve firmách |
+| `cron-send-reminders.{cmd,sh}` | Odeslání upomínkových e-mailů na faktury po splatnosti (`--days=N`, `--cooldown=N`, `--dry-run`) a automatických upomínek členských příspěvků spolků podle nastavení firmy |
+| `cron-scheduled-pohoda-export.{cmd,sh}` | Plánovaný export vydaných dokladů do Pohody e-mailem účetní (nastavení: Export → Automatický export do Pohody; `--dry-run`). Jen se zapnutou volbou instalace `export.scheduled_pohoda`, jinak skončí bez práce |
 | `cron-send-approval-reminders.{cmd,sh}` | Upomínky zákazníkům, kteří neschválili výkaz víceprací (`--days=N`, `--dry-run`) |
 | `cron-purchase-approval-reminders.{cmd,sh}` | Připomínky schvalovatelům přijatých dokladů (schvalování manažerem střediska; `--days=N`, `--dry-run`) |
 | `cron-document-request-reminders.{cmd,sh}` | Upomínky na nevyřízené požadavky na dodání dokladů |
@@ -71,6 +74,7 @@ má vždy přednost před oběma.
 | `cron-jmhz-source-monitor.{cmd,ps1,sh}` | Denní read-only sledování veřejných indexů dokumentace JMHZ MPSV/ČSSZ, aktualit, struktur EPO a stránek ČSSZ „Definice e-Podání" (NEMPRI, HZUPN, ELDP, REGZEC). Do **Systém → Plánované úlohy** ukládá konkrétní nový/změněný dokument, starou a novou verzi, URL a hash; nikdy samo neaktualizuje číselník (`--dry-run`) |
 | `cron-generate-recurring-invoices.{cmd,sh}` | Generování faktur ze šablon pravidelné fakturace; volitelné rovnou vystavení a odeslání klientovi (`--dry-run`) |
 | `cron-generate-other-items.{cmd,sh}` | Denní idempotentní generování konceptů ostatních pohledávek a závazků z aktivních rozvrhů (`--dry-run`); při výslovně zapnutém `auto_post` účtuje již vzniklé položky, budoucí ponechá jako koncepty |
+| `cron-generate-internal-documents.{cmd,sh}` | Denní idempotentní zakládání opakovaných interních dokladů s termínem do dneška (`--dry-run`); podle rozvrhu koncept, nebo rovnou zaúčtovaný doklad (při chybě zaúčtování zůstane koncept a důvod je u rozvrhu) |
 | `cron-automation-digest.{cmd,sh}` | Ranní souhrn kokpitu Automat podle nastavené hodiny (`--dry-run`, `--hour=N`) |
 | `cron-ai-worker.{cmd,sh}` | Zpracování fronty AI návrhů účtování (`--supplier=N`, `--limit=N`, `--dry-run`) |
 | `cron-catalog-worker.{cmd,sh}` | Dávkový přepočet cen, historické ocenění a příprava inventur; pokračuje od posledního dokončeného checkpointu |
@@ -78,7 +82,9 @@ má vždy přednost před oběma.
 | `cron-payroll-document-worker.{cmd,ps1,sh}` | Asynchronní generování mzdových PDF po osobách, retry a dokončení měsíčního ZIPu; táhne i frontu ročních dokumentů (mzdový list, potvrzení o zdanitelných příjmech) — měsíční pásky mají přednost (`--limit=N`; PowerShell: `-Limit N`) |
 | `cron-payroll-period-export-worker.{cmd,ps1,sh}` | Asynchronní sestavení mzdového exportu období/roku; durable lease a retry (`--limit=N`; PowerShell: `-Limit N`). Aplikace tentýž worker spouští po zařazení archivu rovnou na pozadí (`--job-id=N --supplier-id=N`, doběhne celý job se stropem `--max-iterations=N` a `--max-seconds=N`); cron je pojistka pro případ, že se spawn nepovede |
 | `cron-payroll-registration-changes.{cmd,sh}` | **Denně** — detekce hlásitelných změn v registru pojištěnců (ČSSZ) u všech firem se zapnutými mzdami. Zakládá jen **návrh povinnosti s termínem**, nikdy nic neodesílá; podání z návrhu vyrobí člověk ve frontě **Mzdy → Podání a hlášení**. Bez cronu se detekce spouští jen při otevření karty zaměstnance nebo na tlačítko ve frontě, takže osmidenní lhůta (§ 19 odst. 5 zákona č. 323/2025 Sb.) tiše utíká. Opakované spuštění je bezpečné — porovnávají se jen vztahy, u kterých se pohnul vodoznak zdroje (`--environment=test`, `--supplier=ID`, `--batch=N`, `--max-batches=N`) |
+| `cron-payroll-end-agreements.{cmd,sh}` | **Denně** — ukončí DPP a DPČ, kterým uplynul sjednaný konec, ke dni tohoto konce. Volá tutéž službu jako ruční **Ukončit skončené dohody** (kontrolní seznam odchodu, auditní stopa s aktérem `system`). Dohodu s mzdovým vstupem, docházkou nebo zúčtovaným během po konci nechá aktivní k posouzení. Opakované spuštění je bezpečné (`--supplier=ID`, `--today=RRRR-MM-DD`) |
 | `cron-ai-rule-miner.{cmd,sh}` | Noční vytěžení návrhových pravidel z potvrzených korekcí a obnova doporučení Automat (`--supplier=N`, `--days=N`, `--dry-run`) |
+| `cron-setup-assistant.{cmd,sh}` | Noční příprava návrhů asistenta nastavení účetnictví u podvojných firem, nejvýš jednou za 30 dní a jen při nových dokladech; nic neschvaluje (`--supplier=N`, `--dry-run`) |
 | `cron-payroll-post.{cmd,sh}` | **1× měsíčně** — zaúčtuje mzdovou rekapitulaci za předchozí měsíc zaměstnancům, kteří mají na kartě „Účtovat automaticky" a vyplněnou pravidelnou hrubou mzdu (`--dry-run`, `--supplier=ID`, `--period=RRRR-MM`). Jen podvojné účetnictví; datum zápisu je poslední den účtovaného měsíce |
 | `cron-vat-clearing.{cmd,sh}` | **1× měsíčně** — interní doklad zúčtování DPH: převede daň zdaňovacího období z analytik 343.100 (vstup) a 343.200 (výstup) na zúčtovací 343.900 (`--dry-run`, `--supplier=ID`, `--period=RRRR-MM`, `--force`). Jen plátci v podvojném účetnictví; datum zápisu je poslední den období, zaúčtování idempotentní |
 | `cron-vat-status-apply.{cmd,sh}` | Denní propsání historie plátcovství DPH do živé cache firem (`supplier.is_vat_payer`, `is_identified`) — aplikuje změny plánované s budoucí účinností v den, kdy nastanou (`--dry-run`). Jediný set-based UPDATE, idempotentní |
@@ -88,6 +94,7 @@ má vždy přednost před oběma.
 | `license-status.{cmd,sh}` | Výpis aktuálního stavu licence (E4) — stav, tarif, počty, platnost, maskovaný klíč |
 | `license-deactivate.{cmd,sh}` | Deaktivace licence (E4) — uvolní vazbu na serveru a smaže klíč/token lokálně |
 | `cron-cnb-rates.{cmd,sh}` | Denní stažení kurzovního lístku ČNB do `exchange_rates` (`--days=N`, `--dry-run`). Bez ní se tabulka plní jen jako ad-hoc cache prvního dotazu, historie zůstává děravá a cizoměnová úhrada ke dni bez kurzu nemá čím ocenit pohyb. Dohání i mezery za posledních 30 dnů; dny, které kurz už mají, přeskočí bez HTTP volání. Jednorázové doplnění celé historie: `api/bin/backfill-cnb-rates.php` |
+| `cron-maintenance-notice.{cmd,sh}` | Každých 15 minut stáhne ohlášení plánované údržby od provozovatele (pruh nad aplikací). Ve spravovaném provozu povinné, jinak `maintenance_notice.enabled` |
 | `cron-version-check.{cmd,sh}` | Denní kontrola GitHub Releases API; cachuje poslední dostupnou verzi + release notes pro **Systém → Aktualizace** |
 | `cron-storage-usage.{cmd,sh}` | Hodinové měření spotřeby místa instance (velikost databáze z `information_schema` + datový prostor **bez adresáře záloh**) do `instance_storage_usage`. Jediné místo, kde se prochází strom souborů — web i `/api/health` pak čtou hotové číslo. Podklad pro upozornění na 90 % a režim jen pro čtení při vyčerpané kvótě (`--force`, `--json`) |
 | `cron-dispatch.{cmd,sh}` | **Plánovač** pro režim „jeden dispatcher" (Systém → Plánované úlohy). Jediná položka běžící každou minutu, která spustí právě ty úlohy, které jsou na řadě a mají co dělat. V default režimu „jednotlivé úlohy" se neplánuje (`--dry-run`, `--at="RRRR-MM-DD HH:MM"`) |
@@ -154,8 +161,11 @@ při přidání nové citlivé cesty rozšiř seznam v něm i tady.
 | `cron-logbook-odometer-source` | 1× denně (jen když je napojené aspoň jedno auto) | 03:30 |
 | `cron-bank-email-notices` | každých 30 minut (jen když je zapnutá aspoň jedna IMAP schránka) | `*/30 * * * *` |
 | `cron-scan-purchase-inbox` | každých 10 minut | `*/10 * * * *` |
+| `cron-purchase-cloud-inbox` | každých 10 minut, pokud je povolen | `*/10 * * * *` |
 | `cron-payment-thanks` | každou minutu | `* * * * *` |
+| `cron-webhooks` | každou minutu | `* * * * *` |
 | `cron-send-reminders` | 1× denně (pracovní dny) | 09:00, Po–Pá |
+| `cron-scheduled-pohoda-export` | 1× denně; jen po zapnutí `export.scheduled_pohoda` | 06:30 |
 | `cron-send-approval-reminders` | 1× denně (pracovní dny) | 09:15, Po–Pá |
 | `cron-purchase-approval-reminders` | 1× denně (pracovní dny) | 09:20, Po–Pá |
 | `cron-document-request-reminders` | 1× denně (pracovní dny) | 09:30, Po–Pá |
@@ -165,6 +175,7 @@ při přidání nové citlivé cesty rozšiř seznam v něm i tady.
 | `cron-jmhz-source-monitor` | 1× denně; jen kontroluje veřejné podklady a vypíše diff, nic neaktualizuje | 07:00 |
 | `cron-generate-recurring-invoices` | 1× denně | 06:30 |
 | `cron-generate-other-items` | 1× denně | 06:35 |
+| `cron-generate-internal-documents` | 1× denně | 06:40 |
 | `cron-automation-digest` | každou hodinu v ranním okně | 06:00–08:00 |
 | `cron-ai-worker` | každých 10 minut | `*/10 * * * *` |
 | `cron-catalog-worker` | každou minutu | `* * * * *` |
@@ -172,13 +183,16 @@ při přidání nové citlivé cesty rozšiř seznam v něm i tady.
 | `cron-payroll-document-worker` | každou minutu (jen firmy se mzdami, jen když něco leží ve frontě) | `* * * * *` |
 | `cron-payroll-period-export-worker` | každou minutu (jen firmy se mzdami, jen když něco leží ve frontě) | `* * * * *` |
 | `cron-payroll-registration-changes` | 1× denně (jen firmy se mzdami) | 05:00 (`0 5 * * *`) |
+| `cron-payroll-end-agreements` | 1× denně (jen firmy se mzdami) | 00:30 (`30 0 * * *`) |
 | `cron-ai-rule-miner` | 1× denně v noci | 04:00 |
+| `cron-setup-assistant` | 1× denně v noci | 04:20 |
 | `cron-vat-status-apply` | 1× denně (po půlnoci) | 00:30 |
 | `cron-journal-integrity-check` | 1× denně (v noci) | 02:30 |
 | `cron-payroll-post` | 1× měsíčně, 1. den | 04:00 (`0 4 1 * *`) |
 | `cron-vat-clearing` | 1× měsíčně, 1. den | 04:30 (`30 4 1 * *`) |
 | `cron-license-renew` | 1× za hodinu; síť běžně jen 1× denně | 15. minuta (`15 * * * *`) |
 | `cron-cnb-rates` | 1× denně (po vyhlášení kurzu ČNB ~14:30) | 15:00 |
+| `cron-maintenance-notice` | každých 15 min | — |
 | `cron-version-check` | 1× denně | 06:00 |
 | `cron-storage-usage` | 1× za hodinu | 15. minuta (`15 * * * *`) |
 | `cron-dispatch` | každou minutu — **jen v režimu dispatcher**, kde nahrazuje všechny položky výše | `* * * * *` |
@@ -252,8 +266,11 @@ schtasks /create /tn "MyUcto BankConnections" /tr "C:\inetpub\wwwroot\myucto.cz\
 schtasks /create /tn "MyUcto OdometerSource" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-logbook-odometer-source.cmd" /sc daily /st 03:30 /ru SYSTEM
 schtasks /create /tn "MyUcto BankEmailNotices" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-bank-email-notices.cmd" /sc minute /mo 30 /ru SYSTEM
 schtasks /create /tn "MyUcto PurchaseInbox" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-scan-purchase-inbox.cmd" /sc minute /mo 10 /ru SYSTEM
+schtasks /create /tn "MyUcto PurchaseCloudInbox" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-purchase-cloud-inbox.cmd" /sc minute /mo 10 /ru SYSTEM
 schtasks /create /tn "MyUcto PaymentThanks" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-payment-thanks.cmd" /sc minute /mo 1 /ru SYSTEM
+schtasks /create /tn "MyUcto Webhooks" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-webhooks.cmd" /sc minute /mo 1 /ru SYSTEM
 schtasks /create /tn "MyUcto Reminders" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-send-reminders.cmd" /sc weekly /d MON,TUE,WED,THU,FRI /st 09:00 /ru SYSTEM
+schtasks /create /tn "MyUcto PohodaExport" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-scheduled-pohoda-export.cmd" /sc daily /st 06:30 /ru SYSTEM
 schtasks /create /tn "MyUcto ApprovalReminders" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-send-approval-reminders.cmd" /sc weekly /d MON,TUE,WED,THU,FRI /st 09:15 /ru SYSTEM
 schtasks /create /tn "MyUcto PurchaseApprovalReminders" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-purchase-approval-reminders.cmd" /sc weekly /d MON,TUE,WED,THU,FRI /st 09:20 /ru SYSTEM
 schtasks /create /tn "MyUcto DocumentRequestReminders" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-document-request-reminders.cmd" /sc weekly /d MON,TUE,WED,THU,FRI /st 09:30 /ru SYSTEM
@@ -263,6 +280,7 @@ schtasks /create /tn "MyUcto JmhzPoll"  /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cr
 schtasks /create /tn "MyUcto JmhzSourceMonitor" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-jmhz-source-monitor.cmd" /sc daily /st 07:00 /ru SYSTEM
 schtasks /create /tn "MyUcto Recurring"         /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-generate-recurring-invoices.cmd" /sc daily /st 06:30 /ru SYSTEM
 schtasks /create /tn "MyUcto Other Items"       /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-generate-other-items.cmd" /sc daily /st 06:35 /ru SYSTEM
+schtasks /create /tn "MyUcto Internal Documents" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-generate-internal-documents.cmd" /sc daily /st 06:40 /ru SYSTEM
 schtasks /create /tn "MyUcto AutomationDigest"  /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-automation-digest.cmd" /sc hourly /mo 1 /st 06:00 /et 08:59 /ru SYSTEM
 schtasks /create /tn "MyUcto AI Worker"         /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-ai-worker.cmd" /sc minute /mo 10 /ru SYSTEM
 schtasks /create /tn "MyUcto Catalog Worker" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-catalog-worker.cmd" /sc minute /mo 1 /ru SYSTEM
@@ -270,13 +288,16 @@ schtasks /create /tn "MyUcto Shoptet Orders" /tr "C:\inetpub\wwwroot\myucto.cz\c
 schtasks /create /tn "MyUcto Payroll Documents" /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\inetpub\wwwroot\myucto.cz\cmd\cron-payroll-document-worker.ps1" /sc minute /mo 1 /ru SYSTEM
 schtasks /create /tn "MyUcto Payroll Period Export" /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\inetpub\wwwroot\myucto.cz\cmd\cron-payroll-period-export-worker.ps1" /sc minute /mo 1 /ru SYSTEM
 schtasks /create /tn "MyUcto PayrollRegistrationChanges" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-payroll-registration-changes.cmd" /sc daily /st 05:00 /ru SYSTEM
+schtasks /create /tn "MyUcto PayrollEndAgreements" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-payroll-end-agreements.cmd" /sc daily /st 00:30 /ru SYSTEM
 schtasks /create /tn "MyUcto AI Rule Miner"     /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-ai-rule-miner.cmd" /sc daily /st 04:00 /ru SYSTEM
+schtasks /create /tn "MyUcto Setup Assistant"   /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-setup-assistant.cmd" /sc daily /st 04:20 /ru SYSTEM
 schtasks /create /tn "MyUcto VatStatusApply"    /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-vat-status-apply.cmd"          /sc daily /st 00:30 /ru SYSTEM
 schtasks /create /tn "MyUcto JournalIntegrity"  /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-journal-integrity-check.cmd"     /sc daily /st 02:30 /ru SYSTEM
 schtasks /create /tn "MyUcto PayrollPost"       /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-payroll-post.cmd"             /sc monthly /d 1 /st 04:00 /ru SYSTEM
 schtasks /create /tn "MyUcto VatClearing"       /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-vat-clearing.cmd"            /sc monthly /d 1 /st 04:30 /ru SYSTEM
 schtasks /create /tn "MyUcto LicenseRenew"      /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-license-renew.cmd"          /sc hourly /mo 1 /st 00:15 /ru SYSTEM
 schtasks /create /tn "MyUcto CnbRates"         /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-cnb-rates.cmd"             /sc daily /st 15:00 /ru SYSTEM
+schtasks /create /tn "MyUcto MaintenanceNotice" /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-maintenance-notice.cmd"     /sc minute /mo 15 /ru SYSTEM
 schtasks /create /tn "MyUcto VersionCheck"      /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-version-check.cmd"           /sc daily /st 06:00 /ru SYSTEM
 schtasks /create /tn "MyUcto StorageUsage"      /tr "C:\inetpub\wwwroot\myucto.cz\cmd\cron-storage-usage.cmd"           /sc hourly /mo 1 /ru SYSTEM
 
@@ -326,8 +347,11 @@ Edituj `crontab -e` (nebo `/etc/cron.d/myucto`):
  30  3  *   *   *    /var/www/myucto.cz/cmd/cron-logbook-odometer-source.sh
 */30 *  *   *   *    /var/www/myucto.cz/cmd/cron-bank-email-notices.sh
 */10 *  *   *   *    /var/www/myucto.cz/cmd/cron-scan-purchase-inbox.sh
+*/10 *  *   *   *    /var/www/myucto.cz/cmd/cron-purchase-cloud-inbox.sh
  *  *  *   *   *    /var/www/myucto.cz/cmd/cron-payment-thanks.sh
+ *  *  *   *   *    /var/www/myucto.cz/cmd/cron-webhooks.sh
  0  9  *   *   1-5  /var/www/myucto.cz/cmd/cron-send-reminders.sh
+ 30  6  *   *   *    /var/www/myucto.cz/cmd/cron-scheduled-pohoda-export.sh
  15  9  *   *   1-5  /var/www/myucto.cz/cmd/cron-send-approval-reminders.sh
  20  9  *   *   1-5  /var/www/myucto.cz/cmd/cron-purchase-approval-reminders.sh
  30  9  *   *   1-5  /var/www/myucto.cz/cmd/cron-document-request-reminders.sh
@@ -337,6 +361,7 @@ Edituj `crontab -e` (nebo `/etc/cron.d/myucto`):
   0  7  *   *   *    /var/www/myucto.cz/cmd/cron-jmhz-source-monitor.sh
  30  6  *   *   *    /var/www/myucto.cz/cmd/cron-generate-recurring-invoices.sh
  35  6  *   *   *    /var/www/myucto.cz/cmd/cron-generate-other-items.sh
+ 40  6  *   *   *    /var/www/myucto.cz/cmd/cron-generate-internal-documents.sh
   0  6-8 *   *   *    /var/www/myucto.cz/cmd/cron-automation-digest.sh
 */10 *  *   *   *    /var/www/myucto.cz/cmd/cron-ai-worker.sh
   *  *  *   *   *    /var/www/myucto.cz/cmd/cron-catalog-worker.sh
@@ -344,12 +369,15 @@ Edituj `crontab -e` (nebo `/etc/cron.d/myucto`):
   *  *  *   *   *    /var/www/myucto.cz/cmd/cron-payroll-document-worker.sh
   *  *  *   *   *    /var/www/myucto.cz/cmd/cron-payroll-period-export-worker.sh
   0  4  *   *   *    /var/www/myucto.cz/cmd/cron-ai-rule-miner.sh
+ 20  4  *   *   *    /var/www/myucto.cz/cmd/cron-setup-assistant.sh
   0  5  *   *   *    /var/www/myucto.cz/cmd/cron-payroll-registration-changes.sh
+ 30  0  *   *   *    /var/www/myucto.cz/cmd/cron-payroll-end-agreements.sh
  30  0  *   *   *    /var/www/myucto.cz/cmd/cron-vat-status-apply.sh
  30  2  *   *   *    /var/www/myucto.cz/cmd/cron-journal-integrity-check.sh
   0  4  1   *   *    /var/www/myucto.cz/cmd/cron-payroll-post.sh
  30  4  1   *   *    /var/www/myucto.cz/cmd/cron-vat-clearing.sh
  15  *  *   *   *    /var/www/myucto.cz/cmd/cron-license-renew.sh
+*/15 *  *   *   *    /var/www/myucto.cz/cmd/cron-maintenance-notice.sh
   0 15  *   *   *    /var/www/myucto.cz/cmd/cron-cnb-rates.sh
   0  6  *   *   *    /var/www/myucto.cz/cmd/cron-version-check.sh
  15  *  *   *   *    /var/www/myucto.cz/cmd/cron-storage-usage.sh

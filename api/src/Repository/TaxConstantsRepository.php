@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Tax\PausalSchedule;
+use MyInvoice\Service\Tax\Return\TaxPeriodShape;
 use MyInvoice\Service\Tax\TaxConstants;
 
 /**
@@ -31,6 +33,7 @@ final class TaxConstantsRepository
     public function forYear(int $year, bool $currentRead = false): array
     {
         if ($currentRead && !$this->db->pdo()->inTransaction()) throw new \LogicException('Current tax constants require a caller transaction.');
+        $year = FiscalPeriodKey::year($year);
         $knownFallback = $currentRead ? $this->nearestKnownYear($year, true) : null;
         $override = $this->override($year, $currentRead);
         if ($override !== null) {
@@ -55,6 +58,7 @@ final class TaxConstantsRepository
     public function forExactYear(int $year, bool $currentRead = false): array
     {
         if ($currentRead && !$this->db->pdo()->inTransaction()) throw new \LogicException('Current tax constants require a caller transaction.');
+        $year = FiscalPeriodKey::year($year);
         $override = $this->override($year, $currentRead);
         if (in_array($year, TaxConstants::availableYears(), true)) {
             $default = TaxConstants::forYear($year);
@@ -64,6 +68,19 @@ final class TaxConstantsRepository
             return $this->merge(['year' => $year], $override, $year);
         }
         throw new \OutOfRangeException('Pro rok ' . $year . ' nejsou ověřené daňové konstanty ani DB override.');
+    }
+
+    /**
+     * Konstanty, podle kterých se počítá DPPO za dané zdaňovací období: rok určuje
+     * {@see TaxPeriodShape::constantsYear()}, bez meziročního fallbacku. Volá ho výpočet
+     * přiznání i všechna místa, která ho opakují (porovnání s podaným přiznáním, převzetí,
+     * posouzení aktuálnosti), jinak by u období s jiným označením roku vyšla jiná daň.
+     *
+     * @param array<string,mixed>|null $period řádek účetního období; null = kalendářní rok `$fiscalYear`
+     */
+    public function forTaxPeriod(?array $period, int $fiscalYear, bool $currentRead = false): array
+    {
+        return $this->forExactYear(TaxPeriodShape::constantsYear($period, $fiscalYear), $currentRead);
     }
 
     /**
@@ -91,7 +108,7 @@ final class TaxConstantsRepository
     {
         $dbYears = array_map(
             'intval',
-            $this->db->pdo()->query('SELECT year FROM tax_constants' . ($currentRead ? ' ORDER BY year FOR UPDATE' : ''))->fetchAll(\PDO::FETCH_COLUMN)
+            $this->db->pdo()->query('SELECT year FROM tax_constants' . ($currentRead ? ' ORDER BY year LOCK IN SHARE MODE' : ''))->fetchAll(\PDO::FETCH_COLUMN)
         );
         $known = array_unique([...TaxConstants::availableYears(), ...$dbYears]);
         $below = array_filter($known, static fn (int $y): bool => $y < $year);
@@ -156,7 +173,9 @@ final class TaxConstantsRepository
     public function override(int $year, bool $currentRead = false): ?array
     {
         if ($currentRead && !$this->db->pdo()->inTransaction()) throw new \LogicException('Current tax constants require a caller transaction.');
-        $stmt = $this->db->pdo()->prepare('SELECT data FROM tax_constants WHERE year = ?' . ($currentRead ? ' FOR UPDATE' : ''));
+        $year = FiscalPeriodKey::year($year);
+        // Sdílený zámek: výpočet konstanty jen čte. Zápisy různých firem na sebe nečekají, změna konstant počká na všechny.
+        $stmt = $this->db->pdo()->prepare('SELECT data FROM tax_constants WHERE year = ?' . ($currentRead ? ' LOCK IN SHARE MODE' : ''));
         $stmt->execute([$year]);
         $json = $stmt->fetchColumn();
         if ($json === false || $json === null) {
@@ -208,6 +227,7 @@ final class TaxConstantsRepository
      * Je-li přítomný rozvrh měsíčních záloh, roční částka se NEUKLÁDÁ — je
      * odvozená a uložená kopie by se po další změně sazby rozešla s realitou.
      * @param array<string,mixed> $data
+     * @throws \JsonException hodnotu nejde uložit (nekonečno, neplatné UTF-8)
      */
     public function upsert(int $year, array $data): void
     {
@@ -216,7 +236,7 @@ final class TaxConstantsRepository
             $data['pausal_monthly'] = PausalSchedule::normalize($data['pausal_monthly']);
             unset($data['pausal_annual']);
         }
-        $json = (string) json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $this->db->pdo()->prepare(
             'INSERT INTO tax_constants (year, data) VALUES (?, ?)
              ON DUPLICATE KEY UPDATE data = VALUES(data)'

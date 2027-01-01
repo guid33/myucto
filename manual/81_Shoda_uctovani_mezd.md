@@ -23,12 +23,12 @@ Kontrola patří do měsíčního postupu hned po kroku **Zaúčtovat** na kart�
 2. **Předkontace mezd** v `Mzdy → Nastavení mezd` (viz
    [Nastavení mezd](90_Nastaveni_mezd.md)).
 3. **Oprávnění k zaúčtování mezd** (`payroll.post`). Bez něj se položka
-   `Mzdy → Shoda účtování mezd` v menu nezobrazí.
+   `Mzdy → Mzdové běhy → Shoda účtování mezd` v menu nezobrazí.
 
 ## 81.3 Krok za krokem: kontrola shody po zaúčtování
 
 1. Na kartě běhu v `Mzdy → Mzdové běhy` klikněte na **Zaúčtovat**.
-2. Otevřete `Mzdy → Shoda účtování mezd` a nahoře zvolte **Mzdové období**.
+2. Otevřete `Mzdy → Mzdové běhy → Shoda účtování mezd` a nahoře zvolte **Mzdové období**.
 3. Přečtěte souhrnnou větu nad tabulkou.
 4. V tabulce projděte kategorie. U každé porovnejte sloupce **Mzda**,
    **Deník** a oba sloupce plateb (závazek a uhrazeno) a podívejte se do
@@ -40,6 +40,12 @@ Kontrola patří do měsíčního postupu hned po kroku **Zaúčtovat** na kart�
    nepřipravené platby. Mzdu opravíte jen novou revizí
    (**Vyžádat opravu** na kartě běhu).
 7. Klikněte na **Obnovit** a zkontrolujte výsledek znovu.
+
+Pokud mzdy za stejný měsíc zpracovává několik účtáren, zkontrolujte také
+jednotlivé běhy ve výběru **Mzdový běh**. Rozdíly opačného znaménka se
+v součtu mohou vzájemně vyrovnat. Pokud dva běhy zahrnují stejný pracovní
+vztah, aplikace vypíše čísla dotčených vztahů a součet za firmu skryje.
+V takovém případě porovnejte oba běhy a ověřte, kam daný vztah patří.
 
 **Jak poznáte, že je hotovo:** Nahoře je věta **Mzda, deník i platby si po
 kategoriích odpovídají.** a všechny kategorie mají stav **Souhlasí**, případně
@@ -111,6 +117,12 @@ nebo z výslovné předkontace mzdové složky. Nemusí tedy jít jen o syntetik
 521, 522 a 523. Opravná revize zachová v klasifikaci i původní účet, aby
 jeho storno a přesun na nový účet skončily ve stejné mzdové kategorii.
 
+Zakázku a firemní dimenzi nesou nákladové řádky mzdového předpisu jen tehdy,
+když je mzdová dimenze vztahu navázaná na hodnotu firemní dimenze (zakázka na
+hodnotu druhu Projekt s vybranou zakázkou). Bez vazby zůstane na řádcích jen
+textové středisko. Porovnání mezd s deníkem to neovlivní, chybí jen členění
+po zakázkách. Postup je v [Mzdy na zakázky krok za krokem](114_Dimenze.md#mzdy-na-zakazky-krok-za-krokem).
+
 U povinného spoření při rizikové práci se sleduje nákladová strana (527).
 Účtujete-li na 527 i jinou mzdovou složku, oddělte příspěvek analytikou (např.
 527.100). Zápočet čisté mzdy na účet společníka nic nevyplácí, je to účetní
@@ -155,6 +167,40 @@ ručním zápisem.
 Pohledávka za zaměstnancem ze záporné čisté mzdy (účet 335) se do porovnání
 záměrně nezapočítává jako záporná čistá mzda. Obě strany rozvahy se nesčítají
 do jednoho čísla se znaménkem.
+
+### 81.5.5 Podrobné zaúčtování mezd
+
+Stránka **Mzdy → Zaúčtování mezd** ukazuje, jak se mzdový předpis měsíce
+zaúčtoval, po dvojicích účtů:
+
+- Nahoře je **souhrn za firmu**: druh mzdy, účet MD, účet Dal, hodiny a částka.
+- Pod ním je **rozpad po zaměstnancích a druzích mezd**: osobní číslo a jméno,
+  druh mzdy, účet MD, účet Dal, středisko, hodiny a částka.
+
+Druh mzdy je u hrubé mzdy název mzdové složky, u ostatních řádků jejich povaha
+(pojistné zaměstnance, záloha na daň, pojistné zaměstnavatele, srážka, zápočet
+na účet společníka). Hodiny se vyplní jen u hodinové mzdy, jinde je katalog
+mzdových složek nevede. Pojistné zaměstnavatele se zaměstnancům přiřadí, když
+firma účtuje po zaměstnancích nebo pracovní vztahy nesou středisko; jinak je
+v řádku **Celá firma**. Tam zůstává i závazek pojistného zaměstnavatele vůči
+institucím.
+
+Pokud potřebujete odlišit srážky z účtů 331 a 366 nebo oddělit náklady
+zaměstnavatele na sociální a zdravotní pojištění, nastavte
+[podrobné účty pojistného](90_Nastaveni_mezd.md#9071-oddelene-ucty-zamestnancu-spolecniku-a-zamestnavatele).
+V rozpisu pak kontrolujte jednotlivé analytiky. Kontrola shody s odvody
+nadále porovnává součet za celou skupinu účtů 336.
+
+Sestava čte zaúčtovaný stav posledních zaúčtovaných revizí běhů měsíce. Její
+součet je proto obratem mzdových zápisů měsíce v deníku a zůstatek po účtech
+sedí na deník bez ohledu na to, zda firma účtuje souhrnně, nebo po
+zaměstnancích, a zda používá jednoduchou, nebo složenou formu zápisu. Po
+opravné revizi sestava ukazuje opravený stav, deník k němu dojde rozdílovým
+zápisem.
+
+Tlačítka **Export XLSX** a **Export CSV** stáhnou sestavu do souboru. XLSX má
+souhrn i rozpad na jednom listu, CSV jen řádky rozpadu. Sestavu vidí role
+s právem na mzdové sestavy; stažení exportu se zapíše do historie činností.
 
 ## 81.6 Související kapitoly
 

@@ -35,6 +35,8 @@ final class CodebookImporter
         private readonly ClientBankAccountRepository $bankAccounts,
         private readonly MoneyS3ImportRepository $map,
         private readonly PartnerIdentityMatcher $identity,
+        private readonly MoneyS3VatRateAccounts $vatRateAccounts,
+        private readonly MoneyS3AdvanceAccounts $advanceAccounts,
     ) {}
 
     public function importPartners(ImportContext $ctx): void
@@ -124,8 +126,8 @@ final class CodebookImporter
     }
 
     /**
-     * Partner dokladu podle IČO, jinak podle názvu, jinak se založí z údajů na dokladu
-     * (Money drží na dokladu kopii adresy, partner v adresáři chybět může).
+     * Partner dokladu podle IČO, DIČ, u partnera bez IČO podle názvu, jinak se založí z údajů
+     * na dokladu (Money drží na dokladu kopii adresy, partner v adresáři chybět může).
      *
      * @param array{name:string,ico:string,dic:string,street:string,city:string,zip:string,country?:string} $snapshot
      */
@@ -141,13 +143,13 @@ final class CodebookImporter
         if ($mapped !== null) {
             return $mapped;
         }
-        if ($ico === '') {
-            // Název se na rozdíl od Pohody a PREMIER nezkracuje na délku sloupce (190).
-            $found = $this->identity->clientByName($ctx->supplierId, $name);
-            if ($found !== null) {
-                $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_CLIENT, $key, $found, $ctx->runId);
-                return $found;
-            }
+        // Zahraniční partner z EU IČO nemá: kontakt se stejným DIČ (bez konfliktního IČO).
+        // Název se na rozdíl od Pohody a PREMIER nezkracuje na délku sloupce (190).
+        $found = $this->identity->clientByVatId($ctx->supplierId, $snapshot['dic'], $ico, $name)
+            ?? ($ico === '' ? $this->identity->clientByName($ctx->supplierId, $name) : null);
+        if ($found !== null) {
+            $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_CLIENT, $key, $found, $ctx->runId);
+            return $found;
         }
         $clientId = $this->insertClient($ctx, $snapshot + ['email' => '', 'phone' => '', 'note' => 'Převzato z Money S3 (podle dokladu)'], $this->defaults($ctx->supplierId));
         $this->map->put($ctx->supplierId, MoneyS3ImportRepository::KIND_CLIENT, $key, $clientId, $ctx->runId);
@@ -201,6 +203,21 @@ final class CodebookImporter
             $p->count(self::STEP_POSTING_RULES, 'created');
             if ($recent !== null && !isset($recent[$key])) {
                 $p->count(self::STEP_POSTING_RULES, 'inactive');
+            }
+        }
+        $vatRules = $this->vatRateAccounts->prefill(
+            $ctx->backup, $ctx->supplierId, !$ctx->options->isDryRun(), array_keys($ctx->dirYears),
+        );
+        if ($vatRules !== []) {
+            $p->count(self::STEP_POSTING_RULES, 'vat_accounts', count($vatRules));
+        }
+        if ($ctx->advanceAccounts !== []) {
+            $advance = $this->advanceAccounts->prefill($ctx->advanceAccounts, $ctx->supplierId, !$ctx->options->isDryRun());
+            if ($advance['rules'] !== []) {
+                $p->count(self::STEP_POSTING_RULES, 'advance_accounts', count($advance['rules']));
+            }
+            foreach ($advance['warnings'] as $warning) {
+                $p->warn(self::STEP_POSTING_RULES, $warning['code'], $warning['text'], $warning['context']);
             }
         }
         $p->finish(self::STEP_POSTING_RULES);

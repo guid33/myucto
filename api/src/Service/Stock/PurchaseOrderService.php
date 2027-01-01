@@ -39,6 +39,7 @@ final class PurchaseOrderService
         private readonly WarehouseRepository $warehouses,
         private readonly DocumentSeriesService $series,
         private readonly PurchaseOrderStateService $states,
+        private readonly PurchaseOrderApproval $approval,
     ) {}
 
     // ── CRUD ─────────────────────────────────────────────────────────────────
@@ -75,8 +76,8 @@ final class PurchaseOrderService
      */
     public function update(int $supplierId, int $id, array $body, ?int $userId): array
     {
-        return $this->runInTransaction(function () use ($supplierId, $id, $body): array {
-            $existing = $this->requireLocked($supplierId, $id);
+        return $this->runInTransaction(function () use ($supplierId, $id, $body, $userId): array {
+            $existing = $this->requireLocked($supplierId, $id, 'edit');
             if (!in_array((string) $existing['state'], self::EDITABLE_STATES, true)) {
                 throw new StockException('order_not_editable', 'Upravovat lze jen rozpracovanou objednávku.', 409);
             }
@@ -101,6 +102,7 @@ final class PurchaseOrderService
             }
             $this->orders->replaceLines($supplierId, $id, $lines);
             $this->recalcTotals($supplierId, $id, $lines);
+            $this->approval->invalidate($supplierId, $existing, $userId);
 
             return $this->detailOrFail($supplierId, $id);
         });
@@ -110,7 +112,7 @@ final class PurchaseOrderService
     public function delete(int $supplierId, int $id): bool
     {
         return $this->runInTransaction(function () use ($supplierId, $id): bool {
-            $existing = $this->requireLocked($supplierId, $id);
+            $existing = $this->requireLocked($supplierId, $id, 'edit');
             if ((string) $existing['state'] !== 'draft') {
                 throw new StockException('order_not_editable', 'Smazat lze jen rozpracovanou objednávku.', 409);
             }
@@ -130,7 +132,13 @@ final class PurchaseOrderService
             return null;
         }
 
-        return $this->withFulfilment($supplierId, $order);
+        $detail = $this->withFulfilment($supplierId, $order);
+        $approval = $this->approval->snapshot($supplierId, $order);
+        unset($detail['approval_status'], $detail['approval_requested_by'], $detail['approval_decided_by'], $detail['approval_reason'], $detail['approval_version']);
+        $linked = $this->linkedPurchase($supplierId,$id,false);
+        if ($linked) $detail['procurement'] = ['id'=>(int)$linked['id'],'status'=>$linked['status']];
+        if ($approval !== null) $detail['approval'] = $approval;
+        return $detail;
     }
 
     /**
@@ -216,7 +224,8 @@ final class PurchaseOrderService
     public function send(int $supplierId, int $id, ?int $userId): array
     {
         return $this->runInTransaction(function () use ($supplierId, $id, $userId): array {
-            $order = $this->requireLocked($supplierId, $id);
+            $policy = $this->approval->policy($supplierId, true);
+            $order = $this->requireLocked($supplierId, $id, 'send');
             if ((string) $order['state'] === 'sent') {
                 // Idempotence dvojkliku — číslo se podruhé nepřiděluje.
                 return $this->detailOrFail($supplierId, $id);
@@ -227,6 +236,7 @@ final class PurchaseOrderService
             if ($this->orders->lines($supplierId, $id) === []) {
                 throw new StockException('invalid_order', 'Objednávka musí mít aspoň jeden řádek.');
             }
+            $this->approval->assertSendAllowed($supplierId, $order, $policy);
 
             if ($order['order_number'] === null) {
                 $year   = (int) substr((string) $order['order_date'], 0, 4);
@@ -241,6 +251,25 @@ final class PurchaseOrderService
 
             return $this->detailOrFail($supplierId, $id);
         });
+    }
+
+    public function approval(int $supplierId, int $id, int $userId, int $version, string $decision, ?string $reason): array
+    {
+        return $this->runInTransaction(function () use ($supplierId, $id, $userId, $version, $decision, $reason): array {
+            $policy = $this->approval->policy($supplierId, true);
+            $order = $this->requireLocked($supplierId, $id, 'edit');
+            if ($policy === null || $order['state'] !== 'draft') {
+                throw new StockException('order_approval_unavailable', 'Objednávku teď nelze předložit ke schválení.', 409);
+            }
+            if ($decision === 'request') $this->approval->request($supplierId, $order, $userId, $version);
+            else $this->approval->decide($supplierId, $order, $userId, $version, $decision, $reason, $policy);
+            return $this->detailOrFail($supplierId, $id);
+        });
+    }
+
+    public function approvalEnabled(int $supplierId): bool
+    {
+        return $this->approval->policy($supplierId) !== null;
     }
 
     /**
@@ -307,7 +336,15 @@ final class PurchaseOrderService
     public function cancel(int $supplierId, int $id, string $reason, ?int $userId): array
     {
         return $this->runInTransaction(function () use ($supplierId, $id, $reason, $userId): array {
-            $order = $this->requireLocked($supplierId, $id);
+            $order = $this->requireLocked($supplierId, $id, 'cancel');
+            $linked = $this->linkedPurchase($supplierId,$id,true);
+            if ($linked) {
+                if (!$userId) throw new StockException('procurement_actor','Storno propojené objednávky vyžaduje přihlášení uživatele.',409);
+                $this->db->pdo()->prepare("UPDATE procurement_documents SET status='cancelled', revision=revision+1 WHERE supplier_id=? AND id=?")->execute([$supplierId,$linked['id']]);
+                $this->db->pdo()->prepare("INSERT INTO procurement_changes(supplier_id,document_id,revision,actor_id,action,note,snapshot)
+                    SELECT supplier_id,id,revision,?,'cancel',?,JSON_OBJECT('purchase_order_id',purchase_order_id) FROM procurement_documents WHERE supplier_id=? AND id=?")
+                    ->execute([$userId,$reason,$supplierId,$linked['id']]);
+            }
             if (in_array((string) $order['state'], self::TERMINAL_STATES, true)) {
                 throw $this->badState($order, 'Objednávka je už uzavřená nebo stornovaná.');
             }
@@ -401,10 +438,12 @@ final class PurchaseOrderService
     public function reopen(int $supplierId, int $id, ?int $userId): array
     {
         return $this->runInTransaction(function () use ($supplierId, $id): array {
-            $order = $this->requireLocked($supplierId, $id);
+            $policy = $this->approval->policy($supplierId, true);
+            $order = $this->requireLocked($supplierId, $id, 'send');
             if ((string) $order['state'] !== 'closed') {
                 throw $this->badState($order, 'Znovu otevřít lze jen uzavřenou objednávku.');
             }
+            $this->approval->checkBudget($supplierId, $order, $policy);
 
             foreach ($this->orders->lines($supplierId, $id) as $line) {
                 if (StockValuation::qtyToT((string) $line['qty_cancelled']) !== 0) {
@@ -576,13 +615,34 @@ final class PurchaseOrderService
     // ── interní ──────────────────────────────────────────────────────────────
 
     /** @return array<string,mixed> */
-    private function requireLocked(int $supplierId, int $id): array
+    private function linkedPurchase(int $supplierId, int $id, bool $lock): array
+    {
+        $stmt = $this->db->pdo()->prepare('SELECT id,status FROM procurement_documents WHERE supplier_id=? AND purchase_order_id=?' . ($lock ? ' FOR UPDATE' : ''));
+        $stmt->execute([$supplierId,$id]);
+        return $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
+    }
+
+    private function requireLocked(int $supplierId, int $id, string $operation = ''): array
     {
         $order = $this->orders->lockForUpdate($supplierId, $id);
         if ($order === null) {
             throw new StockException('not_found', 'Objednávka nenalezena.', 404);
         }
 
+        if ($operation !== '') {
+            $linked = $this->linkedPurchase($supplierId,$id,true);
+            if ($linked && !($operation==='send' && $linked['status']==='approved')
+                && !($operation==='cancel' && $order['state']!=='draft')) {
+                throw new StockException('procurement_linked','Objednávka je propojena s řízeným nákupem. Nejprve tam dokončete schválení nebo zrušte vazbu stornem.',409);
+            }
+            if ($linked && $operation==='cancel') {
+                $stmt = $this->db->pdo()->prepare("SELECT 1 FROM procurement_allocations a
+                    JOIN purchase_invoices i ON i.id=a.purchase_invoice_id AND i.supplier_id=a.supplier_id
+                    WHERE a.supplier_id=? AND a.document_id=? AND i.status<>'cancelled' LIMIT 1 FOR UPDATE");
+                $stmt->execute([$supplierId,$linked['id']]);
+                if ($stmt->fetchColumn()) throw new StockException('procurement_used','K nákupu už je přiřazena faktura. Uzavřete pouze nedodaný zbytek.',409);
+            }
+        }
         return $order;
     }
 

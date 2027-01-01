@@ -77,6 +77,9 @@ final class PayrollRegistrationSpecVersionRules
             self::assertA1($payload);
         } elseif (in_array($action, [3, 4], true)) {
             self::assertDelta($payload, $action, self::array($data['delta'] ?? null));
+            if ($action === 4) {
+                self::assertUnemployment(self::array($data['unemployment'] ?? null));
+            }
         } elseif ($action === 2) {
             self::assertUnemployment(self::array($data['unemployment'] ?? null));
         } elseif ($action === 7) {
@@ -91,8 +94,9 @@ final class PayrollRegistrationSpecVersionRules
     /**
      * EDV 1.5.0.3 a 1.4.0.7, Slovník (DM-296), Changelog 1.5.0.3 ř. 277 až
      * 280: ročník musí odpovídat rozhodnému datu. Volba verze stojí na téže
-     * metodě ({@see PayrollRegistrationSchemaCatalog::decisiveDate()}); tady
-     * je pojistka proti payloadu složenému mimo službu podání.
+     * metodě ({@see PayrollRegistrationSchemaCatalog::versionFor()}, u A3/A4
+     * podle 10224, bez něj podle dne vyhotovení 10005); tady je pojistka
+     * proti payloadu složenému mimo službu podání.
      */
     private static function assertBoundary(PayrollRegistrationXmlPayload $payload): void
     {
@@ -101,27 +105,37 @@ final class PayrollRegistrationSpecVersionRules
             return;
         }
         $data = self::eventData($payload);
-        $date = $action === 1
-            ? ($payload->identity->regzecA1?->employment['actual_start_on'] ?? $payload->actualStartOn)
-            : PayrollRegistrationSchemaCatalog::decisiveDate(
+        if ($action === 1) {
+            $date = $payload->identity->regzecA1?->employment['actual_start_on'] ?? $payload->actualStartOn;
+            if (!is_string($date) || $date === '') {
+                return;
+            }
+            $expected = JmhzSpecVersion::forRegistrationEventDate($date);
+        } else {
+            $effectiveOn = (string) ($payload->eventSnapshot['effective_on'] ?? '');
+            if ($effectiveOn === '') {
+                return;
+            }
+            $date = PayrollRegistrationSchemaCatalog::decisiveDate($action, $effectiveOn, $data);
+            $expected = PayrollRegistrationSchemaCatalog::versionFor(
                 $action,
-                (string) ($payload->eventSnapshot['effective_on'] ?? ''),
+                $effectiveOn,
                 $data,
+                $payload->preparedOn,
             );
-        if (!is_string($date) || $date === '') {
-            return;
         }
-        $expected = JmhzSpecVersion::forRegistrationEventDate($date);
         if ($expected === $payload->specVersion) {
             return;
         }
         throw new PayrollRegistrationXmlException(
             'registration_spec_version_mismatch',
             PayrollRegistrationFieldVocabulary::action('REGZEC25', $action)
-                . " s rozhodným datem {$date} se podává formulářem "
+                . " s rozhodným datem {$date} vyhotovené {$payload->preparedOn}"
+                . ' se podává formulářem '
                 . ($expected === JmhzSpecVersion::V2027 ? 'REGZEC27' : 'REGZEC25')
-                . ', ČSSZ jiný ročník odmítne (hranice 1. 1. 2027). Připravte'
-                . ' podání znovu.',
+                . ', ČSSZ jiný ročník odmítne (hranice 1. 1. 2027, u změny'
+                . ' a opravy bez data skončení rozhoduje den vyhotovení,'
+                . ' REGZEC27 od 24. 12. 2026). Připravte podání znovu.',
         );
     }
 
@@ -177,6 +191,20 @@ final class PayrollRegistrationSpecVersionRules
     private static function assertNoValuesFrom2027(PayrollRegistrationXmlPayload $payload): void
     {
         $data = self::eventData($payload);
+        $delta = self::array($data['delta'] ?? null);
+        $action = $payload->interaction->actionCode;
+        $citizenship = match ($action) {
+            1 => self::citizenship($payload->identity->identity),
+            3, 4 => self::citizenship(self::array($delta['identity'] ?? null))
+                ?? (is_array($delta['foreign_worker'] ?? null) ? self::citizenship($payload->identity->identity) : null),
+            default => null,
+        };
+        if ($citizenship === PayrollRegistrationCodebooks::STATELESS_CITIZENSHIP) {
+            self::fail(
+                'registration_regzec25_value_from_2027',
+                'Bez státní příslušnosti (XX) se v údaji o občanství uvádí až ve formuláři REGZEC27.',
+            );
+        }
         $a1 = $payload->identity->regzecA1;
         $employments = [
             $a1?->employment,
@@ -400,8 +428,11 @@ final class PayrollRegistrationSpecVersionRules
      *   s důvodem 1; důvod 3 (rodinný příslušník občana EU) jen u občana
      *   mimo EU,
      * - ř. 244, 245, 258 až 263, 269 až 272 (JMHZ-3428): platnost pobytu
-     *   10568/10569 povinná u občana mimo EHP, u občana ČR zakázaná, „od"
-     *   před „do", jedno bez druhého ne.
+     *   10568/10569 u občana ČR zakázaná, „od" před „do", jedno bez druhého
+     *   ne. Povinná je u občana mimo EHP jen v přihlášce (A1) s nástupem od
+     *   1. 1. 2027: MPSV, Dotazy JMHZ, odpovědi 33 a 37 (doplnění u dřívějších
+     *   nástupů je dobrovolné, přes A3 jde, ale není povinné). Změna a oprava
+     *   (A3/A4) ji proto nevyžadují.
      *
      * @param array<string,mixed> $worker
      */
@@ -448,11 +479,12 @@ final class PayrollRegistrationSpecVersionRules
             );
         }
         $eea = in_array($citizenship, self::EEA_WITHOUT_CZ, true);
-        if (!$eea && $from === null && ($a1 || array_key_exists('free_access', $worker))) {
+        if ($a1 && !$eea && $from === null) {
             self::fail(
                 'registration_regzec27_stay_validity_missing',
-                "U občana státu mimo EHP ({$citizenship}) vyžaduje ČSSZ od"
-                    . ' 1. 1. 2027 platnost pobytu (od a do, ID 10568 a 10569).'
+                "U občana státu mimo EHP ({$citizenship}) vyžaduje ČSSZ"
+                    . ' v přihlášce s nástupem od 1. 1. 2027 platnost pobytu'
+                    . ' (od a do, ID 10568 a 10569).'
                     . ' Doplňte ji v údajích cizince podle průkazu o pobytu.',
             );
         }

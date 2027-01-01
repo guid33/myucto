@@ -36,7 +36,7 @@ final class PayrollRunCalculator
             ['payroll-run-input.v1', 'payroll-run-input.v2'],
             true,
         )) {
-            throw new \InvalidArgumentException('Nepodporované schéma vstupního snapshotu.');
+            throw new \InvalidArgumentException('Nepodporované schéma vstupního podkladu.');
         }
         $people = $this->rows($snapshot['people'] ?? null, 'people');
         usort($people, static fn (array $left, array $right): int =>
@@ -116,7 +116,9 @@ final class PayrollRunCalculator
                         ))->add(new Money($amountMinor))->minorUnits;
                     }
                     $inputResults[] = [
-                        'input_id' => $this->positiveInt($input['id'] ?? null, 'input.id'),
+                        'input_id' => PayrollMonthlyHolidayCompensation::isDerivedInput($input)
+                            ? $input['id']
+                            : $this->positiveInt($input['id'] ?? null, 'input.id'),
                         'component_code' => (string) ($component['code'] ?? ''),
                         'totals' => $inputTotals,
                         'withholding_candidate' => $impact->withholdingCandidate,

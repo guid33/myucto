@@ -1,5 +1,10 @@
+import type { DocumentListFilterParams, DocumentListInsights } from './documentList'
+import type { PartnerDocumentCheck } from './partnerIdentity'
+import type { EntityTag } from './entityTags'
+import type { WorkReportBillingSnapshot, WorkReportBillingPreview } from './workReportBilling'
 import { requestSupplierId } from '@/workspace/supplierContext'
 import { api } from './client'
+import { invoiceListFilterParams } from './listQueries'
 import type { DocumentLock } from './locks'
 import type { EetCreditNoteRefundResult } from './eet'
 import { appIsoDate } from '@/utils/date'
@@ -54,6 +59,18 @@ export interface InvoicePayment {
   tax_document_invoice_id: number | null
   tax_document_varsymbol?: string | null
   tax_document_status?: InvoiceStatus | null
+  /** Nestornovaný pokladní doklad, ze kterého platba vznikla: ruší ji jen storno dokladu v Pokladně. */
+  cash_document_number?: string | null
+  /** Platbu založil převod z jiného systému (POHODA, Money S3). */
+  taken_over?: boolean
+  /** Převzatá platba bez protějšku v MyÚčtu: server ji nesmaže. */
+  taken_over_locked?: boolean
+  /** Úhrada minulého roku převzatá z POHODY: daňový doklad k ní se nevystavuje. */
+  prior_year?: boolean
+  /** Daň z platby přiznal původní program (POHODA minulý rok, Money S3): daňový doklad k ní se nevystavuje. */
+  tax_declared_by_origin?: boolean
+  /** Výplň Money S3 (úhrada bez dokladu úhrady): smaže ji správce nebo právo invoices.edit_issued v nezamčeném období. */
+  money_s3_filler?: boolean
   created_at: string
 }
 
@@ -90,12 +107,124 @@ export interface AdvanceDrawdownCandidate {
   varsymbol: string | null
   issue_date: string | null
   total_with_vat: number
+  /** Nevyčerpaná částka zálohy s DPH (bez čerpání tohoto konceptu). */
   available: number
+  /** Totéž bez DPH. */
+  available_base?: number
+  /** Kolik z ní koncept čerpá teď (s DPH / bez DPH). */
+  drawn?: number
+  drawn_base?: number
+  /** Čísla daňových dokladů k platbě zálohy. */
+  tax_documents?: string
+  /** Podvojné účetnictví: úhrada zálohy je zaúčtovaná (banka, pokladna nebo počáteční stavy). */
+  receipt_posted?: boolean
+  payment_variable_symbol?: string | null
+  /** Variabilní symbol platby zálohy odpovídá VS vyúčtování. */
+  vs_match?: boolean
+  /** Čerpání zálohy konečnými fakturami v saldokontu (Kč). */
+  saldo_drawn?: number
+  /** Zálohu nejde odečíst: čerpá ji faktura v saldokontu, nebo tato faktura sama čerpá zálohu v saldokontu. */
+  saldo_blocked?: boolean
+  /** Záloha je navržená k odečtení (shoda VS, úhrada zaúčtovaná, vystavená nejpozději k DUZP). */
+  suggested?: boolean
+}
+
+/** Zálohy se stejným VS na kartě jiného klienta (nelze je odečíst, jen upozornit). */
+export interface AdvanceVsOtherClient {
+  client_id: number
+  client_name: string
+  advances: number
+  total_with_vat: number
+}
+
+export interface AdvanceDrawdownSuggestions {
+  variable_symbol: string | null
+  suggested_ids: number[]
+  suggested_gross: number
+  header_advance_paid: number
+  /** Hlavičková „Zaplaceno zálohou" odpovídá navrženým zálohám (null = hlavička je prázdná). */
+  header_advance_matches: boolean | null
+  /** Firma smí vystavit vyúčtování s přeplatkem k vrácení (Povolit vyúčtování s částkou k vyplacení). */
+  refund_allowed: boolean
+  other_clients: AdvanceVsOtherClient[]
+}
+
+export interface AdvanceVsPreviewRow {
+  invoice_id: number
+  varsymbol: string | null
+  status: string
+  client_id: number | null
+  client_name: string | null
+  currency: string | null
+  variable_symbol: string | null
+  amount_to_pay: number
+  advances: Array<{ id: number; varsymbol: string | null; issue_date: string | null; available: number }>
+  advances_gross: number
+  amount_to_pay_after: number
+  overpayment: number
+  replace_header_advance: boolean
+  ready: boolean
+  reason: string | null
+  message: string | null
+  other_clients: AdvanceVsOtherClient[]
+  applied?: boolean
+}
+
+export interface AdvanceVsBulkResult {
+  invoices: AdvanceVsPreviewRow[]
+  summary: { invoices: number; ready: number; applied: number; skipped: number; advances: number; advances_gross: number; overpayments: number }
+}
+
+/** Vazba dokladu na otevírací zápis (doklad převzatý z počátečních stavů). */
+export interface OpeningBalanceState {
+  in_opening: boolean
+  entry_id: number | null
+  entry_date: string | null
 }
 
 export interface AdvanceDrawdownResult {
-  drawdown: { proforma_id: number; amount: number; available: number; remaining: number }
+  drawdown: { proforma_id: number; amount: number; base?: number; available: number; remaining: number }
   invoice: Invoice
+}
+
+/** Čerpání zálohy fakturou podle odpočtových řádků § 37a (v měně dokladu). */
+export interface InvoiceAdvanceDrawdown {
+  proforma_id: number
+  varsymbol: string | null
+  gross: number
+  base: number
+  vat: number
+}
+
+export interface InvoiceAdvanceDrawdownSummary {
+  /** Plnění faktury: součet řádků mimo odpočty záloh. */
+  supply: { gross: number; base: number }
+  drawdowns: InvoiceAdvanceDrawdown[]
+}
+
+export type AdvanceDrawdownBasis = 'gross' | 'net'
+
+export interface InvoiceOtherItem {
+  id: number
+  document_no: string | null
+  title: string
+  partner_name: string | null
+  variable_symbol: string | null
+  issued_on: string
+  amount: number
+  currency: string
+  status: string
+  journal_entry_id: number | null
+  paid_amount: number
+  remaining_amount: number
+}
+
+export interface InvoiceOtherItemCandidate extends InvoiceOtherItem {
+  partner_id: number | null
+  due_on: string
+  vs_match: boolean
+  partner_match: boolean
+  amount_match: boolean
 }
 
 export interface AdvanceCandidate {
@@ -106,6 +235,13 @@ export interface AdvanceCandidate {
   issue_date: string | null
   total_with_vat: number
   currency: string
+}
+
+export interface TaxDocumentAdvanceLink {
+  advance_id: number
+  payment_id: number | null
+  filed_vat_period: string | null
+  accounting_period_locked: boolean
 }
 
 /** Vybraný kus (sériové číslo) nebo šarže na řádku faktury; množství v základní jednotce karty. */
@@ -129,6 +265,8 @@ export interface InvoiceItem {
    * Round-trip jako karta, jinak ji replaceItems (DELETE+INSERT) smaže.
    */
   list_unit_price?: number | null
+  /** Cenu řádku má zadat člověk (cena je zatím 0). Round-trip jako karta, zhasne se zadanou cenou. */
+  manual_price?: boolean
   /** Sleva z ceníkové ceny v %, dopočítá ji server (záporná = přirážka). Jen ke čtení. */
   line_discount_pct?: number | null
   vat_rate_id: number
@@ -142,6 +280,7 @@ export interface InvoiceItem {
   // 'text' = textový řádek mezi položkami: jen popis, do částek ani DPH nevstupuje.
   item_kind?: 'standard' | 'discount' | 'text'
   linked_work_report_id?: number | null
+  work_report_billing_key?: string | null
   vat_code?: string
   vat_label_cs?: string
   vat_label_en?: string
@@ -165,14 +304,24 @@ export interface InvoiceItem {
   accrual_to?: string | null
   /** Výnosový účet položky (6xx); null = produkt > kategorie > předkontace dokladu. Round-trip jako ostatní pole položky. */
   revenue_account_code?: string | null
+  /** Účet MD řádku (pohledávka, analytika 311); NULL = z předkontace řádku nebo dokladu. Jeden na doklad. */
+  counter_account_code?: string | null
+  /** Předkontace řádku — doplní účty, které řádek sám nemá. */
+  posting_rule_key?: string | null
   /** Kód položky prodávajícího z importu (ISDOC SellersItemIdentification), páruje podle něj pravidla výnosů. */
   seller_item_code?: string | null
+  /** Snímek kódu skladové karty z uložení řádku (read-only, migrace 2385); PDF ho tiskne ve sloupci Kód, když chybí seller_item_code. */
+  readonly stock_item_code?: string | null
+  /** Snímek EAN z uložení řádku se skladovou kartou (read-only, migrace 2480); PDF ho tiskne ve sloupci EAN. */
+  readonly stock_item_ean?: string | null
+  /** Záloha, ze které odpočtový řádek § 37a čerpá. Round-trip, jinak replaceItems vazbu zahodí. */
+  advance_invoice_id?: number | null
   /** Název karty z JOINu (read-only) — našeptávač jím zobrazí vybranou položku bez dalšího dotazu. */
   small_asset_name?: string | null
   asset_name?: string | null
   oss_applicable?: boolean
   oss_consumer_country?: string | null
-  oss_rate_type?: 'standard' | 'reduced' | 'second_reduced' | 'parking' | string | null
+  oss_rate_type?: 'standard' | 'reduced' | 'second_reduced' | 'super_reduced' | 'parking' | string | null
   oss_supply_type?: 'goods' | 'services' | null
   oss_exchange_rate?: number | null
   oss_exchange_rate_date?: string | null
@@ -185,6 +334,76 @@ export interface InvoiceItem {
    * smaže; není to editovatelné pole, uživatel ho zhasíná vypnutím OSS na položce.
    */
   oss_needs_manual_review?: boolean
+  /**
+   * Řádek recyklačního příspěvku (§ 73 z. 542/2020 Sb., migrace 2408): typ poplatku z číselníku.
+   * Round-trip jako karta, jinak replaceItems (DELETE+INSERT) z řádku udělá běžnou položku.
+   */
+  fee_type_id?: number | null
+  /** Řádek zboží, ke kterému příspěvek patří (id uloženého řádku). */
+  parent_item_id?: number | null
+  /** Snímek sazby pro tisk: za kus, nebo za kg hmotnosti karty. */
+  fee_rate_basis?: RecyclingFeeRateBasis | null
+  fee_weight_kg?: number | null
+  /** Sazba z karty v původní měně (`fee_rate_currency`), před přepočtem kurzem dokladu. */
+  fee_rate?: number | null
+  fee_rate_currency?: string | null
+  /** Kurz přepočtu sazby, jak ho tiskne PDF (CZK za 1 jednotku cizí měny). */
+  fee_exchange_rate?: number | null
+  readonly fee_type_name?: string | null
+  readonly fee_type_code?: string | null
+  readonly fee_collective_category?: string | null
+}
+
+export type RecyclingFeeRateBasis = 'piece' | 'kg'
+
+/** Šablona řádku recyklačního příspěvku pro skladovou kartu (POST /invoices/recycling-fee-templates). */
+export interface RecyclingFeeTemplate {
+  fee_type_id: number
+  fee_type_code: string
+  fee_type_name: string
+  collective_category: string | null
+  fee_vat_rate_id: number | null
+  fee_rate_basis: RecyclingFeeRateBasis
+  fee_weight_kg: number | null
+  fee_rate: number
+  fee_rate_currency: string
+  fee_exchange_rate: number | null
+  /** Sazba na kartě je včetně DPH. */
+  amount_includes_vat: boolean
+  /** Částka za 1 základní jednotku karty v měně dokladu (bez DPH, pokud amount_includes_vat=false). */
+  unit_amount: number
+  unit: string
+  description: string
+}
+
+export interface RecyclingFeeTemplatesResponse {
+  /** false = firma nemá žádný typ poplatku označený jako recyklační příspěvek. */
+  enabled: boolean
+  templates: Record<string, RecyclingFeeTemplate[]>
+  exchange_rate: number | null
+  warnings: Array<{ code: string; stock_item_id: number; fee_type_id: number }>
+}
+
+export interface RecyclingFeeSummaryRow {
+  fee_type_id: number
+  code: string
+  name: string
+  collective_category: string | null
+  rate_basis: RecyclingFeeRateBasis
+  sold_quantity: number
+  returned_quantity: number
+  quantity: number
+  weight_kg: number
+  amount_czk: number
+  documents: number
+}
+
+export interface RecyclingFeeSummary {
+  date_from: string
+  date_to: string
+  types: RecyclingFeeSummaryRow[]
+  categories: Array<Omit<RecyclingFeeSummaryRow, 'fee_type_id' | 'code' | 'name' | 'rate_basis' | 'documents'>>
+  totals: { sold_quantity: number; returned_quantity: number; quantity: number; weight_kg: number; amount_czk: number; documents: number }
 }
 
 export interface VatBreakdownRow {
@@ -204,24 +423,54 @@ export interface InvoiceTotals {
   discount_amount?: number
 }
 
-export type InvoiceRoundingMode = 'auto' | 'none' | 'whole_czk'
+export type InvoiceRoundingMode = 'auto' | 'none' | 'whole_czk' | 'whole_czk_card' | 'whole_czk_advance'
+
+/** Pozastávka (zádržné): zadaná procentem z „Celkem" nebo pevnou částkou. */
+export type RetentionMode = 'percent' | 'amount'
+
+/** Stav pozastávky odvozený serverem (null = doklad pozastávku nemá). */
+export interface RetentionState {
+  amount: number
+  /** amount_to_pay − pozastávka */
+  amount_now: number
+  /** Neuhrazený zbytek části k úhradě nyní. */
+  outstanding_now: number
+  /** Neuhrazená pozastávka. */
+  outstanding: number
+  paid: boolean
+  due_date: string | null
+  is_due: boolean
+  is_overdue: boolean
+}
+
+/** Pozastávka na veřejné web faktuře. */
+export interface PublicInvoiceRetention {
+  amount: number
+  percent: number | null
+  due_date: string | null
+  note: string | null
+  amount_now: number
+  outstanding_retention: number
+  payable_now: number
+}
 
 /**
  * Forma úhrady (migrace 1128) — sdílená doména pro vydané i přijaté faktury,
  * zrcadlí PHP `MyInvoice\Support\PaymentMethods`. `direct_debit` (inkaso/SIPO) je
  * důvod, proč pole vzniklo: na takovou přijatou fakturu se NESMÍ vystavit platební
- * příkaz, jinak se platí dvakrát.
+ * příkaz, jinak se platí dvakrát. `card_online` (platební brána) mají jen vydané doklady.
  */
 export type PaymentMethod =
   | 'bank_transfer'
   | 'direct_debit'
   | 'card'
+  | 'card_online'
   | 'cash'
   | 'cash_on_delivery'
   | 'offset'
   | 'other'
 
-/** Pořadí pro selecty; klíč i18n je `payment_method.<hodnota>`. */
+/** Pořadí pro selecty přijatých faktur a dodavatelů (bez `card_online`); klíč i18n je `payment_method.<hodnota>`. */
 export const PAYMENT_METHODS: PaymentMethod[] = [
   'bank_transfer',
   'direct_debit',
@@ -245,6 +494,16 @@ export interface InvoiceCashDocument {
   status: 'draft' | 'posted'
 }
 
+/** Dobropis k faktuře v jejím detailu (i koncept a stornovaný). */
+export interface InvoiceCreditNote {
+  id: number
+  varsymbol: string | null
+  status: InvoiceStatus
+  issue_date: string
+  total_with_vat: number
+  currency: string
+}
+
 /**
  * § 31 a § 31a ZDPH — jedna platba rozpisu splátkového nebo platebního kalendáře.
  *
@@ -264,13 +523,61 @@ export interface PaymentScheduleRow {
   note: string | null
 }
 
+/** Metadata uloženého originálu PDF vydané faktury. */
+export interface InvoiceOriginalPdfMeta {
+  imported_pdf_path: string
+  imported_pdf_hash: string
+  imported_pdf_size_bytes: number
+  imported_pdf_original_name: string
+  replaced: boolean
+}
+
+export interface InvoiceOriginalPdfCandidate {
+  id: number
+  varsymbol: string | null
+  payment_variable_symbol: string | null
+  invoice_type: string
+  status: string
+  issue_date: string | null
+  total_with_vat: number | null
+  currency: string | null
+  client_name: string | null
+  has_original: boolean
+}
+
+export interface InvoiceOriginalPdfMatch {
+  file: string
+  status: 'matched' | 'unmatched' | 'ambiguous'
+  reason: 'multiple_invoices' | 'duplicate_file' | null
+  invoice_id: number | null
+  candidate_ids: number[]
+  invoice: InvoiceOriginalPdfCandidate | null
+  candidates: InvoiceOriginalPdfCandidate[]
+}
+
+export interface InvoicePublicLink {
+  url: string
+  token: string
+  public_viewed_at: string | null
+  published_at: string | null
+}
+
 export interface Invoice {
+  is_zero_invoice?: boolean
+  nothing_to_pay?: boolean
+  nothing_to_post?: boolean
+  tags?: EntityTag[]
   id: number
   varsymbol: string | null
   /** Samostatný platební VS (#249); null = odvodí se z čísla dokladu. */
   payment_variable_symbol?: string | null
   /** Efektivní platební VS (payment_variable_symbol, jinak číslice z čísla dokladu). */
   payment_varsymbol?: string
+  /** Párovací symbol záloh z importu (číslo zákazníka), jen ke čtení. */
+  advance_pairing_symbol?: string | null
+  /** Odkaz na doklad ve zdrojovém systému importu (`inv:extId`), jen ke čtení. */
+  import_ext_ref?: string | null
+  import_ext_system?: string | null
   invoice_type: InvoiceType
   parent_invoice_id: number | null
   /** Kalendář, ke kterému patří interní doklad splátky nebo daňový doklad k její úhradě. */
@@ -283,11 +590,15 @@ export interface Invoice {
   issue_date: string
   tax_date: string | null
   due_date: string
+  /** Dávka importu souborů, ze které doklad vznikl (jinak null). */
+  import_batch_id?: string | null
   currency_id: number
   currency: string
   reverse_charge: boolean
-  /** § 30 ZDPH — zjednodušený daňový doklad (do 10 000 Kč vč. daně). */
+  /** Zjednodušený daňový doklad plátce nebo doklad neplátce s volitelným odběratelem. */
   is_simplified: boolean
+  is_consumer_sale?: boolean
+  supplier_snapshot?: string | null
   /** Zjednodušený doklad bez údajů odběratele na PDF a webové faktuře (migrace 2037). */
   hide_customer_on_pdf?: boolean
   /** Cenová hladina zvolená na dokladu (přepíše hladinu odběratele); null = hladina odběratele. */
@@ -296,6 +607,8 @@ export interface Invoice {
   payment_schedule?: PaymentScheduleRow[]
   /** Nestornované pokladní doklady k faktuře (úhrada PPD, výplata VPD); jen v detailu. */
   cash_documents?: InvoiceCashDocument[]
+  /** Dobropisy k dokladu (parent_invoice_id), i koncepty a stornované; jen v detailu. */
+  credit_notes?: InvoiceCreditNote[]
   /** Ceny položek zadané včetně DPH (brutto) — DPH se počítá shora koeficientem. */
   prices_include_vat: boolean
   /** Doklad není základem daně z příjmů (§4 osvobození / přefakturace) → vyloučen z DPFO/DPPO i SP/ZP. DPH/KH/tržby nedotčeny. */
@@ -303,6 +616,10 @@ export interface Invoice {
   income_tax_exempt_reason: string | null
   language: 'cs' | 'en'
   supplier_order_number: string | null
+  /** Popis faktury pro přehled (#522); na PDF se netiskne. Starší server klíč nevrací. */
+  invoice_description?: string | null
+  /** Interní poznámka dokladu (#389); nikam se netiskne. */
+  internal_note?: string | null
   /** Kdo doklad vystavil (migrace 2032); null u konceptu a dokladů vystavených bez uživatele. */
   issued_by?: number | null
   /** Jméno vystavitele v okamžiku vystavení. */
@@ -312,6 +629,8 @@ export interface Invoice {
   note_above_items: string | null
   note_below_items: string | null
   revenue_category_id: number | null
+  /** Řada z číselníku: na konceptu volba, na vystaveném dokladu nová řada (null = dosavadní číslování). */
+  number_series_id?: number | null
   revenue_category_label?: string | null
   revenue_category_code?: string | null
   /** Klasifikace plnění pro DPHDP3/KH nastavená na hlavičce (položky mohou mít vlastní). */
@@ -320,15 +639,34 @@ export interface Invoice {
   // u dokladu s parent_invoice_id → rodič (proforma / původní faktura).
   final_invoice?: { id: number; varsymbol: string | null; status: InvoiceStatus } | null
   parent_invoice?: { id: number; varsymbol: string | null; status: InvoiceStatus; invoice_type: InvoiceType } | null
+  advance_tax_documents?: { id: number; varsymbol: string | null; status: InvoiceStatus }[]
+  can_unlink_tax_document_advance?: boolean
+  /** Konečná faktura: plnění a čerpání záloh odpočtovými řádky (i víc záloh). */
+  advance_drawdown?: InvoiceAdvanceDrawdownSummary | null
   // U daňového dokladu bez vazby: existují u odběratele nespárované zálohy k propojení?
   has_advance_candidates?: boolean
   // U nepropojené proformy: existují u odběratele nepropojené daňové doklady k propojení?
   has_final_candidates?: boolean
+  /** Ostatní pohledávka, jejíž zápis fakturu účtuje (faktura vlastní zápis nemá). */
+  other_item_id?: number | null
+  other_item_link?: InvoiceOtherItem | null
+  /** Jediná pohledávka se shodným VS i částkou, na kterou lze fakturu navázat. */
+  other_item_suggestion?: InvoiceOtherItem | null
   recurring_template_id: number | null
   advance_paid_amount: number
   discount_percent: number
   payment_method: PaymentMethod
+  payment_gateway_name?: string | null
   rounding_mode?: InvoiceRoundingMode
+  /** Pozastávka: null = bez pozastávky. */
+  retention_mode?: RetentionMode | null
+  retention_percent?: number | null
+  /** Výsledná částka pozastávky v měně dokladu (0 = bez pozastávky). */
+  retention_amount?: number
+  /** null = do dokončení díla / dle smlouvy */
+  retention_due_date?: string | null
+  retention_note?: string | null
+  retention_state?: RetentionState | null
   /**
    * Hotovostní vyrovnání (migrace 1327): pokladna, do které se doklad inkasuje.
    * Platí jen s `payment_method = 'cash'`; při vystavení z ní vznikne zaúčtovaný
@@ -365,7 +703,7 @@ export interface Invoice {
   booked_at?: string | null
   cancelled_at: string | null
   pdf_path: string | null
-  /** Zdrojové PDF z importu (iDoklad/Fakturoid) — oddělené od našeho rendered `pdf_path`. */
+  /** Originál PDF (z importu iDoklad/Fakturoid nebo ručně nahraný) — oddělený od našeho rendered `pdf_path`. */
   imported_pdf_path: string | null
   imported_pdf_original_name?: string | null
   imported_pdf_size_bytes?: number | string | null
@@ -377,13 +715,20 @@ export interface Invoice {
   client_main_email?: string
   client_ic?: string | null
   client_dic?: string | null
+  /** Plátcovství podle aktuální karty odběratele (0/1). */
+  client_current_is_vat_payer?: boolean | number | null
+  /** Údaje odběratele na dokladu (snapshot vystavené faktury) proti kartě (detail dokladu). */
+  client_dic_check?: PartnerDocumentCheck | null
   client_language?: 'cs' | 'en'
   client_currency_default?: string
   client_currency_default_id?: number
   client_reverse_charge?: boolean
   /** Odběratelem je systémový koncový zákazník (zjednodušený doklad bez odběratele, § 30). */
   client_is_walk_in?: boolean
+  /** Odběratel je drobný zákazník bez adresy (#310): jen zjednodušený doklad do limitu § 30. */
+  client_simplified_only?: boolean
   project_name?: string | null
+  project_billing_template_id?: number | null
   project_hourly_rate?: number | null
   project_payment_due_days?: number | null
   currency_symbol?: string
@@ -475,13 +820,20 @@ export interface ExchangeRateMeta {
   rate: number
   rate_date: string
   fallback_used: boolean
-  source: 'cache' | 'fresh' | 'last_known' | 'fixed'
+  /** `original` = dobropis převzal kurz opravovaného dokladu (§ 42 odst. 7 ZDPH). */
+  source: 'cache' | 'fresh' | 'last_known' | 'fixed' | 'original'
   /** Firma je v pevném kurzovém režimu (§24/7), ale pro toto období/měnu není
    *  pevný kurz nastavený — doklad se přesto uložil s denním kurzem ČNB. */
   fixed_missing?: boolean
 }
 
 export interface InvoiceListItem {
+  nothing_to_post?: boolean
+  is_zero_invoice?: boolean
+  nothing_to_pay?: boolean
+  is_simplified?: boolean
+  is_consumer_sale?: boolean
+  tags?: EntityTag[]
   country?: string | null
   note_above_items?: string | null
   note_below_items?: string | null
@@ -493,6 +845,10 @@ export interface InvoiceListItem {
   varsymbol: string | null
   payment_varsymbol?: string
   supplier_order_number?: string | null
+  /** Popis faktury (#522); v seznamu má pod odběratelem přednost před zakázkou. */
+  invoice_description?: string | null
+  /** Interní poznámka dokladu (#389) pro volitelný sloupec seznamu. */
+  internal_note?: string | null
   invoice_type: InvoiceType
   parent_invoice_id: number | null
   /** Kalendář, ke kterému patří interní doklad splátky nebo daňový doklad k její úhradě. */
@@ -514,8 +870,12 @@ export interface InvoiceListItem {
   /** Zbývá uhradit v měně dokladu (0 u finálního dokladu k zaplacené proformě a u „Uhrazeno" bez platby). */
   remaining_amount?: number
   payment_status?: PaymentStatus | null
+  retention_amount?: number
+  retention_due_date?: string | null
+  retention_state?: RetentionState | null
   status: InvoiceStatus
   payment_method: PaymentMethod
+  payment_gateway_name?: string | null
   /** Kurz CZK / 1 jednotka měny dokladu; null u CZK dokladů. */
   exchange_rate?: number | null
   sent_at: string | null
@@ -525,6 +885,8 @@ export interface InvoiceListItem {
   cancelled_at: string | null
   booked_at?: string | null
   client_company_name: string
+  client_ic?: string | null
+  client_dic?: string | null
   project_name: string | null
   project_requires_approval?: boolean
   has_work_report?: boolean
@@ -564,8 +926,14 @@ export interface MonthGroup {
   invoices: InvoiceListItem[]
 }
 
+export type ZeroInvoiceConfirmation = { confirm_zero_invoice: true }
+
 export interface InvoicePayload {
+  confirm_zero_invoice?: true
+  tags?: string[]
   invoice_type?: InvoiceType
+  /** Řada z číselníku (jen koncept); vynechané = beze změny, null = výchozí řada druhu. */
+  number_series_id?: number | null
   /** null jen u zjednodušeného dokladu (§ 30) — backend doplní koncového zákazníka. */
   client_id: number | null
   project_id?: number | null
@@ -591,12 +959,22 @@ export interface InvoicePayload {
   income_tax_exempt_reason?: string | null
   language?: 'cs' | 'en'
   supplier_order_number?: string | null
+  /** Popis faktury (#522); chybějící klíč hodnotu NEMĚNÍ, null ji vymaže. */
+  invoice_description?: string | null
+  /** Interní poznámka (#389); chybějící klíč hodnotu NEMĚNÍ, null ji vymaže. */
+  internal_note?: string | null
   note_above_items?: string | null
   note_below_items?: string | null
   advance_paid_amount?: number
   discount_percent?: number
   payment_method?: PaymentMethod
   rounding_mode?: InvoiceRoundingMode
+  /** Pozastávka; null ji zruší, chybějící klíč ji nemění. */
+  retention_mode?: RetentionMode | null
+  retention_percent?: number | null
+  retention_amount?: number
+  retention_due_date?: string | null
+  retention_note?: string | null
   /**
    * Hotovostní vyrovnání (migrace 1327) — pokladna pro inkaso hotově.
    * Zapisuje se jen když je klíč přítomen; null volbu i dřív založený PPD zruší.
@@ -615,14 +993,18 @@ export interface InvoicePayload {
   revenue_category?: string | null
   revenue_category_id?: number | null
   items: Array<{
+    id?: number | null
     description: string
     quantity: number
     unit: string
     duration_minutes?: number | null
     unit_price_without_vat: number
     list_unit_price?: number | null
+    manual_price?: boolean
     vat_rate_id: number
     order_index: number
+    linked_work_report_id?: number | null
+    work_report_billing_key?: string | null
     stock_item_id?: number | null
     warehouse_id?: number | null
     tracking_allocations?: InvoiceItemTrackingAllocation[]
@@ -643,7 +1025,20 @@ export interface InvoicePayload {
     oss_original_period?: string | null
     /** Round-trip příznaku „místo plnění systém neurčil" — viz InvoiceItem. */
     oss_needs_manual_review?: boolean
+    fee_type_id?: number | null
+    /** Index řádku zboží v tomto poli `items` (vazba řádku recyklačního příspěvku). */
+    parent_index?: number | null
+    fee_rate_basis?: RecyclingFeeRateBasis | null
+    fee_weight_kg?: number | null
+    fee_rate?: number | null
+    fee_rate_currency?: string | null
+    fee_exchange_rate?: number | null
   } | InvoicePayloadTextItem>
+  /**
+   * false = řádky recyklačních příspěvků spravuje klient (editor) a server je jen uloží.
+   * Bez klíče je server doplní a srovná podle skladových karet.
+   */
+  recycling_fees_auto?: boolean
 }
 
 /** Textový řádek v payloadu dokladu: jen druh, text a pořadí (server ho vynuluje). */
@@ -659,7 +1054,9 @@ export interface InvoicePayloadTextItem {
  */
 export type OssReviewScope = 'any' | 'oss' | 'domestic'
 
-export interface ListFilters {
+export interface ListFilters extends DocumentListFilterParams {
+  tag_ids?: string
+  include_tags?: boolean
   include_vat_classification?: boolean
   include_journal_notes?: boolean
   include_document_tags?: boolean
@@ -680,7 +1077,10 @@ export interface ListFilters {
   date_to?: string
   currency?: string
   unpaid_only?: boolean
+  cashflow_draft_unscheduled?: boolean
   overdue?: boolean
+  /** Pozastávka: `open` = neuhrazené pozastávky, `any` = doklady s pozastávkou. */
+  retention?: 'open' | 'any'
   /**
    * Neuhrazené K DATU X (YYYY-MM-DD) — na rozdíl od `unpaid_only` (dnešní status) jde
    * o stav, jaký doklad měl k historickému dni: vystavený do X, u kterého k X nebyl
@@ -710,6 +1110,13 @@ export interface ListFilters {
    * bez kategorie zůstávají, dokud se nevyloučí i sentinel `none`.
    */
   revenue_category_exclude?: string[]
+  /**
+   * Hodnoty dimenzí oddělené čárkou (max 10). Doklad vyhovuje, když hodnotu (nebo
+   * podřízenou) má na hlavičce, na položce nebo ve splitu; rozdělený doklad se ukáže celý.
+   */
+  dimension_value_id?: string
+  /** false = jen vybrané hodnoty bez podřízených (výchozí je včetně podřízených). */
+  dimension_descendants?: boolean
   q?: string
   page?: number
   per_page?: number
@@ -793,34 +1200,10 @@ export interface OssBulkFailure {
   pdf_not_invalidated: number[]
 }
 
+
 export const invoicesApi = {
   listGrouped: (filters: ListFilters = {}) => {
-    const params: Record<string, string | number> = {}
-    if (filters.q) params.q = filters.q
-    if (filters.status) {
-      params['filter[status]'] = Array.isArray(filters.status) ? filters.status.join(',') : filters.status
-    }
-    if (filters.type) {
-      params['filter[type]'] = Array.isArray(filters.type) ? filters.type.join(',') : filters.type
-    }
-    if (filters.client_id)   params['filter[client_id]']   = filters.client_id
-    if (filters.project_id)  params['filter[project_id]']  = filters.project_id
-    if (filters.year)        params['filter[year]']        = filters.year
-    if (filters.month)       params['filter[month]']       = filters.month
-    if (filters.date_from)   params['filter[date_from]']   = filters.date_from
-    if (filters.date_to)     params['filter[date_to]']     = filters.date_to
-    if (filters.currency)    params['filter[currency]']    = filters.currency
-    if (filters.unpaid_only) params['filter[unpaid_only]'] = 1
-    if (filters.overdue)     params['filter[overdue]']     = 1
-    if (filters.unpaid_as_of) params['filter[unpaid_as_of]'] = filters.unpaid_as_of
-    if (filters.booked)      params['filter[booked]']      = filters.booked
-    if (filters.oss_review)  params['filter[oss_review]']  = filters.oss_review
-    if (filters.revenue_category_id?.length) {
-      params['filter[revenue_category_id]'] = filters.revenue_category_id.join(',')
-    }
-    if (filters.revenue_category_exclude?.length) {
-      params['filter[revenue_category_exclude]'] = filters.revenue_category_exclude.join(',')
-    }
+    const params = invoiceListFilterParams(filters)
     if (filters.page)        params.page                   = filters.page
     if (filters.per_page)    params.per_page               = filters.per_page
     if (filters.sort_key)    params.sort_key               = filters.sort_key
@@ -829,23 +1212,25 @@ export const invoicesApi = {
     if (filters.include_kh) params['filter[include_kh]'] = 1
     if (filters.include_vat_classification) params['filter[include_vat_classification]'] = 1
     if (filters.include_journal_notes) params['filter[include_journal_notes]'] = 1
+    if (filters.include_tags) params['filter[include_tags]'] = 1
     if (filters.include_document_tags) params['filter[include_document_tags]'] = 1
     if (filters.include_vat_breakdown) params['filter[include_vat_breakdown]'] = 1
     if (filters.include_posting_accounts) params['filter[include_posting_accounts]'] = 1
     if (filters.include_dimensions) params['filter[include_dimensions]'] = 1
-    return api.get<{ data: MonthGroup[]; meta: InvoiceListMeta }>('/invoices', { params }).then(r => r.data)
+    return api.get<{ data: MonthGroup[]; meta: InvoiceListMeta; insights?: DocumentListInsights }>('/invoices', { params }).then(r => r.data)
   },
 
   /**
    * Plochý seznam OTEVŘENÝCH (nezaplacených) vystavených faktur a proforem pro picker
-   * (např. kotva sloučené úhrady v bankovním párování). Vrací max `limit` položek
-   * seřazených dle splatnosti. Hledá fulltextem (varsymbol + jméno klienta).
+   * (např. rozpad souhrnné úhrady v bance). Vrací max `limit` položek.
+   * Hledá fulltextem (varsymbol + jméno klienta).
    */
-  searchOpen: (q: string, limit = 20): Promise<InvoiceListItem[]> =>
+  searchOpen: (q: string, limit = 20, currency?: string): Promise<InvoiceListItem[]> =>
     invoicesApi.listGrouped({
       q,
       status: ['issued', 'sent', 'reminded'],
       type: ['invoice', 'proforma'],
+      currency,
       unpaid_only: true,
       per_page: limit,
     }).then(r => r.data.flatMap(g => g.invoices)),
@@ -863,6 +1248,13 @@ export const invoicesApi = {
       per_page: limit,
     }).then(r => r.data.flatMap(g => g.invoices)),
 
+  /** Kniha vystavených faktur nad filtrem seznamu (bez stránkování). */
+  bookUrl: (filters: ListFilters, format: 'pdf' | 'xlsx') => {
+    const query = new URLSearchParams({ format })
+    for (const [key, value] of Object.entries(invoiceListFilterParams(filters))) query.set(key, String(value))
+    return `/api/invoices/book?${query.toString()}`
+  },
+
   exportSelectedPdf: (ids: number[], signPdf = false) =>
     api.get<Blob>('/invoices/export.pdf', {
       params: {
@@ -877,6 +1269,16 @@ export const invoicesApi = {
   /** Období časového rozlišení výnosu u řádků — smí i u vystavené a zaúčtované faktury. */
   setAccrual: (id: number, items: Array<{ id: number; accrual_from: string | null; accrual_to: string | null }>) =>
     api.put<Invoice>(`/invoices/${id}/accrual`, { items }).then(r => r.data),
+  /** Interní štítky celou sadou — i u vystavené a zaúčtované faktury, nejsou účetním údajem. */
+  setTags: (id: number, tags: string[]) =>
+    api.post<Invoice>(`/invoices/${id}/tags`, { tags }).then(r => r.data),
+  /** Popis faktury (#522) a interní poznámka (#389) — i u vystavené a zaúčtované faktury, nikam se netisknou. */
+  setTexts: (id: number, texts: { invoice_description?: string | null; internal_note?: string | null }) =>
+    api.post<Invoice>(`/invoices/${id}/texts`, texts).then(r => r.data),
+  /** Dříve použité popisy položek firmy pro našeptávač v editoru (volba firmy, migrace 2480). */
+  itemDescriptions: (q: string, limit = 8, signal?: AbortSignal) =>
+    api.get<{ description: string }[]>('/invoices/item-descriptions', { params: { q, limit }, signal })
+      .then(r => r.data.map(row => row.description)),
   /**
    * Vrátí náhled, jaké číslo faktura dostane při Vystavení (BEZ inkrementu counteru).
    * Používá se v editoru jako placeholder „automaticky: JD2026-01".
@@ -888,6 +1290,8 @@ export const invoicesApi = {
     revenueCategoryId?: number,
     /** Zjednodušený daňový doklad, může mít vlastní řadu firmy. */
     simplified?: boolean,
+    /** Řada z číselníku vybraná v hlavičce (bez ní výchozí řada druhu). */
+    numberSeriesId?: number | null,
   ) =>
     api.get<{ varsymbol: string; has_template: boolean }>(
       `/invoices/preview-varsymbol`,
@@ -898,10 +1302,21 @@ export const invoicesApi = {
           ...(clientId ? { client_id: clientId } : {}),
           ...(revenueCategoryId ? { revenue_category_id: revenueCategoryId } : {}),
           ...(simplified ? { simplified: 1 } : {}),
+          ...(numberSeriesId ? { number_series_id: numberSeriesId } : {}),
         },
       },
     ).then(r => r.data),
   create: (payload: InvoicePayload) => api.post<Invoice>('/invoices', payload).then(r => r.data),
+  recyclingFeeTemplates: (body: {
+    stock_item_ids: number[]
+    currency_id?: number | null
+    exchange_rate?: number | null
+    issue_date?: string | null
+    tax_date?: string | null
+    language?: string | null
+  }) => api.post<RecyclingFeeTemplatesResponse>('/invoices/recycling-fee-templates', body).then(r => r.data),
+  recyclingFeeSummary: (params: { date_from?: string; date_to?: string } = {}) =>
+    api.get<RecyclingFeeSummary>('/invoices/recycling-fees', { params }).then(r => r.data),
   update: (id: number, payload: InvoicePayload, force = false) =>
     api.put<Invoice>(`/invoices/${id}${force ? '?force=1' : ''}`, payload).then(r => r.data),
   /**
@@ -915,11 +1330,11 @@ export const invoicesApi = {
     }).then(r => r.data),
 
   // Akce nad fakturou
-  issue:    (id: number) => api.post<Invoice>(`/invoices/${id}/issue`).then(r => r.data),
+  issue:    (id: number, confirmation?: ZeroInvoiceConfirmation) => api.post<Invoice>(`/invoices/${id}/issue`, confirmation).then(r => r.data),
   markPaid: (id: number, paidAt?: string, opts?: {
     sendThanks?: boolean
     thanksTrigger?: 'manual' | 'bulk'
-    /** Okolnosti vrácení peněz k dobropisu pro EET (channel, contact_context, eet_device_id, eet_context). */
+    /** Okolnosti úhrady nebo vrácení peněz k dobropisu pro EET (channel, contact_context, eet_device_id, eet_context). */
     eet?: Record<string, string | number>
   }) =>
     api.post<Invoice & { eet?: EetCreditNoteRefundResult }>(`/invoices/${id}/mark-paid`, {
@@ -929,6 +1344,9 @@ export const invoicesApi = {
     }).then(r => r.data),
   unmarkPaid: (id: number) =>
     api.post<Invoice>(`/invoices/${id}/unmark-paid`, {}).then(r => r.data),
+  /** Splatnost a poznámka pozastávky i u vystavené faktury (právo invoices.mark_paid). */
+  setRetention: (id: number, payload: { retention_due_date: string | null; retention_note?: string | null }) =>
+    api.put<Invoice>(`/invoices/${id}/retention`, payload).then(r => r.data),
   /**
    * Obnoví snapshoty stran (dodavatel/odběratel/banka) ze živých dat i u uzamčeného
    * dokladu — částky, stav ani číslo se nemění. Jen admin. Na výkazy DPH to vliv
@@ -960,9 +1378,10 @@ export const invoicesApi = {
       `/invoices/${id}/payments/${paymentId}`,
     ).then(r => r.data),
   // Daňový doklad k přijaté platbě (DUZP = datum platby) — DRAFT, idempotentní
-  createPaymentTaxDocument: (id: number, paymentId: number) =>
+  createPaymentTaxDocument: (id: number, paymentId: number, vatRateId?: number) =>
     api.post<{ tax_document_id: number; payments: InvoicePayment[] }>(
       `/invoices/${id}/payments/${paymentId}/tax-document`,
+      vatRateId ? { vat_rate_id: vatRateId } : undefined,
     ).then(r => r.data),
   // Koncept vyúčtovací faktury k záloze → daňový doklad k přijaté platbě (koncept se odstraní)
   convertToTaxDocument: (id: number) =>
@@ -992,13 +1411,44 @@ export const invoicesApi = {
     api.post<Invoice>(`/invoices/${id}/link-advance`, { advance_id: advanceId }).then(r => r.data),
   unlinkAdvance: (id: number) =>
     api.delete<Invoice>(`/invoices/${id}/link-advance`).then(r => r.data),
+  taxDocumentAdvanceCandidates: (id: number) =>
+    api.get<{ candidates: AdvanceCandidate[] }>(`/invoices/${id}/tax-document-advance-candidates`).then(r => r.data.candidates),
+  linkTaxDocumentAdvance: (id: number, advanceId: number) =>
+    api.post<TaxDocumentAdvanceLink>(`/invoices/${id}/tax-document-advance`, { advance_id: advanceId }).then(r => r.data),
+  unlinkTaxDocumentAdvance: (id: number) =>
+    api.delete<{ advance_id: number }>(`/invoices/${id}/tax-document-advance`).then(r => r.data),
+  // Faktura krytá ostatní pohledávkou (prodej zaúčtovaný už smlouvou)
+  otherItemCandidates: (id: number, q = '') =>
+    api.get<{ items: InvoiceOtherItemCandidate[] }>(`/invoices/${id}/other-item-candidates`, { params: q ? { q } : {} })
+      .then(r => r.data.items),
+  linkOtherItem: (id: number, otherItemId: number) =>
+    api.post<Invoice>(`/invoices/${id}/other-item-link`, { other_item_id: otherItemId }).then(r => r.data),
+  unlinkOtherItem: (id: number) =>
+    api.delete<Invoice>(`/invoices/${id}/other-item-link`).then(r => r.data),
+  openingBalance: (id: number) =>
+    api.get<{ opening_balance: OpeningBalanceState }>(`/invoices/${id}/opening-balance`).then(r => r.data.opening_balance),
+  markOpeningBalance: (id: number) =>
+    api.put<{ opening_balance: OpeningBalanceState }>(`/invoices/${id}/opening-balance`).then(r => r.data.opening_balance),
+  unmarkOpeningBalance: (id: number) =>
+    api.delete<{ opening_balance: OpeningBalanceState }>(`/invoices/${id}/opening-balance`).then(r => r.data.opening_balance),
   // Postupné čerpání zálohy (koncept faktury odečte část daňového dokladu k záloze)
   advanceDrawdownCandidates: (id: number) =>
     api.get<AdvanceDrawdownCandidate[]>(`/invoices/${id}/advance-drawdown`).then(r => r.data),
-  applyAdvanceDrawdown: (id: number, body: { proforma_id: number; amount: number }) =>
+  applyAdvanceDrawdown: (id: number, body: { proforma_id: number; amount?: number; percent?: number; basis?: AdvanceDrawdownBasis }) =>
     api.post<AdvanceDrawdownResult>(`/invoices/${id}/advance-drawdown`, body).then(r => r.data),
-  removeAdvanceDrawdown: (id: number) =>
-    api.delete<Invoice>(`/invoices/${id}/advance-drawdown`).then(r => r.data),
+  /** Odečte vybrané zálohy celé (celý zbytek); vyúčtování smí skončit přeplatkem. */
+  applyAdvanceDrawdownFull: (id: number, body: { proforma_ids: number[]; replace_header_advance?: boolean }) =>
+    api.post<{ invoice: Invoice; drawdowns: unknown[] }>(`/invoices/${id}/advance-drawdown/full`, body).then(r => r.data),
+  advanceDrawdownSuggestions: (id: number) =>
+    api.get<AdvanceDrawdownSuggestions>(`/invoices/${id}/advance-drawdown/suggestions`).then(r => r.data),
+  /** Hromadné odečtení záloh podle VS: náhled bez zápisu. */
+  advanceDrawdownByVsPreview: (invoiceIds: number[]) =>
+    api.post<AdvanceVsBulkResult>('/invoices/advance-drawdown/by-vs/preview', { invoice_ids: invoiceIds }).then(r => r.data),
+  advanceDrawdownByVsApply: (invoiceIds: number[]) =>
+    api.post<AdvanceVsBulkResult>('/invoices/advance-drawdown/by-vs/apply', { invoice_ids: invoiceIds, confirm: true }).then(r => r.data),
+  /** Bez `proformaId` odebere čerpání všech záloh. */
+  removeAdvanceDrawdown: (id: number, proformaId?: number) =>
+    api.delete<Invoice>(`/invoices/${id}/advance-drawdown`, proformaId ? { params: { proforma_id: proformaId } } : undefined).then(r => r.data),
   clone: (id: number, opts?: { increment_month_in_descriptions?: boolean; issue_date?: string }) =>
     api.post<{ draft_id: number }>(`/invoices/${id}/clone`, opts || {}).then(r => r.data),
   bulkReissue: (invoiceIds: number[], opts?: { increment_month_in_descriptions?: boolean; issue_date?: string }) =>
@@ -1029,6 +1479,15 @@ export const invoicesApi = {
     return `/api/invoices/${id}/pdf${qs ? '?' + qs : ''}`
   },
 
+  /** Samostatný ISDOC; přímý odkaz potřebuje firmu okna místo axios hlavičky. */
+  isdocUrl: (id: number) => {
+    const sid = requestSupplierId()
+    const params = new URLSearchParams()
+    if (sid && /^\d+$/.test(sid)) params.set('supplier_id', sid)
+    const qs = params.toString()
+    return `/api/invoices/${id}/isdoc${qs ? '?' + qs : ''}`
+  },
+
   importedPdfUrl: (id: number, inline: boolean = false) => {
     // Přímá navigace / iframe / <a href> neposílá X-Supplier-Id header (na rozdíl od
     // axios) — proto přidáváme supplier_id jako query param (middleware ho čte jako fallback).
@@ -1039,6 +1498,19 @@ export const invoicesApi = {
     const qs = params.toString()
     return `/api/invoices/${id}/imported-pdf${qs ? '?' + qs : ''}`
   },
+
+  /** Nahraje nebo nahradí originál PDF vydané faktury. */
+  uploadImportedPdf: (id: number, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file, file.name)
+    return api.post<InvoiceOriginalPdfMeta>(`/invoices/${id}/imported-pdf`, fd,
+      { headers: { 'Content-Type': 'multipart/form-data' } }).then(r => r.data)
+  },
+  deleteImportedPdf: (id: number) =>
+    api.delete<{ ok: boolean }>(`/invoices/${id}/imported-pdf`).then(r => r.data),
+  /** Náhled hromadného nahrání: spáruje názvy souborů s fakturami firmy (nic neukládá). */
+  matchImportedPdfs: (files: string[]) =>
+    api.post<{ items: InvoiceOriginalPdfMatch[] }>('/invoices/imported-pdf/match', { files }).then(r => r.data.items),
 
   listPdfs: (id: number) =>
     api.get<{ items: Array<{
@@ -1115,10 +1587,10 @@ export const invoicesApi = {
     ).then(r => r.data),
 
   // Schvalování výkazu zákazníkem
-  requestApproval: (id: number) =>
+  requestApproval: (id: number, confirmation?: ZeroInvoiceConfirmation) =>
     api.post<{ sent_to: string[]; sent_at: string; invoice: Invoice }>(
       `/invoices/${id}/request-approval`,
-      {},
+      confirmation ?? {},
     ).then(r => r.data),
 
   requestApprovalTest: (id: number) =>
@@ -1129,25 +1601,25 @@ export const invoicesApi = {
 
   // Web faktura — trvalý veřejný odkaz (ensure = idempotentní vytvoření + URL)
   publicLink: (id: number) =>
-    api.post<{ url: string; token: string; public_viewed_at: string | null }>(
-      `/invoices/${id}/public-link`,
-      {},
-    ).then(r => r.data),
+    api.post<InvoicePublicLink>(`/invoices/${id}/public-link`, {}).then(r => r.data),
+
+  publishPublicLink: (id: number) =>
+    api.post<InvoicePublicLink>(`/invoices/${id}/public-link/publish`, {}).then(r => r.data),
 
   regeneratePublicLink: (id: number) =>
-    api.post<{ url: string; token: string; public_viewed_at: null }>(
+    api.post<InvoicePublicLink>(
       `/invoices/${id}/public-link/regenerate`,
       {},
     ).then(r => r.data),
 
-  updateApprovalStatus: (id: number, status: ApprovalStatus, rejectionReason?: string) =>
+  updateApprovalStatus: (id: number, status: ApprovalStatus, rejectionReason?: string, confirmation?: ZeroInvoiceConfirmation) =>
     api.put<{
       invoice: Invoice
       auto_send?: { issued: boolean; sent_to: string[]; varsymbol: string | null }
       auto_send_error?: string
     }>(
       `/invoices/${id}/approval-status`,
-      { status, rejection_reason: rejectionReason || null },
+      { status, rejection_reason: rejectionReason || null, ...confirmation },
     ).then(r => r.data),
 
   // Volitelné přílohy k dokladu (přibalí se při odeslání faktury / proformy / dobropisu)
@@ -1224,7 +1696,24 @@ export interface WorkReportMaterial {
   order_index: number
 }
 
+export interface WorkReportDisplayOptions {
+  compact: boolean
+  date: boolean
+  hours: boolean
+  rate: boolean
+  amount: boolean
+}
+
 export interface WorkReport {
+  billing_preview?: WorkReportBillingPreview | null
+  billing_template_id?: number | null
+  billing_snapshot?: WorkReportBillingSnapshot | null
+  billing_period?: string | null
+  billing_stale?: boolean
+  /** Důvod, proč uložené ujednání nejde vyhodnotit; rekapitulace pak chybí. */
+  billing_error?: string | null
+  display_options?: Partial<WorkReportDisplayOptions> | null
+  effective_display_options?: WorkReportDisplayOptions
   id: number
   invoice_id: number
   project_id: number | null
@@ -1241,6 +1730,11 @@ export interface WorkReport {
 }
 
 export interface WorkReportPayload {
+  billing_template_id?: number | null
+  billing_snapshot?: WorkReportBillingSnapshot | null
+  billing_period?: string | null
+  billing_stale?: boolean
+  display_options?: Partial<WorkReportDisplayOptions> | null
   project_id: number | null
   title: string
   vat_rate_id?: number | null

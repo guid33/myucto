@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Migration\MoneyS3;
 
 use MyInvoice\Service\Accounting\FiscalCalendar;
+use MyInvoice\Service\Migration\Shared\SourceYearEndClosing;
 
 /**
  * Pravidla čtení účetního deníku Money (`UcDenik.DAT`) na jednom místě — používá je
@@ -26,6 +27,9 @@ final class Ms3Journal
      */
     public const FIELDS = ['Zdroj', 'Doklad', 'Datum', 'DatPlnDPH', 'Popis', 'Castka', 'UcMD', 'UcD', 'Stred', 'Zakazka'];
 
+    /** Valuta řádku deníku (měna, kurz, částka v měně) - čte jen převod deníku. */
+    public const CURRENCY_FIELDS = ['Mena', 'Kurz', 'CastkaCM', 'PocetJedn'];
+
     /** @param array<string,mixed> $row */
     public static function isOpening(array $row): bool
     {
@@ -42,7 +46,12 @@ final class Ms3Journal
      */
     public static function isYearEndClosing(array $row): bool
     {
-        return strtoupper(trim((string) ($row['Zdroj'] ?? ''))) === self::YEAR_END_CLOSING_SOURCE;
+        if (strtoupper(trim((string) ($row['Zdroj'] ?? ''))) === self::YEAR_END_CLOSING_SOURCE) {
+            return true;
+        }
+        // Uzávěrka zaúčtovaná jiným zdrojem (interní doklad) se pozná podle účtů 702/710.
+        return !self::isOpening($row)
+            && SourceYearEndClosing::touches((string) ($row['UcMD'] ?? ''), (string) ($row['UcD'] ?? ''));
     }
 
     /**
@@ -219,7 +228,7 @@ final class Ms3Journal
         if ($years !== []) {
             arsort($years);
             $year = (int) array_key_first($years);
-        } elseif (!$calendar->isCalendar() && $openingDate !== null) {
+        } elseif (!$calendar->isAlwaysCalendar() && $openingDate !== null) {
             // Popis počátečních stavů nese kalendářní rok, u hospodářského roku nejednoznačně.
             $year = $calendar->fiscalYearOfDate($openingDate);
         } elseif ($fromText !== null) {

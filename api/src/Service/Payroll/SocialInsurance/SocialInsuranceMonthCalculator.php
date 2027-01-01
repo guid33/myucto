@@ -314,7 +314,7 @@ final class SocialInsuranceMonthCalculator
         );
 
         if ($input->jurisdiction !== SocialJurisdictionEvidence::CzechRegimeVerified) {
-            return $this->nonCzechPersonResult($input, $facts);
+            return $this->nonCzechPersonResult($input, $facts, $smallScaleThreshold, $dppThreshold);
         }
 
         $decisions = $this->participationResolver->resolve(
@@ -370,9 +370,6 @@ final class SocialInsuranceMonthCalculator
         if ($input->workingPensionerDiscount === SocialDiscountEvidence::Unverified) {
             $issues[] = 'working_pensioner_discount_unverified';
         }
-        $issues = array_values(array_unique($issues));
-        sort($issues, SORT_STRING);
-
         $participatingBase = 0;
         $participates = false;
         foreach ($facts as $fact) {
@@ -386,6 +383,11 @@ final class SocialInsuranceMonthCalculator
                 $fact->assessmentBaseMinorUnits,
             );
         }
+        if ($input->yearToDateUnknown && $participatingBase > 0 && substr($calculationDate, 5, 2) !== '01') {
+            $issues[] = 'annual_accumulator_missing';
+        }
+        $issues = array_values(array_unique($issues));
+        sort($issues, SORT_STRING);
 
         if ($issues !== []) {
             return new SocialPersonMonthResult(
@@ -418,8 +420,8 @@ final class SocialInsuranceMonthCalculator
             ),
         );
         if (
-            $employee->cappedAssessmentBaseMinorUnits < $participatingBase
-            && $this->participatingRelationshipCount($decisions) > 1
+            $employee->cappedAssessmentBaseMinorUnits > 0
+            && $employee->cappedAssessmentBaseMinorUnits < $participatingBase
             && !$this->hasUnambiguousMaximumAllocationOrder($facts, $decisions)
         ) {
             $issues = ['annual_maximum_relationship_allocation_order_required'];
@@ -440,6 +442,7 @@ final class SocialInsuranceMonthCalculator
                 null,
                 $this->relationshipResults($facts, $decisions, []),
                 $issues,
+                $employee->cappedAssessmentBaseMinorUnits,
             );
         }
         $allocations = $this->allocateCappedBase(
@@ -498,7 +501,7 @@ final class SocialInsuranceMonthCalculator
                 $facts,
                 $decisions,
                 $allocations,
-                $this->partTimeDiscountOutcomes($ruleset, $facts),
+                $this->partTimeDiscountOutcomes($ruleset, $facts, $decisions),
                 $contributions,
             ),
             [],
@@ -640,11 +643,13 @@ final class SocialInsuranceMonthCalculator
      * doby (10373), takže se nesmí počítat podruhé jinde.
      *
      * @param list<SocialRelationshipFacts> $facts
+     * @param array<string,SocialParticipationDecision> $decisions
      * @return array<string,array{outcome:SocialPartTimeDiscountOutcome,weekly_millihours:int}>
      */
     private function partTimeDiscountOutcomes(
         PayrollRulesetVersion $ruleset,
         array $facts,
+        array $decisions,
     ): array {
         $claim = null;
         foreach ($facts as $fact) {
@@ -672,7 +677,9 @@ final class SocialInsuranceMonthCalculator
             if ($relationship->kind !== SocialEmploymentKind::Employment) {
                 continue;
             }
-            $baseSum = $this->add($baseSum, $fact->assessmentBaseMinorUnits);
+            if ($decisions[$relationship->relationshipId]->status === SocialParticipationStatus::Participates) {
+                $baseSum = $this->add($baseSum, $fact->assessmentBaseMinorUnits);
+            }
             $millihours = $this->add(
                 $millihours,
                 $relationship->partTimeDiscountAssessableMillihours ?? 0,
@@ -801,13 +808,38 @@ final class SocialInsuranceMonthCalculator
     private function nonCzechPersonResult(
         SocialPersonMonthInput $input,
         array $facts,
+        int $smallScaleThreshold,
+        int $dppThreshold,
     ): SocialPersonMonthResult {
-        $manual = $input->jurisdiction === SocialJurisdictionEvidence::Unverified;
+        /*
+         * Neznámá příslušnost nevadí tam, kde pojistné nevznikne v žádném
+         * režimu: v cizím se české neplatí a v českém dohoda pod rozhodným
+         * příjmem účast nezakládá (§ 7 zákona č. 187/2006 Sb.). Typicky
+         * dohoda bez práce v měsíci (0 Kč) nebo brigádník pod limitem.
+         */
+        $czechDecisions = $input->jurisdiction === SocialJurisdictionEvidence::Unverified
+            ? $this->participationResolver->resolve($facts, $smallScaleThreshold, $dppThreshold)
+            : null;
+        $noLiabilityInAnyRegime = $czechDecisions !== null
+            && array_filter(
+                $czechDecisions,
+                static fn (SocialParticipationDecision $decision): bool =>
+                    $decision->status !== SocialParticipationStatus::DoesNotParticipate,
+            ) === [];
+        $manual = $input->jurisdiction === SocialJurisdictionEvidence::Unverified
+            && !$noLiabilityInAnyRegime;
         $reason = $manual
-            ? 'social_security_jurisdiction_unverified'
+            ? ($input->jurisdictionEvidenceMissing
+                ? 'social_jurisdiction_evidence_missing'
+                : 'social_security_jurisdiction_unverified')
             : 'foreign_social_security_regime_verified';
         $decisions = [];
         foreach ($facts as $fact) {
+            if ($noLiabilityInAnyRegime) {
+                $decisions[$fact->relationship->relationshipId] =
+                    $czechDecisions[$fact->relationship->relationshipId];
+                continue;
+            }
             $decisions[$fact->relationship->relationshipId] =
                 new SocialParticipationDecision(
                     $fact->relationship->relationshipId,
@@ -964,16 +996,6 @@ final class SocialInsuranceMonthCalculator
         );
     }
 
-    /** @param array<string, SocialParticipationDecision> $decisions */
-    private function participatingRelationshipCount(array $decisions): int
-    {
-        return count(array_filter(
-            $decisions,
-            static fn (SocialParticipationDecision $decision): bool =>
-                $decision->status === SocialParticipationStatus::Participates,
-        ));
-    }
-
     /**
      * @param list<SocialRelationshipFacts> $facts
      * @param array<string, SocialParticipationDecision> $decisions
@@ -984,20 +1006,15 @@ final class SocialInsuranceMonthCalculator
     ): bool {
         $orders = [];
         foreach ($facts as $fact) {
-            if (
-                $decisions[$fact->relationship->relationshipId]->status !==
-                SocialParticipationStatus::Participates
+            if ($fact->assessmentBaseMinorUnits > 0
+                && $decisions[$fact->relationship->relationshipId]->status === SocialParticipationStatus::Participates
             ) {
-                continue;
+                $orders[] = $fact->relationship->annualMaximumAllocationOrder;
             }
-            $order = $fact->relationship->annualMaximumAllocationOrder;
-            if ($order === null || in_array($order, $orders, true)) {
-                return false;
-            }
-            $orders[] = $order;
         }
 
-        return true;
+        return count($orders) <= 1
+            || (!in_array(null, $orders, true) && count(array_unique($orders)) === count($orders));
     }
 
     private function moneyParameter(PayrollRulesetVersion $ruleset, string $key): int

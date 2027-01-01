@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollImportedJmhzProtocolRepository;
 use MyInvoice\Repository\Payroll\PayrollRegistrationIdentityRepository;
@@ -39,7 +38,7 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
 
     protected function setUp(): void
     {
-        $container = Bootstrap::buildContainer();
+        $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
         $db = $container->get(Connection::class);
         self::assertInstanceOf(Connection::class, $db);
         $sensitive = $container->get(PayrollSensitiveData::class);
@@ -349,6 +348,27 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
         self::assertSame(2026, $result['protocol']['period_year']);
     }
 
+    public function testJanuaryProtocolKeepsCatalogDetailsWhenOpenedFromHistory(): void
+    {
+        $this->givenOfficeVariableSymbol('9990000001');
+        $this->givenEmploymentWithIdPpv(self::OWN_ID_PPV);
+        $service = $this->service();
+        $result = $service->import(
+            $this->supplierId,
+            self::ENVIRONMENT,
+            $this->partialProtocol(self::OWN_ID_PPV, '9990000001', '20389'),
+            'JMH-DILCI-PROTOKOL-VS9990000001-2027-01-IDCSSZ-0000AAAA.xml',
+            null,
+        );
+
+        self::assertSame(2027, $result['protocol']['period_year']);
+        self::assertSame(389, $result['errors'][0]['control_id']);
+        self::assertSame(['10214'], $result['errors'][0]['control']['attribute_ids']);
+        $detail = $service->explain($this->supplierId, self::ENVIRONMENT, $result['protocol']['id']);
+        self::assertTrue($detail['detail_available']);
+        self::assertSame($result['errors'], $detail['errors']);
+    }
+
     /** ID PPV, které v evidenci firmy není, protokol neuloží. */
     public function testPartialProtocolWithUnknownEmploymentIsRefused(): void
     {
@@ -426,15 +446,21 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
         );
     }
 
-    private function partialProtocol(string $idPpv, string $commentSymbol): string
+    private function partialProtocol(string $idPpv, string $commentSymbol, ?string $controlCode = null): string
     {
+        $form = [
+            'guid' => JmhzTransportSample::FORM_GUID,
+            'result' => $controlCode === null ? 'OK' : 'ERROR',
+            'identifier' => self::PROTOCOL_OIC . ';' . $idPpv,
+        ];
+        if ($controlCode !== null) {
+            $form['errMsg'] = "$controlCode - Neplatná kombinace kolektivní smlouvy.";
+            $form['errNum'] = $controlCode;
+        }
         $signed = $this->protocols()->sign(JmhzTransportSample::partialProtocol(
-            'OK',
-            [[
-                'guid' => JmhzTransportSample::FORM_GUID,
-                'result' => 'OK',
-                'identifier' => self::PROTOCOL_OIC . ';' . $idPpv,
-            ]],
+            $controlCode === null ? 'OK' : 'ERROR',
+            [$form],
+            $controlCode === null ? 'response' : 'error',
         ));
 
         // Komentář ČSSZ stojí před obálkou, mimo pečeť.
@@ -469,6 +495,7 @@ final class PayrollImportedJmhzProtocolRepositoryTest extends TestCase
             new PayrollRegistrationIdentityRepository($this->db),
             $this->sensitive,
             \MyInvoice\Service\Payroll\Ruleset\PayrollRulesetRegistry::defaults(),
+            new \MyInvoice\Service\ActivityLogger($this->db),
         ))->assignEmploymentExternalId(
             $this->supplierId,
             $employmentId,

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\Payroll;
 
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Repository\Payroll\PayrollPaymentLiabilityRepository;
 use MyInvoice\Repository\Payroll\PayrollRunRepository;
@@ -32,7 +31,7 @@ final class PayrollNetWageLiabilityMaterializerTest extends TestCase
 
     protected function setUp(): void
     {
-        $connection = Bootstrap::buildContainer()->get(Connection::class);
+        $connection = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(Connection::class);
         self::assertInstanceOf(Connection::class, $connection);
         $this->db = $connection;
         $pdo = $connection->pdo();
@@ -183,6 +182,38 @@ final class PayrollNetWageLiabilityMaterializerTest extends TestCase
             self::assertArrayNotHasKey('source_snapshot_hash', $item);
             self::assertArrayNotHasKey('bank_account_hash', $item);
         }
+    }
+
+    public function testCashWageTellsThatPersonNowHasBankPayout(): void
+    {
+        [, $revisionId] = $this->createRevision(
+            revisionNo: 1,
+            revisionKind: 'regular',
+            payableMinor: 100_000,
+            bankMinor: 0,
+        );
+        $this->service->materialize($this->supplierId, $revisionId, $this->actorId);
+        $flag = fn (): bool => (new PayrollPaymentQueryService($this->db))
+            ->listForPeriod($this->supplierId, '2099-01')['items'][0]['payout_changed_to_bank'];
+        self::assertFalse($flag());
+
+        $employeeId = (int) $this->db->pdo()->query(
+            "SELECT employee_id FROM payroll_payment_liabilities WHERE revision_id = {$revisionId}",
+        )->fetchColumn();
+        $this->db->pdo()->prepare('DELETE FROM payroll_payout_rules WHERE supplier_id = ? AND employee_id = ?')
+            ->execute([$this->supplierId, $employeeId]);
+        $insert = $this->db->pdo()->prepare(
+            'INSERT INTO payroll_payout_rules
+                (supplier_id, employee_id, allocation_reference, destination_kind, destination_reference,
+                 allocation_kind, priority_no, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
+        );
+        $insert->execute([$this->supplierId, $employeeId, 'payout-bank-test', 'bank', 'account:1', 'remainder', 100]);
+        self::assertTrue($flag());
+
+        $this->db->pdo()->prepare('UPDATE payroll_payout_rules SET destination_kind = "cash", destination_reference = NULL WHERE supplier_id = ? AND employee_id = ?')
+            ->execute([$this->supplierId, $employeeId]);
+        self::assertFalse($flag());
     }
 
     public function testCorrectionCreatesOnlySignedDeltasAndLinksPreviousRows(): void
@@ -449,7 +480,7 @@ final class PayrollNetWageLiabilityMaterializerTest extends TestCase
             self::fail('Legacy revize bez snapshotu účtů musí být odmítnuta.');
         } catch (\DomainException $exception) {
             self::assertStringContainsString(
-                'zmrazené výplatní účty',
+                'uložené výplatní účty',
                 $exception->getMessage(),
             );
         }

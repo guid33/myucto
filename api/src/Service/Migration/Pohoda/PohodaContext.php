@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MyInvoice\Service\Migration\Pohoda;
 
 use MyInvoice\Service\Accounting\FiscalCalendar;
+use MyInvoice\Service\Accounting\FiscalPeriodKey;
 use MyInvoice\Service\Migration\MoneyS3\ImportProtocol;
 
 /**
@@ -39,8 +40,28 @@ final class PohodaContext
     /** @var array<string,float> „typ|id“ dokladu => zbývá uhradit podle Pohody (Kč) */
     public array $remaining = [];
 
+    public array $invoiceRevaluations = [];
+    public ?PohodaInvoiceFxLinker $invoiceFxLinks = null;
+
     /** @var array<string,string> kód střediska z nově převedených řádků deníku => název */
     public array $costCenters = [];
+
+    /**
+     * Řádky deníku s analytickým členěním POHODY (zakázka `CisloZAK`, činnost `RefCin`), i u zápisů
+     * z dřívějšího převodu ({@see ChartJournalImporter}): členění ({@see PohodaSplitDimension::SPLITS})
+     * => kód => seznam [journal_entries.id, line_no].
+     *
+     * @var array<string,array<string,list<array{0:int,1:int}>>>
+     */
+    public array $splitLines = [];
+
+    /**
+     * Členění převedených faktur podle exportu ({@see InvoiceImporter}), i u dokladů z dřívějšího
+     * převodu: členění => typ dokladu (`invoice`, `purchase_invoice`) => id => kód hlavičky a položek.
+     *
+     * @var array<string,array<string,array<int,array{header:string,items:list<string>}>>>
+     */
+    public array $splitDocuments = [];
 
     /**
      * Dorovnání novější zálohou: datum prvního zápisu zadaného v MyÚčtu. Od něj se účtuje
@@ -60,8 +81,16 @@ final class PohodaContext
     /** @var array<string,int> IČO => clients.id */
     public array $clientsByIco = [];
 
+    /** @var array<string,array<string,int>> IČO => [klíč názvu karty adresáře => clients.id] */
+    public array $clientsByIcoName = [];
+
     /** @var array<string,int> číslo dokladu => invoices.id */
     public array $issuedInvoices = [];
+
+    /** @var list<int> */
+    public array $foreignIssuedPaymentIds = [];
+
+    public bool $verifyPaidIssuedCurrency = false;
 
     /** @var array<string,int> číslo ostatní pohledávky => invoices.id */
     public array $receivables = [];
@@ -81,19 +110,74 @@ final class PohodaContext
     /** @var array<string,int> číslo dokladu => cash_documents.id */
     public array $cashDocuments = [];
 
-    /** @var array<string,list<array{id:int,date:string}>> číslo pohybu => bank_transactions */
+    /** @var array<string,int> id pokladního dokladu v POHODĚ => cash_documents.id */
+    public array $cashByPohodaId = [];
+
+    /** @var array<string,list<array{id:int,date:string,amount:float}>> číslo pohybu => bank_transactions (částka v Kč se znaménkem) */
     public array $bankTransactions = [];
+
+    /**
+     * Pohyby účtů v cizí měně ({@see CashBankImporter::importBank()}): částka v měně účtu,
+     * v Kč a kurz. Podle nich {@see PohodaForeignBank} přepočte párování a doplní měnu do deníku.
+     *
+     * @var array<int,array{foreign:float,czk:float,rate:float,currency:string,account_id:?int}>
+     */
+    public array $foreignBankTx = [];
+
+    /**
+     * Počáteční stavy účtů v cizí měně pro otevírací zápis ({@see PohodaForeignBank::fillOpening()}).
+     *
+     * @var list<array{account_id:int,period_id:int,currency:string,foreign:float,rate:float}>
+     */
+    public array $foreignBankOpenings = [];
+
+    /**
+     * Převedené bankovní účty pro kontrolu konečného stavu proti deníku v rekonciliaci
+     * ({@see PohodaReconciler}): účet POHODY => analytika 221, měna a výpisy v pořadí.
+     * Účty se sdílenou analytikou tu nejsou (zůstatek analytiky je součtem účtů).
+     *
+     * @var array<string,array{account_id:int,analytic:string,currency:string,statement_ids:list<int>}>
+     */
+    public array $bankBalanceChecks = [];
+
+    /**
+     * Řádky deníku POHODY ze zdroje Banka po číslech dokladu ({@see PohodaBankJournal::row()}).
+     * Podle nich {@see PohodaBankJournal} rozhoduje, kterým pohybům se stejným číslem zápis patří.
+     *
+     * @var array<string,list<array{date:string,source_id:string,net:float,candidates:list<float>}>>
+     */
+    public array $bankJournalRows = [];
 
     /**
      * Úhrady dokladů z `liquidations` - kterým bankovním nebo pokladním dokladem Pohody
      * byl doklad uhrazen. Páruje je {@see DocumentLinker::matchPayments()}.
      *
-     * @var list<array{doc:string,id:int,number:string,agenda:string,source:string,date:?string,amount:float,liq:string}>
+     * @var list<array{doc:string,id:int,number:string,agenda:string,source:string,source_id:string,date:?string,amount:float,liq:string,tax_document_ref?:string}>
      */
     public array $liquidations = [];
 
+    /** @var array<int,array<string,int>> id vydané zálohy => id úhrady POHODY => id DDKP v MyÚčtu */
+    public array $taxDocumentsByLiquidation = [];
+
+    /**
+     * DDKP čekající na vazbu platby zálohy ({@see DocumentLinker::matchPayments()}); co zůstane,
+     * převod ohlásí.
+     *
+     * @var array<int,array{tax_document:string,advance:string,source:string}> id DDKP => čísla dokladů
+     */
+    public array $taxDocumentPaymentPending = [];
+
     /** @var array<string,true> id převedených dokladů minulého období („typ|id“) - nemají zápis v deníku roku */
     public array $previousPeriod = [];
+
+    /**
+     * Doklady minulého období, které POHODA nezaúčtovala (`accountingType = withoutAccounting`,
+     * vydané zálohové a proforma faktury). V počátečních stavech nejsou, a proto se nevážou
+     * na otevírací zápis ({@see DocumentLinker}).
+     *
+     * @var array<string,true> „typ|id“
+     */
+    public array $previousPeriodUnbooked = [];
 
     /** @var array<int,true> pokladní doklady bez zaúčtování k začátku období - jsou v počátečních stavech */
     public array $openingCash = [];
@@ -112,6 +196,9 @@ final class PohodaContext
      */
     public array $skippedYears = [];
 
+    /** @var array<int,true>|null */
+    public ?array $selectedYears = null;
+
     /**
      * Převod skladu zvolený v průvodci: volba po skladech POHODY (kód skladu => `goods`,
      * `material` nebo `skip`) pro karty bez druhu zásoby. `null` = sklad se nepřevádí.
@@ -129,6 +216,20 @@ final class PohodaContext
      * Novější doklady z POHODY by se jinak zdvojily s tím, co uživatel zadal v MyÚčtu.
      */
     public bool $relinkOnly = false;
+
+    /**
+     * Agenda vedená v POHODĚ jako daňová evidence ({@see PohodaTaxEvidenceImporter}): firma
+     * zůstává v daňové evidenci, převod zapisuje doklady, banku a pokladnu bez zaúčtování
+     * a úhrady jen tam, kde je nese navázaný pohyb.
+     */
+    public bool $taxEvidence = false;
+
+    /**
+     * Daňová evidence: převzít i pokladní doklady s DPH do období DPH, které je v MyÚčtu
+     * podané ({@see CashBankImporter::importCash()}). Bez volby je převod přeskočí a vypíše;
+     * s ní je potřeba dodatečné přiznání a následné kontrolní hlášení.
+     */
+    public bool $allowFiledVat = false;
 
     /** @var (callable(string,int,int):void)|null */
     public $progress = null;
@@ -164,6 +265,12 @@ final class PohodaContext
         return $this->agendaYear?->label ?? $this->export->year;
     }
 
+    /** Label předchozího období firmy; jeho agenda mohla přinést i doklady tohoto období. */
+    public function previousYear(): int
+    {
+        return $this->calendar->before($this->year());
+    }
+
     /** První den období agendy. */
     public function periodStart(): string
     {
@@ -185,11 +292,11 @@ final class PohodaContext
         if ($this->ownJournalFrom !== null && substr($date, 0, 10) >= $this->ownJournalFrom) {
             return true;
         }
-        if ($this->skippedYears === []) {
+        if ($this->skippedYears === [] && $this->selectedYears === null) {
             return false;
         }
         $year = $this->calendar->fiscalYearOfDate(substr($date, 0, 10));
-        return $year > $this->year() && isset($this->skippedYears[$year]);
+        return FiscalPeriodKey::compare($year, $this->year()) > 0 && (isset($this->skippedYears[$year]) || ($this->selectedYears !== null && !isset($this->selectedYears[$year])));
     }
 
     /** @return list<int> */

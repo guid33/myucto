@@ -58,9 +58,10 @@ final class NetTurnoverProjection
         return ['amount' => bcdiv((string) $cents[0], '100', 2), 'finding' => null];
     }
 
-    public function project(array $rows, array $map, array $balances, string $type, string $startsOn, array $selected = []): array
+    public function project(array $rows, array $map, array $balances, string $type, string $startsOn, array $selected = [], array $accounts = []): array
     {
         $included = NetTurnoverPolicy::directRows($rows, $type, $startsOn, $selected);
+        $common = NetTurnoverPolicy::isBusinessModel($startsOn) ? array_fill_keys($accounts, true) : [];
         $members = [];
         $findings = [];
         $total = 0;
@@ -70,9 +71,12 @@ final class NetTurnoverProjection
                 continue;
             }
             $mapped = $this->mapper->map($rows, $map, [$balance]);
+            $accountCode = (string) $balance['code'];
+            $explicit = $balance['account_type'] === 'revenue'
+                && (isset($common[$accountCode]) || isset($common[substr($accountCode, 0, 3)]));
             $amounts = [];
             foreach ($mapped as $code => $values) {
-                if (!isset($included[$code])) {
+                if (!$explicit && !isset($included[$code])) {
                     continue;
                 }
                 foreach ($values['accounts'] as $account) {
@@ -81,14 +85,14 @@ final class NetTurnoverProjection
                 }
             }
             if ($balance['account_type'] === 'revenue' && ($mapped === [] || (!NetTurnoverPolicy::isBusinessModel($startsOn) && $amounts === []))) {
-                $findings[] = ['code' => 'unmapped_revenue', 'account_id' => (int) $balance['account_id']];
+                $findings[] = ['code' => 'unmapped_revenue', 'account_id' => (int) $balance['account_id'], 'account_code' => $balance['code']];
             }
             if ($amounts === []) {
                 continue;
             }
             $cents = array_sum(array_keys($amounts));
             if (count($amounts) !== 1 || $balance['account_type'] !== 'revenue' || $cents !== $signed) {
-                $findings[] = ['code' => 'ambiguous_revenue', 'account_id' => (int) $balance['account_id']];
+                $findings[] = ['code' => 'ambiguous_revenue', 'account_id' => (int) $balance['account_id'], 'account_code' => $balance['code']];
             }
             $member = $balance['account_id'] . ':' . $balance['code'] . ':' . ($signed > 0 ? 'credit' : 'debit');
             $members[$member] = ($members[$member] ?? 0) + $cents;

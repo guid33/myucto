@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Import;
 
+use MyInvoice\Service\Invoice\InvoiceItemKind;
 use MyInvoice\Repository\InvoiceRepository;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Service\Accounting\Accrual\AccrualPeriodDetector;
@@ -11,6 +12,7 @@ use MyInvoice\Service\Bank\VariableSymbolNormalizer;
 use MyInvoice\Service\Invoice\InvoiceCalculator;
 use MyInvoice\Service\Invoice\TimeBilling;
 use MyInvoice\Service\Oss\OssItemPlanner;
+use MyInvoice\Support\CompanyIdNormalizer;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -53,6 +55,7 @@ final class AiIssuedInvoiceExtractor
         private readonly IsdocParser $isdoc,
         private readonly ImageToPdfConverter $imageToPdf,
         private readonly OssItemPlanner $planner,
+        private readonly PdfTotalExtractor $pdfText,
         ?LoggerInterface $logger = null,
     ) {
         $this->logger = $logger ?? new NullLogger();
@@ -80,7 +83,7 @@ final class AiIssuedInvoiceExtractor
         // Služba může v jednom requestu obsloužit víc souborů — bez resetu by druhý
         // doklad zdědil varování prvního.
         $this->ossWarnings = [];
-        $tenantIc = $this->fetchTenantIc($supplierId);
+        $tenant = InvoiceTenantIdentity::load($this->db, $supplierId);
 
         // ISDOC-first rozhodnutí (sdílený router se stejnou sémantikou jako přijatá strana).
         $decision = $this->router->decide($bytes);
@@ -88,7 +91,7 @@ final class AiIssuedInvoiceExtractor
         // Validní ISDOC (isdocx balíček / embedded v PDF/A-3) ⇒ AI se NIKDY nevolá.
         if ($decision->isdocPresent && !$decision->useLlm && $decision->parsed !== null) {
             try {
-                return $this->createFromIsdoc((array) $decision->parsed, $supplierId, $userId, $tenantIc, (string) $decision->source);
+                return $this->createFromIsdoc((array) $decision->parsed, $supplierId, $userId, $tenant->ic, (string) $decision->source);
             } catch (\Throwable $e) {
                 $this->logger->warning('AI issued import: ISDOC mapování selhalo', [
                     'supplier_id' => $supplierId,
@@ -111,7 +114,7 @@ final class AiIssuedInvoiceExtractor
         }
 
         // AI extrakce (fallback).
-        $extracted = $this->llm->extractInvoice($supplierId, $bytes, $modelOverride);
+        $extracted = $this->llm->extractInvoice($supplierId, $bytes, $modelOverride, LlmGatewayInterface::TENANT_ROLE_VENDOR);
         if (!$extracted['ok']) {
             $notConfigured = ($extracted['code'] ?? $extracted['error'] ?? null) === 'provider_not_configured';
             return [
@@ -120,8 +123,21 @@ final class AiIssuedInvoiceExtractor
                 'source' => $notConfigured ? 'ai_not_configured' : 'ai_failed',
             ];
         }
-        $data = (array) ($extracted['data'] ?? []);
+        $data = (new AiExtractedDataClipper($this->db))->clipIssued((array) ($extracted['data'] ?? []));
 
+        // Doklad bez data vystavení: nejdřívější datum, které AI z dokladu přečetla, stejně
+        // jako u přijatých dokladů ({@see AiPdfExtractor::withIssueDateFallback()}), s varováním.
+        $data = AiPdfExtractor::withIssueDateFallback($data, date('Y-m-d'));
+        if (($data[AiPdfExtractor::ISSUE_DATE_FALLBACK] ?? false) === true) {
+            $this->ossWarnings[] = sprintf(
+                'Na dokladu jsme nenašli datum vystavení, nastavili jsme %s (%s). Zkontrolujte datum vystavení i DUZP podle originálu.',
+                (new \DateTimeImmutable((string) $data['issue_date']))->format('j. n. Y'),
+                AiPdfExtractor::issueDateFallbackSource($data),
+            );
+        }
+        $completed = (new AiExtractedDocumentCompletion($this->db))->complete($supplierId, $data);
+        $data = $completed['data'];
+        array_push($this->ossWarnings, ...$completed['warnings']);
         $validationError = $this->validateAiData($data);
         if ($validationError !== null) {
             return [
@@ -134,21 +150,36 @@ final class AiIssuedInvoiceExtractor
             ];
         }
 
-        // Orientace prodejní strany: tenant je DODAVATEL (vendor), odběratel (customer) = náš klient.
-        // AI občas prohodí vendor↔customer (dá tenanta do customer slotu) → prohodit zpět.
-        $vendorIc   = $this->normalizeIc((string) ($data['vendor']['ic'] ?? ''));
-        $customerIc = $this->normalizeIc((string) ($data['customer']['ic'] ?? ''));
-        if ($tenantIc !== null && $customerIc === $tenantIc && $vendorIc !== $tenantIc && $vendorIc !== null) {
-            $this->logger->info('AI issued import: detected vendor↔customer swap (tenant v customer slotu), swapping back', [
-                'vendor_ic' => $vendorIc, 'customer_ic' => $customerIc, 'tenant_ic' => $tenantIc,
-            ]);
-            $tmp = $data['vendor'] ?? [];
-            $data['vendor']   = $data['customer'] ?? [];
-            $data['customer'] = $tmp;
-        }
-
         $customerData = (array) ($data['customer'] ?? []);
-        if (empty($customerData['ic']) && empty($customerData['company_name'])) {
+        $vendorData = (array) ($data['vendor'] ?? []);
+        if ($tenant->matches($customerData)) {
+            if ($tenant->matches($vendorData) || !$this->hasCustomerIdentity($vendorData)) {
+                return [
+                    'ok' => false,
+                    'error' => 'V poli odběratele je uveden dodavatel. Zkontrolujte odběratele v originále a založte fakturu s jeho údaji.',
+                    'ai_data' => $data,
+                    'source' => 'no_customer',
+                ];
+            }
+            $this->ossWarnings[] = InvoiceTenantIdentity::SWAP_WARNING;
+            $data['vendor'] = $customerData;
+            $data['customer'] = $customerData = $vendorData;
+        }
+        $seller = (array) ($data['vendor'] ?? []);
+        $sellerIc = $this->normalizeIc((string) ($seller['ic'] ?? ''));
+        if ($tenant->ic !== null && $sellerIc !== null && $sellerIc !== $tenant->ic) {
+            return [
+                'ok' => false,
+                'error' => "IČO dodavatele na vydané faktuře ({$sellerIc}) neodpovídá aktivní firmě ({$tenant->ic}). Zkontrolujte firmu a směr importu.",
+                'ai_data' => $data,
+                'source' => 'wrong_tenant',
+            ];
+        }
+        $warning = $tenant->warning($seller, LlmGatewayInterface::TENANT_ROLE_VENDOR, (string) $this->pdfText->extractText($bytes));
+        if ($warning !== null) {
+            $this->ossWarnings[] = $warning;
+        }
+        if (!$this->hasCustomerIdentity($customerData)) {
             return ['ok' => false, 'error' => 'AI nevrátila odběratele (customer)', 'ai_data' => $data, 'source' => 'no_customer'];
         }
 
@@ -339,6 +370,10 @@ final class AiIssuedInvoiceExtractor
         $items = [];
         foreach (array_values($lines) as $idx => $line) {
             $line = (array) $line;
+            if (InvoiceItemKind::isText($line)) {
+                $items[] = ['description' => $line['description'], 'item_kind' => InvoiceItemKind::TEXT, 'order_index' => $idx];
+                continue;
+            }
             // Období plnění (časové rozlišení 384): hodnota z modelu, jinak rozpoznání
             // z popisu. ISDOC období nenese, u něj rozhoduje jen popis.
             $accrual = AccrualPeriodDetector::resolveForItem(
@@ -368,19 +403,18 @@ final class AiIssuedInvoiceExtractor
     private function validateAiData(array $data): ?string
     {
         if (empty($data['issue_date']) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $data['issue_date'])) {
-            return 'invalid issue_date (musí být YYYY-MM-DD)';
+            return 'AI nepřečetla datum vystavení';
         }
         $currency = strtoupper((string) ($data['currency'] ?? ''));
         if ($currency === '' || !preg_match('/^[A-Z]{3}$/', $currency)) {
-            return 'invalid currency (musí být ISO 4217, např. CZK)';
+            return 'AI nepřečetla měnu dokladu';
         }
         if (!isset($data['items']) || !is_array($data['items']) || empty($data['items'])) {
-            return 'chybí items (alespoň jedna položka)';
+            return 'AI nepřečetla žádnou položku dokladu';
         }
         foreach ($data['items'] as $i => $item) {
-            if (empty($item['description'])) return "item[{$i}] chybí description";
-            if (!isset($item['quantity'])) return "item[{$i}] chybí quantity";
-            if (!isset($item['unit_price_without_vat'])) return "item[{$i}] chybí unit_price_without_vat";
+            if (empty($item['description'])) return 'položka ' . ($i + 1) . ' nemá popis (AI ho z dokladu nepřečetla)';
+            if (!isset($item['unit_price_without_vat'])) return 'položka ' . ($i + 1) . ' nemá cenu (AI ji z dokladu nepřečetla)';
         }
         return null;
     }
@@ -448,15 +482,11 @@ final class AiIssuedInvoiceExtractor
      */
     private function normalizeIc(string $ic): ?string
     {
-        return \MyInvoice\Support\CompanyIdNormalizer::ic($ic);
+        return CompanyIdNormalizer::ic($ic);
     }
 
-    private function fetchTenantIc(int $supplierId): ?string
+    private function hasCustomerIdentity(array $party): bool
     {
-        $stmt = $this->db->pdo()->prepare('SELECT ic FROM supplier WHERE id = ?');
-        $stmt->execute([$supplierId]);
-        $ic = $stmt->fetchColumn();
-        if ($ic === false || $ic === null) return null;
-        return $this->normalizeIc((string) $ic);
+        return trim((string) ($party['company_name'] ?? '')) !== '' || $this->normalizeIc((string) ($party['ic'] ?? '')) !== null;
     }
 }

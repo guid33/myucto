@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\TaxStatementAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
@@ -43,7 +42,7 @@ final class PayrollTaxStatementTest extends TestCase
             $this->markTestSkipped('cfg.php neexistuje — test vyžaduje DB.');
         }
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->service = $container->get(TaxStatementService::class);
             $this->repository = $container->get(PayrollTaxStatementRepository::class);
@@ -89,12 +88,101 @@ final class PayrollTaxStatementTest extends TestCase
         }
     }
 
-    /**
-     * Za rok 2027 se vyúčtování ze mzdy nepodává: § 38j odst. 4 až 9 ZDP zrušil
-     * od 1. 1. 2027 zák. č. 360/2025 Sb. (čl. VI bod 80) a srážková daň ze
-     * závislé činnosti zanikla. Sestavit tiskopis za 2027 by tvrdilo povinnost,
-     * která neexistuje — i kdyby mzdy roku 2027 nesly samostatný základ.
-     */
+    public function testDecemberWithholdingPaidInJanuaryBelongsToTheFollowingYearOnly(): void
+    {
+        $this->seedMonth($this->supplierId, '2026-12-01', 2, 1_000_00, 0, 900_00, '2027-01-15');
+        $this->seedMonth($this->supplierId, '2027-01-01', 1, 200_00, 0, 0);
+        $previous = $this->service->preview($this->supplierId, 2026);
+        self::assertSame(1000, $previous['dpzvd6']['total']['advance_due']);
+        self::assertSame([], $previous['dpsvd2']['months']);
+
+        $current = $this->service->preview($this->supplierId, 2027);
+        self::assertNull($current['dpzvd6']);
+        self::assertSame(900_00, $current['dpsvd2']['total']['tax_due_minor']);
+        self::assertSame(1, $current['dpsvd2']['months'][0]['month']);
+        $xml = $this->service->build($this->supplierId, 2027, 'dpsvd2')['xml'];
+        self::assertStringContainsString('2027', $xml);
+        self::assertSame('passed', (new XmlSchemaValidator())->validate($xml, 'dpsvd2')['status']);
+
+        $this->expectException(\DomainException::class);
+        $this->service->build($this->supplierId, 2027, 'dpzvd6');
+    }
+
+    public function testFirstRunWithoutPredecessorWarnsAndAcceptsThePriorWithholding(): void
+    {
+        $this->seedMonth($this->supplierId, '2025-01-01', 1, 5_000_00, 0, 300_00, '2025-02-10');
+        $warns = static fn (array $statement): bool => array_filter(
+            $statement['warnings'],
+            static fn (string $warning): bool => str_contains($warning, 'vyplacená v lednu mimo aplikaci'),
+        ) !== [];
+
+        $preview = $this->service->preview($this->supplierId, 2025);
+        self::assertTrue($warns($preview['dpsvd2']));
+        self::assertFalse($warns($preview['dpzvd6']));
+        self::assertSame(1, $preview['dpsvd2']['prior_withholding']['suggested_month']);
+        self::assertSame([2], array_column($preview['dpsvd2']['months'], 'month'));
+
+        $prior = ['prior_withholding' => ['month' => 1, 'amount_minor' => 450_00]];
+        $completed = $this->service->preview($this->supplierId, 2025, $prior)['dpsvd2'];
+        self::assertFalse($warns($completed));
+        self::assertSame([1, 2], array_column($completed['months'], 'month'));
+        self::assertSame(450_00, $completed['months'][0]['tax_due_minor']);
+        self::assertSame(450_00, $completed['months'][0]['remitted_minor']);
+        self::assertSame(750_00, $completed['total']['tax_due_minor']);
+        $built = $this->service->build($this->supplierId, 2025, 'dpsvd2', $prior);
+        self::assertSame(450_00, $built['summary']['prior_withholding']['amount_minor']);
+        self::assertSame('passed', (new XmlSchemaValidator())->validate($built['xml'], 'dpsvd2')['status']);
+
+        // Potvrzená nula upozornění zavře a čísla nezmění.
+        $zero = $this->service->preview($this->supplierId, 2025, ['prior_withholding' => ['month' => 1, 'amount_minor' => 0]])['dpsvd2'];
+        self::assertFalse($warns($zero));
+        self::assertSame(300_00, $zero['total']['tax_due_minor']);
+    }
+
+    public function testPriorWithholdingIsRefusedOnceThePredecessorIsInTheApplication(): void
+    {
+        $this->seedMonth($this->supplierId, '2024-12-01', 1, 5_000_00, 0, 300_00, '2025-01-10');
+        $this->seedMonth($this->supplierId, '2025-01-01', 1, 5_000_00, 0, 300_00, '2025-02-10');
+        self::assertNull($this->service->preview($this->supplierId, 2025)['dpsvd2']['prior_withholding']);
+
+        $this->expectException(\DomainException::class);
+        $this->expectExceptionMessage('předchozí měsíc už je v MyÚčtu zpracovaný');
+        $this->service->preview($this->supplierId, 2025, ['prior_withholding' => ['month' => 1, 'amount_minor' => 100_00]]);
+    }
+
+    public function testReturnToTheApplicationAfterAGapMayStillAddThePriorWithholding(): void
+    {
+        // Mzdy se tu vedly loni, poslední měsíce roku ale v jiném programu.
+        $this->seedMonth($this->supplierId, '2024-06-01', 1, 5_000_00, 0, 300_00, '2024-07-10');
+        $this->seedMonth($this->supplierId, '2025-01-01', 1, 5_000_00, 0, 300_00, '2025-02-10');
+
+        $preview = $this->service->preview($this->supplierId, 2025)['dpsvd2'];
+        self::assertSame(1, $preview['prior_withholding']['suggested_month']);
+        self::assertSame([], array_filter($preview['warnings'], static fn (string $warning): bool => str_contains($warning, 'mimo aplikaci')));
+        $built = $this->service->build($this->supplierId, 2025, 'dpsvd2', ['prior_withholding' => ['month' => 1, 'amount_minor' => 100_00]]);
+        self::assertSame(400_00, $built['summary']['total']['tax_due_minor']);
+    }
+
+    public function testPayrollStartedInJanuary2027CanStillReportTheDecemberWithholding(): void
+    {
+        $this->seedMonth($this->supplierId, '2027-01-01', 1, 1_000_00, 0, 0);
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(TaxStatementAction::class);
+
+        $refused = $action->preview($this->request('admin', ['year' => '2027']), new Response());
+        self::assertSame(422, $refused->getStatusCode());
+        self::assertSame(1, $this->json($refused)['error']['prior_withholding_month']);
+        self::assertStringContainsString('zpracovanou v jiném programu', $this->json($refused)['error']['message']);
+
+        $query = ['year' => '2027', 'prior_withholding_month' => '1', 'prior_withholding_minor' => '45000'];
+        $completed = $this->json($action->preview($this->request('admin', $query), new Response()));
+        self::assertNull($completed['statements']['dpzvd6']);
+        self::assertSame(450_00, $completed['statements']['dpsvd2']['total']['tax_due_minor']);
+
+        foreach ([['prior_withholding_month' => '13'], ['prior_withholding_minor' => '-1'], ['prior_withholding_minor' => '']] as $invalid) {
+            self::assertSame(400, $action->preview($this->request('admin', $invalid + $query), new Response())->getStatusCode());
+        }
+    }
+
     public function testNoStatementCanBeBuiltFor2027(): void
     {
         $this->seedMonth($this->supplierId, '2027-01-01', 1, 1_000_000, 0, 150_000);
@@ -211,7 +299,7 @@ final class PayrollTaxStatementTest extends TestCase
     public function testApiNeedsThePermissionAndTheEnabledPayrollModule(): void
     {
         $this->seedMonth($this->supplierId, '2025-04-01', 1, 5_000_00, 0, 0);
-        $action = Bootstrap::buildContainer()->get(TaxStatementAction::class);
+        $action = \MyInvoice\Tests\Support\PayrollTestContainer::build()->get(TaxStatementAction::class);
 
         $forbidden = $action->preview($this->request('staff'), new Response());
         self::assertSame(403, $forbidden->getStatusCode());
@@ -228,11 +316,12 @@ final class PayrollTaxStatementTest extends TestCase
         self::assertSame('payroll_disabled', $this->json($disabled)['error']['code']);
     }
 
-    private function request(string $role): \Psr\Http\Message\ServerRequestInterface
+    /** @param array<string,string> $query */
+    private function request(string $role, array $query = ['year' => '2025']): \Psr\Http\Message\ServerRequestInterface
     {
         return (new ServerRequestFactory())
             ->createServerRequest('GET', '/api/payroll/reports/tax-statement/preview')
-            ->withQueryParams(['year' => '2025'])
+            ->withQueryParams($query)
             ->withAttribute(SupplierScopeMiddleware::ATTR_CURRENT_ID, $this->supplierId)
             ->withAttribute(AuthMiddleware::ATTR_METHOD, 'session')
             ->withAttribute(AuthMiddleware::ATTR_USER, ['id' => $this->userId, 'role' => $role]);
@@ -255,6 +344,7 @@ final class PayrollTaxStatementTest extends TestCase
         int $advanceMinor,
         int $bonusMinor,
         int $withholdingMinor,
+        ?string $paidOn = null,
     ): void {
         $pdo = $this->db->pdo();
         $pdo->prepare(
@@ -265,7 +355,7 @@ final class PayrollTaxStatementTest extends TestCase
         )->execute([
             $supplierId,
             $periodStart,
-            substr($periodStart, 0, 8) . '15',
+            $paidOn ?? substr($periodStart, 0, 8) . '15',
             $this->userId,
             $this->userId,
         ]);

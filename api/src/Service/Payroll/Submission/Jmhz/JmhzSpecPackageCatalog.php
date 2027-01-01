@@ -9,40 +9,24 @@ use MyInvoice\Service\Payroll\Ruleset\CanonicalJson;
 final class JmhzSpecPackageCatalog
 {
     public const DEFAULT_PACKAGE_KEY =
-        'jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.11_manifest-v1';
+        'jmhz-xsd-1.4.3.6_dictionary-1.4.1.6_controls-source-1.4.2.12-rev20261217_manifest-v1';
     public const DEFAULT_MANIFEST_SHA256 =
-        '39bb516b4fff204c44f0b8a6b9e0ec40601ef73af79460bdf937777e046c00d8';
+        'f5ca58736eb35747b1a8b30bb79e474363bece7b2b4269d16028d2a183c0e9df';
 
     /**
      * Balík specifikace pro vykazovaná období od 01/2027 ({@see JmhzSpecVersion}).
-     * Staví ho WP-1 (datový slovník 1.5.0.2, katalog kontrol 1.5.0.3). Dokud
-     * {@see self::MANIFEST_SHA256_2027} zůstává `null`, verze 2027 je
-     * nedostupná a sestavení hlášení za 2027 se fail-closed odmítne
-     * ({@see self::requirePin()}). Integrátor sem po připnutí doplní klíč
-     * (pokud se liší) a otisk manifestu; nic dalšího se přepínat nemusí.
      */
     public const PACKAGE_KEY_2027 =
-        'jmhz-xsd-1.5.0.3_dictionary-1.5.0.3_controls-source-1.5.0.4_manifest-v1';
+        'jmhz-xsd-1.5.0.4_dictionary-1.5.0.4_controls-source-1.5.0.5_manifest-v1';
     public const MANIFEST_SHA256_2027 =
-        'fc244e34b74117cfc332b62d787738754562b91c61f33ee29370197967f8e5b0';
-
-    /**
-     * Ročníky, jejichž hlášení se smí sestavit a zmrazit. Serializér XSD 1.5
-     * i dokument podle jeho kontraktu už ročník 2027 umí; mzdový běh za 01/2027
-     * ale dál stojí na číselnících obcí a států, které pro rok 2027 připnuté
-     * nejsou (kontroly 152, 153, 335). Ročník 2027 sem přibude s nimi
-     * (`PayrollJmhz2027FlowTest` hlídá, že je to poslední mezera toku).
-     *
-     * @var list<JmhzSpecVersion>
-     */
-    private const SERIALIZABLE_VERSIONS = [JmhzSpecVersion::V2026];
+        'a14b6e05f548baf92c2e08bbd785f860340c7cb0c1a733c5da26b921fccd1d36';
 
     /** Kód blokace sestavení hlášení verze, která není připnutá. */
     public const UNAVAILABLE_CODE = 'jmhz_spec_version_unavailable';
 
     private const PACKAGE_DIRECTORIES = [
         self::DEFAULT_PACKAGE_KEY => 'dictionary-1.4.1.6',
-        self::PACKAGE_KEY_2027 => 'dictionary-1.5.0.3',
+        self::PACKAGE_KEY_2027 => 'dictionary-1.5.0.4',
     ];
 
     /**
@@ -142,16 +126,18 @@ final class JmhzSpecPackageCatalog
         if (!JmhzSchemaCatalog::isPinned($version)) {
             (new JmhzSchemaCatalog())->entryPointFor($version);
         }
-        // Specifikace a schéma ročníku jsou připnuté dřív, než je hotový jeho
-        // serializér. Bez téhle pojistky by se hlášení za 01/2027 sestavilo
-        // serializérem 2026 a zmrazilo ve tvaru, který XSD 1.5 nepřijme.
-        if (!in_array($version, self::SERIALIZABLE_VERSIONS, true)) {
+    }
+
+    public static function requireBuildableForPeriod(string $periodStart): void
+    {
+        $version = JmhzSpecVersion::forPeriodStart($periodStart);
+        self::requireBuildable($version);
+        if ($version === JmhzSpecVersion::V2027
+            && !JmhzExternalCodebookCatalog::publishedForPeriod($periodStart, (new \DateTimeImmutable($periodStart))->format('Y-m-t'))
+        ) {
             throw new JmhzXmlException(
                 self::UNAVAILABLE_CODE,
-                'Hlášení se řídí specifikací ' . $version->label() . '. Její schéma je'
-                    . ' připnuté, ale sestavení datové věty v tomto tvaru tahle verze'
-                    . ' aplikace ještě neumí. Podání se proto nepřipraví. Hlášení, opravy'
-                    . ' i storna za období do 12/2026 připravíte jako dosud.',
+                JmhzExternalCodebookCatalog::unpublishedPeriodMessage($periodStart),
             );
         }
     }

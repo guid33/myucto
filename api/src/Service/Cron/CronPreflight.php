@@ -63,6 +63,28 @@ final class CronPreflight
         ");
     }
 
+    public static function hasWebhookDeliveryWork(PDO $pdo): bool
+    {
+        return self::probe($pdo, "
+            SELECT 1 FROM webhook_deliveries delivery
+              JOIN webhook_endpoints endpoint
+                ON endpoint.id = delivery.endpoint_id AND endpoint.supplier_id = delivery.supplier_id
+             WHERE delivery.status IN ('pending', 'processing')
+               AND delivery.available_at <= NOW(6)
+               AND endpoint.enabled = 1
+             LIMIT 1
+        ");
+    }
+
+    public static function hasWebhookEndpoint(PDO $pdo): bool
+    {
+        return self::probe($pdo, "
+            SELECT 1 FROM webhook_endpoints
+             WHERE enabled = 1
+             LIMIT 1
+        ");
+    }
+
     /**
      * Čeká nějaké přímé podání EPO na stav, třeba i s dotazem až později?
      *
@@ -159,12 +181,17 @@ final class CronPreflight
      * Permisivní protějšek {@see \MyInvoice\Service\Ai\AiJobService::claimBatch()}.
      * Stav 'running' je ve výběru schválně: claimBatch zároveň recykluje joby,
      * které zůstaly viset déle než 15 minut, a o tu recyklaci se nesmíme připravit.
+     * Počítají se jen firmy se zapnutou AI — worker jiné nezpracovává
+     * ({@see \MyInvoice\Service\Ai\AiJobService::enabledSuppliers()}), takže job vypnuté
+     * firmy by cron budil zbytečně pořád dokola.
      */
     public static function hasAiWork(PDO $pdo): bool
     {
         return self::probe($pdo, "
-            SELECT 1 FROM ai_jobs
-             WHERE status IN ('queued','running')
+            SELECT 1 FROM ai_jobs j
+              JOIN supplier s ON s.id = j.supplier_id AND s.ai_assist_enabled = 1
+             WHERE j.status IN ('queued','running')
+               AND (j.status = 'running' OR j.available_at IS NULL OR j.available_at <= NOW())
              LIMIT 1
         ");
     }
@@ -221,6 +248,11 @@ final class CronPreflight
              WHERE enabled = 1
              ORDER BY supplier_id
         ')->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    public static function hasCloudPurchaseInbox(PDO $pdo): bool
+    {
+        return (bool) $pdo->query('SELECT 1 FROM purchase_invoice_cloud_settings WHERE enabled = 1 LIMIT 1')->fetchColumn();
     }
 
     public static function hasBankConnections(PDO $pdo): bool

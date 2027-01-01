@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace MyInvoice\Service\Payroll\Document;
 
+use MyInvoice\Service\Payroll\IncomeTax\SeparateTaxBaseRegime;
+use MyInvoice\Service\Payroll\PayrollPeriodLabel;
+
 final readonly class PayslipDocumentData
 {
     private const MAX_MINOR_UNITS = 1_000_000_000_000;
     private const MAX_LINES = 100;
+
+    public const NON_CASH_LABEL = 'Nepeněžní plnění';
 
     /** Páska nese u každé složky podklad jejího nezdanění. */
     public const INCOME_DETAIL_RECORDED = 'recorded';
@@ -71,7 +76,18 @@ final readonly class PayslipDocumentData
          * vynechá, nevypisuje nuly.
          */
         public ?PayslipSupplement $supplement = null,
+        public array $hourlyClaims = [],
     ) {
+        if (!array_is_list($hourlyClaims)) throw new \DomainException('Hodinové nároky pásky nejsou seznam.');
+        $claimIds = [];
+        foreach ($hourlyClaims as $claim) {
+            PayslipHourlyDetail::validate($claim);
+            if (isset($claimIds[$claim['claim_id']])) throw new \DomainException('Hodinový nárok je v pásce vícekrát.');
+            $claimIds[$claim['claim_id']] = true;
+        }
+        foreach ($incomeLines as $line) {
+            if ($line->hourlyDetail !== null && !isset($claimIds[$line->hourlyDetail['claim_id']])) throw new \DomainException('Zúčtovaný hodinový vstup nemá úplný nárok pásky.');
+        }
         $this->assertText($revisionId, 'Revision ID');
         if ($revisionNumber !== null && $revisionNumber <= 0) {
             throw new \InvalidArgumentException('Revision number must be positive.');
@@ -293,18 +309,45 @@ final readonly class PayslipDocumentData
     }
 
     /**
-     * Čistá mzda před ostatními srážkami: hrubá mzda po pojistném zaměstnance
-     * a dani, včetně daňového bonusu. K výplatě se od ní dostane odečtením
-     * srážek a připočtením zaokrouhlení a doplatku ze zúčtování.
+     * Položky zmrazené mezi ostatními srážkami, které nejsou srážkou ze mzdy:
+     * nepeněžní plnění a daň ze samostatného základu (§ 6 odst. 4 ZDP). Mapper
+     * je zapisuje vždy první a v tomto pořadí; popisek dohody o srážce dál
+     * v seznamu na výsledek nemá vliv.
+     *
+     * @return array{non_cash:?PayslipLine,separate_tax:?PayslipLine,wage:list<PayslipLine>}
+     */
+    private function splitDeductionLines(): array
+    {
+        $wage = $this->otherDeductionLines;
+        $nonCash = ($wage[0]->label ?? null) === self::NON_CASH_LABEL
+            ? array_shift($wage)
+            : null;
+        $separateTax = SeparateTaxBaseRegime::isPayslipTaxLabel($wage[0]->label ?? '')
+            ? array_shift($wage)
+            : null;
+
+        return ['non_cash' => $nonCash, 'separate_tax' => $separateTax, 'wage' => $wage];
+    }
+
+    /**
+     * Čistá mzda před srážkami ze mzdy, táž částka jako
+     * `net_before_deductions_minor_units` ve výsledku běhu: hrubá mzda bez
+     * nepeněžního plnění po pojistném zaměstnance a celé dani, včetně daňového
+     * bonusu. K výplatě se od ní dostane odečtením srážek a připočtením
+     * zaokrouhlení a doplatku ze zúčtování.
      */
     public function netWageMinorUnits(): int
     {
+        $split = $this->splitDeductionLines();
+
         return $this->sumExactly([
             $this->grossMinorUnits,
             -$this->employeeSocialMinorUnits,
             -$this->employeeHealthMinorUnits,
             -$this->healthMinimumTopUpMinorUnits,
             -$this->taxAfterCreditsMinorUnits,
+            -($split['non_cash']->amountMinorUnits ?? 0),
+            -($split['separate_tax']->amountMinorUnits ?? 0),
             $this->taxBonusMinorUnits,
         ]);
     }
@@ -356,6 +399,8 @@ final readonly class PayslipDocumentData
      */
     public function toTemplateData(): array
     {
+        $split = $this->splitDeductionLines();
+
         return [
             'revision_id' => $this->revisionId,
             'revision_label' => $this->revisionLabel(),
@@ -368,6 +413,7 @@ final readonly class PayslipDocumentData
                 'display_name' => $this->employeeDisplayName,
             ],
             'period' => $this->period,
+            'period_label' => PayrollPeriodLabel::inWords($this->period),
             'employment_label' => $this->employmentLabel,
             'income_lines' => array_map(
                 static fn (PayslipLine $line): array => $line->toTemplateData(),
@@ -401,7 +447,14 @@ final readonly class PayslipDocumentData
             'total_employer_insurance_minor_units' => $this->totalEmployerInsuranceMinorUnits(),
             'total_employer_cost_minor_units' => $this->totalEmployerCostMinorUnits(),
             'net_wage_minor_units' => $this->netWageMinorUnits(),
+            'non_cash_line' => $split['non_cash']?->toTemplateData(),
+            'separate_tax_line' => $split['separate_tax']?->toTemplateData(),
+            'wage_deduction_lines' => array_map(
+                static fn (PayslipLine $line): array => $line->toTemplateData(),
+                $split['wage'],
+            ),
             'supplement' => $this->supplement?->toTemplateData(),
+            ...($this->hourlyClaims === [] ? [] : ['hourly_claims' => $this->hourlyClaims]),
             'accounting' => [
                 'gross' => $this->grossExpenseAccount . '/' . $this->grossLiabilityAccount,
                 'employer_insurance' => $this->insuranceExpenseAccount . '/' . $this->insuranceLiabilityAccount,

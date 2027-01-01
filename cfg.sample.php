@@ -31,10 +31,30 @@
  */
 
 return [
+    'myeet' => [
+        'checkout_origin' => '',
+        'use_sign_in_callbacks' => false,
+        'sale_managed' => false,
+        'payroll_disabled' => false,
+        'stock_disabled' => false,
+        'isolate_companies' => false,
+        'license_sync_token' => '',
+        'renewal_sandbox_origin' => '',
+        'checkout_token' => '',
+        'sandbox' => true,
+        'billing_url' => '',
+        'billing_token' => '',
+    ],
+
     // true = všechny EPO operace používají volné zkušební prostředí
     // https://zkus.mojedane.gov.cz; zkušební potvrzení nikdy neoznačí snapshot
     // jako skutečně podaný. V produkční konfiguraci ponechte false.
     'epo_test' => false,
+
+    // true = hostovaná účetní kancelář (nebo MYINVOICE_ACCOUNTING_OFFICE=true). Záložka
+    // Licence v Systém → Uživatelé pak rozdělí uživatele s licenčním místem na členy
+    // jediné firmy a ostatní pracovníky kanceláře. Na počet míst nemá vliv.
+    'accounting_office' => false,
     'app' => [
         'env'    => 'production',                    // 'development' | 'production' (řídí debug výpisy, error reporting). Nikdy nedávat 'development' na veřejně dostupný server.
         'debug'  => false,                           // false v produkci — skryje stack trace v API odpovědích
@@ -90,6 +110,15 @@ return [
         // (tedy vedle cfg.local.php, mimo veřejný datový prostor).
         'lock_file'    => '',
         'retry_after'  => 300,                       // sekundy do hlavičky Retry-After u 503
+    ],
+
+    // Ohlášení plánované údržby. Úloha cron-maintenance-notice stahuje hlášky
+    // provozovatele (od-do, text) a aplikace je ukazuje v pruhu nahoře. Ve
+    // spravovaném provozu běží vždy, tady si ji zapínáte sami. Hlášku lze zadat
+    // i lokálně souborem ${MYINVOICE_DATA_DIR}/storage/maintenance-notice.json.
+    'maintenance_notice' => [
+        'enabled' => false,
+        'url'     => '',                              // prázdné = license.server_url + /api/maintenance-notice
     ],
     'epo' => [
         // Spravovaný PEM bundle pro ověřování pečeti dodejek EPO. V ostrém provozu
@@ -222,6 +251,32 @@ return [
         // a systém ho pošle zaregistrovat povolenou metodu.
         'allowed_mfa_methods' => ['passkey', 'totp'],
 
+        // Mobilní přihlášení Google/Apple na eet.myucto.online (MYINVOICE_AUTH_MOBILE_OIDC_ENABLED).
+        'mobile_oidc' => [
+            'enabled' => false,
+            'require_password_without_mfa' => false,
+            // Nativní přihlášení z aplikace (Google na Androidu, Apple na iOS). Prázdný
+            // seznam = nativní přihlášení poskytovatele vypnuté, webové běží dál.
+            'native' => [
+                // ID klientů Google, pro které smí být id_token vydaný: Android klienti
+                // aplikace a webový client ID jako server client ID
+                // (MYINVOICE_AUTH_MOBILE_OIDC_NATIVE_GOOGLE_CLIENT_IDS, čárkami).
+                'google_client_ids' => [],
+                // Android client ID aplikace (claim azp), bez webového client ID
+                // (MYINVOICE_AUTH_MOBILE_OIDC_NATIVE_GOOGLE_ANDROID_CLIENT_IDS, čárkami).
+                'google_android_client_ids' => [],
+                // Bundle ID aplikací pro Sign in with Apple
+                // (MYINVOICE_AUTH_MOBILE_OIDC_NATIVE_APPLE_BUNDLE_IDS, čárkami).
+                'apple_bundle_ids' => [],
+            ],
+        ],
+
+        // Výměna e-mailu a hesla za API token (POST /api/v1/auth/password-token) pro
+        // mobilní a jiné nativní aplikace bez webového přihlášení. Default vypnuto.
+        'password_token' => [
+            'enabled' => false,
+        ],
+
         // Opt-in přihlášení discoverable passkey bez zadání e-mailu a hesla.
         // Vyžaduje povolenou passkey metodu a správně nastavený HTTPS WebAuthn origin.
         'passwordless_login' => [
@@ -251,6 +306,68 @@ return [
             'resend_cooldown_seconds' => 60,    // min. prodleva mezi rozesláním nového kódu
             'trusted_device_days'     => 30,    // „zapamatovat toto zařízení" na kolik dní
             'trusted_cookie_name'     => '__Host-myinvoice_td', // pro HTTP dev změnit (viz session.cookie_name)
+        ],
+
+        // Přihlášení přes poskytovatele identity (OpenID Connect). Aplikaci si u
+        // poskytovatele registruje každá instalace sama, návratová adresa je vždy
+        // {app.url}/api/auth/oidc/<poskytovatel>/callback (app.url musí být https).
+        // Účty v MyÚčto zakládá dál správce; s identitou se propojí pozvánkou
+        // (Nastavení → Uživatelé) nebo z profilu. Podle e-mailu se nepropojuje nikdy.
+        //
+        // Microsoft Entra ID výchozně nahrazuje celé přihlášení včetně MFA (MFA vynucuje
+        // tenant, typicky Conditional Access). skip_mfa=false zachová místní MFA.
+        // required_provider='entra' (ENV MYINVOICE_OIDC_REQUIRED) vynutí přihlášení
+        // přes Entra pro celou instalaci, tedy pro všechny firmy a všechny uživatele
+        // včetně technického správce. Heslo, passkey ani záložní kód pak neplatí
+        // a výjimka neexistuje; při výpadku Entra se vynucení vypne v konfiguraci.
+        // Tajemství patří do ENV (MYINVOICE_OIDC_ENTRA_CLIENT_SECRET), ne sem.
+        'oidc' => [
+            'enabled'                => false,
+            'required_provider'      => '', // 'entra' = přihlášení jen přes Entra ID
+            // Strop platnosti sezení z Entra ID od posledního ověření u Entra.
+            'session_lifetime_hours' => 12,
+            // true = stejný strop platí i pro API tokeny a MCP připojení vydané ze sezení
+            // přes Entra ID, takže uživatel zablokovaný v Entra ID přestane mít přístup
+            // nejpozději po něm (ENV MYINVOICE_OIDC_TOKENS_FOLLOW_IDENTITY=1).
+            // false = tokeny platí do své vlastní expirace, přístup ukončí deaktivace účtu.
+            'tokens_follow_identity' => false,
+            // true = první přihlášení přes Google nebo Apple propojí existující interní účet
+            // se shodným ověřeným e-mailem (ne superadmina). Jen pro instalace, kde e-mail
+            // účtu patří jeho uživateli, například eet.myucto.online.
+            'autolink_verified_email' => false,
+            'providers' => [
+                'entra' => [
+                    'enabled'       => false,
+                    'label'         => 'Microsoft',
+                    'tenant_id'     => '', // Directory (tenant) ID, GUID; ne common/organizations
+                    'client_id'     => '', // Application (client) ID
+                    'client_secret' => '', // ENV MYINVOICE_OIDC_ENTRA_CLIENT_SECRET
+                    'allow_guests'  => false, // true = smí i hosté B2B tenantu
+                    'skip_mfa'      => true,
+                ],
+                // Google, Apple a Seznam nahrazují jen heslo. Druhý faktor (passkey,
+                // TOTP) se po návratu ověří v MyÚčto stejně jako po hesle, citlivé
+                // operace je potvrdit nemohou a instalace je nemůže vynutit.
+                'google' => [
+                    'enabled'       => false,
+                    'client_id'     => '', // …apps.googleusercontent.com
+                    'client_secret' => '', // ENV MYINVOICE_OIDC_GOOGLE_CLIENT_SECRET
+                    'allowed_hosted_domains' => [], // jen účty Google Workspace těchto domén
+                ],
+                'apple' => [
+                    'enabled'          => false,
+                    'team_id'          => '', // Team ID (10 znaků)
+                    'key_id'           => '', // Key ID klíče Sign in with Apple
+                    'services_id'      => '', // Services ID = client_id webu
+                    'private_key'      => '', // obsah .p8, ENV MYINVOICE_OIDC_APPLE_PRIVATE_KEY
+                    'private_key_file' => '', // nebo cesta k .p8 mimo webroot
+                ],
+                'seznam' => [
+                    'enabled'       => false,
+                    'client_id'     => '',
+                    'client_secret' => '', // ENV MYINVOICE_OIDC_SEZNAM_CLIENT_SECRET
+                ],
+            ],
         ],
     ],
     'smtp' => [
@@ -378,6 +495,16 @@ return [
         'cache_ttl' => 86400,                        // 24h cache odpovědí ARES (per IČO)
         'timeout'   => 5,                            // HTTP timeout v sekundách
     ],
+    // Sdílená cache veřejných zdrojů pro hosting s mnoha instancemi (kurzy ČNB, ARES).
+    // Cachující reverzní proxy dostane požadavek ve tvaru {proxy}/{host}{cesta}?{dotaz},
+    // např. http://127.0.0.1:8090/api.cnb.cz/cnbapi/exrates/daily?date=2026-12-16&lang=EN.
+    // Když proxy selže (spojení, timeout, HTTP 5xx, 403, prázdná odpověď), aplikace se ve
+    // stejném volání zeptá zdroje přímo a proxy na 10 minut vynechá. Ukázka konfigurace
+    // nginx: docker/public-data-proxy.nginx.conf.example. ENV: MYINVOICE_PUBLIC_DATA_PROXY.
+    'public_data' => [
+        'proxy'         => '',                       // základ URL proxy bez lomítka na konci; '' = vypnuto
+        'proxy_timeout' => 2,                        // timeout spojení na proxy (s), celý požadavek nejvýš 15 s
+    ],
     'vies' => [
         // REST API (preferováno, jednodušší než SOAP). Pattern: /ms/{COUNTRY}/vat/{VAT_NUMBER_BEZ_PREFIXU}
         'rest_api'  => 'https://ec.europa.eu/taxation_customs/vies/rest-api/ms',
@@ -456,6 +583,28 @@ return [
         // ENV varianta: MYINVOICE_INVOICE_PUBLIC_LINKS=0
         'public_links' => true,
     ],
+    'accounting' => [
+        // Výchozí forma účetního zápisu nově založených firem: 'composite' (složený
+        // zápis, výchozí) nebo 'single' (jednoduchý zápis po dvojicích MD/Dal od
+        // začátku účetnictví). Týká se jen firem založených nebo aktivovaných
+        // v podvojném účetnictví po nastavení; stávající firmy se nemění.
+        // ENV varianta: MYINVOICE_ACCOUNTING_DEFAULT_ENTRY_FORM=single
+        'default_entry_form' => 'composite',
+        // Tlačítko „Uložit a zaúčtovat“ v editorech vydané a přijaté faktury (jen pro
+        // firmy v podvojném účetnictví a uživatele s právem zaúčtovat). Výchozí je
+        // vypnuto; náhled zápisu pod položkami i zaúčtování z detailu dokladu fungují
+        // vždy.
+        // ENV varianta: MYINVOICE_ACCOUNTING_SAVE_AND_POST=1
+        'save_and_post' => false,
+    ],
+    'export' => [
+        // Automatický měsíční export vydaných dokladů do Pohody e-mailem účetní
+        // (Prodej → Export, panel Automatický export do Pohody, a úloha
+        // cron-scheduled-pohoda-export). Výchozí je vypnuto: panel se nezobrazí,
+        // API vrací 404 a cron skončí bez práce. Uložená nastavení firem zůstávají.
+        // ENV varianta: MYINVOICE_SCHEDULED_POHODA_EXPORT=1
+        'scheduled_pohoda' => false,
+    ],
     'pagination' => [
         // Velikost stránky pro tlačítko "Další" v UI seznamech.
         // Min/max hranice (5 / 200) se enforcují v API; mimo rozsah API hodnotu clampuje.
@@ -479,9 +628,32 @@ return [
             'credit_note' => '7{YY}{MM}{CCC}',       // např. 72604001 (prefix 7 = dobropis)
         ],
     ],
+    // Ukázková instalace (`demo.enabled`): e-maily účtů, kterým ukázka vydá API token
+    // přihlášením heslem (POST /api/v1/auth/password-token), typicky účet pro review
+    // mobilní aplikace. Prázdný seznam = výjimka vypnutá. Ostatní zápisy dál blokuje.
+    // 'demo' => ['password_token_emails' => ['review@example.com']],
+
+    'pos' => [
+        'terminals' => [],
+    ],
+
+    // Oddělený mobilní demo účet v běžné instalaci. Vyžaduje jednu testovací
+    // firmu, EET Playground a výchozí zařízení. Zapněte v privátním cfg.local.php.
+    'app_demo' => [
+        'enabled' => false,
+        'expected_host' => '',
+        'expected_database' => '',
+        'user_id' => 0,
+        'supplier_id' => 0,
+        'email' => '',
+        'password' => '', // Veřejné heslo výhradně pro tento samostatný účet.
+        'token_create_per_hour' => 60,
+    ],
     'rate_limits' => [
         // Limity nad rámec brute_force (ten řeší jen login). Klíč = max požadavků v daném okně.
-        'login_per_min_per_ip'      => 10,           // doplněk k brute_force; ochrana proti spamu z 1 IP
+        'login_per_min_per_ip'      => 10,           // doplněk k brute_force; ochrana proti spamu z 1 IP (i výměna hesla za API token)
+        'password_token_failures_per_min' => 60,     // neúspěchy POST /api/v1/auth/password-token ze všech IP dohromady
+        'password_token_failures_per_hour_per_account' => 20, // neúspěchy jednoho účtu ze všech IP
         'forgot_per_hour_per_email' => 3,            // POST /auth/forgot-password
         'mutation_per_min_per_user' => 120,          // všechna POST/PUT/PATCH/DELETE (bulk akce + import jobs)
         'read_per_min_per_user'     => 1200,         // GET endpointy (CRM dashboard ~16 paralelně, časté refresh)
@@ -496,21 +668,32 @@ return [
         'payroll_document_public_per_min_per_ip' => 30,      // zabezpečený odkaz na mzdový dokument (stav + stažení PDF)
         'payroll_document_public_post_per_min_per_ip' => 5,  // request-code (ODESÍLÁ e-mail) + verify; přísnější, za odkazem je výplatní páska
     ],
+    'api' => [
+        // Plný zápis API tokenem (příznak tokenu `system_write`): token se chová jako
+        // přihlášený uživatel ve webovém rozhraní ve všech agendách, včetně zaúčtování,
+        // storen, uzávěrek, mezd a SVJ. Platí jen oprávnění uživatele tokenu; přihlášení,
+        // MFA, heslo, správa tokenů, licence a správa instance zůstávají tokenu
+        // nedostupné a uzavřené ani podané období token nepřebije.
+        // Výchozí hodnota je true. Příznak povolte jen tokenu pro integraci, které
+        // věříte jako člověku s tímtéž účtem. Hodnota false vrátí i vydané tokeny
+        // s příznakem do běžného režimu.
+        // Vypnutí přes ENV: MYINVOICE_API_ALLOW_SYSTEM_WRITE_TOKENS=0
+        'allow_system_write_tokens' => true,
+    ],
 
     // ── Doručování mzdových dokumentů zaměstnancům ────────────────────────────────
     // Výplatní páska se zaměstnanci NEPOSÍLÁ jako příloha, ale jako zabezpečený
     // odkaz: přílohu nelze vzít zpět, odkaz umí expirovat, jde zneplatnit a jeho
     // převzetí je doložitelné.
     //
-    // `enabled` je VYPNUTÉ a musí zůstat vypnuté všude, kde nechcete, aby se
-    // skutečným lidem odcházely skutečné e-maily — typicky na vývojové instanci
-    // nad kopií ostrých dat. Je to jen jedna z pěti nezávislých podmínek; dál musí
-    // mít firma dokončené nastavení mezd, zaměstnavatelská politika
+    // Doručování je výchozím nastavením povolené. Hodnotou `enabled` => false ho
+    // vypnete pro celou instalaci, například při práci s kopií ostrých dat.
+    // Odeslání vyžaduje dokončené nastavení mezd, zaměstnavatelskou politiku
     // `delivery_channel = 'employee_portal'` s potvrzeným `delivery_verified_on`,
-    // volba osoby `secure_delivery_channel = 'portal'` a existující primární e-mail.
+    // volbu osoby `secure_delivery_channel = 'portal'` a aktivní primární e-mail.
     'payroll' => [
         'secure_delivery' => [
-            'enabled'                      => false,  // hlavní vypínač odchozí cesty k zaměstnanci
+            // 'enabled'                   => false,
             'link_ttl_days'                => 30,     // jak dlouho odkaz žije (1–90)
             'code_ttl_seconds'             => 600,    // platnost jednorázového kódu (60–3600)
             'code_resend_cooldown_seconds' => 60,     // pauza mezi vyžádáními kódu (15–600)
@@ -576,7 +759,34 @@ return [
     // ],
 
     'bank_connectors' => [
-        'csas' => ['sandbox' => false],
+        // Banky přes aplikaci MyÚčta (ČS a KB+): klíče a certifikát aplikace drží licenční
+        // server, firma je nezadává. Výchozí jen pro hostované instance (app.managed).
+        // Velká spravovaná instalace mimo hosting ho zapne tady; licenční server ji musí mít
+        // zapsanou (BANK_BROKER_INSTALLATIONS), jinak odmítne. U banky jde přepsat zvlášť
+        // ('csas' => ['broker' => …], 'kb_plus' => ['broker' => …]); bez výslovného zapnutí
+        // u ČS mají přednost klíče provozovatele (csas.platform).
+        // 'broker' => true,
+        // 'kb_plus' => ['broker' => true],
+        'csas' => [
+            'sandbox' => false,
+            // Klíče aplikace provozovatele registrované u ČS. Když jsou vyplněné, firmy
+            // klíče nezadávají a jen udělí souhlas v George Business. redirect_uri je
+            // společná návratová adresa (myucto.cz), která návrat předá této instanci.
+            // 'platform' => [
+            //     'api_key' => '', 'client_id' => '', 'client_secret' => '',
+            //     'redirect_uri' => 'https://myucto.cz/oauth/csas/callback',
+            // ],
+            // Aplikace MyÚčta přes licenční server (viz bank_connectors.broker výše): client_secret
+            // zůstává na myucto.cz, api_key si instance stáhne. true = i při klíčích platformy,
+            // false = vypnout.
+            // 'broker' => false,
+            // Souhlas sdílený mezi firmami: vrací-li banka v souhlasu jedné firmy i účty
+            // ostatních firem instalace, napojí se přes něj (včetně plateb, pokud je souhlas obsahuje) a ta firma se
+            // pro ně stává nosnou. Firma s vlastním souhlasem si ho ponechá. Propojení dělá
+            // cron bankovních spojení, ihned `php api/bin/bank-link-sibling-accounts.php --apply`.
+            // Výchozí = sdílí každý souhlas; false = nesdílí se; ['supplier_id' => N] = jen firma N.
+            // 'shared_consent' => false,
+        ],
     ],
 
     // Auto-import bankovních výpisů (GPC/ABO) z monitorovaného adresáře.
@@ -599,8 +809,18 @@ return [
         // jinak jediná firma v DB; u více firem firma 1 s varováním. Ruční sken volí firma v UI.
         'cron_supplier_id'  => null,
         'inbox_recursive'   => true,                 // procházet i podadresáře
-        'allowed_exts'      => ['pdf', 'isdoc', 'xml'],  // jen tyto přípony se zpracují (.xml = ISDOC payload bez wrapping PDF)
-        'move_processed_to' => '',                   // volitelný podadresář (např. 'processed'); prázdné = soubory zůstanou na místě a budou skipnuté při dalším scanu díky pdf_hash dedup
+        // Jen tyto přípony se zpracují (.xml = ISDOC payload bez wrapping PDF).
+        // Fotky (jpg/png/webp/heic/…) se před importem převedou na PDF; HEIC vyžaduje Imagick.
+        'allowed_exts'      => ['pdf', 'isdoc', 'isdocx', 'xml', 'jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'gif', 'bmp'],
+        'cloud_inbox' => ['enabled' => false, 'sources' => [], 'microsoft' => [
+            'client_id' => '',
+            'broker_url' => '',
+            'companies' => [],
+            'certificate_file' => '',
+            'private_key_file' => '',
+            'broker_connections' => [],
+        ]],
+        'move_processed_to' => '',                   // relativní podadresář inboxu (např. 'processed') pro ověřené importy včetně starších, se zachováním podsložek. Prázdné = bez přesunu.
         'archive_storage'   => __DIR__ . '/storage/purchase-invoices', // kam přesouvat originální PDF po importu (mimo webroot)
     ],
 

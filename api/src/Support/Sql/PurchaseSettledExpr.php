@@ -101,12 +101,19 @@ final class PurchaseSettledExpr
      * Částka jednoho bankovního párování (`payment_matches`) převedená do MĚNY DOKLADU.
      *
      *   - Stejná měna transakce a dokladu → částka párování, jak je.
+     *   - Pohyb s původní částkou v měně dokladu (banka u karetní platby uvádí, kolik
+     *     dolarů z korunového účtu odešlo) → ta částka. Je to skutečná úhrada v měně
+     *     dokladu, přepočet kurzem dokladu by z ní dělal přeplatek nebo nedoplatek.
      *   - Korunový pohyb k cizoměnovému dokladu → úhrada CELÉHO nominálu, pokud se pohyb
      *     vejde do kurzové tolerance ({@see FxPaymentSettlement::matchTolerance()}, u platby
      *     kartou širší). Přesně
      *     tak ho zaúčtuje banka: 321 jde ven v nominálu kurzem předpisu a rozdíl je kurzový
      *     (`BankPostingService::buildOutgoingCzkCardFx`). Mimo toleranci se přepočte kurzem
      *     dokladu — pak jde o skutečnou částečnou úhradu.
+     *   - Cizoměnový pohyb ke korunovému dokladu (platba z devizového účtu) se převede kurzem,
+     *     za který banka pohyb zaúčtovala (Kč zápisu pohybu / částka pohybu); v toleranci
+     *     je to úhrada celého dokladu. Doklad označený jako uhrazený (kurzový rozdíl účetní
+     *     vyrovnala zvlášť) a nezaúčtovaný pohyb platí jako dosud za celý nominál.
      *   - Jiná kombinace (cizí měna pohybu × jiná měna dokladu, třeba USD faktura placená
      *     z eurového účtu) se převést neumí. Banka ji automaticky nezaúčtuje
      *     (`cross_currency`), účetní ji zaúčtuje ručně celou i s kurzovým rozdílem — proto
@@ -116,8 +123,12 @@ final class PurchaseSettledExpr
      * Směr určuje znaménko, stejně jako u pokladny: `payment_matches.amount` je vždy kladné,
      * odchozí platba úhradu zvyšuje a PŘÍCHOZÍ (vratka dobropisu, vrácený přeplatek) ji
      * snižuje. Bez toho vrácený dobropis (`amount_to_pay` záporné) ukazoval zbytek
-     * dvojnásobku své částky a saldo ho nechávalo otevřený. Větve s nominálem vrací
-     * `amount_to_pay`, které znaménko dokladu už nese.
+     * dvojnásobku své částky a saldo ho nechávalo otevřený. Platí to i pro větve s celým
+     * nominálem: vratka kladné faktury v jiné měně úhradu ruší, vrácený dobropis (záporný
+     * nominál, příchozí pohyb) vyjde záporně. Má-li „uhrazená" korunová faktura platbu i vratku,
+     * převádějí se zaúčtovaným kurzem obě: stav `paid` neříká, kolik která z nich nese.
+     * Dobropis odečtený z platby jiné faktury (společný pohyb proti směru dokladu) je vyrovnaný
+     * svým nominálem, vratkou ani druhou platbou není.
      *
      * Veřejné, protože totéž potřebuje saldo k rozvahovému dni, které si banku skládá
      * vlastní agregací s datem zaúčtování.
@@ -134,15 +145,40 @@ final class PurchaseSettledExpr
         $txCurrency = "UPPER(COALESCE(NULLIF({$bt}.currency, ''), NULLIF({$bs}.currency, ''), 'CZK'))";
         $nominalLocal = "ROUND({$d}amount_to_pay * {$d}exchange_rate, 2)";
 
+        // Kurz, za který banka cizoměnový pohyb zaúčtovala: Kč zápisu pohybu / částka pohybu.
+        // NULL, když pohyb zaúčtovaný není (pak platí dosavadní úhrada celého nominálu).
+        $bookedRate = "(SELECT SUM(CASE WHEN bl.side = 'debit' THEN bl.signed_amount ELSE 0 END) / NULLIF(ABS({$bt}.amount), 0)
+                          FROM journal_entries be
+                          JOIN journal_entry_lines bl ON bl.entry_id = be.id AND bl.supplier_id = be.supplier_id
+                         WHERE be.supplier_id = {$bs}.supplier_id AND be.source_type = 'bank' AND be.source_id = {$bt}.id
+                           AND be.posted_at IS NOT NULL AND be.reversed_by IS NULL)";
+        $local = "ROUND({$pm}.amount * {$bookedRate}, 2)";
+
+        $direction = "(CASE WHEN {$bt}.amount > 0 THEN -1 ELSE 1 END)";
+        $against = "{$direction} * {$d}amount_to_pay < 0";
+        $netted = "({$against} AND EXISTS (SELECT 1 FROM payment_matches npm
+                                 JOIN purchase_invoices npi ON npi.id = npm.purchase_invoice_id
+                                 JOIN purchase_invoices own ON own.id = {$pm}.purchase_invoice_id
+                                WHERE npm.bank_transaction_id = {$bt}.id AND npi.amount_to_pay * own.amount_to_pay < 0))";
+        $refunded = "(({$against} AND NOT {$netted}) OR EXISTS (SELECT 1 FROM payment_matches rpm JOIN bank_transactions rbt ON rbt.id = rpm.bank_transaction_id
+                                WHERE rpm.purchase_invoice_id = {$pm}.purchase_invoice_id AND rbt.amount * {$bt}.amount < 0))";
+        $sign = "(CASE WHEN {$netted} THEN -1 ELSE 1 END) * {$direction}";
+
         // Bez GREATEST(): výraz běží i v jednotkových testech nad SQLite.
         return sprintf(
             "CASE WHEN %9\$s.id IS NULL OR %1\$s = UPPER(%2\$s.code) THEN %10\$s * %3\$s.amount
+                  WHEN %12\$s IS NOT NULL THEN %10\$s * %12\$s
                   WHEN %1\$s = '%4\$s' AND %5\$sexchange_rate > 0 THEN
                        CASE WHEN ABS(%3\$s.amount - ABS(%6\$s)) <= %7\$s
                               OR ABS(%3\$s.amount - ABS(%6\$s)) <= ABS(%6\$s) * %8\$s
-                            THEN %5\$samount_to_pay
-                            ELSE %10\$s * ROUND(%3\$s.amount / %5\$sexchange_rate, 2) END
-                  ELSE %5\$samount_to_pay END",
+                            THEN %13\$s
+                            ELSE %14\$s * ROUND(%3\$s.amount / %5\$sexchange_rate, 2) END
+                  WHEN UPPER(%2\$s.code) = '%4\$s' AND (%5\$sstatus <> 'paid' OR %15\$s) AND %11\$s IS NOT NULL THEN
+                       CASE WHEN ABS(%11\$s - ABS(%5\$samount_to_pay)) <= %7\$s
+                              OR ABS(%11\$s - ABS(%5\$samount_to_pay)) <= ABS(%5\$samount_to_pay) * %8\$s
+                            THEN %13\$s
+                            ELSE %14\$s * %11\$s END
+                  ELSE %13\$s END",
             $txCurrency,
             $docCurrency,
             $pm,
@@ -153,15 +189,37 @@ final class PurchaseSettledExpr
             "(CASE WHEN {$bt}.card_last4 IS NOT NULL THEN " . self::sqlNumber(FxPaymentSettlement::CARD_MATCH_TOLERANCE_PCT)
                 . ' ELSE ' . self::sqlNumber(FxPaymentSettlement::MATCH_TOLERANCE_PCT) . ' END)',
             $bt,
-            "(CASE WHEN {$bt}.amount > 0 THEN -1 ELSE 1 END)",
+            $direction,
+            $local,
+            self::originalAmountSql($pm, $bt, $docCurrency),
+            "{$sign} * ABS({$d}amount_to_pay)",
+            $sign,
+            $refunded,
         );
     }
 
     /**
+     * Část párování v měně dokladu podle původní částky, kterou banka u pohybu uvádí
+     * (`original_amount`: karta za dolarovou službu z korunového účtu). Bez znaménka;
+     * párování jen části pohybu dostane poměrný díl. NULL, když pohyb původní částku
+     * v měně dokladu nenese.
+     */
+    public static function originalAmountSql(string $pm, string $bt, string $docCurrency): string
+    {
+        return "(CASE WHEN UPPER({$bt}.original_currency) = UPPER({$docCurrency}.code)
+                       AND {$bt}.original_amount <> 0 AND {$bt}.amount <> 0
+                      THEN ROUND(ABS({$bt}.original_amount) * {$pm}.amount / ABS({$bt}.amount), 2) END)";
+    }
+
+    /**
      * Částka pokladního dokladu převedená do měny dokladu, se znaménkem (vratka odečítá).
-     * Pokladna ve měně dokladu nese cizí částku v `amount_foreign`; korunová pokladna
-     * k cizoměnovému dokladu se přepočte kurzem dokladu. Veřejné ze stejného důvodu jako
-     * {@see bankAmountSql()}.
+     * Korunová úhrada cizoměnového dokladu nese uhrazenou částku v měně dokladu přímo
+     * (`settled_document_amount`, zapisuje ji zaúčtování stejným pravidlem jako banka,
+     * {@see \MyInvoice\Service\Bank\FxPaymentSettlement}) — koruny zaplacené jiným kurzem,
+     * než má doklad, by přepočtem vypadaly jako přeplatek nebo nedoplatek. Pokladna ve
+     * měně dokladu nese cizí částku v `amount_foreign`; starší korunový doklad
+     * k cizoměnovému dokladu bez uložené částky se přepočte kurzem dokladu. Veřejné ze
+     * stejného důvodu jako {@see bankAmountSql()}.
      *
      * @param string $cd          alias `cash_documents`
      * @param string $doc         alias `purchase_invoices`
@@ -169,13 +227,7 @@ final class PurchaseSettledExpr
      */
     public static function cashAmountSql(string $cd, string $doc, string $docCurrency): string
     {
-        $d = $doc === '' ? '' : $doc . '.';
-
-        return "(CASE WHEN {$cd}.doc_type = 'in' THEN -1 ELSE 1 END)
-                * (CASE WHEN UPPER({$docCurrency}.code) = 'CZK' AND UPPER({$cd}.currency_code) = 'CZK' THEN {$cd}.total_amount
-                        WHEN UPPER({$cd}.currency_code) = UPPER({$docCurrency}.code) THEN COALESCE({$cd}.amount_foreign, {$cd}.total_amount)
-                        WHEN {$d}exchange_rate > 0 THEN ROUND({$cd}.total_amount / {$d}exchange_rate, 2)
-                        ELSE {$cd}.total_amount END)";
+        return CashSettledAmountSql::purchase($cd, $doc, $docCurrency);
     }
 
     /**
@@ -235,6 +287,66 @@ final class PurchaseSettledExpr
     }
 
     /**
+     * Úhrada mimo evidenci k rozhodnému dni. Vlastní datum nenese, proto se počítá od počátku.
+     * Jen kryje-li celý doklad, určuje její den `paid_at`.
+     * Obsahuje JEDEN placeholder: `asOf`.
+     */
+    public static function outsideSettledAsOf(string $alias = 'pi'): string
+    {
+        $a = $alias === '' ? '' : $alias . '.';
+        return "IF(DATE({$a}paid_at) > ? AND {$a}settled_outside_amount >= {$a}amount_to_pay - 0.01, 0, {$a}settled_outside_amount)";
+    }
+
+    /**
+     * Platí úhrada, nebo byl její zápis jen stornován? Peníze odešly i bez zaúčtování (daňová
+     * evidence deník nemá, pohyb může na zaúčtování čekat), úhradu ruší až storno bez nového
+     * živého zápisu. Stornovaná a znovu zaúčtovaná platba dál platí.
+     *
+     * @param 'bank'|'cash' $sourceType
+     */
+    public static function paymentLiveSql(string $sourceType, string $supplierExpr, string $sourceIdExpr): string
+    {
+        $entry = static fn (string $reversed): string => "EXISTS (SELECT 1 FROM journal_entries lje
+                WHERE lje.supplier_id = {$supplierExpr} AND lje.source_type = '{$sourceType}'
+                  AND lje.source_id = {$sourceIdExpr} AND lje.reversed_by {$reversed})";
+        return '(NOT ' . $entry('IS NOT NULL') . ' OR ' . $entry('IS NULL') . ')';
+    }
+
+    /**
+     * Pohyb úhrad po označení dokladu za uhrazený, v měně dokladu a se znaménkem (vratka záporná).
+     * Vratka v den `paid_at` se počítá, platba z téhož dne ne: tu už stav `paid` kryje. U dokladu
+     * bez `paid_at` nejde platby zařadit, počítají se proto jen vratky.
+     *
+     * @param string $amount výraz {@see bankAmountSql()} nebo {@see cashAmountSql()}
+     */
+    public static function afterPaidSql(string $amount, string $date, string $alias = 'pi'): string
+    {
+        $a = $alias === '' ? '' : $alias . '.';
+        return "CASE WHEN ({$amount}) < 0 AND ({$a}paid_at IS NULL OR {$date} >= DATE({$a}paid_at)) THEN ({$amount})
+                     WHEN {$a}paid_at IS NOT NULL AND {$date} > DATE({$a}paid_at) THEN ({$amount})
+                     ELSE 0 END";
+    }
+
+    /**
+     * Uhrazeno u dokladu ve stavu `paid`: stav kryje celý doklad i bez platebních řádků (ruční
+     * úhrada, převzatá data), pozdější vratka ho ale znovu otevře. Bankovní vratka stav dokladu
+     * nemění, proto se nesmí číst jako plná úhrada i po ní. Vrácené haléře v toleranci
+     * dorovnání (v korunách) doklad neotevřou.
+     *
+     * @param float $evidenced úhrady z evidence k rozhodnému dni
+     * @param float $afterPaid součet {@see afterPaidSql()} k rozhodnému dni
+     * @param float $rate      kurz dokladu
+     */
+    public static function paidStatusSettled(float $total, float $evidenced, float $afterPaid, float $rate = 1.0): float
+    {
+        $refunded = round(-$afterPaid, 2);
+        if ($refunded * ($rate > 0.0 ? $rate : 1.0) <= FxPaymentSettlement::AMOUNT_TOLERANCE) {
+            return max($evidenced, $total);
+        }
+        return max($evidenced, $total - $refunded);
+    }
+
+    /**
      * Zbytek k úhradě = `amount_to_pay` − {@see settled()}. Záporný nevzniká sám od sebe,
      * ale přeplatek (banka poslala víc) ho udělat může — volající si ho ořízne, když
      * potřebuje „kolik ještě smím započíst".
@@ -285,8 +397,45 @@ final class PurchaseSettledExpr
     public static function remainingAmount(string $alias = 'pi', bool $currentRead = false): string
     {
         $a = $alias === '' ? '' : $alias . '.';
-        $nominal = "{$a}amount_to_pay - (" . self::paidAmount($alias, $currentRead) . ')';
+        return self::roundedRemainder($a, "{$a}amount_to_pay - (" . self::paidAmount($alias, $currentRead) . ')');
+    }
 
+    /**
+     * Zbývá uhradit podle evidovaných úhrad ({@see settled()}), se zaokrouhlením jako
+     * {@see remainingAmount()}. Na rozdíl od něj doklad ve stavu `paid` bez úhrad za uhrazený
+     * nebere: pro hledání dokladů uhrazených bez krytí.
+     */
+    public static function unsettledAmount(string $alias = 'pi', bool $currentRead = false, int $excludeCashDocumentId = 0): string
+    {
+        $a = $alias === '' ? '' : $alias . '.';
+        return self::roundedRemainder($a, "{$a}amount_to_pay - (" . self::settled(
+            $alias, excludeCashDocumentId: $excludeCashDocumentId, currentRead: $currentRead,
+        ) . ')');
+    }
+
+    /**
+     * Doklad `paid`, jehož úhradu evidované úhrady nekryjí: zbytek {@see unsettledAmount()}
+     * v Kč nad toleranci dorovnání, stejná hranice jako {@see paidShortfallCondition()}.
+     *
+     * @param string $currencyCode SQL výraz s kódem měny dokladu (typicky `cur.code`)
+     */
+    public static function unsettledShortfallCondition(string $alias, string $currencyCode, bool $currentRead = false): string
+    {
+        $a = $alias === '' ? '' : $alias . '.';
+        return "({$a}status = 'paid' AND (" . self::unsettledAmount($alias, $currentRead) . ")
+                 * (CASE WHEN UPPER({$currencyCode}) = 'CZK' THEN 1 ELSE COALESCE(NULLIF({$a}exchange_rate, 0), 1) END)
+                 > " . self::sqlNumber(FxPaymentSettlement::AMOUNT_TOLERANCE) . ')';
+    }
+
+    /**
+     * Zbytek se zaokrouhlením dokladu: nulový zbytek zůstává nulou, otevřený zaokrouhlení nese
+     * (důvod viz {@see remainingAmount()}).
+     *
+     * @param string $a       prefix sloupců dokladu i s tečkou (`pi.`), nebo prázdný
+     * @param string $nominal SQL výraz zbytku bez zaokrouhlení
+     */
+    public static function roundedRemainder(string $a, string $nominal): string
+    {
         return "CASE WHEN COALESCE({$a}rounding, 0) = 0 OR ABS({$nominal}) < 0.005 THEN {$nominal}
                      ELSE {$nominal} + {$a}rounding END";
     }

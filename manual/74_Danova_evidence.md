@@ -77,6 +77,9 @@ výpisu znovu spárujete s dokladem, nese úhradu opět avízo a do peněžního
 3. Pokud k pohybu doklad neexistuje, v řádku zvolte klasifikaci ve výběru **Zařadit...** (například soukromý vklad či výběr).
 4. Zrušení ručního zařazení provedete volbou **Zrušit ruční zařazení**.
 
+Rozhoduje datum pohybu. U bankovních a pokladních pohybů v uzavřeném roce je ruční zařazení uzamčené.
+Bankovní pravidlo zpracuje jen pohyby v otevřených letech, i když výpis pokrývá více let.
+
 **Jak poznáte, že je hotovo:** hláška **Klasifikace uložena.** (po zrušení **Ruční zařazení zrušeno.**), řádek už není červený a
 v souhrnu klesne položka **Nezařazeno**.
 
@@ -94,7 +97,9 @@ v souhrnu klesne položka **Nezařazeno**.
 
 **Jak poznáte, že je hotovo:** víte, které doklady jsou po splatnosti, a znáte ukazatele DSO, DPO a platební morálky za posledních 12 měsíců.
 
-Jiné neuhrazené případy než faktury vedete v `Daňová evidence → Ostatní pohledávky a závazky`. Potvrzení položky v daňové evidenci
+Přehled obsahuje jen faktury, ručně do něj nic nepřidáte. Jiné neuhrazené případy (půjčky, nájemné, zálohy a podobně) vedete
+v `Daňová evidence → Ostatní pohledávky a závazky`; novou položku založíte přímo z přehledu tlačítkem **Nová ostatní položka**
+(vidí ho uživatel s oprávněním k ostatním pohledávkám a závazkům). Potvrzení položky v daňové evidenci
 nevytvoří podvojný účetní zápis ani samo o sobě nezakládá daňový příjem či výdaj. Přiřazená bankovní nebo pokladní úhrada sníží
 otevřený zůstatek, daňové zařazení platby se dál řídí pravidly peněžního deníku.
 
@@ -107,7 +112,7 @@ otevřený zůstatek, daňové zařazení platby se dál řídí pravidly peně�
 5. Každý označený vysoký nákup porovnejte s kartou majetku a daňovými odpisy.
 6. Uzávěrku dokončete.
 
-**Jak poznáte, že je hotovo:** vznikne neměnný snapshot s kontrolním hashem. Jeho stavy se přenesou do `VetaU` Přílohy 1 DPFO a nepeněžní zvýšení či snížení do příslušných řádků.
+**Jak poznáte, že je hotovo:** vznikne neměnný snapshot s kontrolním hashem. Jeho stavy se přenesou do `VetaU` Přílohy 1 DPFO a nepeněžní zvýšení či snížení do příslušných řádků. Uplatňujete-li výdaje procentem z příjmů, tabulka `VetaU` se do přiznání neposílá a uzávěrka finalizaci přiznání neblokuje.
 
 Potřebujete-li podklady opravit, vraťte uzávěrku do rozpracovaného stavu, proveďte opravu a dokončete ji znovu. Podrobnosti jsou
 v [§ 74.9.9](#7499-rocni-uzaverka-danove-evidence).
@@ -220,6 +225,53 @@ nevyplatil na bankovní účet (viz [§ 74.9.17](#74917-gopay-v-danove-evidenci)
 nedaňová odpočitatelná DPH 1 260 Kč. Konečné DPFO provede vlastní formulářová zaokrouhlení popsaná v
 [kapitole Daň z příjmů](43_Dan_z_prijmu.md#43116-jak-se-pocita-dpfo).
 
+#### Přechod z jiného programu nebo ze souběžné evidence
+
+V **Daňové evidenci → Peněžní deník → Počáteční stavy** můžete zadat doložený zůstatek každého účtu a pokladny.
+Pro zápis potřebujete oprávnění k zápisu do daňové evidence. Samotné zadání konečného zůstatku na výpisu nebo v roční
+uzávěrce výpočet v deníku nemění.
+
+1. Zvolte **Stav k začátku dne**. Pro přechod od nového roku zadejte 1. ledna a použijte konečný stav z 31. prosince.
+2. Vyplňte celý skutečný zůstatek. Pokud má aplikace jednoznačný konečný stav z výpisu za předchozí den, můžete ho
+   převzít tlačítkem **Převzít z výpisu**. Případný rozdíl zkontrolujte podle dokladu. U cizí měny doplňte také
+   odpovídající hodnotu v Kč. Deník dál pracuje s korunovou hodnotou.
+3. U dosud nenastaveného účtu ponechte pole prázdné, má-li se použít součet dosavadních pohybů. Nula výslovně
+   nastaví nulový stav. Každá měna účtu a každá pokladna se posuzuje zvlášť. GoPay a virtuální úhrady se nemění.
+4. Volitelně připojte poznámku a doklad v PDF, JPG nebo PNG do 5 MiB. V jedné dávce lze uložit až 100 stavů
+   a 20 příloh o celkové velikosti nejvýše 20 MiB.
+5. Zvolte **Zkontrolovat změny**, porovnejte rozdíly a potvrďte **Uložit změny**. K 1. lednu se ukáže také
+   porovnání s konečným stavem banky a pokladny z dokončené uzávěrky minulého roku, je-li k dispozici.
+
+**Příklad**. Z pohybů do prosince vychází 2 000 Kč, výpis k 31. prosinci potvrzuje 12 000 Kč. K 1. lednu zadejte
+12 000 Kč. Po první přijaté platbě 500 Kč bude zůstatek 12 500 Kč. Prosincový deník i vazby na doklady zůstanou
+zachované. Nevytvářejte dorovnávací platbu. Rozdíl 10 000 Kč nevstupuje do obratu, daňových příjmů, výdajů ani DPH.
+
+**Hromadné načtení**. V části **Načíst stavy z CSV nebo XLSX** si stáhněte vzor CSV. Soubor do 5 MiB může obsahovat
+nejvýše 100 řádků pod hlavičkou. V XLSX použijte jeden list bez vzorců a čísla účtů formátujte jako text.
+Uveďte přesný název pokladny nebo číslo účtu s kódem banky. Každý účet v dané měně uveďte jen jednou.
+
+```csv
+Typ;Účet/pokladna;Měna;Zůstatek;Hodnota v CZK
+Banka;123456789/0800;CZK;12000,00;12000,00
+Pokladna;Hlavní;EUR;100,00;2510,00
+```
+
+Načtením se vyplní formulář. Uložení následuje až po kontrole. Pokud se účet nebo pokladnu nepodaří
+jednoznačně přiřadit, ověřte měnu a údaje ve firmě. Import nové účty ani pokladny nezakládá.
+
+**Oprava a historie**. Vyberte původní den a opravte částku, nebo použijte **Zrušit stav**. Po zrušení se uplatní
+předchozí platný stav a navazující pohyby. Starší verze včetně příloh zůstávají v historii. Změny v uzamčeném
+období ani změny zasahující do dokončené roční uzávěrky nelze uložit.
+
+Při přechodu uprostřed zobrazovaného období uvidíte v deníku i v PDF a XLSX rozdíl jako samostatnou úpravu
+zůstatku. Pohyby ze dne přechodu se započítají už z nového stavu. Úprava nenahradí chybějící daňové doklady.
+Při přechodu během roku zvlášť ověřte úplnost příjmů a výdajů za celý rok.
+
+V rozpracované roční uzávěrce u DPFO můžete použít **Převzít z deníku**. Zkontrolujte součet za všechny bankovní
+účty nebo pokladny včetně těch, u nichž počáteční stav nezadáváte. Převzaté hodnoty potvrďte uložením uzávěrky.
+Pokud první stav zadáte až během roku, deník pro daný druh prostředků nabídne jen konečný stav. Záporné hodnoty
+se nenabízejí. Po opravě deníku zkontrolujte rozpracovanou uzávěrku znovu.
+
 ### 74.9.4 Tabulka pohybů
 
 Hlavní tabulka řadí všechny pohyby chronologicky a pro každý zobrazuje běžný zůstatek po daném řádku:
@@ -228,7 +280,8 @@ Hlavní tabulka řadí všechny pohyby chronologicky a pro každý zobrazuje bě
 | Sloupec | Význam |
 |---|---|
 | Datum | Datum pohybu (úhrady) |
-| Doklad | Číslo dokladu, pokud má vazbu na fakturu nebo přijatou fakturu, je proklikatelné na její detail |
+| Doklad | Naše číslo dokladu, pokud má vazbu na fakturu nebo přijatou fakturu, je proklikatelné na její detail. U přijaté faktury je to interní číslo (bez něj číslo dodavatele), i u bankovního pohybu spárovaného s přijatou fakturou |
+| Číslo dodavatele *(skrytý)* | Číslo dokladu dodavatele u přijaté faktury; v exportu XLSX je to poslední sloupec |
 | Protistrana | Partner (odběratel nebo dodavatel) |
 | Popis | Popis pohybu |
 | Příjem / Výdaj | Částka v příslušném směru |
@@ -260,7 +313,7 @@ jednoho z kbelíků podle § 7b a § 23 ZDP:
 | **Daňový příjem** | Inkaso vydané faktury (bez příznaku osvobození), tržba z pokladního dokladu s účelem „Prodej" |
 | **Osvobozený příjem** | Inkaso faktury s příznakem „osvobozeno od daně z příjmů" |
 | **Nedaňový příjem** | Složka DPH příjmu, pokladní doklad s účelem „Ostatní" na straně příjmu |
-| **Daňový výdaj** | Úhrada daňově uznatelné přijaté faktury nebo zaplacené provozní zálohy, nákup z pokladny s účelem „Nákup" |
+| **Daňový výdaj** | Úhrada daňově uznatelné přijaté faktury nebo zaplacené provozní zálohy, nákup z pokladny s účelem „Nákup", spárovaná úhrada mzdového závazku |
 | **Nedaňový výdaj** | Úhrada přijaté faktury bez příznaku uznatelnosti, odpočitatelná DPH, vlastní daň z příjmů a pojistné, pokladní doklad „Ostatní" na straně výdeje |
 | **Převod** | Pokladní doklad s účelem „Převod" (přesun hotovost a banka) |
 | **Soukromé** | Soukromé vklady a výběry (ruční zařazení) |
@@ -295,6 +348,10 @@ Klasifikace pokladních dokladů se odvozuje automaticky ze zvoleného **Účelu
 faktury, Převod, Ostatní, viz [§ 32.11.3 Hlavička dokladu a účel](32_Pokladna.md#32113-hlavicka-dokladu-a-ucel)). Chcete-li tedy ovlivnit, kam pohyb
 v peněžním deníku spadne, upravte účel na pokladním dokladu nebo daňové příznaky (uznatelnost, osvobození) na faktuře.
 
+Mzdové výdaje se promítají ke dni skutečné platby. V **Mzdy → Platby** spárujte jednotlivé úhrady čistých mezd, zálohové nebo srážkové daně a pojistného za zaměstnance. Deník použije spárovanou část bankovního nebo pokladního pohybu bez DPH. Vratka na bankovním výpisu snižuje výdaj ke dni přijetí. Pokud jste původní pohyb zařadili ručně, ověřte, jaký výdaj jste tehdy uplatnili, a podle toho ručně zařaďte také vratku. Do té doby deník hlásí překážku uzávěrky. Hotovostní výplatu evidujte [výdajovým pokladním dokladem](32_Pokladna.md#hotovostni-vyplata-mzdy-v-danove-evidenci).
+
+Částečná úhrada se započítá jen ve spárované výši. U plateb benefitů a ostatních mzdových závazků rozhodněte o daňovém zařazení ručně. Pokud součet spárování nebo uznatelných částek nesedí na částku pohybu, deník zobrazí varování s rozpisem. U již ručně zařazeného pohybu platí zvolené zařazení. Chcete-li použít zařazení podle spárované mzdy, v peněžním deníku ruční volbu zrušte.
+
 ### 74.9.6 Nezařazené pohyby a varování
 
 Bankovní pohyb, který nemá vazbu na žádnou fakturu ani přijatou fakturu, aplikace **nikdy tiše nezařadí jako nedaňový**, u příchozí
@@ -311,7 +368,12 @@ Druhou výjimkou je bankovní pohyb, který je **celý** přiřazený v `Daňov�
 **přijaté půjčky**, k vrácení **kauce k vrácení** nebo k vrácené **vratné kauci**. Takové peníze nejsou příjmem ani výdajem, takže
 se zařadí jako nedaňový příjem nebo výdaj. Příchozí platba k **poskytnuté půjčce nebo splátce** zůstává nezařazená, protože splátka
 prodeje je daňovým příjmem. Stejně tak pohyb přiřazený jen zčásti (splátka i s úrokem) nebo k jinému druhu (nájem, pojištění,
-poplatek, náhrada): o zařazení rozhodnete sami.
+poplatek, náhrada, vlastní druh firmy): o zařazení rozhodnete sami. Půjčky a kauce proto veďte pod vestavěným druhem; vlastní řadu
+mu můžete dát v nastavení druhů ([§ 52.14.14.11](52_Ucetni_denik.md#52141411-druhy-a-ciselne-rady)).
+
+Splátku přijatého úvěru i s úrokem deník zařadí sám, když má rozdělená splátka vyplněný **Daňově uznatelný úrok**: jistina a zbytek
+úroku jsou nedaňový výdaj, uznatelná část skutečně uhrazeného úroku daňový výdaj (u částečné úhrady poměrně). Sloupec Zařazení
+pak ukazuje daňovou část. Postup je v [§ 52.14.14.13](52_Ucetni_denik.md#52141413-uvery-a-leasing-jistina-urok-a-poplatek).
 
 Nesoulad mezi bankovním pohybem a spárovanými doklady deník hlásí samostatně:
 
@@ -391,6 +453,7 @@ checklistu potvrzuje, že kontrola proběhla, aplikace sama fyzickou inventuru a
 Nepeněžní úpravy zahrnují zápočet, barter, naturální příjem, prominutí dluhu, soukromou spotřebu, manko, škodu, inventurní rozdíl a
 jinou úpravu § 23. Uživatel volí směr **zvýšení**, **snížení** nebo **neutrální**. První dva směry se přímo promítnou do § 7,
 neutrální položka pouze uchová auditní stopu. Aplikace neurčuje, který směr je pro konkrétní případ právně správný.
+Stavy i úpravy zadávejte kladně. Zápornou nebo nečitelnou částku aplikace neuloží a důvod napíše k poli; prázdné pole je nula.
 
 Dokončením vznikne neměnný snapshot s kontrolním hashem. Jeho stavy se přenesou do `VetaU` Přílohy 1 DPFO a nepeněžní zvýšení či
 snížení do příslušných řádků. Uzávěrku nelze dokončit s blokující chybou deníku, nepodporovaným případem, chybějícím konečným
@@ -469,9 +532,10 @@ přílohy č. 2 ZDP. Ve směru zpět závazky základ daně zvyšují, pohledáv
 | `payables` | Totéž pro neuhrazené přijaté faktury. |
 | `totals.receivables_czk` / `totals.payables_czk` | Součty v Kč napříč měnami (přepočet kurzem zafixovaným na dokladu). |
 | `totals.net_adjustment_czk` | Čistý dopad na základ daně se znaménky podle zvoleného směru, včetně záloh a dostupného ocenění zásob. |
-| `inventory` | Pokud firma **nemá zapnutý modul Sklad**, obsahuje jen poznámku, že hodnotu zásob je nutné doplnit ručně. Pokud sklad zapnutý má, obsahuje automatické ocenění zásob k datu přechodu metodou váženého průměru, před použitím v přiznání ho porovnejte s fyzickou inventurou. |
+| `inventory` | Pokud firma **nemá zapnutý modul Sklad**, obsahuje jen poznámku, že hodnotu zásob je nutné doplnit ručně. Pokud sklad zapnutý má, obsahuje automatické ocenění zásob k datu přechodu metodou, kterou firma používá pro ocenění zásob (vážený průměr, nebo od data přechodu účetní FIFO), před použitím v přiznání ho porovnejte s fyzickou inventurou. |
 
-Při změně mezi skutečnými výdaji a výdajovým paušálem aplikace vytvoří blokující upozornění na úpravu podle § 23 odst. 8. Přechodová
+Při změně mezi skutečnými výdaji a výdajovým paušálem aplikace vytvoří blokující upozornění na úpravu podle § 23 odst. 8. Uvede v něm
+otevřené pohledávky a závazky k 31. prosinci předchozího roku, stejně jako přechodová sestava k témuž dni; pozdější úhrady je nemění. Přechodová
 sestava připraví podklady, ale současná obrazovka neumí potvrdit, že byla právní úprava vyřešena, ani ji propsat do DPFO. V takovém
 roce nelze spoléhat na automatickou finalizaci. Úpravu sestavte s daňovým poradcem a dokončete v EPO.
 

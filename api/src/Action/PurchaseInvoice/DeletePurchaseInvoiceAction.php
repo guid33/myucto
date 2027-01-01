@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MyInvoice\Action\PurchaseInvoice;
 
+use MyInvoice\Http\BulkDryRun;
 use MyInvoice\Http\GuardsDocumentLock;
 use MyInvoice\Http\Json;
 use MyInvoice\Http\SessionOnlyAccountingAct;
@@ -120,6 +121,14 @@ final class DeletePurchaseInvoiceAction
                 if ($ownTx && $pdo->inTransaction()) $pdo->rollBack();
                 return $deny ?? Json::error($response, 'document_changed', 'Doklad byl mezitím změněn. Načtěte jej znovu.', 409);
             }
+            if ($existing['status'] === 'draft') {
+                $current = $pdo->prepare('SELECT status FROM purchase_invoices WHERE supplier_id = ? AND id = ? FOR UPDATE');
+                $current->execute([$supplierId, $id]);
+                if ($current->fetchColumn() !== 'draft') {
+                    if ($ownTx) $pdo->rollBack();
+                    return Json::error($response, 'document_changed', 'Doklad už není koncept. Načtěte jej znovu.', 409);
+                }
+            }
             $this->accountingSetup->deleteReclassificationItems($supplierId, $id);
             $this->journalSync->onDelete($supplierId, 'purchase_invoice', $id, [
                 'user_id'    => $user['id'] ?? null,
@@ -127,6 +136,13 @@ final class DeletePurchaseInvoiceAction
                 'ip'         => $ip,
                 'user_agent' => $request->getHeaderLine('User-Agent'),
             ]);
+            // Hromadné akce nanečisto: všechny kontroly i storno prošly, soubory se nevracejí.
+            if (BulkDryRun::requested($request)) {
+                if ($ownTx && $pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                return Json::ok($response, ['ok' => true, 'dry_run' => true]);
+            }
             $reopenedSubmissionIds = $this->submissions->reopenForDeletedInvoice($supplierId, $id);
             // Podání je zpátky ve frontě — jeho originál patří z archivu zpět mezi čekající.
             $this->filer->restore($supplierId, $reopenedSubmissionIds);

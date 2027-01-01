@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace MyInvoice\Repository;
 
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Service\DocumentList\DocumentListInsights;
+use MyInvoice\Service\DocumentList\DocumentListQuery;
 use PDO;
 
 /**
@@ -59,6 +61,8 @@ final class InternalDocumentRepository
 
     /**
      * Odkazy deníku na interní doklady pro stránku zápisů - jeden dotaz na stránku.
+     * Vychází ze zápisů stránky a doklady dohledává celým klíčem indexu: `reversal_entry_id` je skoro
+     * vždy NULL a nad seznamem `IN` by optimalizátor podle statistik četl všechny doklady firmy.
      *
      * @param list<int> $entryIds
      * @return array<int, array{id:int, document_no:?string, status:string, role:string}>
@@ -69,13 +73,17 @@ final class InternalDocumentRepository
         if ($entryIds === []) return [];
         $in = implode(',', array_fill(0, count($entryIds), '?'));
         $stmt = $this->db->pdo()->prepare(
-            "SELECT journal_entry_id AS entry_id, id, document_no, status, 'posting' AS role
-               FROM internal_documents
-              WHERE supplier_id = ? AND journal_entry_id IN ({$in})
+            "SELECT e.id AS entry_id, d.id, d.document_no, d.status, 'posting' AS role
+               FROM journal_entries e FORCE INDEX (PRIMARY)
+               STRAIGHT_JOIN internal_documents d FORCE INDEX (uq_internal_document_entry)
+                  ON d.supplier_id = e.supplier_id AND d.journal_entry_id = e.id
+              WHERE e.supplier_id = ? AND e.id IN ({$in})
              UNION ALL
-             SELECT reversal_entry_id, id, document_no, status, 'reversal'
-               FROM internal_documents
-              WHERE supplier_id = ? AND reversal_entry_id IN ({$in})"
+             SELECT e.id, d.id, d.document_no, d.status, 'reversal'
+               FROM journal_entries e FORCE INDEX (PRIMARY)
+               STRAIGHT_JOIN internal_documents d FORCE INDEX (idx_internal_document_reversal)
+                  ON d.supplier_id = e.supplier_id AND d.reversal_entry_id = e.id
+              WHERE e.supplier_id = ? AND e.id IN ({$in})"
         );
         $stmt->execute([$supplierId, ...$entryIds, $supplierId, ...$entryIds]);
         $out = [];
@@ -94,7 +102,7 @@ final class InternalDocumentRepository
     public function lines(int $supplierId, int $id): array
     {
         $stmt = $this->db->pdo()->prepare(
-            'SELECT position, account_code, side, amount, is_red_storno, cost_center, dimensions_json
+            'SELECT position, account_code, side, amount, is_red_storno, cost_center, dimensions_json, pair_no, line_text
                FROM internal_document_lines
               WHERE supplier_id = ? AND internal_document_id = ?
               ORDER BY position'
@@ -102,7 +110,7 @@ final class InternalDocumentRepository
         $stmt->execute([$supplierId, $id]);
         return array_map(static function (array $row): array {
             $dims = $row['dimensions_json'] !== null ? json_decode((string) $row['dimensions_json'], true) : null;
-            return [
+            $line = [
                 'account_code' => (string) $row['account_code'],
                 'side' => (string) $row['side'],
                 'amount' => (float) $row['amount'],
@@ -110,6 +118,14 @@ final class InternalDocumentRepository
                 'cost_center' => $row['cost_center'] !== null ? (string) $row['cost_center'] : null,
                 'dimensions' => is_array($dims) ? $dims : [],
             ];
+            // Dvojice jen u konceptu zadaného po dvojicích; složený koncept má tvar beze změny.
+            if ($row['pair_no'] !== null) {
+                $line['pair_no'] = (int) $row['pair_no'];
+                if ($row['line_text'] !== null) {
+                    $line['line_text'] = (string) $row['line_text'];
+                }
+            }
+            return $line;
         }, $stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
@@ -122,8 +138,8 @@ final class InternalDocumentRepository
         $stmt = $pdo->prepare(
             'INSERT INTO internal_document_lines
                (supplier_id, internal_document_id, position, account_code, side, amount,
-                is_red_storno, cost_center, dimensions_json)
-             VALUES (?,?,?,?,?,?,?,?,?)'
+                is_red_storno, cost_center, dimensions_json, pair_no, line_text)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?)'
         );
         foreach (array_values($lines) as $position => $line) {
             $dims = $line['dimensions'] ?? [];
@@ -131,6 +147,8 @@ final class InternalDocumentRepository
                 $supplierId, $id, $position + 1, $line['account_code'], $line['side'], $line['amount'],
                 !empty($line['is_red_storno']) ? 1 : 0, $line['cost_center'] ?? null,
                 $dims !== [] ? json_encode((object) $dims, JSON_THROW_ON_ERROR) : null,
+                isset($line['pair_no']) ? (int) $line['pair_no'] : null,
+                isset($line['pair_no'], $line['line_text']) ? (string) $line['line_text'] : null,
             ]);
         }
     }
@@ -164,13 +182,19 @@ final class InternalDocumentRepository
             $item['document_count'] = $counts[(int) $item['id']] ?? 0;
         }
         unset($item);
-        return [
+        $result = [
             'items' => $items,
             'total' => (int) $summary['cnt'],
             'page' => $page,
             'per_page' => $perPage,
             'totals' => ['posted_amount' => round((float) $summary['posted_amount'], 2)],
         ];
+        $documentQuery = $filters['document_list_query'] ?? null;
+        if ($documentQuery instanceof DocumentListQuery) {
+            $insights = DocumentListInsights::read($pdo, $documentQuery, 'internal_documents d', $whereSql, $params, $supplierId);
+            if ($insights !== []) $result['insights'] = $insights;
+        }
+        return $result;
     }
 
     /**
@@ -231,6 +255,15 @@ final class InternalDocumentRepository
         ]);
     }
 
+    /** Popisné údaje vystaveného dokladu (popis, poznámka); kontace a stav se nemění. */
+    public function updateText(int $supplierId, int $id, string $title, ?string $note, ?int $userId): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE internal_documents SET title = ?, note = ?, updated_by = ?, row_version = row_version + 1
+              WHERE id = ? AND supplier_id = ? AND status <> 'draft'"
+        )->execute([$title, $note, $userId, $id, $supplierId]);
+    }
+
     /** Číslo už nese jiný interní doklad firmy (unikát uq_internal_document_no). */
     public function documentNoTaken(int $supplierId, string $documentNo, ?int $exceptId = null): bool
     {
@@ -248,6 +281,14 @@ final class InternalDocumentRepository
         );
         $stmt->execute([$id, $supplierId]);
         return $stmt->rowCount() === 1;
+    }
+
+    public function updatePostedAmount(int $supplierId, int $id, float $amount, ?int $userId): void
+    {
+        $this->db->pdo()->prepare(
+            "UPDATE internal_documents SET amount = ?, updated_by = ?, row_version = row_version + 1
+              WHERE supplier_id = ? AND id = ? AND status = 'posted'"
+        )->execute([$amount, $userId, $supplierId, $id]);
     }
 
     public function setPosted(int $supplierId, int $id, string $documentNo, int $entryId, ?int $userId): void
@@ -345,6 +386,14 @@ final class InternalDocumentRepository
             $where[] = '(d.document_no LIKE ? OR d.title LIKE ? OR d.partner_name LIKE ? OR d.note LIKE ?)';
             $term = '%' . addcslashes((string) $filters['q'], '%_\\') . '%';
             array_push($params, $term, $term, $term, $term);
+        }
+        $documentQuery = $filters['document_list_query'] ?? null;
+        if ($documentQuery instanceof DocumentListQuery) {
+            [$sql, $extra] = $documentQuery->predicate($supplierId);
+            if ($sql !== '') {
+                $where[] = $sql;
+                array_push($params, ...$extra);
+            }
         }
         return [implode(' AND ', $where), $params];
     }

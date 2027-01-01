@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { defineComponent, h, nextTick, ref, watch } from 'vue'
 import { createPinia, setActivePinia, type Pinia } from 'pinia'
@@ -7,6 +7,7 @@ import {
   createRouter,
   useRoute,
   type Router,
+  type RouteLocationRaw,
 } from 'vue-router'
 
 vi.mock('@/i18n', () => ({
@@ -19,6 +20,7 @@ import { useWorkspaceStore, type PaneCount, type PaneId } from '@/stores/workspa
 import { createWindowManager, type WorkspaceWindowManager } from '@/workspace/windowManager'
 import WorkspaceTeleport from '@/components/workspace/WorkspaceTeleport.vue'
 import { useHotkey } from '@/composables/useHotkey'
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 
 let editorInstanceSequence = 0
 
@@ -52,6 +54,23 @@ const TestEditor = defineComponent({
         },
       }),
       h(WorkspaceTeleport, {}, { default: () => h('div', { 'data-editor-portal': String(route.params.id) }, 'Popup') }),
+    ])
+  },
+})
+
+const GuardedEditor = defineComponent({
+  name: 'GuardedEditor',
+  setup() {
+    const route = useRoute()
+    const draft = ref('')
+    useUnsavedGuard(() => draft.value !== '')
+    return () => h('article', { 'data-testid': 'editor', 'data-editor-id': `g${String(route.params.id ?? '')}` }, [
+      h('h1', `Guarded ${String(route.params.id ?? '')}`),
+      h('input', {
+        'data-testid': 'draft',
+        value: draft.value,
+        onInput: (event: Event) => { draft.value = (event.target as HTMLInputElement).value },
+      }),
     ])
   },
 })
@@ -91,6 +110,9 @@ function testRouter(slowGate?: { entered: Deferred<void>, release: Deferred<bool
       { path: '/editor/:id', name: 'editor', component: TestEditor },
       { path: '/slow/:id', name: 'slow-editor', component: TestEditor },
       { path: '/list', name: 'list', component: TestEditor },
+      { path: '/guarded/:id', name: 'guarded', component: GuardedEditor },
+      { path: '/purchase-invoices/ai-import', name: 'purchase-invoice-ai-import', component: TestEditor },
+      { path: '/new-tab', name: 'new-tab', component: TestEditor },
       { path: '/', name: 'home', component: TestEditor },
     ],
   })
@@ -112,6 +134,10 @@ function createHarness(options: {
   switchSupplier?: (id: number) => Promise<boolean>
   frames?: boolean
   routerFactory?: () => Router
+  globalNavigate?: (to: RouteLocationRaw) => void
+  agendaFor?: (fullPath: string) => string
+  confirmDiscard?: (titles: string[], action: 'close' | 'reload') => Promise<boolean>
+  onWindowLimit?: () => void
 } = {}): Harness {
   const pinia = createPinia()
   setActivePinia(pinia)
@@ -129,7 +155,11 @@ function createHarness(options: {
     currentSupplier: () => options.supplier ?? { id: 0, name: '' },
     switchSupplier: options.switchSupplier,
     frames: options.frames,
+    globalNavigate: options.globalNavigate,
     frameContainer: () => frameContainer,
+    agendaFor: options.agendaFor,
+    confirmDiscard: options.confirmDiscard,
+    onWindowLimit: options.onWindowLimit,
   })
 
   function attachPane(id: PaneId): PaneMount {
@@ -198,15 +228,106 @@ async function typeDraft(root: HTMLElement, value: string): Promise<HTMLInputEle
   return input
 }
 
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  })
+})
+
 afterEach(() => {
   activeHarness?.destroy()
   activeHarness = null
   editorInstanceSequence = 0
   document.body.replaceChildren()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('workspace window manager', () => {
+  describe('neuložené změny', () => {
+    it('zavření okna s rozepsaným formulářem se zeptá a po odmítnutí okno nechá', async () => {
+      const confirmDiscard = vi.fn().mockResolvedValue(false)
+      const harness = createHarness({ confirmDiscard })
+      harness.attachPane('primary')
+      await harness.manager.open('/guarded/1', 'primary')
+      await typeDraft(editor('g1'), 'rozepsáno')
+
+      await harness.manager.closeWindow(windowIdFor(harness.store, '/guarded/1'))
+      expect(confirmDiscard).toHaveBeenCalledWith(['Guarded 1'], 'close')
+      expect(editor('g1').isConnected).toBe(true)
+      expect(harness.store.windows.map(window => window.fullPath)).toEqual(['/guarded/1'])
+
+      confirmDiscard.mockResolvedValue(true)
+      await harness.manager.closeWindow(windowIdFor(harness.store, '/guarded/1'))
+      expect(harness.store.windows).toEqual([])
+    })
+
+    it('čisté okno zavře bez dotazu', async () => {
+      const confirmDiscard = vi.fn().mockResolvedValue(false)
+      const harness = createHarness({ confirmDiscard })
+      harness.attachPane('primary')
+      await harness.manager.open('/guarded/1', 'primary')
+      await harness.manager.closeWindow(windowIdFor(harness.store, '/guarded/1'))
+      expect(confirmDiscard).not.toHaveBeenCalled()
+      expect(harness.store.windows).toEqual([])
+    })
+
+    it('obnova okna s rozepsaným formulářem se zeptá a po odmítnutí obsah zachová', async () => {
+      const confirmDiscard = vi.fn().mockResolvedValue(false)
+      const harness = createHarness({ confirmDiscard })
+      harness.attachPane('primary')
+      await harness.manager.open('/guarded/2', 'primary')
+      const before = editor('g2')
+      await typeDraft(before, 'zůstane')
+      await harness.manager.reloadPane('primary')
+      expect(confirmDiscard).toHaveBeenCalledWith(['Guarded 2'], 'reload')
+      expect(editor('g2')).toBe(before)
+      expect((before.querySelector('[data-testid="draft"]') as HTMLInputElement).value).toBe('zůstane')
+    })
+
+    it('„Zavřít ostatní“ při odmítnutí zavře jen čistá okna', async () => {
+      const confirmDiscard = vi.fn().mockResolvedValue(false)
+      const harness = createHarness({ confirmDiscard })
+      harness.attachPane('primary')
+      await harness.manager.open('/guarded/1', 'primary')
+      await typeDraft(editor('g1'), 'rozepsáno')
+      await harness.manager.open('/editor/2', 'primary')
+      await harness.manager.open('/editor/3', 'primary')
+
+      await harness.manager.closeWindows(harness.store.windows.filter(window => window.fullPath !== '/editor/3').map(window => window.id))
+      expect(confirmDiscard).toHaveBeenCalledTimes(1)
+      expect(confirmDiscard).toHaveBeenCalledWith(['Guarded 1'], 'close')
+      expect(harness.store.windows.map(window => window.fullPath).sort()).toEqual(['/editor/3', '/guarded/1'])
+    })
+  })
+
+  it('otevření globálního cíle napravo nerozdělí pracovní plochu', async () => {
+    const globalNavigate = vi.fn()
+    const { manager, store } = createHarness({ globalNavigate })
+    await manager.open('/editor/1', 'primary')
+    const before = JSON.stringify(store.$state)
+    await manager.openRight('/instance-admin', 'primary')
+    expect(globalNavigate).toHaveBeenCalledWith('/instance-admin')
+    expect(JSON.stringify(store.$state)).toBe(before)
+  })
+
+  it.each([false, true])('předá globální cíl hlavnímu routeru bez změny panelu (iframe: %s)', async frames => {
+    if (frames) vi.spyOn(HTMLIFrameElement.prototype, 'src', 'set').mockImplementation(() => undefined)
+    const globalNavigate = vi.fn()
+    const { manager, store } = createHarness({ frames, supplier: { id: 1, name: 'Test' }, globalNavigate })
+    await manager.open('/editor/1', 'primary')
+    const before = JSON.stringify(store.$state)
+    await manager.open('/instance-admin?tab=smtp#targets', 'primary')
+    await manager.open({ name: 'instance-admin' }, 'primary', { fresh: true })
+    expect(globalNavigate.mock.calls).toEqual([
+      ['/instance-admin?tab=smtp#targets'],
+      [{ name: 'instance-admin' }],
+    ])
+    expect(JSON.stringify(store.$state)).toBe(before)
+  })
+
   it.each([1, 2, 3] as const)('nové čisté okno zachová rozepsanou instanci stejné stránky při %i panelech', async panes => {
     const harness = createHarness({ panes })
     const mounts = harness.store.panes.map(pane => harness.attachPane(pane.id))
@@ -306,6 +427,22 @@ describe('workspace window manager', () => {
     expect(harness.store.windows).toHaveLength(1)
     expect(primary.target.contains(first)).toBe(true)
     expect(harness.store.companySwitching).toBe(false)
+  })
+
+  it.each([
+    ['odmítnutém', async () => false],
+    ['nezdařeném', async () => { throw new Error('síť') }],
+  ])('při %s přepnutí firmy zůstane okno v rámu viditelné', async (_label, switchSupplier) => {
+    vi.spyOn(HTMLIFrameElement.prototype, 'src', 'set').mockImplementation(() => undefined)
+    const harness = createHarness({ frames: true, supplier: { id: 1, name: 'Firma A' }, switchSupplier })
+    harness.attachPane('primary')
+    await harness.manager.open('/editor/1', 'primary')
+    const root = document.querySelector<HTMLIFrameElement>('iframe')!.closest<HTMLElement>('[style*="position"]')!
+    expect(root.hidden).toBe(false)
+    await harness.manager.switchCompany(2)
+    expect(harness.store.windows[0]!.paneId).toBe('primary')
+    expect(root.hidden).toBe(false)
+    expect(root.inert).toBe(false)
   })
 
   it.each([1, 2] as const)('Shift navigace z posledního z %i panelů přidá pravý panel a zachová původní frame', async panes => {
@@ -451,6 +588,76 @@ describe('workspace window manager', () => {
     expect(harness.store.windows.find(window => window.fullPath.includes('detail=1'))?.paneId).toBe(panes === 3 ? 'secondary-2' : 'primary')
     expect(harness.store.paneCount).toBe(panes)
     expect(harness.errors).toEqual([])
+  })
+
+  it.each([1, 2] as const)('„Otevřít vedle" při %i panelech pošle cíl oknu, které už v cílovém panelu je, a nové okno nezaloží', async panes => {
+    vi.spyOn(HTMLIFrameElement.prototype, 'src', 'set').mockImplementation(() => undefined)
+    const harness = createHarness({ panes, frames: true, supplier: { id: 1, name: 'Firma A' } })
+    for (const pane of harness.store.panes) harness.attachPane(pane.id)
+    const ready = async (fullPath: string, pane: PaneId) => {
+      await harness.manager.open(fullPath, pane)
+      const state = harness.store.windows[0]!
+      const iframe = [...document.querySelectorAll<HTMLIFrameElement>('iframe')].at(-1)!
+      const post = vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation(() => undefined)
+      window.dispatchEvent(new MessageEvent('message', { origin: window.location.origin, source: iframe.contentWindow,
+        data: { type: 'myucto-window-ready', id: state.id } }))
+      return { state, iframe, post }
+    }
+    const source = await ready('/editor/1', 'primary')
+    const target = panes === 1 ? source : await ready('/editor/9', 'secondary-2')
+    target.post.mockClear()
+    window.dispatchEvent(new MessageEvent('message', { origin: window.location.origin, source: source.iframe.contentWindow, data: {
+      type: 'myucto-window-navigate', id: source.state.id, to: '/editor/2?tx=42&detail=1', placement: 'beside',
+    } }))
+    await vi.waitFor(() => expect(target.post.mock.calls.map(call => (call[0] as { navigateTo?: string }).navigateTo).filter(Boolean))
+      .toEqual(['/editor/2?tx=42&detail=1']))
+    expect(harness.store.windows).toHaveLength(panes)
+    expect(harness.errors).toEqual([])
+  })
+
+  it('předá fotku právě jednou jen novému oknu AI importu', async () => {
+    vi.spyOn(HTMLIFrameElement.prototype, 'src', 'set').mockImplementation(() => undefined)
+    const harness = createHarness({ frames: true, supplier: { id: 1, name: 'Firma A' } })
+    harness.attachPane('primary')
+    const path = '/purchase-invoices/ai-import'
+    await harness.manager.open(path, 'primary')
+    const previous = harness.store.windows[0]!
+    const photo = new File(['synthetic'], 'snapshot.jpg', { type: 'image/jpeg' })
+    await harness.manager.openPurchaseCapture(photo, 1, 'primary')
+    const capture = harness.store.windows[0]!
+    expect(capture).toMatchObject({ fullPath: path, supplierId: 1, paneId: 'primary' })
+    expect(capture.id).not.toBe(previous.id)
+    const [oldFrame, newFrame] = Array.from(document.querySelectorAll('iframe'))
+    const postOld = vi.spyOn(oldFrame!.contentWindow!, 'postMessage').mockImplementation(() => undefined)
+    const postNew = vi.spyOn(newFrame!.contentWindow!, 'postMessage').mockImplementation(() => undefined)
+    const ready = (frame: HTMLIFrameElement, id: string, origin = window.location.origin) => window.dispatchEvent(new MessageEvent('message', {
+      origin, source: frame.contentWindow, data: { type: 'myucto-window-ready', id },
+    }))
+    ready(oldFrame!, capture.id)
+    ready(newFrame!, capture.id, 'https://other.example')
+    expect(postNew).not.toHaveBeenCalled()
+    ready(oldFrame!, previous.id)
+    expect(postOld.mock.calls[0]?.[0]).not.toHaveProperty('purchaseCapture')
+    ready(newFrame!, capture.id)
+    expect(postNew.mock.calls[0]?.[0]).toMatchObject({ type: 'myucto-window-init', to: path, purchaseCapture: photo })
+    ready(newFrame!, capture.id)
+    expect(postNew.mock.calls[1]?.[0]).not.toHaveProperty('purchaseCapture')
+  })
+
+  it('nepředá fotku, pokud se při ověření oprávnění změnila firma', async () => {
+    vi.spyOn(HTMLIFrameElement.prototype, 'src', 'set').mockImplementation(() => undefined)
+    const supplier = { id: 1, name: 'Firma A' }
+    const gate = deferred<boolean>()
+    const authorize = vi.fn(async () => await gate.promise)
+    const harness = createHarness({ frames: true, supplier, authorize })
+    harness.attachPane('primary')
+    const opening = harness.manager.openPurchaseCapture(new File(['synthetic'], 'snapshot.jpg'), 1, 'primary')
+    await vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(1))
+    supplier.id = 2
+    gate.resolve(true)
+    await opening
+    expect(harness.store.windows).toHaveLength(0)
+    expect(document.querySelector('iframe')).toBeNull()
   })
 
   it.each([true, false])('při frame navigaci vedle ověří firmu zdroje (přepnutí: %s)', async allowed => {
@@ -611,6 +818,83 @@ describe('workspace window manager', () => {
     expect(harness.store.windows.map(window => window.fullPath).sort()).toEqual(['/editor/1', '/editor/2'])
     expect(other.isConnected).toBe(true)
     expect(otherInput.value).toBe('zůstane')
+    expect(harness.errors).toEqual([])
+  })
+
+  it('okna téže agendy otevřená za sebou sdílejí záložku, jiná agenda dostane vlastní', async () => {
+    const harness = createHarness({ agendaFor: fullPath => `/${fullPath.split(/[/?]/)[1] ?? ''}` })
+    harness.attachPane('primary')
+    const tabOf = (fullPath: string) => harness.store.windows.find(window => window.fullPath === fullPath)?.tab
+
+    await harness.manager.open('/editor/1', 'primary')
+    await harness.manager.open('/editor/2', 'primary')
+    await harness.manager.open('/list', 'primary')
+    await harness.manager.open('/editor/3', 'primary')
+
+    expect(tabOf('/editor/1')).toBe('0:/editor')
+    expect(tabOf('/editor/2')).toBe('0:/editor')
+    expect(tabOf('/editor/3')).toBe('0:/editor')
+    expect(tabOf('/list')).toBe('0:/list')
+
+    await harness.manager.reloadPane('primary')
+    expect(tabOf('/editor/3')).toBe('0:/editor')
+    expect(harness.errors).toEqual([])
+  })
+
+  it('nová prázdná záložka převezme agendu první otevřené stránky', async () => {
+    const harness = createHarness({ agendaFor: fullPath => `/${fullPath.split(/[/?]/)[1] ?? ''}` })
+    harness.attachPane('primary')
+    await harness.manager.open('/editor/1', 'primary')
+
+    await harness.manager.openTab()
+    const blank = harness.store.windows[0]!
+    expect(blank.fullPath).toBe('/new-tab')
+    expect(blank.tab?.startsWith('tab-')).toBe(true)
+    expect(blank.paneId).toBe('primary')
+
+    await harness.manager.open('/list', 'primary')
+    expect(harness.store.windows.find(window => window.fullPath === '/list')?.tab).toBe(blank.tab)
+    await harness.manager.open('/editor/2', 'primary')
+    expect(harness.store.windows.find(window => window.fullPath === '/editor/2')?.tab).toBe('0:/editor')
+    expect(harness.errors).toEqual([])
+  })
+
+  it('Shift+klik otevře cíl jako novou samostatnou záložku i tehdy, když stejná stránka už otevřená je', async () => {
+    const harness = createHarness({ agendaFor: fullPath => `/${fullPath.split(/[/?]/)[1] ?? ''}` })
+    harness.attachPane('primary')
+    await harness.manager.open('/editor/1', 'primary')
+    await harness.manager.open('/list', 'primary')
+
+    await harness.manager.openInTab('/editor/1', 'primary')
+    const copies = harness.store.windows.filter(window => window.fullPath === '/editor/1')
+    expect(copies).toHaveLength(2)
+    expect(copies[0]!.tab?.startsWith('tab-')).toBe(true)
+    expect(copies[0]!.paneId).toBe('primary')
+    expect(harness.errors).toEqual([])
+  })
+
+  it('duplikace otevře stránku záložky znovu a další okna agendy v kopii zůstanou', async () => {
+    const harness = createHarness({ agendaFor: fullPath => `/${fullPath.split(/[/?]/)[1] ?? ''}` })
+    const primary = harness.attachPane('primary')
+    await harness.manager.open('/list', 'primary')
+    await harness.manager.open('/editor/1', 'primary')
+    const original = editor(1)
+    await typeDraft(original, 'rozepsáno')
+
+    await harness.manager.openTab(windowIdFor(harness.store, '/editor/1'))
+    const copies = harness.store.windows.filter(window => window.fullPath === '/editor/1')
+    expect(copies).toHaveLength(2)
+    const own = copies.find(window => window.tab !== '0:/editor')!
+    expect(own.paneId).toBe('primary')
+    expect((primary.target.querySelector('[data-testid="draft"]') as HTMLInputElement).value).toBe('')
+
+    await harness.manager.open('/editor/2', 'primary')
+    expect(harness.store.windows.find(window => window.fullPath === '/editor/2')?.tab).toBe(own.tab)
+
+    await harness.manager.closeWindows(harness.store.windows.filter(window => window.tab === own.tab).map(window => window.id))
+    expect(harness.store.windows.map(window => window.tab)).toEqual(['0:/editor', '0:/list'])
+    expect(primary.target.contains(original)).toBe(true)
+    expect((original.querySelector('[data-testid="draft"]') as HTMLInputElement).value).toBe('rozepsáno')
     expect(harness.errors).toEqual([])
   })
 
@@ -885,6 +1169,46 @@ describe('workspace window manager', () => {
       await harness.manager.select(windows['/invoices/5/edit']!.id)
       await harness.manager.select(windows['/invoices']!.id)
       expect(invalidations(windows['/invoices']!.post)).toHaveLength(1)
+    })
+
+    it('Zpět v panelu projde nejdřív historii okna a teprve pak předchozí okna', async () => {
+      const harness = createHarness({ frames: true, supplier: { id: 1, name: 'Firma A' }, routerFactory: anyPath })
+      harness.attachPane('primary')
+      const windows = await openFrames(harness, ['/bank', '/invoices'])
+      const bank = windows['/bank']!
+      const invoices = windows['/invoices']!
+      const frame = document.querySelectorAll<HTMLIFrameElement>('iframe')[1]!
+      window.dispatchEvent(new MessageEvent('message', { origin: window.location.origin, source: frame.contentWindow,
+        data: { type: 'myucto-window-route', id: invoices.id, fullPath: '/invoices/5', title: 'Faktura', canGoBack: true, canGoForward: false } }))
+      expect(harness.store.panes[0]).toMatchObject({ fullPath: '/invoices/5', canGoBack: true })
+
+      await harness.manager.previous()
+      expect(invoices.post.mock.calls.map(call => (call[0] as { history?: number }).history).filter(Boolean)).toEqual([-1])
+      expect(harness.store.windows).toHaveLength(2)
+      expect(harness.store.windows.find(window => window.paneId === 'primary')?.id).toBe(invoices.id)
+
+      window.dispatchEvent(new MessageEvent('message', { origin: window.location.origin, source: frame.contentWindow,
+        data: { type: 'myucto-window-route', id: invoices.id, fullPath: '/invoices', title: 'Faktury', canGoBack: false, canGoForward: true } }))
+      await harness.manager.previous()
+      expect(harness.store.windows.find(window => window.paneId === 'primary')?.id).toBe(bank.id)
+    })
+
+    it('nové okno dostane v úvodní zprávě sdílené zázemí své firmy', async () => {
+      const { forgetSharedResponses, recordSharedResponse } = await import('@/api/sharedSeed')
+      forgetSharedResponses()
+      recordSharedResponse('/auth/me', 1, { user: { id: 9 } })
+      recordSharedResponse('/user/filters', 2, [])
+      const harness = createHarness({ frames: true, supplier: { id: 1, name: 'Firma A' }, routerFactory: anyPath })
+      harness.attachPane('primary')
+      vi.spyOn(HTMLIFrameElement.prototype, 'src', 'set').mockImplementation(() => undefined)
+      await harness.manager.open('/bank', 'primary')
+      const frame = document.querySelector<HTMLIFrameElement>('iframe')!
+      const post = vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(() => undefined)
+      window.dispatchEvent(new MessageEvent('message', { origin: window.location.origin, source: frame.contentWindow,
+        data: { type: 'myucto-window-ready', id: harness.store.windows[0]!.id } }))
+      expect(post.mock.calls[0]![0]).toMatchObject({ type: 'myucto-window-init', seed: { '/auth/me': { user: { id: 9 } } } })
+      expect((post.mock.calls[0]![0] as { seed: Record<string, unknown> }).seed).not.toHaveProperty('/user/filters')
+      forgetSharedResponses()
     })
 
     it('okno, které uložilo v popupu, dostane změnu označenou jako vlastní', async () => {

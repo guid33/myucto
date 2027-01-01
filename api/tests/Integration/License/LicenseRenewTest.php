@@ -4,17 +4,27 @@ declare(strict_types=1);
 
 namespace MyInvoice\Tests\Integration\License;
 
+use MyInvoice\Action\License\LicenseSummaryAction;
 use MyInvoice\Bootstrap;
+use MyInvoice\Infrastructure\Cache\RedisFactory;
 use MyInvoice\Infrastructure\Config\Config;
 use MyInvoice\Infrastructure\Database\Connection;
+use MyInvoice\Middleware\AuthMiddleware;
+use MyInvoice\Middleware\LicenseMiddleware;
+use MyInvoice\Middleware\RateLimitMiddleware;
+use MyInvoice\Service\IpMatcher;
 use MyInvoice\Service\License\LicenseClient;
 use MyInvoice\Service\License\LicenseNetworkException;
 use MyInvoice\Service\License\LicenseService;
 use MyInvoice\Service\License\LicenseState;
 use MyInvoice\Service\License\LicenseTokenVerifier;
+use MyInvoice\Service\System\InstanceEntitlement;
+use MyInvoice\Service\System\ManagedModeGuard;
 use MyInvoice\Tests\Support\LicenseTokenTrait;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
+use Slim\Psr7\Factory\ResponseFactory;
+use Slim\Psr7\Factory\ServerRequestFactory;
 
 /**
  * LicenseService::renewIfDue() — denní mutex (atomický UPDATE last_check_at) a
@@ -48,11 +58,13 @@ final class LicenseRenewTest extends TestCase
         }
 
         $this->client = $this->createMock(LicenseClient::class);
+        $config = new Config(['license' => ['public_key' => $this->licensePublicKeyBase64()]]);
         $this->service = new LicenseService(
             $this->db,
-            new Config(['license' => ['public_key' => $this->licensePublicKeyBase64()]]),
+            $config,
             new LicenseTokenVerifier(),
             $this->client,
+            entitlement: new InstanceEntitlement($this->db, $config),
         );
 
         $pdo = $this->db->pdo();
@@ -78,8 +90,8 @@ final class LicenseRenewTest extends TestCase
         $newToken = $this->token(['nonce' => 'nonce-2']);
         $this->client->expects($this->once())->method('renew')->willReturn(['ok' => true, 'token' => $newToken]);
 
-        $this->service->renewIfDue(); // síť: 1×, nastaví last_check_at = dnes
-        $this->service->renewIfDue(); // týž den → mutex blokuje, žádné síťové volání
+        self::assertTrue($this->service->renewIfDue());
+        self::assertFalse($this->service->renewIfDue());
 
         $row = $this->row();
         self::assertSame($newToken, $row['token'], 'Token se má obnovit prvním voláním.');
@@ -122,6 +134,82 @@ final class LicenseRenewTest extends TestCase
         $this->service->renewScheduled();
     }
 
+    public function testPaidCapacityChangeRefreshesAlreadyCheckedLicenseOutsideBillingWindow(): void
+    {
+        $this->prime(date('Y-m-d H:i:s', time() - 300));
+        $this->subscription([
+            'state' => 'active', 'auto_renew' => true, 'next_charge_at' => time() + 10 * 86400,
+        ]);
+        $this->client->expects($this->once())
+            ->method('paidCapacityChanged')
+            ->with($this->anything(), $this->instanceId, $this->callback(static fn ($capacity) => isset($capacity['users'])))
+            ->willReturn(['ok' => true, 'renew_required' => true]);
+        $token = $this->token(['users' => 4]);
+        $this->client->expects($this->once())->method('renew')->willReturn(['ok' => true, 'token' => $token]);
+
+        $this->service->renewScheduled();
+        $this->service->renewScheduled();
+
+        self::assertSame($token, $this->row()['token']);
+        self::assertSame(4, $this->service->current()->usersLicensed);
+    }
+
+    public function testUnchangedPaidCapacityKeepsTheCurrentLicense(): void
+    {
+        $lastCheck = date('Y-m-d H:i:s', time() - 300);
+        $this->prime($lastCheck);
+        $this->subscription(['state' => 'active', 'auto_renew' => true, 'next_charge_at' => time() + 10 * 86400]);
+        $this->client->expects($this->once())->method('paidCapacityChanged')
+            ->willReturn(['ok' => true, 'renew_required' => false]);
+        $this->client->expects($this->never())->method('renew');
+
+        $this->service->refreshPaidCapacityIfChanged();
+
+        self::assertSame($lastCheck, $this->row()['last_check_at']);
+    }
+
+    public function testManagedSummaryShowsPayrollPaidOutsideTheAppWithoutAnOrderId(): void
+    {
+        $this->prime(date('Y-m-d H:i:s', time() - 300));
+        $this->subscription(['state' => 'active', 'auto_renew' => true, 'next_charge_at' => time() + 10 * 86400]);
+        $before = $this->service->current();
+        self::assertFalse($before->hasPayrollFeatures());
+        $this->client->expects($this->once())->method('paidCapacityChanged')
+            ->willReturn(['ok' => true, 'renew_required' => true]);
+        $this->client->expects($this->once())->method('renew')->willReturn([
+            'ok' => true,
+            'token' => $this->token([
+                'nonce' => 'payroll-paid',
+                'payroll_enabled' => true,
+                'payroll_tier' => 'up_to_25',
+                'payroll_max_employees' => 25,
+                'payroll_users_licensed' => 1,
+            ]),
+        ]);
+
+        $config = new Config(['app' => ['managed' => true], 'rate_limits' => ['enabled' => false]]);
+        $responses = new ResponseFactory();
+        $action = new LicenseSummaryAction(
+            $this->service,
+            new ManagedModeGuard($config),
+            new RateLimitMiddleware($config, new RedisFactory($config), $responses, new IpMatcher(), $this->db),
+        );
+        $request = (new ServerRequestFactory())->createServerRequest('GET', '/api/license/summary')
+            ->withAttribute(AuthMiddleware::ATTR_METHOD, 'session')
+            ->withAttribute(LicenseMiddleware::ATTR_STATE, $before);
+
+        $denied = $action($request->withAttribute(AuthMiddleware::ATTR_USER, ['id' => 2, 'role' => 'accountant']), $responses->createResponse());
+        self::assertSame(403, $denied->getStatusCode());
+
+        $response = $action($request->withAttribute(AuthMiddleware::ATTR_USER, ['id' => 1, 'role' => 'admin']), $responses->createResponse());
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame('no-store', $response->getHeaderLine('Cache-Control'));
+        $body = json_decode((string) $response->getBody(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertTrue($body['payroll_features']);
+        self::assertSame('up_to_25', $body['payroll_tier']);
+        self::assertSame(1, $body['payroll_users_licensed']);
+    }
+
     public function testScheduledRenewRepeatsHourlyNearNextCharge(): void
     {
         $this->prime(date('Y-m-d H:i:s', time() - 3600));
@@ -149,6 +237,26 @@ final class LicenseRenewTest extends TestCase
         $this->client->expects($this->never())->method('renew');
 
         $this->service->renewScheduled();
+    }
+
+    public function testScheduledRenewDownloadsConfirmedStorageOutsideBillingWindow(): void
+    {
+        $this->prime(date('Y-m-d H:i:s', time() - 3600));
+        $this->db->pdo()->prepare('UPDATE license SET instance_info = ? WHERE id = 1')->execute([
+            json_encode(['quota_gb' => 2, 'quota_gb_ordered' => 7, 'quota_change_pending' => true], JSON_THROW_ON_ERROR),
+        ]);
+        $this->client->expects($this->once())->method('renew')->willReturn([
+            'ok' => true,
+            'token' => $this->token(),
+            'instance' => ['quota_gb' => 7, 'quota_gb_ordered' => 7, 'quota_change_pending' => false],
+        ]);
+
+        $this->service->renewScheduled();
+        $this->service->renewScheduled();
+
+        $info = json_decode($this->row()['instance_info'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(7, $info['quota_gb']);
+        self::assertFalse($info['quota_change_pending']);
     }
 
     public function testPastDueSubscriptionUsesHourlyScheduledRenew(): void
@@ -183,6 +291,31 @@ final class LicenseRenewTest extends TestCase
 
         $this->service->renewScheduled();
         $this->service->renewScheduled();
+    }
+
+    public function testOneTimeAnnualSubscriptionSurvivesRenewalAndStatusSerialization(): void
+    {
+        $this->prime(null);
+        $subscription = [
+            'state'           => 'cancelled',
+            'period'          => 'year',
+            'auto_renew'      => false,
+            'one_time_annual' => true,
+            'cancelled_at'    => null,
+            'valid_until'     => strtotime('2027-12-22 12:00:00'),
+            'resumable'       => false,
+            'phase'           => 'active',
+        ];
+        $this->client->expects($this->once())->method('renew')->willReturn([
+            'ok'           => true,
+            'token'        => $this->token(['nonce' => 'renewed-annual-period']),
+            'subscription' => $subscription,
+        ]);
+
+        self::assertTrue($this->service->renewIfDue());
+
+        self::assertSame($subscription, json_decode((string) $this->row()['subscription_info'], true));
+        self::assertSame($subscription, $this->service->current()->toArray('')['subscription']);
     }
 
     public function testNetworkErrorMarksCheckFailedButKeepsValidTokenActive(): void

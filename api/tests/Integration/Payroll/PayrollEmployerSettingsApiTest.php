@@ -6,11 +6,11 @@ namespace MyInvoice\Tests\Integration\Payroll;
 
 use MyInvoice\Action\Payroll\PayrollEmployerSettingsAction;
 use MyInvoice\Action\Payroll\PayrollOfficeRegistrationAction;
-use MyInvoice\Bootstrap;
 use MyInvoice\Infrastructure\Database\Connection;
 use MyInvoice\Middleware\AuthMiddleware;
 use MyInvoice\Middleware\SupplierScopeMiddleware;
 use MyInvoice\Repository\Payroll\PayrollEmployerSettingsRepository;
+use MyInvoice\Service\Accounting\ChartAccountUsage;
 use MyInvoice\Service\Accounting\ChartOfAccountsSeeder;
 use MyInvoice\Service\Payroll\Calculation\PayrollWageRounding;
 use MyInvoice\Service\Payroll\Calculation\PayrollWageRoundingPolicy;
@@ -43,7 +43,7 @@ final class PayrollEmployerSettingsApiTest extends TestCase
         }
 
         try {
-            $container = Bootstrap::buildContainer();
+            $container = \MyInvoice\Tests\Support\PayrollTestContainer::build();
             $this->db = $container->get(Connection::class);
             $this->action = $container->get(PayrollEmployerSettingsAction::class);
             $this->registrationAction = $container->get(PayrollOfficeRegistrationAction::class);
@@ -127,7 +127,155 @@ final class PayrollEmployerSettingsApiTest extends TestCase
             'travel_expense_debit' => '512',
             'accident_insurance_debit' => '548',
             'accident_insurance_credit' => '379.400',
-        ],$settings['accounts']);
+            // Nově zakládané firmě se nabídne 523/331 u jednatele bez podílu.
+            'statutory_nonpartner_gross_credit' => '331',
+            'employee_social_insurance_credit' => '',
+            'employee_health_insurance_credit' => '',
+            'partner_social_insurance_credit' => '',
+            'partner_health_insurance_credit' => '',
+            'employer_social_insurance_credit' => '',
+            'employer_health_insurance_credit' => '',
+            'employer_social_insurance_debit' => '',
+            'employer_health_insurance_debit' => '',
+        ], $settings['accounts']);
+    }
+
+    public function testInsuranceDetailsAreOptInPreservedByOlderClientsAndClearable(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare(
+            "INSERT INTO chart_of_accounts
+                (supplier_id, account_code, name, account_type, normal_side, is_synthetic, parent_id, is_active, tax_deductibility)
+             SELECT supplier_id, CONCAT(account_code, '.987'), 'Pojistné', account_type, normal_side, 0, id, 1, tax_deductibility
+               FROM chart_of_accounts WHERE supplier_id = ? AND account_code IN ('336', '524')"
+        )->execute([$this->supplierId]);
+        $details = [
+            'employee_social_insurance_credit' => '336.100',
+            'employee_health_insurance_credit' => '336.200',
+            'partner_social_insurance_credit' => '336.100',
+            'partner_health_insurance_credit' => '336.987',
+            'employer_social_insurance_credit' => '336.100',
+            'employer_health_insurance_credit' => '336.200',
+            'employer_social_insurance_debit' => '524.987',
+            'employer_health_insurance_debit' => '524',
+        ];
+        $payload = $this->payload('MAIN', 'Mzdová účtárna');
+        self::assertSame([], array_intersect_key($payload['accounts'], $details));
+        $payload['accounts'] += $details;
+        $first = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame($details, array_intersect_key($first['accounts'], $details));
+        $usage = new ChartAccountUsage($this->db);
+        $find = $pdo->prepare('SELECT id FROM chart_of_accounts WHERE supplier_id = ? AND account_code = ?');
+        $find->execute([$this->supplierId, '336.987']);
+        $id = (int) $find->fetchColumn();
+        self::assertContains('mzdy', $usage->usages($this->supplierId, $id, '336.987'));
+        self::assertNotContains('mzdy', $usage->usages($this->otherSupplierId, $id, '336.987'));
+
+        $payload['row_version'] = $first['row_version'];
+        $payload['accounts'] = PayrollAccountingDefaults::codes();
+        $second = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame($details, array_intersect_key($second['accounts'], $details));
+
+        $payload['row_version'] = $second['row_version'];
+        $payload['accounts']['partner_health_insurance_credit'] = ' ';
+        $third = $this->json($this->put($this->supplierId, $payload))['settings'];
+        $details['partner_health_insurance_credit'] = '';
+        self::assertSame($details, array_intersect_key($third['accounts'], $details));
+        self::assertNotContains('mzdy', $usage->usages($this->supplierId, $id, '336.987'));
+    }
+
+    public function testInsuranceDetailsRejectUnrelatedOrInactiveAccounts(): void
+    {
+        $payload = $this->payload('MAIN', 'Mzdová účtárna');
+        $this->db->pdo()->prepare(
+            "UPDATE chart_of_accounts SET is_active = 0 WHERE supplier_id = ? AND account_code = '336.200'"
+        )->execute([$this->supplierId]);
+        $payload['accounts']['health_insurance_credit'] = '336';
+        foreach ([
+            'employee_health_insurance_credit' => '336.200',
+            'partner_social_insurance_credit' => '331',
+            'employer_health_insurance_debit' => '521',
+            'employer_social_insurance_credit' => '336.999',
+        ] as $key => $code) {
+            $payload['accounts'][$key] = $code;
+            $rejected = $this->put($this->supplierId, $payload);
+            self::assertSame(422, $rejected->getStatusCode(), $key);
+            self::assertStringContainsString($code, $this->json($rejected)['error']['message']);
+            unset($payload['accounts'][$key]);
+        }
+    }
+
+    public function testNonprofitDefaultsFollowItsOwnChart(): void
+    {
+        $frameworks = new \MyInvoice\Service\Accounting\AccountingFrameworkService(
+            $this->db, new \MyInvoice\Repository\AccountingFrameworkRepository($this->db),
+        );
+        self::assertTrue($frameworks->adoptCz504BaselineForNewSupplier($this->supplierId));
+
+        $response = $this->action->get($this->request('GET', $this->supplierId), new Response());
+        self::assertSame(200, $response->getStatusCode());
+        $accounts = $this->json($response)['settings']['accounts'];
+        foreach ([
+            'accident_insurance_debit' => '525',
+            'accident_insurance_credit' => '379.400',
+            'enforcement_fee_revenue_credit' => '649',
+            'social_insurance_credit' => '336.100',
+            'health_insurance_credit' => '336.200',
+            'income_tax_credit' => '342.100',
+            'withholding_tax_credit' => '342.200',
+        ] as $key => $account) {
+            self::assertSame($account, $accounts[$key], $key);
+        }
+    }
+
+    public function testAccountantCanReadOnlyOnboardingDefaultsForCurrentFirm(): void
+    {
+        $saved = $this->put($this->supplierId, $this->payload('VZOR', 'Vzorová účtárna'));
+        self::assertSame(200, $saved->getStatusCode());
+        $office = $this->json($saved)['settings']['offices'][0];
+
+        $request = $this->request('GET', $this->supplierId, 'accountant');
+        self::assertSame(403, $this->action->get($request, new Response())->getStatusCode());
+        $defaults = $this->action->onboardingDefaults($request, new Response());
+        self::assertSame(200, $defaults->getStatusCode());
+        self::assertSame([
+            'default_office_id' => $office['id'],
+            'default_health_insurer_code' => '111',
+            'offices' => [['id' => $office['id'], 'code' => 'VZOR', 'name' => 'Vzorová účtárna']],
+        ], $this->json($defaults));
+
+        $otherFirm = $this->action->onboardingDefaults(
+            $this->request('GET', $this->otherSupplierId, 'accountant'), new Response(),
+        );
+        self::assertSame(200, $otherFirm->getStatusCode());
+        self::assertSame([
+            'default_office_id' => null,
+            'default_health_insurer_code' => null,
+            'offices' => [],
+        ], $this->json($otherFirm));
+    }
+
+    /**
+     * Odměna jednatele bez podílu (523/331) se zapíná jen výslovně: klient, který
+     * předkontaci neposlal (import, převod, starší klient), ji stávající firmě
+     * nezapne a zápis odměny jednatele zůstane 523/366.
+     */
+    public function testStatutoryNonPartnerAccountIsOnlySwitchedOnExplicitly(): void
+    {
+        $payload = $this->payload('VZOROV', 'Vzorová účtárna');
+        unset($payload['accounts']['statutory_nonpartner_gross_credit']);
+        $first = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('', $first['accounts']['statutory_nonpartner_gross_credit']);
+
+        $payload['row_version'] = 1;
+        $payload['accounts']['statutory_nonpartner_gross_credit'] = '331';
+        $second = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('331', $second['accounts']['statutory_nonpartner_gross_credit']);
+
+        $payload['row_version'] = 2;
+        unset($payload['accounts']['statutory_nonpartner_gross_credit']);
+        $third = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('', $third['accounts']['statutory_nonpartner_gross_credit'], 'Klient, který klíč nezná, ho vypne jako dřív nenastavený.');
     }
 
     /**
@@ -148,6 +296,42 @@ final class PayrollEmployerSettingsApiTest extends TestCase
         );
 
         self::assertSame('', $this->json($response)['settings']['accounts']['enforcement_fee_revenue_credit']);
+    }
+
+    public function testTaxEvidenceSavesEmployerWithoutChartAndSkipsPostingChanges(): void
+    {
+        $pdo = $this->db->pdo();
+        $pdo->prepare("UPDATE supplier SET accounting_mode = 'tax_evidence' WHERE id = ?")
+            ->execute([$this->supplierId]);
+        $pdo->prepare('DELETE FROM chart_of_accounts WHERE supplier_id = ?')->execute([$this->supplierId]);
+
+        $settings = $this->json($this->action->get($this->request('GET', $this->supplierId), new Response()))['settings'];
+        self::assertFalse($settings['posting_accounts_required']);
+        $payload = $this->payload('MAIN', 'Mzdová účtárna');
+        unset($payload['accounts']);
+        $saved = $this->put($this->supplierId, $payload);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $first = $this->json($saved)['settings'];
+        self::assertFalse($first['posting_accounts_required']);
+        self::assertSame('MAIN', $first['default_office_code']);
+        self::assertSame(1, $first['row_version']);
+
+        $payload['row_version'] = 1;
+        $payload['payroll_contact_name'] = 'Nový kontakt';
+        $payload['accounts'] = ['employment_gross_debit' => 'neplatný účet'];
+        $payload['posting_granularity'] = 'employee';
+        $saved = $this->put($this->supplierId, $payload);
+        self::assertSame(200, $saved->getStatusCode(), (string) $saved->getBody());
+        $second = $this->json($saved)['settings'];
+        self::assertSame('Nový kontakt', $second['payroll_contact_name']);
+        self::assertSame($first['accounts'], $second['accounts']);
+        self::assertSame($first['posting_granularity'], $second['posting_granularity']);
+        self::assertSame(2, $second['row_version']);
+
+        $payload = $this->payload('MAIN', 'Mzdová účtárna');
+        unset($payload['accounts']);
+        $rejected = $this->put($this->otherSupplierId, $payload + ['posting_accounts_required' => false]);
+        self::assertSame(422, $rejected->getStatusCode());
     }
 
     public function testSettingsAreSavedAndTenantIsolated(): void
@@ -217,6 +401,49 @@ final class PayrollEmployerSettingsApiTest extends TestCase
 
         $payload['row_version'] = 3;
         $payload['wage_rounding'] = 'down';
+        self::assertSame(422, $this->put($this->supplierId, $payload)->getStatusCode());
+    }
+
+    public function testCompanyMealThresholdCanBeSavedInheritedAndCleared(): void
+    {
+        $payload = $this->payload('VZOROV', 'Syntetická účtárna');
+        $payload['meal_minimum_work_minutes'] = 240;
+        $first = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame(240, $first['meal_minimum_work_minutes']);
+
+        unset($payload['meal_minimum_work_minutes']);
+        $payload['row_version'] = $first['row_version'];
+        $updated = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame(240, $updated['meal_minimum_work_minutes']);
+
+        $payload['row_version'] = $updated['row_version'];
+        $payload['meal_minimum_work_minutes'] = null;
+        self::assertNull($this->json($this->put($this->supplierId, $payload))['settings']['meal_minimum_work_minutes']);
+    }
+
+    public function testPostingGranularityIsSavedKeptWhenOmittedAndValidated(): void
+    {
+        $payload = $this->payload('VZOROV', 'Vzorová účtárna');
+        $first = $this->json($this->put($this->supplierId, $payload))['settings'];
+        self::assertSame('summary', $first['posting_granularity']);
+
+        $payload['row_version'] = 1;
+        $payload['posting_granularity'] = 'employee';
+        self::assertSame(
+            'employee',
+            $this->json($this->put($this->supplierId, $payload))['settings']['posting_granularity'],
+        );
+
+        // Klient, který volbu nezná, ji uložením jiných údajů nepřepíše.
+        unset($payload['posting_granularity']);
+        $payload['row_version'] = 2;
+        self::assertSame(
+            'employee',
+            $this->json($this->put($this->supplierId, $payload))['settings']['posting_granularity'],
+        );
+
+        $payload['row_version'] = 3;
+        $payload['posting_granularity'] = 'person';
         self::assertSame(422, $this->put($this->supplierId, $payload)->getStatusCode());
     }
 

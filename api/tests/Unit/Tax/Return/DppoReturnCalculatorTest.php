@@ -51,6 +51,15 @@ final class DppoReturnCalculatorTest extends TestCase
         throw new \RuntimeException("Řádek $n nenalezen");
     }
 
+    public function testSeparateBaseRequiresManualTaxBeforeFiling(): void
+    {
+        $r = $this->calcRun(['vh' => 100000], [
+            'manual_decrease_items' => [['text' => 'Zahraniční dividenda', 'amount' => 100000, 'line' => 130]],
+        ]);
+        self::assertSame(100000.0, self::lineValue($r['lines'], 130));
+        self::assertStringContainsString('331 až 335', implode("\n", $r['warnings']));
+    }
+
     public function testComprehensiveScenario(): void
     {
         $r = $this->calcRun(
@@ -263,6 +272,41 @@ final class DppoReturnCalculatorTest extends TestCase
         self::assertStringContainsString('15. 3., 15. 6., 15. 9. a 15. 12.', $r['next_advances']['note']);
     }
 
+    public function testAdvancesFromProlongedFirstPeriodAreRecalculatedTo12Months(): void
+    {
+        // § 38a odst. 6 ZDP: prodloužené první období 10. 11. 2026 – 31. 12. 2027 má 14 měsíců.
+        // Daň 420 000 Kč se pro zálohy přepočte na 12 měsíců: 420 000 / 14 × 12 = 360 000 Kč.
+        $r = $this->calcRun(['vh' => 2000000, 'period' => ['starts_on' => '2026-11-10', 'ends_on' => '2027-12-31']], []);
+        self::assertSame(420000.0, $r['tax']);
+        self::assertSame('quarterly', $r['next_advances']['regime']);
+        self::assertSame(90000.0, $r['next_advances']['amount']); // 25 % z 360 000
+        self::assertSame(14, $r['next_advances']['period_months']);
+        self::assertSame(360000.0, $r['next_advances']['last_known_tax_12m']);
+        self::assertStringContainsString('§ 38a odst. 6', $r['next_advances']['note']);
+    }
+
+    public function testAdvancesFromShortenedPeriodAreRecalculatedTo12MonthsIncludingRegime(): void
+    {
+        // Zkrácené první období 15. 3. – 31. 12. 2024 = 10 měsíců: daň 29 400 Kč (pod hranicí
+        // 30 000 Kč) se přepočte na 35 280 Kč → pololetní zálohy 40 %, ne „bez záloh".
+        $r = $this->calcRun(['vh' => 140000, 'period' => ['starts_on' => '2024-03-15', 'ends_on' => '2024-12-31']], []);
+        self::assertSame(29400.0, $r['tax']);
+        self::assertSame(10, $r['next_advances']['period_months']);
+        self::assertSame(35280.0, $r['next_advances']['last_known_tax_12m']);
+        self::assertSame('semiannual', $r['next_advances']['regime']);
+        self::assertSame(14200.0, $r['next_advances']['amount']); // 40 % z 35 280, nahoru na stovky
+    }
+
+    public function testAdvancesFromFullYearAreNotRecalculated(): void
+    {
+        $r = $this->calcRun(['vh' => 2000000, 'period' => ['starts_on' => '2024-07-01', 'ends_on' => '2025-06-30']], []);
+        self::assertSame(105000.0, $r['next_advances']['amount']);
+        self::assertArrayNotHasKey('period_months', $r['next_advances']);
+        self::assertSame(12, DppoReturnCalculator::periodMonths('2024-07-01', '2025-06-30'));
+        self::assertSame(14, DppoReturnCalculator::periodMonths('2026-11-10', '2027-12-31'));
+        self::assertNull(DppoReturnCalculator::periodMonths('', '2025-06-30'));
+    }
+
     public function testAdvanceDatesSemiannualCalendar(): void
     {
         // Pásmo 30–150 tis → 2 pololetní zálohy, kalendářní rok = 15. 6. a 15. 12.
@@ -353,12 +397,11 @@ final class DppoReturnCalculatorTest extends TestCase
     // ── Úkol #41 — paušální výdaj na dopravu (§24/2/zt): řádkový rozpis ──────────
     //
     // Rekonciliace proti skutečně podanému přiznání ukázala, že základ i daň SEDÍ, ale
-    // rozpis na řádky se lišil: účetní dala paušál dopravy (45 000) na ř.170/112 (ne
-    // obecné ř.162) a odpovídající add-back PHM CELÝ na ř.40 spolu s ostatními
-    // nedaňovými náklady, ne rozdělený mezi ř.40/62. Ruční položky nemají
-    // typovaný kód (jen text) — rozpoznávají se podle klíčových slov „paušál"+„doprav".
+    // rozpis na řádky se lišil: add-back PHM patří CELÝ na ř.40 spolu s ostatními
+    // nedaňovými náklady, ne na ř.62. Paušál sám jde podle pokynů na ř.162; podání, které
+    // ho má na ř.112, se převezme s výslovným řádkem položky.
 
-    public function testFlatRateTravelExpenseMapsToLine170And112NotLine62Or162(): void
+    public function testFlatRateTravelExpenseMapsToLine162AndAddbackToLine40(): void
     {
         $r = $this->calcRun(
             ['vh' => 3010500, 'non_deductible_costs' => 12000, 'depreciation' => ['tax' => 0, 'accounting' => 0]],
@@ -370,8 +413,8 @@ final class DppoReturnCalculatorTest extends TestCase
         $L = $r['lines'];
         self::assertSame(26000.0, self::lineValue($L, 40), 'ř.40 = celý add-back (12 000 nedaňové + 14 000 PHM), stejně jako v podaném přiznání.');
         self::assertSame(0.0, self::lineValue($L, 62), 'ř.62 už paušál dopravy (add-back PHM) neobsahuje.');
-        self::assertSame(45000.0, self::lineValue($L, 112), 'ř.112 doplňková info §23/3c) — paušální výdaj na dopravu.');
-        self::assertSame(0.0, self::lineValue($L, 162), 'ř.162 už paušál dopravy neobsahuje.');
+        self::assertSame(0.0, self::lineValue($L, 112));
+        self::assertSame(45000.0, self::lineValue($L, 162), 'ř.162 = paušál na dopravu.');
         self::assertSame(45000.0, self::lineValue($L, 170), 'ř.170 souhrn snižujících = paušál dopravy.');
         self::assertSame(2991500.0, self::lineValue($L, 200), 'Základ daně beze změny.');
         self::assertSame(628110.0, $r['tax'], 'Daň beze změny.');
@@ -416,7 +459,7 @@ XML;
             ['vh' => 3010500, 'non_deductible_costs' => 12000, 'depreciation' => ['tax' => 0, 'accounting' => 0]],
             [
                 'manual_increase_items' => [['text' => 'PHM přičtené zpět (uplatněn paušál na dopravu)', 'amount' => 14000]],
-                'manual_decrease_items' => [['text' => 'Paušální výdaj na dopravu §24/2 zt (9 měsíců × 5 000)', 'amount' => 45000]],
+                'manual_decrease_items' => [['text' => 'Paušální výdaj na dopravu §24/2 zt (9 měsíců × 5 000)', 'amount' => 45000, 'line' => 112]],
             ]
         );
 
@@ -428,5 +471,14 @@ XML;
         ));
         self::assertSame(0, $diff['mismatched'], "Řádky, které nesedí:\n" . $mismatchDetail);
         self::assertSame(count($r['lines']), $diff['matched']);
+    }
+
+    public function testFilingDeadlineWithinThePeriodIsReported(): void
+    {
+        $period = ['vh' => 1000, 'period' => ['starts_on' => '2025-07-01', 'ends_on' => '2026-06-30']];
+        $reported = fn (string $deadline): bool => str_contains(implode("\n", $this->calcRun($period, ['filing_deadline' => $deadline])['warnings']), 'není po konci období');
+        self::assertTrue($reported('2026-06-30'));
+        self::assertFalse($reported('2026-07-01'));
+        self::assertFalse($reported(''));
     }
 }
